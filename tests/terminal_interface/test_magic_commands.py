@@ -111,6 +111,30 @@ def test_handle_load_message_starts_a_new_conversation_file(tmp_path):
         assert json.load(f)[0]["content"] == "first conversation about apples"
 
 
+def test_handle_reset_allows_the_next_conversation_to_be_titled():
+    """%reset clears the one-attempt title flag with the old messages."""
+    interpreter = OpenInterpreter(conversation_history=False)
+    interpreter._conversation_title_upgraded = True
+
+    magic_commands.handle_reset(interpreter, "")
+
+    assert interpreter._conversation_title_upgraded is False
+
+
+def test_handle_load_message_allows_the_loaded_conversation_to_be_titled(tmp_path):
+    """%load_message clears the title flag because it starts a new conversation."""
+    loaded = tmp_path / "loaded.json"
+    loaded.write_text("[]", encoding="utf-8")
+    interpreter = _interpreter(
+        conversation_filename="old.json",
+        _conversation_title_upgraded=True,
+    )
+
+    magic_commands.handle_load_message(interpreter, str(loaded))
+
+    assert interpreter._conversation_title_upgraded is False
+
+
 def test_handle_verbose_toggles_flag():
     """%verbose true/false toggles interpreter.verbose."""
     interpreter = _interpreter(verbose=False)
@@ -584,3 +608,21 @@ def test_jupyter_handles_assistant_markdown_and_default_language(tmp_path):
     cells = captured["nb"]["cells"]
     assert cells[0] == {"cell_type": "markdown", "source": "assistant note"}
     assert cells[1].metadata == {"language": "python"}
+
+
+def test_handle_rename_conversation_routes_manual_and_generated_titles():
+    """%rename passes a title through, or asks the model for a full-transcript title."""
+    interpreter = _interpreter(
+        rename_conversation_file_from_llm_title=mock.Mock()
+    )
+
+    magic_commands.handle_rename_conversation(interpreter, " My title ")
+    interpreter.rename_conversation_file_from_llm_title.assert_called_once_with(
+        manual_title="My title"
+    )
+
+    interpreter.rename_conversation_file_from_llm_title.reset_mock()
+    magic_commands.handle_rename_conversation(interpreter, "   ")
+    interpreter.rename_conversation_file_from_llm_title.assert_called_once_with(
+        use_full_transcript=True
+    )
