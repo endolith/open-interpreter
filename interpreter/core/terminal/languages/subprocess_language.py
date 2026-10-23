@@ -58,7 +58,8 @@ class SubprocessLanguage(BaseLanguage):
         # Whether the end-of-execution marker (not just EOF) was seen this run.
         self._end_marker_seen = False
         # Kept so run() can wait for them to drain the pipes when the process
-        # dies without printing the end-of-execution marker.
+        # dies without printing the end-of-execution marker, or after a timeout
+        # kill so late output is not left queued for the next command.
         self.stream_threads = []
 
     def detect_active_line(self, line):
@@ -405,6 +406,15 @@ class SubprocessLanguage(BaseLanguage):
                 reason, limit, env_var = timed_out
                 self._kill_process_group()
                 self.done.set()
+                # The readers see EOF only once the killed tree has closed the
+                # pipes, and what they read then -- often the prompt the
+                # command was stuck on, which never got its newline -- would
+                # otherwise be queued after this drain and reported as the
+                # *next* command's output. Bounded, because a descendant that
+                # escaped the kill can hold a pipe open indefinitely.
+                join_deadline = time.time() + 2
+                for reader in self.stream_threads:
+                    reader.join(timeout=max(0.0, join_deadline - time.time()))
                 # Drain anything the command managed to emit before the kill.
                 while not self.output_queue.empty():
                     yield self.output_queue.get()
@@ -420,10 +430,10 @@ class SubprocessLanguage(BaseLanguage):
                         f"(e.g. append ' &' or use nohup) so it does not block.\n"
                     ),
                 }
-                # The shell is dead; the next run() will start a fresh one.
-                # Skip the state line below: it queries the shell, which no
-                # longer exists.
-                self.process = None
+                # The shell is dead; reap it and close its pipes, and the next
+                # run() will start a fresh one. Skip the state line below: it
+                # queries the shell, which no longer exists.
+                self.terminate()
                 break
 
         # Persistent shells report where they are after every command, the way
