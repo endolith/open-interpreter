@@ -237,7 +237,7 @@ def test_terminal_interface_prints_review_chunk(capsys):
     assert "LGTM" in capsys.readouterr().out
 
 
-def test_terminal_interface_declined_code_is_recorded_as_a_tool_result():
+def test_terminal_interface_declined_code_is_recorded_as_a_tool_result(tty):
     """Declining records the call's result, not a user message.
 
     A user message leaves the assistant code unpaired, and the converter then
@@ -345,7 +345,7 @@ def test_terminal_interface_pip_upgrade_hint(capsys):
     interpreter.chat.assert_not_called()
 
 
-def test_terminal_interface_confirming_code_builds_code_block():
+def test_terminal_interface_confirming_code_builds_code_block(tty):
     """Answering y to a confirmation starts a code block with the right payload."""
     import interpreter.terminal_interface.terminal_interface as ti
 
@@ -373,7 +373,7 @@ def test_terminal_interface_confirming_code_builds_code_block():
     assert block.return_value.code == "print(1)"
 
 
-def test_terminal_interface_lone_confirmation_does_not_crash():
+def test_terminal_interface_lone_confirmation_does_not_crash(tty):
     """A confirmation with no preceding start chunk still builds its block (issue #248).
 
     The confirmation y-branch creates a CodeBlock without going through a
@@ -403,7 +403,7 @@ def test_terminal_interface_lone_confirmation_does_not_crash():
     assert block.return_value.code == "print(1)"
 
 
-def test_terminal_interface_edit_code_uses_editor_and_updates_message():
+def test_terminal_interface_edit_code_uses_editor_and_updates_message(tty):
     """Answering e to a confirmation opens $EDITOR and feeds edits back to the LLM."""
     import interpreter.terminal_interface.terminal_interface as ti
 

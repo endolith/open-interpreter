@@ -205,7 +205,7 @@ def test_respond_rate_limit_quota_shows_billing_message():
     assert "quota" in dm.call_args[0][0].lower()
 
 
-def test_respond_model_access_prompt_switches_to_i_model():
+def test_respond_model_access_prompt_switches_to_i_model(tty):
     """Accepting the 'no access' prompt switches the model to hosted `i`."""
     interpreter = _message_interpreter()
     interpreter.offline = False
@@ -222,7 +222,7 @@ def test_respond_model_access_prompt_switches_to_i_model():
     assert "Model set to `i`" in interpreter.display_message.call_args_list[0][0][0]
 
 
-def test_respond_model_access_prompt_no_raises():
+def test_respond_model_access_prompt_no_raises(tty):
     """Declining the 'no access' prompt re-raises the original error."""
     interpreter = _message_interpreter()
     interpreter.offline = False
