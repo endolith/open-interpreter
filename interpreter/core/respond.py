@@ -40,17 +40,22 @@ def _pending_code_message(messages):
 
 
 def _error_body_parts(error_str):
-    """Return the provider's error text and whether it came from HTML.
+    """Return the provider's error text and whether it is Markdown.
 
     Gateways (OpenRouter, Cloudflare, nginx) often answer a failed request with
     an HTML error page rather than JSON, and the useful part is buried under
-    <!DOCTYPE html>... The flag lets the display path use Markdown only for that
-    converted body; a plain provider message needs a literal Text renderable so
-    Rich does not consume diagnostic tokens such as <image>.
+    <!DOCTYPE html>... Other providers send a JSON body, which as one line
+    hides the fields that make the error actionable. Both conversions produce
+    Markdown. A plain provider message passes through untouched, so the display
+    path can use a literal Text renderable and Rich does not consume diagnostic
+    tokens such as <image>.
     """
     lower = error_str.lower()
     markers = [i for i in (lower.find("<!doctype"), lower.find("<html")) if i != -1]
     if not markers:
+        json_body = _json_error_body(error_str)
+        if json_body is not None:
+            return json_body, True
         return error_str, False
 
     try:
@@ -94,6 +99,54 @@ def _print_provider_error(renderable, *, ascii_only=False, console=None):
         console.print(panel)
 
 
+def _json_error_body(error_str):
+    """Format a JSON error body as Markdown bullets, or return None.
+
+    OpenRouter and DeepSeek send `{"error": {...}}` as the message. As a string
+    that is a single unreadable line; as bullets the fields (`message`, `type`,
+    `code`, `param`) line up under the provider's own wording. litellm usually
+    renders the body as a Python repr (single quotes), which is not JSON, so
+    this fires only for real JSON bodies and falls back silently otherwise.
+    """
+    start, end = error_str.find("{"), error_str.rfind("}")
+    if start == -1 or end <= start:
+        return None
+    try:
+        data = json.loads(error_str[start : end + 1])
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(data, (dict, list)):
+        return None
+
+    def bullets(value, depth):
+        pad = "  " * depth
+        if isinstance(value, dict):
+            lines = []
+            for key, item in value.items():
+                if isinstance(item, (dict, list)):
+                    lines.append(f"{pad}- **{key}**:")
+                    lines.extend(bullets(item, depth + 1))
+                else:
+                    lines.append(f"{pad}- **{key}**: {item}")
+            return lines
+        if isinstance(value, list):
+            lines = []
+            for item in value:
+                if isinstance(item, (dict, list)):
+                    lines.append(f"{pad}-")
+                    lines.extend(bullets(item, depth + 1))
+                else:
+                    lines.append(f"{pad}- {item}")
+            return lines
+        return [f"{pad}- {value}"]
+
+    # The text before the JSON names the exception class and provider, which is
+    # the context this panel exists to show. Keep it, as the HTML path does.
+    prefix = error_str[:start].strip()
+    body = "\n".join(bullets(data, 0))
+    return f"{prefix}\n\n{body}".strip() if prefix else body
+
+
 def display_provider_error(error):
     """Show the provider's own error message, boxed, instead of paraphrasing it.
 
@@ -108,8 +161,8 @@ def display_provider_error(error):
         # use than an empty box.
         error_str = type(error).__name__
 
-    body, converted_from_html = _error_body_parts(error_str)
-    renderable = Markdown(body) if converted_from_html else Text(body)
+    body, is_markdown = _error_body_parts(error_str)
+    renderable = Markdown(body) if is_markdown else Text(body)
     try:
         _print_provider_error(renderable)
     except Exception:
