@@ -8,6 +8,7 @@ os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
 import litellm
 
 from ..terminal_interface.utils.display_markdown_message import display_markdown_message
+from .llm.utils.cache_aware_trim import ContextOverflowError
 from .render_message import render_message
 
 
@@ -120,6 +121,13 @@ def respond(interpreter):
                     len(interpreter.messages),
                     interpreter.messages[-1].get("content"),
                 ) != transcript_before_llm
+
+            except ContextOverflowError as e:
+                # The current prompt cannot fit the window even after dropping
+                # older history. Report it instead of letting the provider
+                # reject the request with a less actionable error.
+                interpreter.display_message(f"> {e}")
+                break
 
             except litellm.exceptions.BudgetExceededError:
                 interpreter.display_message(

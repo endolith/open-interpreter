@@ -8,9 +8,19 @@ from interpreter.core.llm.llm import (
     Llm,
     SuppressDebugFilter,
     _image_trim_limit,
+    _image_trim_reserve,
+    _known_endpoint,
     _messages_contain_images,
+    _reasoning_backfill_overhead,
+    _runner_request_overhead,
 )
-from interpreter.core.llm.utils.cache_aware_trim import _count_message_tokens
+from interpreter.core.llm.run_tool_calling_llm import tool_conversion_overhead
+from interpreter.core.llm.utils.cache_aware_trim import (
+    ContextOverflowError,
+    _count_message_tokens,
+    _count_text,
+    _get_encoding,
+)
 from tests.helpers import TEST_LLM_MODEL
 
 
@@ -1039,13 +1049,35 @@ def _capture_converted(llm, messages, converted):
     return captured["params"]
 
 
-def test_run_charges_images_at_fixed_cost_not_base64_size():
+def _capture_at_runner(llm, messages, converted):
+    """Run llm.run through the real tool-calling runner and capture its request.
+
+    `_capture_converted` stubs the runner itself, so it only proves what
+    trimming produced, not what the runner finally sends. Patching the provider
+    call instead keeps the tool schema and message processing in the loop, so
+    the captured request is the one the API would actually receive.
+    """
+    captured = {}
+
+    def fake_completion(**params):
+        captured["params"] = params
+        return iter(())
+
+    with mock.patch(
+        "interpreter.core.llm.llm.convert_to_openai_messages", return_value=converted
+    ):
+        with mock.patch.object(llm, "completions", fake_completion):
+            list(llm.run(messages))
+    return captured["params"]
+
+
+def test_run_charges_images_at_estimate_not_base64_size():
     """A large base64 image must not be tokenized as text.
 
     `tokentrim` counts the data URL by its characters, so a single screenshot
     used to look larger than the whole context window and evicted every other
-    turn (or raised outright). The image branch charges the provider's fixed
-    per-image cost instead, so the history survives untouched.
+    turn (or raised outright). The image branch charges a model-aware
+    per-image estimate instead, so the history survives untouched.
     """
     interp = _interp()
     llm = Llm(interp)
@@ -1053,7 +1085,7 @@ def test_run_charges_images_at_fixed_cost_not_base64_size():
     llm.model = TEST_LLM_MODEL
     llm.supports_functions = True
     llm.supports_vision = True
-    llm.context_window = 4000
+    llm.context_window = 8000
     llm.max_tokens = 100
 
     history = _raw_history(40)
@@ -1079,15 +1111,22 @@ def test_run_trims_text_history_with_image_to_the_budget():
     """An oversized history that includes an image is trimmed to the window.
 
     Trimming still happens for text turns — the image fix only stops the image
-    itself from being over-counted — and the image is never truncated.
+    itself from being over-counted — and the image is never truncated. The
+    request is measured at the provider boundary, after the runner attaches the
+    tool schema, so the budget assertion covers what is actually sent.
     """
     interp = _interp()
+    # The tool schema charges the real language enum; a bare stub without a
+    # terminal would undercount the request the runner actually sends.
+    interp.computer.terminal = SimpleNamespace(
+        languages=[SimpleNamespace(name="python")]
+    )
     llm = Llm(interp)
     llm._is_loaded = True
     llm.model = TEST_LLM_MODEL
     llm.supports_functions = True
     llm.supports_vision = True
-    llm.context_window = 400
+    llm.context_window = 3400
     llm.max_tokens = 100
 
     history = _raw_history(20, size=400)
@@ -1096,7 +1135,8 @@ def test_run_trims_text_history_with_image_to_the_budget():
     ]
     converted = _converted_with_image(history)
 
-    sent = _capture_converted(llm, raw, converted)["messages"]
+    params = _capture_at_runner(llm, raw, converted)
+    sent = params["messages"]
 
     assert len(sent) < len(converted)
     assert sent[0] == {"role": "system", "content": "s"}
@@ -1105,7 +1145,14 @@ def test_run_trims_text_history_with_image_to_the_budget():
         for message in sent
         for part in (message.get("content") or [])
     )
-    assert _count_message_tokens(sent, TEST_LLM_MODEL) <= 275 + 1
+    assert params["tools"][0]["function"]["parameters"]["properties"]["language"][
+        "enum"
+    ] == ["python"]
+    assert (
+        _count_message_tokens(sent, TEST_LLM_MODEL)
+        + _runner_request_overhead(llm, TEST_LLM_MODEL)
+        <= _image_trim_limit(llm, TEST_LLM_MODEL)
+    )
 
 
 def test_run_with_image_and_unknown_window_does_not_send_untrimmed_history():
@@ -1134,6 +1181,33 @@ def test_run_with_image_and_unknown_window_does_not_send_untrimmed_history():
 
     assert len(sent) < len(converted)
     assert sent[0] == {"role": "system", "content": "s"}
+
+
+def test_run_reports_overflow_when_the_window_leaves_no_room():
+    """A window that leaves no room for the reply must raise, not fall back to 8000.
+
+    `_image_trim_limit` returns 0 for `context_window=1125, max_tokens=1100`
+    (1125 - 1100 - 25). The old `... or 8000` turned that zero into a generous
+    budget and sent a prompt the provider would reject; the zero budget must be
+    passed through so the trimmer reports the overflow instead.
+    """
+    interp = _interp()
+    llm = Llm(interp)
+    llm._is_loaded = True
+    llm.model = TEST_LLM_MODEL
+    llm.supports_functions = False
+    llm.supports_vision = True
+    llm.context_window = 1125
+    llm.max_tokens = 1100
+
+    history = _raw_history(6, size=400)
+    raw = [{"role": "system", "type": "message", "content": "s"}] + history + [
+        {"role": "user", "type": "image", "format": "base64.png", "content": "A" * 200_000}
+    ]
+    converted = _converted_with_image(history)
+
+    with pytest.raises(ContextOverflowError):
+        _capture_converted(llm, raw, converted)
 
 
 def test_messages_contain_images_ignores_text_only_parts():
@@ -1175,3 +1249,398 @@ def test_image_trim_limit_ignores_model_without_input_window():
         "interpreter.core.llm.llm.litellm.get_model_info", return_value={}
     ):
         assert _image_trim_limit(llm, "mystery-model") is None
+
+
+def test_known_endpoint_honours_litellm_and_environment_api_bases(monkeypatch):
+    """A custom endpoint set on LiteLLM or in the environment still routes the
+    model elsewhere, so `_known_endpoint` must report it.
+
+    Only the instance attribute was checked before, so an `api_base` set on
+    `litellm` or via `OPENAI_BASE_URL`/`OPENAI_API_BASE` left the estimator on
+    the cheap low-detail floor even though the provider might bill differently.
+    """
+    import litellm
+
+    monkeypatch.setattr(litellm, "api_base", None, raising=False)
+    for name in ("OPENAI_BASE_URL", "OPENAI_API_BASE"):
+        monkeypatch.delenv(name, raising=False)
+    llm = SimpleNamespace(api_base=None)
+    assert _known_endpoint(llm) is True
+
+    monkeypatch.setattr(litellm, "api_base", "http://localhost:1234", raising=False)
+    assert _known_endpoint(llm) is False
+
+    monkeypatch.setattr(litellm, "api_base", None, raising=False)
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://localhost:1234")
+    assert _known_endpoint(llm) is False
+
+    monkeypatch.delenv("OPENAI_BASE_URL")
+    monkeypatch.setenv("OPENAI_API_BASE", "http://localhost:1234")
+    assert _known_endpoint(llm) is False
+
+
+def test_runner_request_overhead_counts_execution_instructions():
+    """The text runner appends its instructions to the system message after
+    trimming, so the trim must reserve the tokens those instructions cost."""
+    llm = SimpleNamespace(
+        supports_functions=False,
+        execution_instructions="To execute code, write a markdown code block.",
+    )
+    assert _runner_request_overhead(llm, None) > 0
+    assert _runner_request_overhead(
+        SimpleNamespace(supports_functions=False, execution_instructions=""), None
+    ) == 0
+
+
+def test_runner_request_overhead_uses_the_real_language_enum():
+    """The tool schema is measured with OI's actual languages, not the template.
+
+    `run_tool_calling_llm` fills the template's empty `language` enum with the
+    interpreter's languages before sending.  Counting the empty template would
+    undercount the schema, so the reserved overhead must be measured from the
+    same populated schema the provider receives.
+    """
+    languages = [
+        SimpleNamespace(name=name) for name in ("python", "javascript", "bash")
+    ]
+    llm = SimpleNamespace(
+        supports_functions=True,
+        execution_instructions="",
+        interpreter=SimpleNamespace(
+            computer=SimpleNamespace(
+                terminal=SimpleNamespace(languages=languages)
+            )
+        ),
+    )
+    overhead = _runner_request_overhead(llm, None)
+    template_only = _runner_request_overhead(
+        SimpleNamespace(
+            supports_functions=True,
+            execution_instructions="",
+            interpreter=SimpleNamespace(),
+        ),
+        None,
+    )
+    assert overhead > template_only
+
+
+def test_image_trim_reserve_includes_tool_conversion_delta():
+    """Reserving only the tool schema would ignore what the tool-calling runner
+    adds after trimming: `function_call` turns become `tool_calls` with new ids
+    and results gain `tool_call_id`s.  The image budget must reserve that delta
+    too, or a long converted history can exceed the window after trimming."""
+    llm = SimpleNamespace(
+        supports_functions=True,
+        execution_instructions="",
+        interpreter=SimpleNamespace(),
+    )
+    messages = [
+        {"role": "user", "content": "run this"},
+        {
+            "role": "assistant",
+            "content": "",
+            "function_call": {"name": "execute", "arguments": "{}"},
+        },
+        {"role": "function", "name": "execute", "content": "1"},
+    ]
+    base = _runner_request_overhead(llm, None)
+    reserve = _image_trim_reserve(llm, messages, None)
+    assert reserve == base + tool_conversion_overhead(messages, None)
+    assert reserve > base
+
+
+def test_image_trim_reserve_skips_conversion_for_the_text_runner():
+    """`run_text_llm` never rewrites function_call turns, so a text-only run
+    reserves just the runner's fixed additions."""
+    llm = SimpleNamespace(
+        supports_functions=False,
+        execution_instructions="To execute code, write a code block.",
+    )
+    messages = [
+        {
+            "role": "assistant",
+            "content": "",
+            "function_call": {"name": "execute", "arguments": "{}"},
+        }
+    ]
+    assert _image_trim_reserve(llm, messages, None) == _runner_request_overhead(
+        llm, None
+    )
+
+
+def test_image_trim_shrinks_the_reserve_once_legacy_turns_are_dropped():
+    """Reserving for the whole history over-trims once its tool turns are dropped.
+
+    The tool-calling runner rewrites legacy `function_call` turns, so a reserve
+    measured before trimming counts conversions that never happen. Measuring it
+    again on the retained tail must shrink it and re-trim with the smaller
+    budget, keeping more of the conversation.
+    """
+    interp = _interp()
+    llm = Llm(interp)
+    llm._is_loaded = True
+    llm.model = TEST_LLM_MODEL
+    llm.supports_functions = True
+    llm.supports_vision = True
+    llm.context_window = 8000
+    llm.max_tokens = 100
+
+    big = "x" * 4000
+    messages = [
+        {"role": "user", "content": "run this"},
+        {
+            "role": "assistant",
+            "content": "",
+            "function_call": {"name": "execute", "arguments": "{}"},
+        },
+        {"role": "function", "name": "execute", "content": "1"},
+        {"role": "user", "content": big},
+        {"role": "assistant", "content": "done"},
+        {"role": "user", "content": "what is in this screenshot?"},
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "image_url",
+                    "image_url": {
+                        "url": "data:image/png;base64," + "A" * 200_000,
+                        "detail": "low",
+                    },
+                }
+            ],
+        },
+    ]
+    converted = [{"role": "system", "content": "s"}] + messages
+    # The trimmed tail drops the legacy function_call/function pair.
+    trimmed = [{"role": "system", "content": "s"}] + messages[3:]
+
+    full_reserve = _image_trim_reserve(
+        llm, messages, TEST_LLM_MODEL, known_endpoint=True
+    )
+    tail_reserve = _image_trim_reserve(
+        llm, messages[3:], TEST_LLM_MODEL, known_endpoint=True
+    )
+    assert tail_reserve < full_reserve
+
+    reserves = []
+
+    def fake_trim(msgs, **kwargs):
+        reserves.append(kwargs["reserve_tokens"])
+        return trimmed
+
+    with mock.patch(
+        "interpreter.core.llm.llm.convert_to_openai_messages", return_value=converted
+    ):
+        with mock.patch(
+            "interpreter.core.llm.llm.cache_aware_trim", side_effect=fake_trim
+        ):
+            with mock.patch(
+                "interpreter.core.llm.llm.run_tool_calling_llm", return_value=iter(())
+            ):
+                list(
+                    llm.run([{"role": "system", "type": "message", "content": "s"}])
+                )
+
+    assert reserves[0] == full_reserve
+    assert reserves[-1] == tail_reserve
+
+
+_REASONING_MODEL = "deepseek/deepseek-chat"
+
+
+def _reasoning_tokens(text):
+    return _count_text(text, _get_encoding(_REASONING_MODEL), _REASONING_MODEL)
+
+
+def test_reasoning_backfill_overhead_counts_copied_reasoning():
+    """DeepSeek requires `reasoning_content` on every prior assistant turn of a
+    tool request, so the fill copies the latest real reasoning onto a
+    `tool_calls` turn that has none.  That copy is added after trimming, so the
+    trimmer must reserve its tokens or the sent request can exceed the window.
+    """
+    reasoning = "walk through the plan in detail " * 8
+    messages = [
+        {"role": "user", "content": "run this"},
+        {
+            "role": "assistant",
+            "content": "thinking...",
+            "reasoning_content": reasoning,
+        },
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "execute", "arguments": "{}"},
+                }
+            ],
+        },
+    ]
+    assert _reasoning_backfill_overhead(
+        messages, _REASONING_MODEL
+    ) == _reasoning_tokens(reasoning)
+
+
+def test_reasoning_backfill_overhead_converts_legacy_function_calls_first():
+    """Legacy `function_call` turns only become `tool_calls` inside
+    `process_messages`, after trimming.  Measuring the backfill on the
+    unconverted shape would see a plain assistant turn, skip it, and under-reserve
+    the reasoning the fill attaches once the turn is converted.
+    """
+    reasoning = "consider the failure modes first " * 6
+    messages = [
+        {"role": "user", "content": "run this"},
+        {
+            "role": "assistant",
+            "content": "thinking...",
+            "reasoning_content": reasoning,
+        },
+        {
+            "role": "assistant",
+            "content": "",
+            "function_call": {"name": "execute", "arguments": "{}"},
+        },
+        {"role": "function", "name": "execute", "content": "1"},
+    ]
+    assert _reasoning_backfill_overhead(
+        messages, _REASONING_MODEL
+    ) == _reasoning_tokens(reasoning)
+
+
+def test_image_trim_reserve_includes_reasoning_backfill():
+    """The image budget must cover both post-trim rewrites: the tool-call
+    conversion delta and the reasoning the fill copies onto converted turns."""
+    llm = SimpleNamespace(
+        supports_functions=True,
+        execution_instructions="",
+        interpreter=SimpleNamespace(),
+    )
+    reasoning = "walk through the plan in detail " * 8
+    messages = [
+        {"role": "user", "content": "run this"},
+        {
+            "role": "assistant",
+            "content": "thinking...",
+            "reasoning_content": reasoning,
+        },
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "execute", "arguments": "{}"},
+                }
+            ],
+        },
+    ]
+    base = _runner_request_overhead(llm, None)
+    reserve = _image_trim_reserve(llm, messages, _REASONING_MODEL)
+    assert reserve == (
+        base
+        + tool_conversion_overhead(messages, _REASONING_MODEL)
+        + _reasoning_backfill_overhead(messages, _REASONING_MODEL)
+    )
+    assert reserve > base + tool_conversion_overhead(messages, _REASONING_MODEL)
+
+
+def test_reasoning_backfill_overhead_is_zero_without_thinking_history():
+    """A request with tool calls but no real reasoning, on a non-DeepSeek model,
+    never triggers the fill, so the trimmer must not reserve anything for it."""
+    messages = [
+        {"role": "user", "content": "run this"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "execute", "arguments": "{}"},
+                }
+            ],
+        },
+    ]
+    assert _reasoning_backfill_overhead(messages, "openai/gpt-4o") == 0
+
+
+def test_image_trim_passes_the_custom_endpoint_flag_to_the_trimmer():
+    """A custom `api_base` may serve `openai/gpt-4o` with different image
+    accounting, so `cache_aware_trim` must receive `known_endpoint=False` just
+    like the reserve does.  Trimming on the cheap low-detail floor while the
+    reserve assumes the conservative bound would let the trimmed prompt plus
+    the runner's additions exceed the window.
+    """
+    llm = Llm(_interp())
+    llm._is_loaded = True
+    llm.model = "openai/gpt-4o"
+    llm.context_window = 2000
+    llm.max_tokens = 500
+    llm.supports_functions = False
+    llm.supports_vision = True
+    llm.api_base = "http://localhost:1234"
+    converted = [
+        {"role": "system", "content": "s"},
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "image_url",
+                    "image_url": {
+                        "url": "data:image/png;base64,AAAA",
+                        "detail": "low",
+                    },
+                }
+            ],
+        },
+    ]
+    captured = {}
+
+    def fake_trim(messages, **kwargs):
+        captured.update(kwargs)
+        return converted
+
+    with mock.patch(
+        "interpreter.core.llm.llm.convert_to_openai_messages",
+        return_value=converted,
+    ):
+        with mock.patch(
+            "interpreter.core.llm.llm.cache_aware_trim", side_effect=fake_trim
+        ):
+            with mock.patch(
+                "interpreter.core.llm.llm.run_text_llm", return_value=iter(())
+            ):
+                list(
+                    llm.run(
+                        [{"role": "system", "type": "message", "content": "s"}]
+                    )
+                )
+
+    assert captured["known_endpoint"] is False
+
+
+def test_tool_schema_build_is_a_copy_of_the_template():
+    """Building a schema must not mutate the shared template.
+
+    The module-level template has an empty enum; filling it in place would leak
+    one interpreter's language list into every later request.
+    """
+    from interpreter.core.llm.run_tool_calling_llm import build_tool_schema, tool_schema
+
+    llm = SimpleNamespace(
+        interpreter=SimpleNamespace(
+            computer=SimpleNamespace(
+                terminal=SimpleNamespace(
+                    languages=[SimpleNamespace(name="python")]
+                )
+            )
+        )
+    )
+    schema = build_tool_schema(llm)
+    assert schema["function"]["parameters"]["properties"]["language"]["enum"] == [
+        "python"
+    ]
+    assert tool_schema["function"]["parameters"]["properties"]["language"]["enum"] == []
