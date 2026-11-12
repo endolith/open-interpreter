@@ -113,6 +113,44 @@ class Terminal:
             return language
         return lang_class.name.lower()
 
+    def _import_computer_api(self):
+        """Give the Python kernel access to the Computer API.
+
+        The flag is set before the nested run so that run does not try to
+        import the API again while it is still starting up.
+        """
+        self.computer._has_imported_computer_api = True
+        # Give the kernel a moment to finish its startup before sending the
+        # import, matching the original one-time import path.
+        time.sleep(0.5)
+        self.computer.run(
+            language="python",
+            code=import_computer_api_code,
+            display=self.computer.verbose,
+        )
+
+    def _import_skills(self):
+        """Import enabled skills into the Python kernel."""
+        self.computer._has_imported_skills = True
+        self.computer.skills.import_skills()
+
+    def restore_python_imports(self):
+        """Reapply one-time Python setup to a replacement kernel.
+
+        The import flags stay true after a kernel restart because they record
+        that setup was imported into the *previous* kernel. Without this, the
+        first run after a restart executes before Terminal.run() can import
+        them again, so code using `computer` or a skill helper fails with
+        NameError.
+        """
+        if (
+            self.computer.import_computer_api
+            and self.computer._has_imported_computer_api
+        ):
+            self._import_computer_api()
+        if self.computer.import_skills and self.computer._has_imported_skills:
+            self._import_skills()
+
     def run(self, language, code, stream=False, display=False):
         # Normalize aliases ("bash" -> "shell", "py" -> "python") so aliased
         # blocks share one persistent process and hit the exact-name checks
@@ -140,18 +178,10 @@ class Terminal:
                 and "computer" in code
                 and os.getenv("INTERPRETER_COMPUTER_API", "True") != "False"
             ):
-                self.computer._has_imported_computer_api = True
-                # Give it access to the computer via Python
-                time.sleep(0.5)
-                self.computer.run(
-                    language="python",
-                    code=import_computer_api_code,
-                    display=self.computer.verbose,
-                )
+                self._import_computer_api()
 
             if self.computer.import_skills and not self.computer._has_imported_skills:
-                self.computer._has_imported_skills = True
-                self.computer.skills.import_skills()
+                self._import_skills()
 
         if stream == False:
             # If stream == False, *pull* from _streaming_run.

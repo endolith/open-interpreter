@@ -268,6 +268,74 @@ def test_run_imports_skills_once_before_python():
     computer.skills.import_skills.assert_called_once_with()
 
 
+def test_restore_python_imports_reimports_the_computer_api(monkeypatch):
+    """A replacement kernel gets the Computer API even though the host flag is set."""
+    run = mock.Mock()
+    computer = _bare_computer(
+        import_computer_api=True,
+        _has_imported_computer_api=True,
+        run=run,
+    )
+    terminal = Terminal(computer=computer)
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+
+    terminal.restore_python_imports()
+
+    assert computer._has_imported_computer_api is True
+    run.assert_called_once()
+    assert "INTERPRETER_COMPUTER_API" in run.call_args.kwargs["code"]
+
+
+def test_restore_python_imports_reimports_skills():
+    """A replacement kernel gets enabled skills even though the host flag is set."""
+    computer = _bare_computer(
+        import_skills=True,
+        _has_imported_skills=True,
+    )
+    terminal = Terminal(computer=computer)
+
+    terminal.restore_python_imports()
+
+    assert computer._has_imported_skills is True
+    computer.skills.import_skills.assert_called_once_with()
+
+
+def test_restore_python_imports_skips_setup_never_imported():
+    """A restart before the first import must not import setup the user never got."""
+    run = mock.Mock()
+    computer = _bare_computer(
+        import_computer_api=True,
+        _has_imported_computer_api=False,
+        import_skills=True,
+        _has_imported_skills=False,
+        run=run,
+    )
+    terminal = Terminal(computer=computer)
+
+    terminal.restore_python_imports()
+
+    run.assert_not_called()
+    computer.skills.import_skills.assert_not_called()
+
+
+def test_restore_python_imports_skips_disabled_setup():
+    """A restart must not import setup the user disabled."""
+    run = mock.Mock()
+    computer = _bare_computer(
+        import_computer_api=False,
+        _has_imported_computer_api=True,
+        import_skills=False,
+        _has_imported_skills=True,
+        run=run,
+    )
+    terminal = Terminal(computer=computer)
+
+    terminal.restore_python_imports()
+
+    run.assert_not_called()
+    computer.skills.import_skills.assert_not_called()
+
+
 def test_run_stream_true_returns_the_generator():
     """Terminal.run(stream=True) hands back _streaming_run's generator unconsumed."""
     terminal = Terminal(computer=_bare_computer())
