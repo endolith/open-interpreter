@@ -27,6 +27,10 @@ from .utils.check_for_package import check_for_package
 from .utils.cli_input import cli_input
 from .utils.display_output import display_output
 from .utils.find_image_path import find_image_path
+from .utils.strip_control_sequences import (
+    ControlSequenceStripper,
+    strip_control_sequences,
+)
 
 # Add examples to the readline history
 examples = [
@@ -183,9 +187,26 @@ def terminal_interface(interpreter, message):
                         "content": image_path,
                     }
 
+        # Deltas split escape sequences across chunk boundaries, so each
+        # streamed output needs a stateful stripper: a sequence whose
+        # introducer and parameters arrive in different chunks must be removed
+        # as a unit instead of leaking its bytes as visible text.
+        review_stripper = ControlSequenceStripper()
+        display_stripper = ControlSequenceStripper()
+        # A sequence is only continued by bytes from the same logical block.
+        # Flushing on a chunk-type change or on a new block's `start` flag keeps
+        # a fragment from one block from consuming the first character of the
+        # next one.
+        previous_type = None
+
         try:
             for chunk in interpreter.chat(message, display=False, stream=True):
                 yield chunk
+
+                if chunk["type"] != previous_type or chunk.get("start"):
+                    review_stripper.flush()
+                    display_stripper.flush()
+                    previous_type = chunk["type"]
 
                 # Is this for thine eyes?
                 if "recipient" in chunk and chunk["recipient"] != "user":
@@ -204,9 +225,18 @@ def terminal_interface(interpreter, message):
                         print("Fail-safe triggered (mouse in one of the four corners).")
                         break
 
-                if chunk["type"] == "review" and chunk.get("content"):
-                    # Specialized models can emit a code review.
-                    print(chunk.get("content"), end="", flush=True)
+                if chunk["type"] == "review":
+                    # Specialized models can emit a code review. Feed an empty
+                    # `end` chunk too, so the stripper drops any fragment the
+                    # block left behind instead of carrying it into the next
+                    # review block.
+                    print(
+                        review_stripper.feed(
+                            chunk.get("content", ""), end="end" in chunk
+                        ),
+                        end="",
+                        flush=True,
+                    )
 
                 # Execution notice
                 if chunk["type"] == "confirmation":
@@ -299,11 +329,23 @@ def terminal_interface(interpreter, message):
                         print("")
                     if chunk["type"] in ["code", "console"] and "format" in chunk:
                         if "start" in chunk:
-                            print("```" + chunk["format"], flush=True)
+                            # The fence label is model-supplied like the code
+                            # beside it: an unvalidated `language` would print
+                            # escapes here even though the content is filtered.
+                            print(
+                                "```" + strip_control_sequences(chunk["format"]),
+                                flush=True,
+                            )
                         if "end" in chunk:
                             print("```", flush=True)
                     if chunk.get("format") != "active_line":
-                        print(chunk.get("content", ""), end="", flush=True)
+                        print(
+                            display_stripper.feed(
+                                chunk.get("content", ""), end="end" in chunk
+                            ),
+                            end="",
+                            flush=True,
+                        )
                     continue
 
                 if "end" in chunk and active_block:
@@ -537,6 +579,11 @@ def terminal_interface(interpreter, message):
 
                 if active_block:
                     active_block.refresh(cursor=render_cursor)
+
+            # A sequence left truncated by the end of the stream has no more
+            # bytes coming; drop it rather than printing its parameters.
+            review_stripper.flush()
+            display_stripper.flush()
 
             # (Sometimes -- like if they CTRL-C quickly -- active_block is still None here)
             if "active_block" in locals():
