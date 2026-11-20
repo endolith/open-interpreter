@@ -22,12 +22,14 @@ to 1 by the catch, so each block reports only its own outcome.
 """
 
 import shutil
+from types import SimpleNamespace
 
 import pytest
 
 from interpreter.core.terminal.languages.bash import Bash
 from interpreter.core.terminal.languages.cmd import Cmd
 from interpreter.core.terminal.languages.cwd_tracking import CwdTrackingMixin
+from interpreter.core.terminal.terminal import Terminal
 from interpreter.core.terminal.languages.powershell import (
     PowerShell,
     wrap_in_try_catch,
@@ -269,3 +271,36 @@ def test_powershell_caught_error_stamps_one_and_does_not_leak(powershell):
     ok = "".join(_contents(powershell, "1+1", keep_meta=True))
     assert "[Exit code: 0 | Shell state: CWD: " in ok
     assert "[Exit code: 1" not in ok
+
+
+class _UnbufferedShell:
+    """Language double for a shell whose output is not buffered (PowerShell)."""
+
+    def run(self, code):
+        yield {"type": "console", "format": "output", "content": "hello\n"}
+        yield {
+            "type": "console",
+            "format": "output",
+            "content": "[Exit code: 0 | Shell state: CWD: /tmp]",
+            "state_line": True,
+        }
+
+
+def test_unbuffered_state_line_carries_elapsed_time():
+    """Every shell's status stamp includes elapsed time, buffered or not.
+
+    PowerShell streams its output (unlike bash), so its state line skipped the
+    buffered fold and rendered without Elapsed. The panel should show one
+    stamp with the same fields for every shell.
+    """
+    terminal = Terminal(SimpleNamespace(highlight_active_line=True))
+    terminal._active_languages["powershell"] = _UnbufferedShell()
+
+    chunks = list(terminal._streaming_run("powershell", "1+1"))
+    stamps = [chunk for chunk in chunks if chunk.get("state_line")]
+
+    assert len(stamps) == 1
+    assert stamps[0]["content"].startswith(
+        "[Exit code: 0 | Shell state: CWD: /tmp | Elapsed: "
+    )
+    assert stamps[0]["content"].endswith("s]")

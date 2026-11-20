@@ -317,6 +317,15 @@ print("__TOOLBOX_API_IMPORTED__")
                         buffered_output += chunk["content"]
                         continue
 
+                    if chunk.get("state_line"):
+                        # Unbuffered shells (PowerShell) emit their status stamp
+                        # at the end of the block just like buffered ones; fold
+                        # the elapsed time into it there so every shell renders
+                        # one stamp instead of PowerShell showing none.
+                        elapsed = round(time.time() - start_time, 2)
+                        chunk["content"] = (
+                            f"{chunk['content'][:-1]} | Elapsed: {elapsed}s]"
+                        )
                     yield chunk
 
                     if (
