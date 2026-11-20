@@ -103,10 +103,28 @@ def test_java_run_success_cleans_up_after_execution(tmp_path, monkeypatch):
     assert not (tmp_path / "Hello.class").exists()
 
 
-def test_java_line_postprocessor_strips_whitespace():
-    """Java line_postprocessor trims leading and trailing whitespace from output lines."""
+def test_java_line_postprocessor_preserves_newlines_and_indentation():
+    """Java output keeps its line terminator and leading whitespace.
+
+    The console prints each output chunk with end="", so a postprocessor that
+    trimmed the newline made every line of program output run together (e.g.
+    the JVM's JAVA_TOOL_OPTIONS notice glued onto the first println).
+    """
     java = Java()
-    assert java.line_postprocessor("  output  ") == "output"
+    assert java.line_postprocessor("  output  \n") == "  output  \n"
+    assert java.line_postprocessor("hello\n") == "hello\n"
+
+
+def test_java_stream_output_keeps_lines_separate():
+    """Lines read from the JVM arrive as separate chunks with their newlines."""
+    import io
+
+    java = Java()
+    java.handle_stream_output(io.StringIO("one\ntwo\n"), False)
+    chunks = []
+    while not java.output_queue.empty():
+        chunks.append(java.output_queue.get_nowait()["content"])
+    assert chunks == ["one\n", "two\n"]
 
 
 def test_java_detect_active_line():
