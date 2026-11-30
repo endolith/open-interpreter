@@ -91,6 +91,7 @@ from .utils.cache_aware_trim import cache_aware_trim
 from .utils.conversion_cache import cached_convert_and_trim
 from .utils.convert_to_openai_messages import convert_to_openai_messages
 from .utils.sanitize_secrets import sanitize_messages, should_sanitize_for_model
+from .utils.sanitize_surrogates import sanitize_surrogates_in_place
 
 
 class FunctionCallingNotSupportedError(Exception):
@@ -1635,6 +1636,8 @@ def fixed_litellm_completions(**params):
     # put it back just before the call. See the parking comment in run().
     _wire_model = params.pop("_oi_wire_model", None)
     _expected_model = params.pop("_oi_expected_model", None)
+
+    params = sanitize_surrogates_in_place(params)
 
     # Debug: dump the exact outgoing request params (model, messages, tools,
     # extra_body, stream_options) to a JSONL file before litellm sends them.
