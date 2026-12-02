@@ -19,8 +19,11 @@ class Java(SubprocessLanguage):
         return preprocess_java(code)
 
     def line_postprocessor(self, line):
-        # Clean up output from javac and java
-        return line.strip()
+        # Keep the line terminator: the console prints output chunks with
+        # end="", so stripping it would run every line of program output
+        # together (and eat the indentation of stack traces and formatted
+        # output). javac's own diagnostics never pass through here.
+        return line
 
     def detect_active_line(self, line):
         if "##active_line" in line:
