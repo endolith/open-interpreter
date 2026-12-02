@@ -29,13 +29,37 @@ default_profiles_names = [os.path.basename(path) for path in default_profiles_pa
 OI_VERSION = "0.2.5"
 
 
+def _existing_default_profile_name():
+    """Return the filename of the user's default profile, preferring YAML.
+
+    `--profile` accepts YAML, JSON, and Python files, but a bare `interpreter`
+    launch used to hardcode default.yaml, so a hand-written default.json or
+    default.py was silently ignored. Probe the extensions in the order the CLI
+    documents them and fall back to default.yaml, which keeps the existing
+    reset-on-missing behavior for users with no default profile yet.
+    """
+    for filename in ("default.yaml", "default.json", "default.py"):
+        if os.path.isfile(os.path.join(profile_dir, filename)):
+            return filename
+    return "default.yaml"
+
+
 def profile(interpreter, filename_or_url):
-    # See if they're doing shorthand for a default profile
-    filename_without_extension = os.path.splitext(filename_or_url)[0]
-    for profile in default_profiles_names:
-        if filename_without_extension == os.path.splitext(profile)[0]:
-            filename_or_url = profile
-            break
+    # A bare launch (None) or the literal "default" asks for the default
+    # profile, so load whichever default file the user actually has rather
+    # than always insisting on default.yaml (#614).
+    uses_default_profile = filename_or_url in (None, "default")
+    if uses_default_profile:
+        filename_or_url = _existing_default_profile_name()
+    else:
+        # See if they're doing shorthand for a default profile
+        filename_without_extension = os.path.splitext(filename_or_url)[0]
+        for default_profile_name in default_profiles_names:
+            if filename_without_extension == os.path.splitext(
+                default_profile_name
+            )[0]:
+                filename_or_url = default_profile_name
+                break
 
     profile_path = os.path.join(profile_dir, filename_or_url)
     profile = None
@@ -61,6 +85,20 @@ def profile(interpreter, filename_or_url):
                 profile = get_profile(filename_or_url, profile_path)
             else:
                 raise
+
+    # A hand-written default.json has no version trailer, so apply_profile
+    # would treat it as a stale profile and prompt to migrate on every launch.
+    # The migration only rewrites default.yaml, so that prompt could never go
+    # away for JSON. Mark the JSON default current — but only when no legacy
+    # directory is waiting to be migrated. Stamping it while legacy state is
+    # pending would skip the prompt that copies the old conversations.
+    if (
+        uses_default_profile
+        and filename_or_url == "default.json"
+        and "version" not in profile
+        and determine_user_version() is None
+    ):
+        profile["version"] = OI_VERSION
 
     return apply_profile(interpreter, profile, profile_path)
 
@@ -143,6 +181,22 @@ class RemoveInterpreter(ast.NodeTransformer):
         return node  # return node otherwise to keep it in the AST
 
 
+def _stamp_default_json_version(profile_path):
+    """Persist the current version in default.json after a migration answer.
+
+    ``apply_profile`` only rewrites ``default.yaml``, so a stale or unversioned
+    ``default.json`` would otherwise ask to migrate on every launch even after
+    the user accepted or declined. Re-read the file first because accepting the
+    migration may have replaced it with a legacy copy.
+    """
+    with open(profile_path, "r", encoding="utf-8") as file:
+        profile = json.load(file)
+    profile["version"] = OI_VERSION
+    with open(profile_path, "w", encoding="utf-8") as file:
+        json.dump(profile, file, indent=2)
+        file.write("\n")
+
+
 def apply_profile(interpreter, profile, profile_path):
     if "start_script" in profile:
         scope = {"interpreter": interpreter}
@@ -182,6 +236,8 @@ def apply_profile(interpreter, profile, profile_path):
 
                 with open(profile_path, "w") as file:
                     file.write(text)
+            elif profile_path.endswith("default.json"):
+                _stamp_default_json_version(profile_path)
         else:
             print("Skipping loading profile...")
             print("")
@@ -191,6 +247,8 @@ def apply_profile(interpreter, profile, profile_path):
                     file.write(
                         f"\nversion: {OI_VERSION}  # Profile version (do not modify)"
                     )
+            elif profile_path.endswith("default.json"):
+                _stamp_default_json_version(profile_path)
             return interpreter
 
     if "system_message" in profile:
