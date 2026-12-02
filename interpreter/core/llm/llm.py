@@ -24,6 +24,7 @@ from .providers import OpenRouterCatalogError, openrouter_model_entry
 from .run_text_llm import run_text_llm
 from .run_tool_calling_llm import run_tool_calling_llm
 from .utils.convert_to_openai_messages import convert_to_openai_messages
+from .utils.sanitize_surrogates import sanitize_surrogates_in_place
 
 # Create or get the logger
 logger = logging.getLogger("LiteLLM")
@@ -561,6 +562,10 @@ def fixed_litellm_completions(**params):
     first_error = None
 
     params["num_retries"] = 0
+
+    # Repair UTF-16 surrogate code units before the provider serializes the
+    # request as UTF-8; an unpaired surrogate otherwise fails the whole turn.
+    params = sanitize_surrogates_in_place(params)
 
     for attempt in range(attempts):
         started = False
