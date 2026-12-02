@@ -63,6 +63,8 @@ offline: False  # If True, will disable some online features like checking for u
 version: 0.2.5 # Configuration file version (do not modify)
 ```
 
+Long instructions can live in their own Markdown file instead of being inlined: add `custom_instructions_file: "instructions.md"` to the profile. The path is resolved next to the profile file, and its contents become `custom_instructions` at load time. If a profile has both keys, the file wins.
+
 <Tip>
   There are many settings that can be configured. [See them all
   here](/settings/all-settings)

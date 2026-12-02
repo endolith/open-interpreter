@@ -193,6 +193,20 @@ def apply_profile(interpreter, profile, profile_path):
                     )
             return interpreter
 
+    # A profile may point custom_instructions at a Markdown file instead of
+    # inlining the prose. A dedicated key is used instead of an @filename
+    # sigil so instruction text that happens to start with "@" is never
+    # reinterpreted. Relative paths resolve next to the profile file, and the
+    # file wins when the profile also has an inline custom_instructions.
+    if "custom_instructions_file" in profile:
+        profile = dict(profile)
+        instructions_path = os.path.join(
+            os.path.dirname(profile_path) or profile_dir,
+            profile.pop("custom_instructions_file"),
+        )
+        with open(instructions_path, "r", encoding="utf-8") as file:
+            profile["custom_instructions"] = file.read()
+
     if "system_message" in profile:
         interpreter.display_message(
             "\n**FYI:** A `system_message` was found in your profile.\n\nBecause we frequently improve our default system message, we highly recommend removing the `system_message` parameter in your profile (which overrides the default system message) or simply resetting your profile.\n\n**To reset your profile, run `interpreter --reset_profile`.**\n"
@@ -533,6 +547,7 @@ You are capable of **any** task.""",
 # Be sure to remove the "#" before the following settings to use them.
 
 # custom_instructions: ""  # This will be appended to the system message
+# custom_instructions_file: ""  # Read custom instructions from a Markdown file next to this profile
 # auto_run: False  # If True, code will run without asking for confirmation
 # safe_mode: "off"  # The safety mode (see https://github.com/endolith/open-interpreter/blob/main/docs/safety/safe-mode.mdx)
 # offline: False  # If True, will disable some online features like checking for updates
