@@ -66,6 +66,82 @@ def test_profile_default_shorthand_loads_local_default(tmp_path, monkeypatch):
     assert interpreter.offline is True
 
 
+def test_bare_launch_uses_default_json_when_no_yaml(tmp_path, monkeypatch):
+    """A bare launch (profile(None)) loads default.json when it is the user's
+    only default profile, instead of ignoring it and creating default.yaml."""
+    profile_dir = _point_profiles_at(tmp_path, monkeypatch)
+    (profile_dir / "default.json").write_text('{"llm": {"temperature": 0.35}}')
+
+    interpreter = OpenInterpreter()
+    profiles.profile(interpreter, None)
+
+    assert interpreter.llm.temperature == 0.35
+    assert not (profile_dir / "default.yaml").exists()
+
+
+def test_bare_launch_uses_default_python_when_no_yaml_or_json(tmp_path, monkeypatch):
+    """A bare launch runs default.py when it is the user's only default profile."""
+    profile_dir = _point_profiles_at(tmp_path, monkeypatch)
+    (profile_dir / "default.py").write_text("interpreter.verbose = True\n")
+
+    interpreter = OpenInterpreter()
+    profiles.profile(interpreter, None)
+
+    assert interpreter.verbose is True
+    assert not (profile_dir / "default.yaml").exists()
+
+
+def test_bare_launch_prefers_default_yaml_over_other_defaults(tmp_path, monkeypatch):
+    """When several default profiles exist, default.yaml still wins, matching
+    the documented default and the historical behavior."""
+    profile_dir = _point_profiles_at(tmp_path, monkeypatch)
+    (profile_dir / "default.yaml").write_text("version: 0.2.5\noffline: True\n")
+    (profile_dir / "default.json").write_text(
+        '{"offline": false, "llm": {"temperature": 0.9}}'
+    )
+
+    interpreter = OpenInterpreter()
+    profiles.profile(interpreter, None)
+
+    assert interpreter.offline is True
+
+
+def test_bare_launch_creates_default_yaml_when_none_exists(tmp_path, monkeypatch):
+    """With no default profile at all, a bare launch still creates default.yaml
+    (the historical behavior) instead of raising."""
+    profile_dir = _point_profiles_at(tmp_path, monkeypatch)
+
+    interpreter = OpenInterpreter()
+    # apply_profile may ask to migrate the freshly copied packaged default
+    # when the environment reports an old user version; declining is harmless.
+    with mock.patch("builtins.input", return_value="n"):
+        profiles.profile(interpreter, None)
+
+    assert (profile_dir / "default.yaml").exists()
+
+
+def test_unversioned_default_yaml_still_offers_migration(tmp_path, monkeypatch):
+    """A legacy default.yaml without a version must still be offered migration.
+
+    Stamping the version onto every default profile would make an old
+    default.yaml look current, skipping the migration that rewrites legacy
+    settings and copies saved conversations.
+    """
+    profile_dir = _point_profiles_at(tmp_path, monkeypatch)
+    (profile_dir / "default.yaml").write_text("offline: True\n")
+    asked = []
+
+    def decline(prompt):
+        asked.append(prompt)
+        return "n"
+
+    interpreter = OpenInterpreter()
+    with mock.patch("builtins.input", decline):
+        profiles.profile(interpreter, None)
+
+    assert asked, "legacy default.yaml was not offered migration"
+
+
 def test_profile_reserved_default_name_renames_custom_file(tmp_path, monkeypatch):
     """A user file at a reserved default profile name is renamed to
     {name}_custom.yaml so the packaged default is loaded instead."""
