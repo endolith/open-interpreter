@@ -66,6 +66,83 @@ def test_profile_default_shorthand_loads_local_default(tmp_path, monkeypatch):
     assert interpreter.offline is True
 
 
+def test_profile_loads_custom_instructions_from_file(tmp_path, monkeypatch):
+    """A profile's custom_instructions_file is read next to the profile and used
+    as custom_instructions, without leaking the key onto the interpreter."""
+    profile_dir = _point_profiles_at(tmp_path, monkeypatch)
+    (profile_dir / "instructions.md").write_text("Always answer in JSON.\n")
+    (profile_dir / "withfile.yaml").write_text(
+        "version: 0.2.5\ncustom_instructions_file: instructions.md\n"
+    )
+
+    interpreter = OpenInterpreter()
+    profiles.profile(interpreter, "withfile.yaml")
+
+    assert interpreter.custom_instructions == "Always answer in JSON.\n"
+    assert not hasattr(interpreter, "custom_instructions_file")
+
+
+def test_custom_instructions_file_wins_over_inline(tmp_path, monkeypatch):
+    """When a profile carries both keys, the file contents replace the inline
+    text rather than being appended to it."""
+    profile_dir = _point_profiles_at(tmp_path, monkeypatch)
+    (profile_dir / "instructions.md").write_text("From the file.\n")
+    (profile_dir / "both.yaml").write_text(
+        "version: 0.2.5\n"
+        "custom_instructions: inline text\n"
+        "custom_instructions_file: instructions.md\n"
+    )
+
+    interpreter = OpenInterpreter()
+    profiles.profile(interpreter, "both.yaml")
+
+    assert interpreter.custom_instructions == "From the file.\n"
+
+
+def test_custom_instructions_file_resolves_next_to_the_profile(tmp_path, monkeypatch):
+    """The referenced file is relative to the profile file, not the profiles
+    directory, so a profile stored elsewhere still finds its instructions."""
+    _point_profiles_at(tmp_path, monkeypatch)
+    other_dir = tmp_path / "elsewhere"
+    other_dir.mkdir()
+    (other_dir / "instructions.md").write_text("In the other directory.\n")
+    profile_path = other_dir / "elsewhere.yaml"
+    profile_path.write_text(
+        "version: 0.2.5\ncustom_instructions_file: instructions.md\n"
+    )
+
+    interpreter = OpenInterpreter()
+    profiles.profile(interpreter, str(profile_path))
+
+    assert interpreter.custom_instructions == "In the other directory.\n"
+
+
+def test_custom_instructions_file_missing_raises(tmp_path, monkeypatch):
+    """A profile pointing at a missing instructions file fails loudly with the
+    resolved path instead of silently dropping the instructions."""
+    profile_dir = _point_profiles_at(tmp_path, monkeypatch)
+    (profile_dir / "bad.yaml").write_text(
+        "version: 0.2.5\ncustom_instructions_file: nope.md\n"
+    )
+
+    interpreter = OpenInterpreter()
+    with pytest.raises(FileNotFoundError, match="nope.md"):
+        profiles.profile(interpreter, "bad.yaml")
+
+
+def test_inline_custom_instructions_still_applies(tmp_path, monkeypatch):
+    """Profiles that keep using the inline key are unchanged."""
+    profile_dir = _point_profiles_at(tmp_path, monkeypatch)
+    (profile_dir / "inline.yaml").write_text(
+        "version: 0.2.5\ncustom_instructions: Inline only.\n"
+    )
+
+    interpreter = OpenInterpreter()
+    profiles.profile(interpreter, "inline.yaml")
+
+    assert interpreter.custom_instructions == "Inline only."
+
+
 def test_profile_reserved_default_name_renames_custom_file(tmp_path, monkeypatch):
     """A user file at a reserved default profile name is renamed to
     {name}_custom.yaml so the packaged default is loaded instead."""

@@ -575,6 +575,8 @@ custom_instructions: "This is a custom instruction."
 
 </CodeGroup>
 
+To keep longer instructions in a separate Markdown file, add `custom_instructions_file: "instructions.md"` to a [profile](/settings/profiles). The path is resolved next to the profile file, and its contents become `custom_instructions` when the profile loads.
+
 ### System Message
 
 We don't recommend modifying the system message, as doing so opts you out of future updates to the core system message. Use `--custom_instructions` instead, to add relevant information to the system message. If you must modify the system message, you can do so by using this argument, or by changing a profile file.

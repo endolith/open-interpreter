@@ -30,3 +30,11 @@ llm.temperature: 0.5
 Any profile named 'default.yaml' will be loaded by default.
 
 Profiles can be shared with others by sending them the profile yaml file!
+
+If you keep your instructions in Markdown, point the profile at the file instead of inlining the prose:
+
+```yaml
+custom_instructions_file: "instructions.md"
+```
+
+The path is resolved next to the profile file, and its contents become `custom_instructions` at load time. Inline `custom_instructions` keeps working; if a profile has both, the file wins.
