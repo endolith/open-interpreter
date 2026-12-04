@@ -293,7 +293,7 @@ Open Interpreter では、`yaml` ファイルを使用してデフォルトの�
 interpreter --profiles
 ```
 
-そこに `yaml` ファイルを追加できます。デフォルトのプロファイル名は `default.yaml` です。
+そこに `yaml` ファイルを追加できます。デフォルトのプロファイルは `default.yaml` です。それが存在しない場合は `default.json`、次に `default.py` が使われます。
 
 #### 複数プロファイル
 
