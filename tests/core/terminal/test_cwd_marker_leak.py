@@ -136,9 +136,10 @@ def test_marker_name_is_not_credential_shaped():
 def test_marker_is_emitted_by_every_tracked_shell():
     """bash, cmd and PowerShell must all emit the marker the parser expects.
 
-    They each hardcode the string, so renaming it can leave one shell emitting a
-    marker nothing strips -- which reintroduces the leak for that shell only, and
-    silently.
+    Each builds its echo from the instance's own marker, so a rename in the mixin
+    cannot leave one shell emitting a marker nothing strips -- which would
+    reintroduce the leak for that shell only, and silently. A hardcoded string
+    would also stop the nonce from reaching that shell at all.
 
     Checked without instantiating: Cmd refuses to run off Windows, so
     constructing it would raise before the assertion. The echo is a pure string
@@ -153,7 +154,12 @@ def test_marker_is_emitted_by_every_tracked_shell():
 
     for cls in (_Bash, _Cmd, _PowerShell):
         source = inspect.getsource(cls._cwd_marker_echo)
-        assert _CWD_MARKER in source, f"{cls.__name__} does not emit {_CWD_MARKER}"
+        assert "self._cwd_marker" in source, f"{cls.__name__} hardcodes the marker"
+
+    first, second = _Bash(), _Bash()
+    assert first._cwd_marker != second._cwd_marker, "marker must be per session"
+    assert _CWD_MARKER not in first._cwd_marker
+    assert first._cwd_marker in first._cwd_marker_echo()
 
 
 class TestShellStateIsReportedToTheModel:
