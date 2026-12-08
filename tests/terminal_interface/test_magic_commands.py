@@ -3,6 +3,9 @@ from types import SimpleNamespace
 from unittest import mock
 
 import sys
+from pathlib import Path
+
+import pytest
 
 from interpreter import OpenInterpreter
 from interpreter.terminal_interface import magic_commands
@@ -162,6 +165,22 @@ def test_get_downloads_path_windows(monkeypatch, tmp_path):
     downloads = magic_commands.get_downloads_path()
     assert downloads == str(tmp_path / "Downloads")
     assert (tmp_path / "Downloads").exists()
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32", reason="exercises the real SHGetKnownFolderPath call"
+)
+def test_get_downloads_path_windows_integration():
+    """The real Windows lookup returns an existing Downloads folder.
+
+    The test above pins the branch with a stub; this one covers the ctypes
+    plumbing that stub deliberately replaces, with nothing monkeypatched.
+    """
+    from interpreter.terminal_interface.utils import downloads_path as dp
+
+    downloads = dp.get_downloads_path()
+    assert downloads
+    assert Path(downloads).is_dir()
 
 
 def test_handle_count_tokens_displays_estimate(capsys):
