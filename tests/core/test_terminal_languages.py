@@ -261,8 +261,9 @@ class TestTerminalLanguages(unittest.TestCase):
         )
 
     def test_bash_resolve_bash_executable(self):
+        """resolve_bash_executable must accept `bash.EXE` from `shutil.which` on Windows."""
         path = resolve_bash_executable()
-        self.assertTrue(path.endswith("bash") or path.endswith("bash.exe"))
+        self.assertTrue(path.lower().endswith(("bash", "bash.exe")))
 
     def test_bash_init_initializes_subprocess_state(self):
         """Bash() must set the SubprocessLanguage attributes run() relies on (process, start_cmd, output_queue, done)."""
