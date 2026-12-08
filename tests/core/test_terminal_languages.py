@@ -1,4 +1,5 @@
 import os
+import pathlib
 import platform
 import tempfile
 import shutil
@@ -641,6 +642,31 @@ class TestTerminalLanguages(unittest.TestCase):
             result = bash._strip_redundant_cd(f"cd {d}\npwd")
             self.assertEqual(result, f"cd {d}\npwd")
             self.assertEqual(bash.cwd, d)
+
+    def test_bash_tracking_stores_the_spelling_it_was_given(self):
+        """Tracking keeps the target as spelled; only the redundancy check folds case.
+
+        Regression: the tracked cwd was stored normcased, so on Windows it
+        held a folded `c:\\users\\...` path. The shell's `pwd` echo re-syncs it
+        after each block, so this was a latent mismatch rather than a visible
+        one; the stored value should not disagree with the spelling it was
+        given in the meantime. normcase lowercases only on Windows, so the
+        comparison is stubbed here to make the storage rule observable on
+        every platform.
+        """
+        with tempfile.TemporaryDirectory() as d:
+            sub = os.path.join(d, "MixedCase")
+            os.mkdir(sub)
+            bash = Bash()
+            bash.cwd = d
+            target = pathlib.Path(sub).as_posix()
+            with patch(
+                "interpreter.core.terminal.languages.cwd_tracking.os.path.normcase",
+                side_effect=lambda path: path.lower(),
+            ):
+                result = bash._strip_redundant_cd(f'cd "{target}" && ls')
+            self.assertEqual(result, f'cd "{target}" && ls')
+            self.assertEqual(bash.cwd, sub)
 
     def test_bash_cd_to_nonexistent_directory_kept_and_not_tracked(self):
         """A `cd` to a directory that doesn't exist is kept and doesn't change tracking."""
