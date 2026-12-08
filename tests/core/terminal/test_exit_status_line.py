@@ -82,9 +82,10 @@ def _contents(language, code, keep_meta=False):
 
 def test_bash_emits_exit_echo_before_cwd_and_end_markers():
     """The status echo must run before the cwd echo, which would clobber $?."""
-    code = Bash().preprocess_code("true")
+    bash = Bash()
+    code = bash.preprocess_code("true")
     exit_pos = code.index("##oi_exit:$?##")
-    cwd_pos = code.index("##oi_cwd##")
+    cwd_pos = code.index(bash._cwd_marker)
     end_pos = code.index("##end_of_execution##")
     assert exit_pos < cwd_pos < end_pos
 
@@ -99,7 +100,7 @@ def test_powershell_emits_exit_echo_before_cwd_and_end_markers():
     CwdTrackingMixin.__init__(ps)
     code = ps.preprocess_code("Write-Output hi")
     exit_pos = code.index("##oi_exit:$($LASTEXITCODE)##")
-    cwd_pos = code.index("##oi_cwd##")
+    cwd_pos = code.index(ps._cwd_marker)
     end_pos = code.index("##end_of_execution##")
     assert exit_pos < cwd_pos < end_pos
 

@@ -863,14 +863,12 @@ class TestTerminalLanguages(unittest.TestCase):
 
     def test_cwd_marker_filter_works_on_all_shell_configs(self):
         """The `##oi_cwd##` marker is filtered and updates cwd for any shell config."""
-        from interpreter.core.terminal.languages.cwd_tracking import _CWD_MARKER
-
         ps = _StubCwdShell(cd_commands=("cd", "Set-Location", "sl"), cd_ignore_case=True)
-        self.assertIsNone(ps.line_postprocessor(f"{_CWD_MARKER}/new/dir"))
+        self.assertIsNone(ps.line_postprocessor(f"{ps._cwd_marker}/new/dir"))
         self.assertEqual(ps.cwd, "/new/dir")
 
         cmd = _StubCwdShell(cd_option_prefixes=("/d",), cd_chain_operators=("&&", "&"))
-        self.assertIsNone(cmd.line_postprocessor(f"{_CWD_MARKER}C:\\new\\dir"))
+        self.assertIsNone(cmd.line_postprocessor(f"{cmd._cwd_marker}C:\\new\\dir"))
         self.assertEqual(cmd.cwd, "C:\\new\\dir")
 
     def test_cwd_marker_filter_handles_marker_glued_to_output(self):
@@ -881,12 +879,24 @@ class TestTerminalLanguages(unittest.TestCase):
         mid-line when the previous output had no newline. The output before the
         marker must survive, and the marker plus path must not.
         """
-        from interpreter.core.terminal.languages.cwd_tracking import _CWD_MARKER
-
         stub = _StubCwdShell()
-        line = f"no trailing newline{_CWD_MARKER}/new/dir\n"
+        line = f"no trailing newline{stub._cwd_marker}/new/dir\n"
         self.assertEqual(stub.line_postprocessor(line), "no trailing newline")
         self.assertEqual(stub.cwd, "/new/dir")
+
+    def test_output_that_merely_contains_the_marker_is_left_intact(self):
+        """A file quoting the marker must not be truncated, nor set the cwd.
+
+        The marker carries a per-session nonce, so ordinary output cannot collide
+        with it. Before that, `cat`-ing a file that contained the marker -- this
+        module's own source, for instance -- cut the line at the marker and
+        adopted the remainder as the tracked cwd.
+        """
+        stub = _StubCwdShell()
+        stub.cwd = "/home/user/project"
+        line = "BEFORE<##oi_cwd##>AFTER\n"
+        self.assertEqual(stub.line_postprocessor(line), line)
+        self.assertEqual(stub.cwd, "/home/user/project")
 
     def test_bash_sets_cd_removal_notice(self):
         """Removing a redundant cd sets _pending_notice naming the target directory."""
@@ -1130,10 +1140,8 @@ class TestTerminalLanguages(unittest.TestCase):
 
     def test_bash_line_postprocessor_filters_cwd_marker(self):
         """The `##oi_cwd##` marker is filtered from output and updates the tracked cwd."""
-        from interpreter.core.terminal.languages.cwd_tracking import _CWD_MARKER
-
         bash = Bash()
-        self.assertIsNone(bash.line_postprocessor(f"{_CWD_MARKER}/new/dir"))
+        self.assertIsNone(bash.line_postprocessor(f"{bash._cwd_marker}/new/dir"))
         self.assertEqual(bash.cwd, "/new/dir")
 
     def test_bash_preprocess_appends_cwd_marker_before_end_marker(self):
@@ -1141,7 +1149,7 @@ class TestTerminalLanguages(unittest.TestCase):
         bash = Bash()
         out = bash.preprocess_code("echo hi")
         self.assertLess(
-            out.index('echo "##oi_cwd##$PWD"'),
+            out.index(f'echo "{bash._cwd_marker}$PWD"'),
             out.index('echo "##end_of_execution##"'),
         )
 

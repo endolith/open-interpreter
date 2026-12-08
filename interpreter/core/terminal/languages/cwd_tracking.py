@@ -1,5 +1,6 @@
 import os
 import re
+import secrets
 
 from ...utils.shell_chain import replace_null_redirect_target
 
@@ -11,6 +12,29 @@ from ...utils.shell_chain import replace_null_redirect_target
 # password, and cost a debugging session chasing a credential that was never
 # exposed. It is a path probe; say so.
 _CWD_MARKER = "##oi_cwd##"
+# The stem the echoed marker is built from. Instances echo
+# ``##oi_cwd:<16 hex>##`` (see ``_new_cwd_marker``); the fixed constant above is
+# retained so the credential-shape guard keeps pinning what a leak would look
+# like.
+_CWD_MARKER_STEM = "##oi_cwd"
+# A cwd echo is only the shell's own if the marker is followed by an absolute
+# path and nothing else: "/x", "C:\x", or a UNC "\\server\share".
+_ABS_PATH_RE = re.compile(r"^(?:/|[A-Za-z]:[\\/]|\\\\)")
+
+
+def _new_cwd_marker():
+    """A per-session cwd marker: ``##oi_cwd:<16 hex>##``.
+
+    The marker used to be a fixed string, so any output that merely *contained*
+    it -- cat-ing a file, grepping this module, a traceback printing the
+    constant -- was indistinguishable from the shell's own echo.
+    ``_filter_pwd_marker`` then truncated the line at the marker and adopted the
+    leftover text as the tracked cwd. A nonce makes that collision impossible
+    instead of unlikely.
+    """
+    return f"{_CWD_MARKER_STEM}:{secrets.token_hex(8)}##"
+
+
 _EXIT_PREFIX = "##oi_exit:"
 _EXIT_CODE_RE = re.compile(r"(\d+)##")
 
@@ -65,6 +89,9 @@ class CwdTrackingMixin:
 
     def __init__(self):
         self.cwd = os.getcwd()
+        # Echoed by this shell and matched by _filter_pwd_marker; unique per
+        # instance so user output cannot collide with it.
+        self._cwd_marker = _new_cwd_marker()
         # Set by _strip_redundant_cd when it removes cd prefixes; run() yields
         # it as a short console notice so the user sees what was removed.
         self._pending_notice = None
@@ -169,10 +196,16 @@ class CwdTrackingMixin:
         output the command produced is still shown, the path is still consumed,
         and tracking still updates from the same line.
         """
-        if _CWD_MARKER not in line:
+        marker = self._cwd_marker
+        if marker not in line:
             return line
-        before, _, after = line.partition(_CWD_MARKER)
-        self.cwd = after.strip().rstrip("\r\n").strip()
+        before, _, after = line.partition(marker)
+        rest = after.strip().rstrip("\r\n").strip()
+        if not _ABS_PATH_RE.match(rest):
+            # Not an echo we own (the text merely quotes the marker). Leave the
+            # line intact rather than truncate it and adopt the remainder.
+            return line
+        self.cwd = rest
         before = before.rstrip("\r\n")
         return before or None
 
