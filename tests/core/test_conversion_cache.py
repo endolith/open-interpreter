@@ -610,3 +610,20 @@ def test_run_sends_converted_messages_on_cache_path():
         m.get("role") in ("system", "user", "assistant", "tool", "developer")
         for m in sent["messages"]
     )
+
+
+def test_omission_note_advertises_history_search_only_with_toolbox_api():
+    """cached_convert_and_trim derives the history-search hint from the
+    interpreter's toolbox flag, so a trimmed prompt names `toolbox.history.search`
+    exactly when the kernel provides the toolbox API."""
+    llm = _FakeLlm()
+    _turn(llm, "first", 1750000000)
+    _turn(llm, "second", 1750000060, output="y" * 4000)
+
+    without = cached_convert_and_trim(llm, _derive(llm), 300, MODEL)
+    assert not any("toolbox.history.search" in str(m.get("content")) for m in without)
+
+    llm._conversion_cache = None
+    llm.interpreter.toolbox = types.SimpleNamespace(import_toolbox_api=True)
+    with_hint = cached_convert_and_trim(llm, _derive(llm), 300, MODEL)
+    assert any("toolbox.history.search" in str(m.get("content")) for m in with_hint)

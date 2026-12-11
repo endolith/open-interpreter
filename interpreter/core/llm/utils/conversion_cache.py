@@ -254,6 +254,18 @@ def _convert_suffix(llm, suffix, offset, seed):
     return converted, end_state
 
 
+def _history_searchable(llm):
+    """Whether the model can call `toolbox.history` to recover trimmed messages.
+
+    Same gate as the toolbox prompt: the API is only present in the kernel when
+    `import_toolbox_api` is on, so advertising the call otherwise would tell the
+    model about something it cannot run.
+    """
+    interpreter = getattr(llm, "interpreter", None)
+    toolbox = getattr(interpreter, "toolbox", None)
+    return getattr(toolbox, "import_toolbox_api", False) is True
+
+
 def cached_convert_and_trim(llm, derived, token_limit, model, use_cache=True):
     """Drop-in for the convert+split+trim sequence in ``Llm.run``.
 
@@ -274,6 +286,7 @@ def cached_convert_and_trim(llm, derived, token_limit, model, use_cache=True):
     derived_bare = derived[1:]
     stored = llm.interpreter.messages
     ratio = llm.retention_ratio
+    history_searchable = _history_searchable(llm)
     cache = llm._conversion_cache
     if cache is None:
         cache = ConversionCache()
@@ -319,6 +332,7 @@ def cached_convert_and_trim(llm, derived, token_limit, model, use_cache=True):
                     retention_ratio=ratio,
                     model=model,
                     message_costs=full_costs,
+                    history_searchable=history_searchable,
                 )
                 try:
                     cache.extend(
@@ -383,6 +397,7 @@ def cached_convert_and_trim(llm, derived, token_limit, model, use_cache=True):
         retention_ratio=ratio,
         model=model,
         message_costs=costs,
+        history_searchable=history_searchable,
     )
     if use_cache and llm.supports_functions and isinstance(stored, list):
         try:

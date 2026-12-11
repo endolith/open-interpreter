@@ -151,13 +151,18 @@ def _extract_ts(message):
     return None
 
 
-def _omission_note(messages, cut):
+def _omission_note(messages, cut, history_searchable=False):
     """Build the placeholder telling the model older messages were removed.
 
     `count` is the total number of messages omitted from the request; it grows
     (and the trailing timestamp advances) as later truncations drop more of the
     conversation, while the leading timestamp stays fixed at the oldest dropped
     message.
+
+    When `history_searchable` is true, the note also points at
+    `toolbox.history.search`, which reads the saved conversation off disk — so
+    the model knows it can recover the omitted turn instead of assuming it is
+    gone.
     """
     count = cut
     first_ts = None
@@ -170,14 +175,21 @@ def _omission_note(messages, cut):
             last_ts = ts
     noun = "message" if count == 1 else "messages"
     if first_ts and last_ts:
-        return (
+        note = (
             f"[… {count} {noun} omitted from {first_ts} to {last_ts} "
             f"to fit context window …]"
         )
-    return f"[… {count} {noun} omitted to fit context window …]"
+    else:
+        note = f"[… {count} {noun} omitted to fit context window …]"
+    if history_searchable:
+        note += (
+            " The full conversation is saved; recall omitted messages with "
+            "`toolbox.history.search(query)`."
+        )
+    return note
 
 
-def cache_aware_trim(messages, system_message, token_limit, retention_ratio=0.8, model=None, message_costs=None):
+def cache_aware_trim(messages, system_message, token_limit, retention_ratio=0.8, model=None, message_costs=None, history_searchable=False):
     """Cache-aware truncation (Character.AI / prompt-poet algorithm).
 
     Instead of dropping the oldest single turn each call — which moves the
@@ -204,6 +216,10 @@ def cache_aware_trim(messages, system_message, token_limit, retention_ratio=0.8,
     context window …]".  The count grows and the trailing timestamp advances on
     each later truncation while the leading timestamp stays fixed, so the model
     knows the history is incomplete and doesn't reason about missing material.
+    When `history_searchable` is true (the toolbox API is imported, so the model
+    can call `toolbox.history.search`), the placeholder also names that call, so
+    the model can recover the omitted messages from disk instead of treating
+    them as lost.
     A `user` role is used (matching the codebase's SYSTEM ALERT convention and
     the guidance for strict-alternation providers, which reject a second
     `system` message) and the real system prompt is left byte-identical so it
@@ -242,5 +258,13 @@ def cache_aware_trim(messages, system_message, token_limit, retention_ratio=0.8,
 
     trimmed = [system_dict] + messages[cut:]
     if cut > 0:
-        trimmed.insert(1, {"role": "user", "content": _omission_note(messages, cut)})
+        trimmed.insert(
+            1,
+            {
+                "role": "user",
+                "content": _omission_note(
+                    messages, cut, history_searchable=history_searchable
+                ),
+            },
+        )
     return trimmed

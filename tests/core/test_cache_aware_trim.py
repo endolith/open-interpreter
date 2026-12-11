@@ -330,3 +330,26 @@ def test_cut_never_orphans_an_assistant_tool_call():
     assert not any(m.get("tool_calls") for m in retained)
     assert not any(m.get("role") == "tool" for m in retained)
     assert retained == messages[3:]
+
+
+def test_omission_note_mentions_history_search_only_when_flagged():
+    """The placeholder points at `toolbox.history.search` only when the caller
+    reports the toolbox API is available; models without it must not be told to
+    run a call that does not exist, and the drop count stays in either case."""
+    messages = [
+        _big_user("2026-08-10 09:00", "first"),
+        {"role": "assistant", "content": "answer one"},
+        _big_user("2026-08-11 09:00", "second"),
+        {"role": "assistant", "content": "answer two"},
+        {"role": "user", "content": "[2026-08-12 09:00] current prompt"},
+    ]
+    default = _placeholder(cache_aware_trim(messages, SYSTEM, token_limit=300))
+    assert "toolbox.history.search" not in default["content"]
+
+    searchable = _placeholder(
+        cache_aware_trim(
+            messages, SYSTEM, token_limit=300, history_searchable=True
+        )
+    )
+    assert "toolbox.history.search" in searchable["content"]
+    assert "3 messages omitted" in searchable["content"]
