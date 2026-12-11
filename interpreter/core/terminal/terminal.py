@@ -133,6 +133,18 @@ class Terminal:
         interpreter_pkg_dir = os.path.dirname(
             os.path.dirname(interpreter_module.__file__)
         )
+        # The kernel is a separate process and builds its own `Interpreter`, so
+        # it has no idea which conversation this is: its `conversation_filename`
+        # is always None. Hand the identity over explicitly, or `toolbox.history`
+        # cannot tell which saved file belongs to this chat and would have to
+        # guess (silently reading an unrelated conversation). `getattr` keeps
+        # this working for interpreters built without `__init__` (tests).
+        conversation_history_path = getattr(
+            self.interpreter, "conversation_history_path", None
+        )
+        conversation_filename = getattr(
+            self.interpreter, "conversation_filename", None
+        )
         return f'''
 import os
 os.environ["INTERPRETER_TOOLBOX_API"] = "False" # To prevent infinite recurring injection of the toolbox API
@@ -145,6 +157,9 @@ sys.path.insert(0, _pkg_dir)
 import time
 import datetime
 from interpreter import interpreter, ai2
+
+interpreter.conversation_history_path = {conversation_history_path!r}
+interpreter.conversation_filename = {conversation_filename!r}
 
 toolbox = interpreter.toolbox
 print("__TOOLBOX_API_IMPORTED__")

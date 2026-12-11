@@ -2,11 +2,12 @@
 
 import json
 import os
+import re
 from datetime import datetime
 
 _DEFAULT_PAGE = 50
-_SNIPPET_RADIUS = 80
 _SKIP_TYPES = {"image", "view_image_token"}
+_DATE_FORMAT = "%Y-%m-%d %H:%M"
 
 
 def _format_sent_at(value):
@@ -15,12 +16,29 @@ def _format_sent_at(value):
         return None
     try:
         if isinstance(value, (int, float)):
-            return datetime.fromtimestamp(value).strftime("%Y-%m-%d %H:%M")
+            return datetime.fromtimestamp(value).strftime(_DATE_FORMAT)
         return datetime.fromisoformat(str(value).replace("Z", "+00:00")).strftime(
-            "%Y-%m-%d %H:%M"
+            _DATE_FORMAT
         )
     except (TypeError, ValueError, OSError, OverflowError):
         return None
+
+
+def _time_key(value):
+    """Normalize a timestamp or date filter to `YYYY-MM-DD HH:MM`.
+
+    Accepts a stored value, an ISO-ish string, or a bare date. A bare date is
+    padded to midnight so `after="2026-11-06"` means "from the start of that
+    day" and `before="2026-11-07"` means "before that day".
+    """
+    if value is None:
+        return None
+    text = str(value).strip().replace("T", " ")
+    if not text:
+        return None
+    if len(text) == 10:
+        text = text + " 00:00"
+    return text[:16]
 
 
 def _message_text(message):
@@ -67,28 +85,6 @@ def _timestamps(messages):
     return out
 
 
-def _collapse_whitespace(text):
-    return " ".join(text.split())
-
-
-def _snippet(text, needle):
-    """Return a short single-line excerpt of `text` centered on `needle`."""
-    text = _collapse_whitespace(text)
-    if not needle:
-        return text[: _SNIPPET_RADIUS * 2]
-    position = text.lower().find(needle.lower())
-    if position < 0:
-        return text[: _SNIPPET_RADIUS * 2]
-    start = max(0, position - _SNIPPET_RADIUS)
-    end = min(len(text), position + len(needle) + _SNIPPET_RADIUS)
-    snippet = text[start:end]
-    if start > 0:
-        snippet = "…" + snippet
-    if end < len(text):
-        snippet = snippet + "…"
-    return snippet
-
-
 class History:
     def __init__(self, toolbox):
         self.toolbox = toolbox
@@ -98,142 +94,217 @@ class History:
         path = getattr(interpreter, "conversation_history_path", None)
         if isinstance(path, str) and path:
             return path
-        return None
+        # Deterministic from the user's home, so it is the same directory the
+        # host writes to even if the identity was never injected.
+        from interpreter.terminal_interface.utils.local_storage_path import (
+            get_storage_path,
+        )
 
-    def _current_file(self):
+        return get_storage_path("conversations")
+
+    def _current_filename(self):
         interpreter = getattr(self.toolbox, "interpreter", None)
         name = getattr(interpreter, "conversation_filename", None)
-        if not (isinstance(name, str) and name):
-            return None
-        directory = self._conversations_dir()
-        if not directory:
-            return None
-        return os.path.join(directory, name)
+        if isinstance(name, str) and name:
+            return name
+        return None
 
-    def _resolve_file(self, file):
-        """Pick the JSON file to read.
+    def _find_renamed(self, directory, filename):
+        """Find this conversation after the host renamed its file.
 
-        An explicit `file` wins (relative names resolve inside the conversations
-        directory). Otherwise the interpreter's current conversation is used,
-        falling back to the newest saved one when the kernel does not know the
-        current filename.
+        A rename only changes the title half of `<title>__<date>.json`; the
+        `__<date_segment>` half is preserved (see
+        `Interpreter._maybe_upgrade_conversation_title`). Matching on it recovers
+        the same conversation instead of reading whichever file is newest.
         """
-        directory = self._conversations_dir()
-        if file:
-            file = os.path.expanduser(str(file))
-            if not os.path.isabs(file) and directory:
-                file = os.path.join(directory, file)
-            return file
-        current = self._current_file()
-        if current:
-            return current
-        if not directory or not os.path.isdir(directory):
+        if not filename.endswith(".json"):
+            return None
+        _, sep, date_segment = filename[:-5].partition("__")
+        if not sep or not date_segment:
             return None
         try:
-            candidates = [
-                os.path.join(directory, name)
-                for name in os.listdir(directory)
-                if name.endswith(".json")
-            ]
+            names = os.listdir(directory)
         except OSError:
             return None
-        candidates = [path for path in candidates if os.path.isfile(path)]
-        if not candidates:
+        matches = []
+        for name in names:
+            if not name.endswith(".json"):
+                continue
+            _, name_sep, name_date = name[:-5].partition("__")
+            if name_sep and name_date == date_segment:
+                path = os.path.join(directory, name)
+                if os.path.isfile(path):
+                    matches.append(path)
+        if not matches:
             return None
-        return max(candidates, key=os.path.getmtime)
+        return max(matches, key=os.path.getmtime)
 
-    def _load(self, file):
-        """Return `(messages, path)`, treating missing or malformed files as empty."""
-        path = self._resolve_file(file)
-        if not path:
-            return [], None
-        try:
-            with open(path, "r", encoding="utf-8") as handle:
-                messages = json.load(handle)
-        except (OSError, ValueError):
-            return [], path
-        if not isinstance(messages, list):
-            return [], path
-        return messages, path
+    def _resolve_file(self):
+        """Return `(path, note)` for this conversation's saved JSON.
 
-    def search(self, query, limit=20, file=None):
-        """Find saved messages whose text (or date) matches `query`, case-insensitive. Use this to recall details dropped from your current context.
+        `path` is where the conversation lives (or would live); `note` explains
+        why it cannot be read yet. There is deliberately no fallback to another
+        conversation: reading the wrong file silently is worse than returning
+        an empty, explained result.
+        """
+        directory = self._conversations_dir()
+        filename = self._current_filename()
+        if not filename:
+            return None, (
+                "This conversation has not been saved to disk yet, so there is "
+                "no message history to read. It is written at the end of the "
+                "turn; try again after this turn."
+            )
+        path = os.path.join(directory, filename)
+        if os.path.isfile(path):
+            return path, None
+        renamed = self._find_renamed(directory, filename)
+        if renamed:
+            return renamed, None
+        return path, (
+            "This conversation has not been saved to disk yet, so there is no "
+            "message history to read. It is written at the end of the turn; "
+            "try again after this turn."
+        )
 
-        Args:
-            query: Text or a date like `2026-11-06` to look for.
-            limit: Maximum number of matches to return.
-            file: Conversation JSON to read; defaults to this conversation.
+    def _load(self):
+        """Return `(messages, path, note)` for this conversation."""
+        path, note = self._resolve_file()
+        messages = []
+        if path and os.path.isfile(path):
+            try:
+                with open(path, "r", encoding="utf-8") as handle:
+                    data = json.load(handle)
+            except (OSError, ValueError):
+                data = []
+            if isinstance(data, list):
+                messages = data
+        return messages, path, note
+
+    def search(
+        self,
+        query,
+        regex=False,
+        role=None,
+        after=None,
+        before=None,
+        limit=20,
+        offset=0,
+    ):
+        """Search this conversation's saved messages for `query` (case-insensitive); one hit per occurrence, oldest first.
+
+        Matches message text only, not timestamps; narrow by time with `after`
+        (inclusive) and `before` (exclusive), which accept `YYYY-MM-DD` or
+        `YYYY-MM-DD HH:MM`. Set `regex=True` to treat `query` as a regular
+        expression. Filter with `role` ('user', 'assistant', or 'computer') and
+        page through matches with `offset` and `limit`.
 
         Returns:
-            list: `[{"index", "sent_at", "role", "snippet"}]`, oldest first; empty if nothing matches.
+            dict: `{"file_searched": str, "total": int, "hits": [{"index": int, "role": str, "sent_at": str, "matched_text": str, "span": [int, int]}]}`. `total` counts every occurrence before paging; `span` indexes the message text so `text[start:end] == matched_text`. If the conversation is not saved yet, `hits` is empty and a `note` explains why.
         """
-        messages, _ = self._load(file)
-        needle = query.strip().lower() if isinstance(query, str) else ""
+        messages, path, note = self._load()
+        result = {"file_searched": path, "total": 0, "hits": []}
+        if note:
+            result["note"] = note
+
+        text_query = query.strip() if isinstance(query, str) else ""
+        if not text_query:
+            return result
+        try:
+            pattern = re.compile(
+                text_query if regex else re.escape(text_query), re.IGNORECASE
+            )
+        except re.error as exc:
+            result["error"] = f"Invalid regular expression: {exc}"
+            return result
+
         try:
             limit = int(limit)
         except (TypeError, ValueError):
             limit = 20
-        if not needle or limit <= 0:
-            return []
+        try:
+            offset = max(0, int(offset))
+        except (TypeError, ValueError):
+            offset = 0
+        if limit <= 0:
+            return result
 
+        after_key = _time_key(after)
+        before_key = _time_key(before)
         timestamps = _timestamps(messages)
-        results = []
+        occurrences = []
         for index, message in enumerate(messages):
             if not isinstance(message, dict):
                 continue
-            text = _message_text(message)
-            timestamp = timestamps[index]
-            haystack = f"{timestamp} {text}" if timestamp else text
-            if needle not in haystack.lower():
+            if role and message.get("role") != role:
                 continue
-            results.append(
-                {
-                    "index": index,
-                    "sent_at": timestamp,
-                    "role": message.get("role"),
-                    "snippet": _snippet(text, needle) if text else (timestamp or ""),
-                }
-            )
-            if len(results) >= limit:
-                break
-        return results
+            stamp = timestamps[index]
+            if after_key or before_key:
+                stamp_key = _time_key(stamp)
+                if stamp_key is None:
+                    continue
+                if after_key and stamp_key < after_key:
+                    continue
+                if before_key and stamp_key >= before_key:
+                    continue
+            text = _message_text(message)
+            for match in pattern.finditer(text):
+                start, end = match.span()
+                if start == end:
+                    continue
+                occurrences.append(
+                    {
+                        "index": index,
+                        "role": message.get("role"),
+                        "sent_at": stamp,
+                        "matched_text": text[start:end],
+                        "span": [start, end],
+                    }
+                )
+        result["total"] = len(occurrences)
+        result["hits"] = occurrences[offset : offset + limit]
+        return result
 
-    def get(self, start=0, end=None, file=None):
-        """Read saved messages by position, oldest first. Follow a `search` match with this to see its full text.
+    def get(self, around=None, before=2, after=2, start=None, end=None):
+        """Read this conversation's saved messages by index (0 = oldest); follow a `search` hit's `index` with this.
 
-        Args:
-            start: Index of the first message to return (0 = oldest).
-            end: Index to stop before, exclusive; defaults to 50 messages from `start`.
-            file: Conversation JSON to read; defaults to this conversation.
+        Pass `around=index` to get that message plus `before`/`after` neighbors,
+        or pass `start`/`end` (end exclusive) for an explicit page; `around`
+        takes precedence when given. Defaults to 50 messages from `start`.
 
         Returns:
-            dict: `{"total": int, "messages": [{"index", "role", "type", "sent_at", "content"}]}`.
+            dict: `{"file_searched": str, "total": int, "messages": [{"index": int, "role": str, "type": str, "sent_at": str, "content": str}]}`. `total` is the conversation length, not the page size. If the conversation is not saved yet, `messages` is empty and a `note` explains why.
         """
-        messages, _ = self._load(file)
+        messages, path, note = self._load()
         total = len(messages)
-        try:
-            start = int(start)
-        except (TypeError, ValueError):
-            start = 0
-        if start < 0:
-            start = 0
-        if end is None:
-            end = start + _DEFAULT_PAGE
-        else:
+        result = {"file_searched": path, "total": total, "messages": []}
+        if note:
+            result["note"] = note
+        if total == 0:
+            return result
+
+        def _int(value, fallback):
             try:
-                end = int(end)
+                return int(value)
             except (TypeError, ValueError):
-                end = start + _DEFAULT_PAGE
-        if start > total:
-            start = total
-        if end < start:
-            end = start
-        if end > total:
-            end = total
+                return fallback
+
+        if around is not None:
+            center = _int(around, 0)
+            first = center - max(0, _int(before, 2))
+            last = center + max(0, _int(after, 2)) + 1
+        else:
+            first = _int(start, 0) if start is not None else 0
+            if end is not None:
+                last = _int(end, first + _DEFAULT_PAGE)
+            else:
+                last = first + _DEFAULT_PAGE
+        first = max(0, min(first, total))
+        last = max(first, min(last, total))
 
         timestamps = _timestamps(messages)
         page = []
-        for index in range(start, end):
+        for index in range(first, last):
             message = messages[index]
             if not isinstance(message, dict):
                 continue
@@ -246,4 +317,5 @@ class History:
                     "content": _message_text(message),
                 }
             )
-        return {"total": total, "messages": page}
+        result["messages"] = page
+        return result

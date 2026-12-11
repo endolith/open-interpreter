@@ -240,7 +240,7 @@ interpreter.toolbox.calendar.delete_event(event_title="Title", start_date=dateti
 
 ### History - Search
 
-Searches this conversation's saved messages for text or a date, returning each match's index, timestamp, role, and a short snippet. `file` reads another saved conversation instead of the current one.
+Searches this conversation's saved messages for text (case-insensitive), returning every occurrence with its message index, timestamp, role, exact `matched_text`, and `span` (offsets into the message text). Filter by `role`, narrow by time with `after`/`before`, set `regex=True` for a pattern, and page with `offset`/`limit`. It reads only this conversation; if the conversation has not been written to disk yet, the result is empty and carries a `note`.
 
 
 
@@ -252,10 +252,10 @@ interpreter.toolbox.history.search("authentication error")
 
 ### History - Get
 
-Reads saved messages by position, oldest first. Follow a `search` match with `get` to read it in full; `file` reads another saved conversation instead of the current one.
+Reads saved messages by position, oldest first. Follow a `search` hit's `index` with `get(around=index)` to see it with its neighbors, or pass `start`/`end`. It reads only this conversation; if the conversation has not been written to disk yet, the result is empty and carries a `note`.
 
 
 
 ```python
-interpreter.toolbox.history.get(start=10, end=20)
+interpreter.toolbox.history.get(around=42)
 ```

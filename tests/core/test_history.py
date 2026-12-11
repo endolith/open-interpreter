@@ -5,7 +5,7 @@ from interpreter.core.toolbox.history.history import History
 from interpreter.core.toolbox.toolbox import Toolbox
 
 
-def _history(tmp_path, *, filename=None, messages=None, write_current=True):
+def _history(tmp_path, *, filename=None, messages=None):
     """Build a History whose interpreter points at a fresh conversations dir."""
     conversations = tmp_path / "conversations"
     conversations.mkdir(exist_ok=True)
@@ -16,7 +16,7 @@ def _history(tmp_path, *, filename=None, messages=None, write_current=True):
             filename = name
     interpreter = SimpleNamespace(
         conversation_history_path=str(conversations),
-        conversation_filename=filename if write_current else None,
+        conversation_filename=filename,
     )
     return History(SimpleNamespace(interpreter=interpreter)), conversations
 
@@ -41,44 +41,90 @@ def _messages():
 
 
 def test_search_is_case_insensitive_and_returns_matches(tmp_path):
-    """A query matches regardless of case and reports index, role, and snippet."""
+    """A query matches regardless of case and reports index, role, and exact match."""
     history, _ = _history(tmp_path, messages=_messages())
-    results = history.search("world")
-    assert len(results) == 1
-    assert results[0]["index"] == 1
-    assert results[0]["role"] == "assistant"
-    assert results[0]["sent_at"] is not None
-    assert "World" in results[0]["snippet"]
+    result = history.search("world")
+    assert result["total"] == 1
+    hit = result["hits"][0]
+    assert hit["index"] == 1
+    assert hit["role"] == "assistant"
+    assert hit["sent_at"] is not None
+    assert hit["matched_text"] == "World"
+
+
+def test_search_hit_span_slices_the_matched_text(tmp_path):
+    """`span` indexes the message text so `text[start:end] == matched_text`."""
+    history, _ = _history(tmp_path, messages=_messages())
+    hit = history.search("world")["hits"][0]
+    content = history.get(start=1, end=2)["messages"][0]["content"]
+    start, end = hit["span"]
+    assert content[start:end] == hit["matched_text"]
 
 
 def test_search_matches_every_occurrence(tmp_path):
     """Every message containing the text is returned, in order."""
     history, _ = _history(tmp_path, messages=_messages())
-    assert [r["index"] for r in history.search("hello")] == [0, 1]
+    assert [hit["index"] for hit in history.search("hello")["hits"]] == [0, 1]
 
 
-def test_search_matches_a_date_query(tmp_path):
-    """Searching a date finds messages stamped with that day."""
+def test_search_returns_one_hit_per_occurrence(tmp_path):
+    """Repeated occurrences inside one message each produce a hit, with spans."""
+    messages = [{"role": "user", "type": "message", "content": "hi hi hi"}]
+    history, _ = _history(tmp_path, messages=messages)
+    result = history.search("hi")
+    assert result["total"] == 3
+    assert [hit["index"] for hit in result["hits"]] == [0, 0, 0]
+    assert [hit["span"] for hit in result["hits"]] == [[0, 2], [3, 5], [6, 8]]
+
+
+def test_search_after_and_before_filter_by_time(tmp_path):
+    """`after`/`before` narrow by the message's inherited timestamp."""
     history, _ = _history(tmp_path, messages=_messages())
-    results = history.search("2026-11-11")
-    assert results
-    assert all(r["sent_at"].startswith("2026-11-11") for r in results)
+    day = history.get(start=0, end=1)["messages"][0]["sent_at"][:10]
+    assert history.search("e", after=day)["total"] > 0
+    assert history.search("e", before=day)["total"] == 0
+
+
+def test_search_role_filter(tmp_path):
+    """`role` restricts hits to messages with that role."""
+    history, _ = _history(tmp_path, messages=_messages())
+    result = history.search("hello", role="user")
+    assert [hit["index"] for hit in result["hits"]] == [0]
+
+
+def test_search_invalid_regex_reports_error(tmp_path):
+    """An invalid `regex` pattern is reported instead of raising."""
+    history, _ = _history(tmp_path, messages=_messages())
+    result = history.search("(", regex=True)
+    assert "error" in result
+    assert result["hits"] == []
 
 
 def test_search_returns_oldest_first_and_respects_limit(tmp_path):
     """Matches are returned in message order and capped at `limit`."""
     history, _ = _history(tmp_path, messages=_messages())
-    everything = history.search("e")
-    assert [r["index"] for r in everything] == sorted(r["index"] for r in everything)
+    everything = history.search("e", limit=100)
+    indexes = [hit["index"] for hit in everything["hits"]]
+    assert indexes == sorted(indexes)
+    assert everything["total"] >= len(indexes)
     capped = history.search("e", limit=1)
-    assert len(capped) == 1
+    assert len(capped["hits"]) == 1
+    assert capped["total"] == everything["total"]
+
+
+def test_search_offset_pages_through_hits(tmp_path):
+    """`offset` skips earlier occurrences without changing `total`."""
+    history, _ = _history(tmp_path, messages=_messages())
+    result = history.search("e", limit=2, offset=1)
+    expected = history.search("e", limit=100)["hits"][1:3]
+    assert result["hits"] == expected
 
 
 def test_search_empty_query_returns_nothing(tmp_path):
     """A blank query is not treated as "match everything"."""
     history, _ = _history(tmp_path, messages=_messages())
-    assert history.search("   ") == []
-    assert history.search("") == []
+    assert history.search("   ")["hits"] == []
+    assert history.search("")["hits"] == []
 
 
 def test_search_skips_image_and_data_content(tmp_path):
@@ -96,8 +142,8 @@ def test_search_skips_image_and_data_content(tmp_path):
         {"role": "assistant", "type": "message", "content": "data:text/plain;base64,BBB"},
     ]
     history, _ = _history(tmp_path, messages=messages)
-    assert history.search("look at this")[0]["index"] == 0
-    assert history.search("base64") == []
+    assert history.search("look at this")["hits"][0]["index"] == 0
+    assert history.search("base64")["hits"] == []
 
 
 def test_get_returns_page_and_total(tmp_path):
@@ -122,6 +168,13 @@ def test_get_honors_start_and_end(tmp_path):
     assert page["messages"][0]["role"] == "assistant"
 
 
+def test_get_around_returns_neighbors(tmp_path):
+    """`around` selects a message plus `before`/`after` neighbors."""
+    history, _ = _history(tmp_path, messages=_messages())
+    page = history.get(around=2, before=1, after=1)
+    assert [m["index"] for m in page["messages"]] == [1, 2, 3]
+
+
 def test_get_clamps_out_of_range(tmp_path):
     """Out-of-range offsets do not raise and never escape the bounds."""
     history, _ = _history(tmp_path, messages=_messages())
@@ -132,10 +185,45 @@ def test_get_clamps_out_of_range(tmp_path):
 
 
 def test_missing_file_returns_empty_results(tmp_path):
-    """A conversation that has not been saved yet yields empty results, not an error."""
-    history, _ = _history(tmp_path, filename=None, write_current=False)
-    assert history.search("anything") == []
-    assert history.get() == {"total": 0, "messages": []}
+    """A conversation that has not been saved yet yields empty results and a note."""
+    history, conversations = _history(tmp_path, filename=None)
+    result = history.search("anything")
+    assert result["hits"] == []
+    assert "note" in result
+    assert result["file_searched"] is None
+    page = history.get()
+    assert page["messages"] == []
+    assert "note" in page
+
+
+def test_unsaved_conversation_never_reads_another_file(tmp_path):
+    """With a known-but-unsaved name, another conversation is never substituted."""
+    history, conversations = _history(tmp_path, filename=None)
+    (conversations / "other__November_06_2026_16-53-00.json").write_text(
+        json.dumps([{"role": "user", "type": "message", "content": "needle"}])
+    )
+    history.toolbox.interpreter.conversation_filename = (
+        "mine__November_07_2026_10-00-00.json"
+    )
+    result = history.search("needle")
+    assert result["hits"] == []
+    assert "note" in result
+    assert result["file_searched"].endswith("mine__November_07_2026_10-00-00.json")
+
+
+def test_search_follows_a_title_rename_by_date_segment(tmp_path):
+    """A renamed file is still found by its preserved `__<date_segment>`."""
+    history, conversations = _history(tmp_path, filename=None)
+    renamed = conversations / "a_better_title__November_06_2026_16-53-00.json"
+    renamed.write_text(
+        json.dumps([{"role": "user", "type": "message", "content": "needle"}])
+    )
+    history.toolbox.interpreter.conversation_filename = (
+        "draft_title__November_06_2026_16-53-00.json"
+    )
+    result = history.search("needle")
+    assert [hit["index"] for hit in result["hits"]] == [0]
+    assert result["file_searched"] == str(renamed)
 
 
 def test_malformed_file_is_treated_as_empty(tmp_path):
@@ -143,40 +231,8 @@ def test_malformed_file_is_treated_as_empty(tmp_path):
     history, conversations = _history(tmp_path)
     (conversations / "broken.json").write_text("{not json", encoding="utf-8")
     history.toolbox.interpreter.conversation_filename = "broken.json"
-    assert history.search("x") == []
+    assert history.search("x")["hits"] == []
     assert history.get()["total"] == 0
-
-
-def test_explicit_relative_file_resolves_in_conversations_dir(tmp_path):
-    """A relative `file=` is looked up inside the conversations directory."""
-    history, conversations = _history(tmp_path)
-    (conversations / "other.json").write_text(
-        json.dumps([{"role": "user", "type": "message", "content": "needle"}])
-    )
-    results = history.search("needle", file="other.json")
-    assert len(results) == 1
-
-
-def test_explicit_absolute_file_is_used(tmp_path):
-    """An absolute `file=` is read directly."""
-    history, _ = _history(tmp_path)
-    outside = tmp_path / "outside.json"
-    outside.write_text(json.dumps([{"role": "user", "type": "message", "content": "needle"}]))
-    assert len(history.search("needle", file=str(outside))) == 1
-
-
-def test_falls_back_to_newest_file_without_current_filename(tmp_path):
-    """When the interpreter does not know its filename, the newest save is used."""
-    history, conversations = _history(tmp_path, filename=None, write_current=False)
-    older = conversations / "older.json"
-    newer = conversations / "newer.json"
-    older.write_text(json.dumps([{"role": "user", "type": "message", "content": "old"}]))
-    newer.write_text(json.dumps([{"role": "user", "type": "message", "content": "new"}]))
-    import os
-
-    os.utime(older, (1000, 1000))
-    os.utime(newer, (2000, 2000))
-    assert history.search("new")[0]["snippet"] == "new"
 
 
 def test_assistant_messages_inherit_the_prompt_timestamp(tmp_path):
@@ -200,6 +256,7 @@ def test_system_message_mentions_history_only_with_a_conversation(tmp_path):
     toolbox = Toolbox(interpreter)
     assert "This conversation is saved to" in toolbox.system_message
     assert "chat.json" in toolbox.system_message
+    assert "file=" not in toolbox.system_message
 
     interpreter.conversation_filename = None
     assert "This conversation is saved to" not in toolbox.system_message

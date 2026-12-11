@@ -109,8 +109,7 @@ class Toolbox:
                 f"This conversation is saved to `{conversation_file}`. "
                 "To recall earlier messages — including ones dropped from your context — "
                 "call `toolbox.history.search(query)` or "
-                "`toolbox.history.get(start=..., end=...)`. They read this conversation "
-                "by default; pass `file='...'` to read another saved conversation.\n"
+                "`toolbox.history.get(around=index)`. They read only this conversation.\n"
             )
         if self._system_message_override is not None:
             return self._system_message_override

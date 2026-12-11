@@ -50,6 +50,30 @@ class TestBuildImportToolboxApiCode(unittest.TestCase):
         self.assertIn("__TOOLBOX_API_IMPORTED__", code)
         self.assertIn('os.environ["INTERPRETER_TOOLBOX_API"] = "False"', code)
 
+    def test_code_hands_conversation_identity_to_the_kernel(self):
+        """The kernel builds its own Interpreter, so it never knows which
+        conversation this is; the injection must carry the host's path and
+        filename or `toolbox.history` cannot find the right saved file."""
+        host = OpenInterpreter.__new__(OpenInterpreter)
+        host.conversation_history_path = "/tmp/conversations"
+        host.conversation_filename = "chat__November_06_2026_16-53-00.json"
+        code = Terminal(host)._build_import_toolbox_api_code()
+        self.assertIn(
+            "interpreter.conversation_history_path = '/tmp/conversations'", code
+        )
+        self.assertIn(
+            "interpreter.conversation_filename = "
+            "'chat__November_06_2026_16-53-00.json'",
+            code,
+        )
+
+    def test_code_tolerates_an_interpreter_without_init(self):
+        """`__new__`-built interpreters (tests) have no identity attributes;
+        injection must emit `None` instead of raising `AttributeError`."""
+        code = Terminal(OpenInterpreter.__new__(OpenInterpreter))._build_import_toolbox_api_code()
+        self.assertIn("interpreter.conversation_history_path = None", code)
+        self.assertIn("interpreter.conversation_filename = None", code)
+
 
 class TestToolboxInjectionGate(unittest.TestCase):
     def _terminal(self):
