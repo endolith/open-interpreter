@@ -1,5 +1,6 @@
 import inspect
 import json
+import os
 import platform
 
 from .ai.ai import Ai
@@ -9,6 +10,7 @@ from .clipboard.clipboard import Clipboard
 from .contacts.contacts import Contacts
 from .display.display import Display
 from .files.files import Files
+from .history.history import History
 from .keyboard.keyboard import Keyboard
 from .mail.mail import Mail
 from .mouse.mouse import Mouse
@@ -43,6 +45,7 @@ class Toolbox:
         self.ai = Ai(self)
         self._ai2 = None
         self.files = Files(self)
+        self.history = History(self)
 
         self.emit_images = True
         self.api_base = "https://api.openinterpreter.com/v0"
@@ -91,6 +94,24 @@ class Toolbox:
         vision_note = ""
         if getattr(self.interpreter.llm, "supports_vision", None) is False:
             vision_note = "\n\nNote: The `view_image` tool is not available as this is a non-vision model; use `toolbox.vision.query(path=..., query='...')` for image descriptions.\n"
+        history_note = ""
+        conversation_filename = getattr(self.interpreter, "conversation_filename", None)
+        history_path = getattr(self.interpreter, "conversation_history_path", None)
+        if (
+            isinstance(conversation_filename, str)
+            and conversation_filename
+            and isinstance(history_path, str)
+            and history_path
+        ):
+            conversation_file = os.path.join(history_path, conversation_filename)
+            history_note = (
+                "\n\n## Your conversation history\n"
+                f"This conversation is saved to `{conversation_file}`. "
+                "To recall earlier messages — including ones dropped from your context — "
+                "call `toolbox.history.search(query)` or "
+                "`toolbox.history.get(start=..., end=...)`. They read this conversation "
+                "by default; pass `file='...'` to read another saved conversation.\n"
+            )
         if self._system_message_override is not None:
             return self._system_message_override
         return f"""
@@ -102,7 +123,7 @@ A `toolbox` object is ALREADY AVAILABLE in your execution environment, and can b
 ```python
 {toolbox_tools}
 ```
-{mac_only_note}{vision_note}
+{mac_only_note}{vision_note}{history_note}
 Do NOT `import toolbox`, or try to import any of its sub-modules. The `toolbox` object is already available as a variable in your namespace.
 
 To see what any object offers — including toolbox modules — run `introspect(obj, pattern='', brief=False, doc=False, src=False, private=False)` before calling it (it prints and returns None, and is a bare kernel global, NOT `toolbox.introspect`; do not import it). Anchor `^name$` when you mean one member. Never guess how to use functions or what their return format is—the output reports what you need.
@@ -145,6 +166,7 @@ To see what any object offers — including toolbox modules — run `introspect(
             self.ai,
             self.ai2,
             self.files,
+            self.history,
         ]
         if platform.system() == "Darwin":
             tools = (

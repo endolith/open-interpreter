@@ -13,11 +13,11 @@ class TestToolbox(unittest.TestCase):
         # Act
         tools_list = self.toolbox._get_all_toolbox_tools_list()
 
-        # Assert: 12 core tools; macOS inserts mail, sms, calendar, contacts after clipboard (+4).
+        # Assert: 13 core tools; macOS inserts mail, sms, calendar, contacts after clipboard (+4).
         if platform.system() == "Darwin":
-            self.assertEqual(len(tools_list), 16)
+            self.assertEqual(len(tools_list), 17)
         else:
-            self.assertEqual(len(tools_list), 12)
+            self.assertEqual(len(tools_list), 13)
 
     def test_get_all_toolbox_tools_list_order(self):
         """The declared subsystem order is preserved, with macOS extras inserted after clipboard."""
@@ -34,6 +34,7 @@ class TestToolbox(unittest.TestCase):
             self.toolbox.ai,
             self.toolbox.ai2,
             self.toolbox.files,
+            self.toolbox.history,
         ]
         if platform.system() == "Darwin":
             expected = (
@@ -61,7 +62,7 @@ class TestToolbox(unittest.TestCase):
             self.toolbox._get_all_toolbox_tools_signature_and_description()
         )
         for subsystem in ("mouse", "keyboard", "display", "clipboard", "browser",
-                          "os", "web", "vision", "skills", "ai", "files"):
+                          "os", "web", "vision", "skills", "ai", "files", "history"):
             self.assertIn(f"toolbox.{subsystem}.", joined)
 
 

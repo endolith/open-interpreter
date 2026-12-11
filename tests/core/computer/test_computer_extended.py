@@ -150,7 +150,7 @@ def test_get_all_toolbox_tools_list():
     tool_names = [t.__class__.__name__.lower() for t in tools]
     expected = [
         "mouse", "keyboard", "display", "clipboard", "browser", "os",
-        "web", "vision", "skills", "ai", "ai2", "files",
+        "web", "vision", "skills", "ai", "ai2", "files", "history",
     ]
     if platform.system() == "Darwin":
         expected = expected[:4] + ["mail", "sms", "calendar", "contacts"] + expected[4:]
