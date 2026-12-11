@@ -88,7 +88,8 @@ drive-by fix; give the fix its own commit instead.
 - `interpreter/core/computer/` — execution backends. Shell/Python/etc. go through
   `terminal/languages/subprocess_language.py`); desktop control lives in
   `core/toolbox/` (`mouse/`, `keyboard/`, `display/`, `vision/`, `mail/`, `sms/`,
-  `calendar/`, `contacts/`, `clipboard/`, `files/`, `browser/`, `web/`, `os/`) and
+  `calendar/`, `contacts/`, `clipboard/`, `files/`, `history/`, `browser/`, `web/`,
+  `os/`) and
   is the mostly-uncovered OS-integration cluster. `interpreter/computer_use/` at
   top level is the deprecated Anthropic demo — excluded from coverage, do not
   touch. **There is no `core/computer/` on this branch**; that layout is `main`'s.
