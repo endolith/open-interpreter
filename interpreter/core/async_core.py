@@ -1178,6 +1178,14 @@ def create_router(async_interpreter):
             return
 
         def append_user_content():
+            """Append the text/image parts of the request; say whether any landed.
+
+            A caller can pass a valid parts list that appends nothing at all
+            (an empty list, or only unsupported parts such as input_audio).
+            respond() asserts on a non-empty transcript, so the caller needs to
+            know before dispatching a turn that can only fail there.
+            """
+            appended = False
             if type(last_message.content) == str:
                 async_interpreter.messages.append(
                     {
@@ -1187,6 +1195,7 @@ def create_router(async_interpreter):
                     }
                 )
                 print(">", last_message.content)
+                appended = True
             else:
                 for content in last_message.content:
                     if content["type"] == "text":
@@ -1198,6 +1207,7 @@ def create_router(async_interpreter):
                             }
                         )
                         print(">", content.get("text", ""))
+                        appended = True
                     elif content["type"] == "image_url":
                         if "url" not in content["image_url"]:
                             raise Exception("`url` must be in `image_url`.")
@@ -1220,6 +1230,8 @@ def create_router(async_interpreter):
                                 "content": data,
                             }
                         )
+                        appended = True
+            return appended
 
         run_code = False
         if (
@@ -1259,7 +1271,17 @@ def create_router(async_interpreter):
             # This just sometimes happens I guess — ignore it
             return
         else:
-            append_user_content()
+            if not append_user_content():
+                # Nothing usable was appended: responding would reach
+                # respond()'s non-empty-history assertion and 500. Source
+                # images and audio are out of scope here; only text and
+                # image_url parts are understood.
+                return JSONResponse(
+                    status_code=HTTP_400_BAD_REQUEST,
+                    content={
+                        "error": "The last message contains no text or image content."
+                    },
+                )
 
         async_interpreter.stop_event.set()
         time.sleep(0.1)

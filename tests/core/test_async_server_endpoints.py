@@ -353,6 +353,51 @@ def test_chat_completion_list_content_while_code_is_pending(client_no_raise, int
     assert response.status_code == 200
 
 
+def test_chat_completion_empty_parts_list_is_rejected(client_no_raise, interpreter):
+    """An empty parts list appends nothing, so it is refused before dispatch.
+
+    respond() asserts that the transcript is non-empty. Without this guard the
+    request reached that assertion and returned a 500 on a fresh interpreter,
+    turning a malformed client payload into an apparent server fault.
+    """
+    response = client_no_raise.post(
+        "/openai/chat/completions",
+        json={"messages": [{"role": "user", "content": []}]},
+    )
+
+    assert response.status_code == 400
+    assert "no text or image" in response.json()["error"]
+
+
+def test_chat_completion_parts_without_text_or_image_are_rejected(
+    client_no_raise, interpreter
+):
+    """A parts list with only unsupported entries (e.g. input_audio) is refused.
+
+    Nothing in such a payload becomes a message, so dispatching it would leave
+    the transcript empty and fail respond()'s non-empty-history assertion.
+    """
+    response = client_no_raise.post(
+        "/openai/chat/completions",
+        json={
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_audio",
+                            "input_audio": {"data": "AAAA", "format": "wav"},
+                        }
+                    ],
+                }
+            ]
+        },
+    )
+
+    assert response.status_code == 400
+    assert "no text or image" in response.json()["error"]
+
+
 def test_non_streaming_yes_approves_only_the_pending_code_block(
     client, server_pair
 ):
