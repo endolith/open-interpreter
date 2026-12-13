@@ -5,7 +5,7 @@ from unittest import mock
 import pytest
 
 from interpreter import OpenInterpreter
-from interpreter.core.respond import _pending_code_message, respond
+from interpreter.core.respond import _discard_streamed_code, _pending_code_message, respond
 
 
 class FakeLanguage:
@@ -548,3 +548,76 @@ def test_alias_normalization_updates_the_code_message_not_trailing_reasoning():
 
     assert code["format"] == "python"
     assert "format" not in reasoning
+
+
+def test_rejected_streamed_code_is_not_left_pending():
+    """Code streamed before a generator failure must not stay executable.
+
+    The caller stores yielded chunks as they arrive, so a tool-calling guard
+    that raises after yielding code has already put a partial block in the
+    transcript. In loop mode the next pass sees pending code and runs it
+    without asking the model again, which would execute exactly the code the
+    guard refused. respond() must remove that turn's stored code before the
+    error escapes.
+    """
+    interpreter = _code_interpreter(code="1+1")
+    interpreter.messages = [{"role": "user", "type": "message", "content": "hi"}]
+
+    def run(_messages):
+        yield {"type": "code", "format": "python", "content": "print(1)"}
+        raise TypeError("replaced code already streamed")
+
+    interpreter.llm = SimpleNamespace(run=run, supports_vision=False, max_budget=0)
+
+    with pytest.raises(TypeError, match="replaced code already streamed"):
+        for chunk in respond(interpreter):
+            if chunk.get("type") == "code":
+                interpreter.messages.append({"role": "assistant", **chunk})
+
+    assert _pending_code_message(interpreter.messages) is None
+    assert [m for m in interpreter.messages if m.get("type") == "code"] == []
+
+
+def test_discard_streamed_code_looks_past_trailing_reasoning():
+    """Reasoning chunks after the code must not stop the cleanup early.
+
+    A provider can send a reasoning-only chunk after the code block, so the
+    walk past the transcript keeps going instead of treating that message as
+    the end of the turn. Stopping there would leave the refused code behind,
+    and a loop-mode pass would then run it.
+    """
+    user = {"role": "user", "type": "message", "content": "hi"}
+    code = {
+        "role": "assistant",
+        "type": "code",
+        "format": "python",
+        "content": "print(1)",
+    }
+    reasoning = {
+        "role": "assistant",
+        "type": "message",
+        "content": "",
+        "reasoning_content": "done thinking",
+    }
+    messages = [user, code, reasoning]
+
+    _discard_streamed_code(messages)
+
+    # The reasoning message is legitimate history; only the refused code goes.
+    assert messages == [user, reasoning]
+
+
+def test_discard_streamed_code_handles_a_failed_turn_as_the_only_history():
+    """The walk must end cleanly when there is no earlier message to stop at.
+
+    If the failed turn is the whole transcript, deleting its code leaves
+    nothing behind and the walk runs off the front of the list. The helper
+    must treat that as the end instead of indexing -1 and keeping the code.
+    """
+    messages = [
+        {"role": "assistant", "type": "code", "format": "python", "content": "print(1)"}
+    ]
+
+    _discard_streamed_code(messages)
+
+    assert messages == []
