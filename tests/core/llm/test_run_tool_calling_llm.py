@@ -60,16 +60,20 @@ def test_process_messages_empty_list():
     assert process_messages([]) == []
 
 
-def test_process_messages_mutates_function_call_in_place():
-    """function_call is popped and replaced with tool_calls on the original message dict."""
-    message = {
+def test_process_messages_does_not_mutate_input():
+    """The caller's history keeps its legacy function_call shape; only the returned copy is rewritten."""
+    function_call = {"name": "execute", "arguments": "{}"}
+    message = {"role": "assistant", "content": "", "function_call": function_call}
+
+    result = process_messages([message])
+
+    assert message == {
         "role": "assistant",
         "content": "",
-        "function_call": {"name": "execute", "arguments": "{}"},
+        "function_call": function_call,
     }
-    process_messages([message])
-    assert "function_call" not in message
-    assert message["tool_calls"][0]["id"] == "toolu_1"
+    assert result[0] is not message
+    assert result[0]["tool_calls"][0]["id"] == "toolu_1"
 
 
 def test_sequential_function_calls_get_incrementing_tool_ids():
