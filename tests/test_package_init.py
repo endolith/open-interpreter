@@ -80,14 +80,15 @@ def test_fresh_os_import_keeps_an_evicted_module_after_the_outer_undo():
     """
     dummy = ModuleType("interpreter.computer_use")
     dummy.__path__ = []
-    sys.modules["interpreter.computer_use"] = dummy
-    try:
+    # Restore whatever parent was registered before this test. Replacing it
+    # directly would leave the original package evicted while its cached
+    # children stayed behind.
+    with pytest.MonkeyPatch.context() as dummy_patch:
+        dummy_patch.setitem(sys.modules, "interpreter.computer_use", dummy)
         with pytest.MonkeyPatch.context() as outer:
             with _fresh_os_import(outer):
                 pass
         assert sys.modules.get("interpreter.computer_use") is dummy
-    finally:
-        sys.modules.pop("interpreter.computer_use", None)
 
 
 def test_os_flag_checks_for_update_then_runs_main(monkeypatch, capsys):
