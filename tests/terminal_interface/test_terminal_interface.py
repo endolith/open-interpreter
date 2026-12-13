@@ -4,6 +4,7 @@ from unittest import mock
 import pytest
 from rich.errors import MarkupError
 
+from interpreter.terminal_interface.components.code_block import CodeBlock
 from interpreter.terminal_interface.terminal_interface import terminal_interface
 
 
@@ -703,10 +704,17 @@ def test_terminal_interface_survives_block_cleanup_failure():
 
     CodeBlock.end() can repeat the Rich rendering failure that triggered the
     handler, for example a MarkupError from unbalanced markup. Cleanup is
-    best-effort: the block is cleared, the provider error is reported, and the
-    prompt loop keeps running.
+    best-effort: the block is cleared, its live display is stopped so stdout is
+    restored, the provider error is reported, and the prompt loop keeps
+    running.
     """
     interpreter = _make_interpreter()
+    blocks = []
+    original_init = CodeBlock.__init__
+
+    def recording_init(block, *args, **kwargs):
+        original_init(block, *args, **kwargs)
+        blocks.append(block)
 
     def chat(message, display=False, stream=True):
         yield {"type": "code", "role": "assistant", "start": True, "format": "python"}
@@ -714,19 +722,21 @@ def test_terminal_interface_survives_block_cleanup_failure():
 
     interpreter.chat = mock.Mock(side_effect=chat)
 
-    with mock.patch(
-        "interpreter.terminal_interface.terminal_interface.CodeBlock.end",
-        side_effect=MarkupError("bad markup"),
-    ):
-        with mock.patch("builtins.input", side_effect=["hi", KeyboardInterrupt()]):
-            with pytest.raises(KeyboardInterrupt):
-                list(terminal_interface(interpreter, ""))
+    with mock.patch.object(CodeBlock, "__init__", recording_init):
+        with mock.patch.object(
+            CodeBlock, "end", side_effect=MarkupError("bad markup")
+        ):
+            with mock.patch("builtins.input", side_effect=["hi", KeyboardInterrupt()]):
+                with pytest.raises(KeyboardInterrupt):
+                    list(terminal_interface(interpreter, ""))
 
     assert any(
         "Provider error" in str(call.args[0])
         for call in interpreter.display_message.call_args_list
         if call.args
     )
+    assert blocks
+    assert all(not block.live.is_started for block in blocks)
 
 
 def test_terminal_interface_reports_undisplayed_errors():

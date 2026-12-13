@@ -57,7 +57,16 @@ def _end_active_block(active_block):
         try:
             active_block.end()
         except Exception:
-            pass
+            # CodeBlock.end() refreshes before BaseBlock.end() reaches
+            # live.stop(). If that refresh fails, the live display stays
+            # started and Rich keeps stdout redirected, so even reporting the
+            # original error can raise the same rendering failure. Stop the
+            # display directly; Live.stop() restores redirected streams in its
+            # own finally block even when its final refresh also fails.
+            try:
+                active_block.live.stop()
+            except Exception:
+                pass
     return None
 
 
