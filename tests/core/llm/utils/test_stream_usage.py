@@ -115,6 +115,20 @@ def test_usage_details_for_display_normalizes_lists():
     ]
 
 
+def test_format_last_usage_markdown_qualifies_computed_counts():
+    """The panel must not imply every count is a provider billing figure.
+
+    LiteLLM and some runtime adapters substitute locally-tokenized counts when a
+    provider omits usage, so the wording has to allow for estimates while still
+    making clear that Open Interpreter does not invent the numbers itself.
+    """
+    text = format_last_usage_markdown({"prompt_tokens": 1})
+
+    assert "Reported vs. computed" in text
+    assert "estimate" in text
+    assert "never computes the counts itself" in text
+
+
 def test_format_last_usage_markdown_empty_usage_uses_json_fallback():
     """An empty/unrecognized usage object still renders its raw payload."""
     text = format_last_usage_markdown({})

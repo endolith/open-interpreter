@@ -80,12 +80,15 @@ def record_stream_chunk_usage(llm, chunk: Any) -> None:
 
 def format_last_usage_markdown(usage: dict) -> str:
     header = (
-        "> **Last model response** — usage from the HTTP call that produced the assistant message you just saw.\n\n"
+        "> **Last model response** — token usage attached to the HTTP call that produced the assistant message you just saw.\n\n"
         "> For normal chat that is one call per reply. If the assistant used **tools** (e.g. code execution), "
         "Open Interpreter may call the model **more than once** before you see the reply; `%usage` then shows "
         "only the **latest** of those calls, not a sum.\n\n"
         "> **Reading values:** *not reported* means the API sent JSON `null` or omitted meaning for that field. "
         "A numeric **0** means the API explicitly reported zero (e.g. zero cache-hit tokens).\n\n"
+        "> **Reported vs. computed:** most APIs report these counts themselves. When a provider omits them, "
+        "LiteLLM or a runtime adapter may fill them in with a local tokenizer, so a value can be an estimate "
+        "rather than the provider's billing figure. Open Interpreter never computes the counts itself.\n\n"
     )
     body: list[str] = []
     pt = usage.get("prompt_tokens")
