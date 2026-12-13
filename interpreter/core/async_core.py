@@ -997,6 +997,28 @@ def create_router(async_interpreter):
         if run_code:
             print("Running code.\n")
             for i, chunk in enumerate(async_interpreter._respond_and_store()):
+                if (
+                    chunk["type"] == "confirmation"
+                    and async_interpreter.auto_run == False
+                ):
+                    # "yes" approved only the block that was pending when the
+                    # request arrived; respond() runs that block without
+                    # yielding a confirmation of its own. A confirmation here
+                    # therefore guards newly generated code, so stop and ask
+                    # instead of executing it on the earlier approval.
+                    await asyncio.sleep(0)
+                    output_chunk = {
+                        "id": i,
+                        "object": "chat.completion.chunk",
+                        "created": time.time(),
+                        "model": model,
+                        "choices": [
+                            {"delta": {"content": "Do you want to run this code?"}}
+                        ],
+                    }
+                    yield f"data: {json.dumps(output_chunk)}\n\n"
+                    break
+
                 if "content" in chunk:
                     print(chunk["content"], end="")  # Sorry! Shitty display for now
                 if "start" in chunk:
@@ -1263,10 +1285,13 @@ def create_router(async_interpreter):
                     # gate. Nothing here can approve it, so stop before
                     # respond() reaches computer.run; closing the generator
                     # raises GeneratorExit at the yield and skips execution.
+                    # This applies to an approving "yes" too: with a pending
+                    # block it runs without a confirmation, so the first
+                    # confirmation seen here guards the next block, not the
+                    # already-approved one.
                     if (
                         chunk.get("type") == "confirmation"
                         and async_interpreter.auto_run == False
-                        and not run_code
                     ):
                         awaiting_approval = True
                         break

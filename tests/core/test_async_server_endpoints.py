@@ -353,6 +353,49 @@ def test_chat_completion_list_content_while_code_is_pending(client_no_raise, int
     assert response.status_code == 200
 
 
+def test_non_streaming_yes_approves_only_the_pending_code_block(
+    client, server_pair
+):
+    """A non-streaming "yes" must not approve code generated after the pending block.
+
+    respond() runs the pending code without yielding a confirmation, so the first
+    confirmation in this turn guards the next block. It has to stop the turn and
+    report the approval prompt; otherwise run_code stays true and that block
+    executes unreviewed.
+    """
+    _, interpreter = server_pair
+    interpreter.auto_run = False
+    interpreter.messages = [
+        {
+            "role": "assistant",
+            "type": "code",
+            "format": "python",
+            "content": "print(1)",
+        }
+    ]
+    interpreter._respond_and_store = mock.MagicMock(
+        return_value=iter(
+            [
+                {"role": "assistant", "type": "message", "content": "ran"},
+                {
+                    "role": "computer",
+                    "type": "confirmation",
+                    "content": {"format": "python", "content": "print(2)"},
+                },
+            ]
+        )
+    )
+
+    response = client.post(
+        "/openai/chat/completions",
+        json={"messages": [{"role": "user", "content": "yes"}]},
+    )
+
+    assert response.status_code == 200
+    content = response.json()["choices"][0]["message"]["content"]
+    assert "Do you want to run this code?" in content
+
+
 def test_chat_completion_stream_run_code(client, server_pair):
     """Streaming a 'yes' after a code message streams chunks from _respond_and_store."""
     _, interpreter = server_pair
@@ -405,6 +448,38 @@ def test_chat_completion_stream_confirmation_breaks(client, server_pair):
     )
     assert response.status_code == 200
     assert "Do you want to run this code?" in response.text
+
+
+def test_streaming_yes_approves_only_the_pending_code_block(client, server_pair):
+    """A streaming "yes" stops at the next confirmation instead of running it.
+
+    The approved stream used to ignore confirmations entirely, so a block the
+    model generated after the pending one executed without another approval.
+    respond() runs the pending block without yielding a confirmation of its
+    own, so the first confirmation here guards new code and must end the stream
+    with the prompt.
+    """
+    _code_stream_pair(
+        server_pair,
+        [
+            {"role": "assistant", "type": "message", "content": "running"},
+            {
+                "role": "computer",
+                "type": "confirmation",
+                "content": {"format": "python", "content": "print(2)"},
+            },
+            {"role": "assistant", "type": "message", "content": "SHOULD NOT APPEAR"},
+        ],
+    ).auto_run = False
+
+    response = client.post(
+        "/openai/chat/completions",
+        json={"messages": [{"role": "user", "content": "yes"}], "stream": True},
+    )
+
+    assert response.status_code == 200
+    assert "Do you want to run this code?" in response.text
+    assert "SHOULD NOT APPEAR" not in response.text
 
 
 def test_chat_completion_stream_message_via_chat(client, server_pair):
