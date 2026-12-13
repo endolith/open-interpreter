@@ -107,13 +107,11 @@ def _json_error_body(error_str):
     `code`, `param`) line up under the provider's own wording. litellm usually
     renders the body as a Python repr (single quotes), which is not JSON, so
     this fires only for real JSON bodies and falls back silently otherwise.
+    A body nested past the recursion limit also returns None, so the caller
+    shows the original message rather than a formatter crash.
     """
     start, end = error_str.find("{"), error_str.rfind("}")
     if start == -1 or end <= start:
-        return None
-    try:
-        data = json.loads(error_str[start : end + 1])
-    except (TypeError, ValueError):
         return None
 
     # The slice starts at the first "{" and ends at the last "}", so anything
@@ -139,11 +137,22 @@ def _json_error_body(error_str):
                 lines.append(f"{pad}- {item}")
         return lines
 
+    # Deep nesting can exceed the interpreter's recursion limit while parsing
+    # or while building bullets; the raw message is more useful than a
+    # formatter traceback, and the provider's error must not be replaced by it.
+    try:
+        data = json.loads(error_str[start : end + 1])
+        body = "\n".join(bullets(data, 0))
+    except (TypeError, ValueError, RecursionError):
+        return None
+
     # The text before the JSON names the exception class and provider, which is
     # the context this panel exists to show. Keep it, as the HTML path does.
+    # Text after the JSON (e.g. "LiteLLM Retried: N times") is just as
+    # actionable and was visible before the body was formatted, so keep it too.
     prefix = error_str[:start].strip()
-    body = "\n".join(bullets(data, 0))
-    return f"{prefix}\n\n{body}".strip() if prefix else body
+    suffix = error_str[end + 1 :].strip()
+    return "\n\n".join(part for part in (prefix, body, suffix) if part)
 
 
 def display_provider_error(error):

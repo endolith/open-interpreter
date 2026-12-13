@@ -614,6 +614,36 @@ def test_display_provider_error_keeps_the_fields_when_the_message_is_vague():
     assert "- **code**: invalid_value" in rendered
 
 
+def test_error_body_falls_back_when_json_nesting_exceeds_the_recursion_limit():
+    """A deeply nested body must not replace the provider's error.
+
+    json.loads and the recursive bullet builder raise RecursionError once a
+    body is nested past the interpreter's limit. Left uncaught, that escaped
+    before the panel printed, so the CLI showed a formatter crash instead of
+    the provider's message.
+    """
+    depth = 20000
+    error = "litellm.APIError: " + '{"x":' * depth + "0" + "}" * depth
+    assert _error_body(error) == error
+
+
+def test_display_provider_error_keeps_text_after_the_json_body():
+    """Text after the JSON body stays visible instead of being dropped.
+
+    litellm appends "LiteLLM Retried: N times" after the provider's body when
+    it retried the request. The JSON branch slices at the last "}", so that
+    trailing context used to disappear even though the raw message showed it.
+    """
+    error = (
+        'litellm.APIError: Error code: 502 - {"error": {"message": "upstream"}}'
+        "\nLiteLLM Retried: 2 times"
+    )
+    rendered = str(_error_body(error))
+
+    assert "- **message**: upstream" in rendered
+    assert rendered.endswith("LiteLLM Retried: 2 times")
+
+
 def test_respond_offline_errors_are_re_raised():
     """Offline sessions re-raise errors rather than swallowing them."""
     interpreter = _message_interpreter()
