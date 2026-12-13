@@ -1,3 +1,5 @@
+import pytest
+
 from interpreter.core.computer.terminal.languages.javascript import (
     JavaScript,
     preprocess_javascript,
@@ -148,6 +150,63 @@ def test_preprocess_code_counts_lines_like_node_readline():
     assert js._continuation_prompts == 4
     line = "> > " + "| " * 4 + "| | | a | b |"
     assert js.line_postprocessor(line) == "| | | a | b |"
+
+
+def test_preprocess_code_counts_ecmascript_line_separators():
+    """U+2028 and U+2029 add a prompt; vertical tab does not.
+
+    Node 24's REPL prints one more continuation prompt when the buffered
+    wrapper contains a U+2028 or U+2029 (verified on v24.24.0), so the count
+    has to split on them. Form feed and vertical tab are not line breaks for
+    Node and stay out of the split, or the count would run one prompt long.
+    With the exact count the strip removes only the prompts and keeps the table
+    row's leading empty cells.
+    """
+    code = 'if (true) { console.log("| | | a | b |") }'
+    baseline = JavaScript()
+    baseline.preprocess_code(code)
+    for separator in ("\u2028", "\u2029"):
+        js = JavaScript()
+        js.preprocess_code(code + separator + "0;")
+        assert js._continuation_prompts == baseline._continuation_prompts + 1
+        line = "> > " + "| " * js._continuation_prompts + "| | | a | b |"
+        assert js.line_postprocessor(line) == "| | | a | b |"
+    vertical_tab = JavaScript()
+    vertical_tab.preprocess_code(code + "\x0b0;")
+    assert vertical_tab._continuation_prompts == baseline._continuation_prompts
+
+
+def test_line_postprocessor_strips_prompts_from_a_line_with_no_result():
+    """A prompt run followed by a newline is stripped completely.
+
+    Node prints its continuation prompts, then the first output line; when that
+    output is empty (console.log("")) the prompt run ends the line. The counted
+    pattern includes the trailing space of the final "| ", so the trailing
+    padding must not be trimmed before it runs. Otherwise the counted strip
+    matched nothing and a bare "| | | | ..." leaked into the model's view.
+    """
+    js = JavaScript()
+    js._continuation_prompts = 7
+    assert js.line_postprocessor("> > " + "| " * 7 + "\n") == ""
+
+
+@pytest.mark.parametrize("recorded_count", [0, 9])
+@pytest.mark.parametrize("prompt_count", [4, 5])
+def test_line_postprocessor_strips_unknown_pipe_prompt_run_with_no_result(
+    recorded_count, prompt_count
+):
+    """A blank result is stripped even when the prompt count is unusable.
+
+    line_postprocessor also runs outside a completed preprocess_code call, so
+    the recorded count can be zero, and a stale count can exceed what Node
+    printed. On that fallback path the final "| " token's trailing space must
+    survive until after the run-length match: trimming it first leaves a bare
+    "|" that the four-token pattern does not see, so a blank result leaked
+    "| | | |" (four prompts) or "|" (five) into the model's view.
+    """
+    js = JavaScript()
+    js._continuation_prompts = recorded_count
+    assert js.line_postprocessor("> > " + "| " * prompt_count + "\n") == ""
 
 
 def test_line_postprocessor_keeps_result_dots_after_node22_dot_prompts():

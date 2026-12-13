@@ -23,14 +23,19 @@ class JavaScript(SubprocessLanguage):
         # (a markdown table row) keeps its own delimiters. The offset is
         # verified on Node 22.22.1 and 24.22.3 for single-line, multi-line,
         # array, blank-line, form-feed and trailing-newline inputs.
-        # Node's readline treats only CR, LF and CRLF as line breaks; Python's
-        # splitlines() also splits on form feed, vertical tab and Unicode line
-        # separators, which would overcount the prompts for those characters.
+        # Node's readline treats CR, LF and CRLF as line breaks, and Node 24
+        # additionally prints a prompt for each ECMAScript line terminator
+        # U+2028 and U+2029 inside the buffered input (verified on v24.24.0;
+        # v22.22.1 does not). Form feed and vertical tab are never line breaks
+        # for Node, although Python's splitlines() would split on them and
+        # overcount. Counting the two Unicode separators costs at most one
+        # overcount on Node 22, where the counted strip then falls back to the
+        # run-length heuristic instead of matching.
         # preprocess_javascript always terminates its wrapper with "\n", so the
         # split leaves one trailing empty string that is the newline itself, not
         # a buffered blank line; drop it unconditionally. Any further empty
         # entries are real blank lines Node does buffer.
-        lines = re.split(r"\r\n|\r|\n", processed)[:-1]
+        lines = re.split(r"\r\n|\r|\n|\u2028|\u2029", processed)[:-1]
         self._continuation_prompts = max(0, len(lines) - 3)
         return processed
 
@@ -41,11 +46,14 @@ class JavaScript(SubprocessLanguage):
             return None
         if line.strip() in ["undefined", 'Type ".help" for more information.']:
             return None
-        # Trim padding only. Dots are output data here: a result line such as
-        # "done." ends with one and a later line such as "...waiting" begins
-        # with them. The prompt dots are removed by the counted strip below;
-        # a wholesale dot strip would also eat the program's own characters.
-        line = line.strip(" \n")
+        # Trim leading padding only. The counted prompt patterns below end with
+        # the trailing space of the final prompt token, so trailing whitespace
+        # has to survive until after the strip; each return trims it. Dots are
+        # output data here: a result line such as "done." ends with one and a
+        # later line such as "...waiting" begins with them. The prompt dots are
+        # removed by the counted strip below; a wholesale dot strip would also
+        # eat the program's own characters.
+        line = line.lstrip(" \n")
         # Strip the REPL prompt sequence, including the continuation prompts
         # for multi-line input: "> ", "> > ", "... ... ". Without the "..." arm
         # Node echoes a buffered multi-line command as "... ... ... " glued to
@@ -57,7 +65,7 @@ class JavaScript(SubprocessLanguage):
         # without the prefix are passed through untouched.
         prompt = re.match(r"^\s*(?:>\s*)+", line)
         if prompt is None:
-            return line
+            return line.rstrip(" \n")
         line = re.sub(r"^\s*(?:>\s*)+", "", line)
         # Node 22 prints "..." as its input continuation prompt, and a result
         # line that itself starts with dots ("...waiting") is glued right
@@ -83,7 +91,7 @@ class JavaScript(SubprocessLanguage):
             # Node 22 never prints "| " prompts, so the remaining "| " run
             # belongs to the result line (e.g. a table row) and must not be
             # stripped.
-            return line
+            return line.rstrip(" \n")
         # Node 24 renders a buffered multi-line command's continuation prompt as
         # "| " (readline's kMultilinePrompt) and emits the run on the result
         # line. Strip exactly the number of prompts preprocess_code counted for
@@ -98,11 +106,15 @@ class JavaScript(SubprocessLanguage):
                 r"^(?:\| ){%d}" % self._continuation_prompts, "", line
             )
             if prompt_run:
-                return line
+                return line.rstrip(" \n")
         # Our try/catch wrapper is at least seven lines, so a real prompt run is
         # long; requiring four leaves ordinary output such as a markdown table
-        # row untouched.
+        # row untouched. Match before trimming: the final prompt token ends with
+        # a space, so trimming first turns it into a bare "|" and a blank result
+        # keeps its prompt run. Trim before the row check below, which looks at
+        # the final character.
         line, prompt_run = re.subn(r"^(?:\| ){4,}", "", line)
+        line = line.rstrip(" \n")
         if prompt_run and line.endswith("|") and line.count("|") >= 2:
             # The prompt and a row's first cell delimiter are the same "| ",
             # so the run-length strip can eat one of the row's delimiters.
