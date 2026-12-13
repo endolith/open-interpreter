@@ -2,6 +2,7 @@ import os
 from unittest import mock
 
 import pytest
+from rich.errors import MarkupError
 
 from interpreter.terminal_interface.terminal_interface import terminal_interface
 
@@ -695,6 +696,37 @@ def test_terminal_interface_provider_error_closes_active_block():
             list(terminal_interface(interpreter, ""))
 
     interpreter.chat.assert_called_once_with("hi", display=False, stream=True)
+
+
+def test_terminal_interface_survives_block_cleanup_failure():
+    """A block that fails to close must not mask the provider error.
+
+    CodeBlock.end() can repeat the Rich rendering failure that triggered the
+    handler, for example a MarkupError from unbalanced markup. Cleanup is
+    best-effort: the block is cleared, the provider error is reported, and the
+    prompt loop keeps running.
+    """
+    interpreter = _make_interpreter()
+
+    def chat(message, display=False, stream=True):
+        yield {"type": "code", "role": "assistant", "start": True, "format": "python"}
+        raise RuntimeError("Provider error")
+
+    interpreter.chat = mock.Mock(side_effect=chat)
+
+    with mock.patch(
+        "interpreter.terminal_interface.terminal_interface.CodeBlock.end",
+        side_effect=MarkupError("bad markup"),
+    ):
+        with mock.patch("builtins.input", side_effect=["hi", KeyboardInterrupt()]):
+            with pytest.raises(KeyboardInterrupt):
+                list(terminal_interface(interpreter, ""))
+
+    assert any(
+        "Provider error" in str(call.args[0])
+        for call in interpreter.display_message.call_args_list
+        if call.args
+    )
 
 
 def test_terminal_interface_reports_undisplayed_errors():

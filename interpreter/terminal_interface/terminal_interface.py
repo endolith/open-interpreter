@@ -45,6 +45,22 @@ except:
     pass
 
 
+def _end_active_block(active_block):
+    """End a render block without letting its own failure escape.
+
+    CodeBlock.end() can repeat the rendering error that got us here (for
+    example, unbalanced markup such as ``[/unexpected]``). Error recovery must
+    still report the original failure and return to the prompt, so cleanup is
+    best-effort and the caller can clear its reference unconditionally.
+    """
+    if active_block is not None:
+        try:
+            active_block.end()
+        except Exception:
+            pass
+    return None
+
+
 def terminal_interface(interpreter, message):
     # Auto run and offline (this.. this isn't right) don't display messages.
     # Probably worth abstracting this to something like "debug_cli" at some point.
@@ -551,9 +567,8 @@ def terminal_interface(interpreter, message):
 
         except KeyboardInterrupt:
             # Exit gracefully
-            if "active_block" in locals() and active_block:
-                active_block.end()
-                active_block = None
+            if "active_block" in locals():
+                active_block = _end_active_block(active_block)
 
             if interactive:
                 # (this cancels LLM, returns to the interactive "> " input)
@@ -564,9 +579,8 @@ def terminal_interface(interpreter, message):
             # A provider error mid-turn should return to the prompt, not kill
             # the CLI. Mirror the KeyboardInterrupt branch: close any active
             # block, continue when interactive, re-raise otherwise.
-            if "active_block" in locals() and active_block:
-                active_block.end()
-                active_block = None
+            if "active_block" in locals():
+                active_block = _end_active_block(active_block)
 
             # respond() already showed provider errors in their panel. Any
             # other failure (render/display/etc.) would otherwise return the
