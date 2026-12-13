@@ -39,7 +39,11 @@ def process_messages(messages):
 
     i = 0
     while i < len(messages):
-        message = messages[i]
+        # Work on a copy so rewriting legacy function_call messages does not
+        # alter the caller's conversation history in place: the same dicts are
+        # reused by the interpreter, session exports and external integrations,
+        # and re-processing a mutated list would no longer detect function_call.
+        message = messages[i].copy()
 
         if message.get("function_call"):
             last_tool_id += 1
