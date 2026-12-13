@@ -276,6 +276,7 @@ Trong chế độ tương tác, bạn có thể dùng các lệnh sau để cả
 - `%save_message [path]`: Lưu tin nhắn vào đường dẫn JSON chỉ định. Nếu không có đường dẫn, mặc định là `messages.json`.
 - `%load_message [path]`: Tải tin nhắn từ đường dẫn JSON chỉ định. Nếu không có đường dẫn, mặc định là `messages.json`.
 - `%tokens [prompt]`: (_Thử nghiệm_) Tính số token sẽ được gửi cùng prompt tiếp theo làm ngữ cảnh và ước tính chi phí. Tùy chọn tính token và chi phí ước tính của `prompt` nếu được cung cấp. Dựa vào [phương thức `cost_per_token()` của LiteLLM](https://docs.litellm.ai/docs/completion/token_usage#2-cost_per_token) để ước tính chi phí.
+- `%usage`: Hiển thị mức sử dụng token của phản hồi mô hình gần nhất, bao gồm tổng số prompt/completion và chi tiết nhà cung cấp khi được trả về.
 - `%jupyter`: Xuất cuộc trò chuyện ra tệp Jupyter notebook.
 - `%markdown [path]`: Xuất cuộc trò chuyện ra đường dẫn Markdown chỉ định. Nếu không có đường dẫn, sẽ lưu vào thư mục Downloads với tên cuộc trò chuyện được tạo tự động.
 - `%info`: Hiển thị thông tin hệ thống và interpreter.
