@@ -1,4 +1,4 @@
-from rich import print as rich_print
+from rich import get_console, print as rich_print
 from rich.markdown import Markdown
 from rich.rule import Rule
 
@@ -19,6 +19,13 @@ def display_markdown_message(message):
             try:
                 rich_print(Markdown(line))
             except UnicodeEncodeError:
+                # Rich keeps the failed write in its global buffer, so every
+                # later print on that console retries the same unencodable text.
+                # Discard it before printing the escaped fallback.
+                try:
+                    get_console()._buffer.clear()
+                except Exception:
+                    pass
                 # The offending line cannot be printed back out verbatim:
                 # print() would raise the same error on the same character.
                 # Emit the escaped form so the content stays visible to a
