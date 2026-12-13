@@ -276,6 +276,7 @@ Im interaktiven Modus können Sie die folgenden Befehle nutzen, um Ihre Erfahrun
 - `%save_message [Pfad]`: Speichert Nachrichten in einem angegebenen JSON-Pfad. Wenn kein Pfad angegeben ist, wird standardmäßig 'messages.json' verwendet.
 - `%load_message [Pfad]`: Lädt Nachrichten aus einem angegebenen JSON-Pfad. Wenn kein Pfad angegeben ist, wird standardmäßig 'messages.json' verwendet.
 - `%tokens [Prompt]`: (_Experimentell_) Berechnet die Tokens, die mit dem nächsten Prompt als Kontext gesendet werden, und schätzt deren Kosten. Optional werden Tokens und geschätzte Kosten eines `Prompt` berechnet, wenn einer angegeben ist. Stützt sich auf [LiteLLMs `cost_per_token()`-Methode](https://docs.litellm.ai/docs/completion/token_usage#2-cost_per_token) für geschätzte Kosten.
+- `%usage`: Zeigt die Token-Nutzung der letzten Modellantwort an, einschließlich Prompt-/Completion-Summen und Anbieterdetails, sofern zurückgegeben.
 - `%jupyter`: Exportiert die Konversation in eine Jupyter-Notebook-Datei.
 - `%markdown [Pfad]`: Exportiert die Konversation in einen angegebenen Markdown-Pfad. Wenn kein Pfad angegeben ist, wird sie im Downloads-Ordner mit einem generierten Konversationsnamen gespeichert.
 - `%info`: Zeigt System- und Interpreter-Informationen an.
