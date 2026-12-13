@@ -1,15 +1,19 @@
 import json
 import os
 import re
+import sys
 import time
 import traceback
 
 os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
 import html2text
 import litellm
+from rich import box, get_console
 from rich import print as rich_print
+from rich.console import Console
 from rich.markdown import Markdown
 from rich.panel import Panel
+from rich.text import Text
 
 from .render_message import render_message
 
@@ -35,17 +39,19 @@ def _pending_code_message(messages):
     return None
 
 
-def _error_body(error_str):
-    """Render a provider's error text, unwrapping an HTML body if that is what it is.
+def _error_body_parts(error_str):
+    """Return the provider's error text and whether it came from HTML.
 
-    Returns a Rich-renderable. Gateways (OpenRouter, Cloudflare, nginx) often
-    answer a failed request with an HTML error page rather than JSON, and the
-    useful part is buried under <!DOCTYPE html>...
+    Gateways (OpenRouter, Cloudflare, nginx) often answer a failed request with
+    an HTML error page rather than JSON, and the useful part is buried under
+    <!DOCTYPE html>... The flag lets the display path use Markdown only for that
+    converted body; a plain provider message needs a literal Text renderable so
+    Rich does not consume diagnostic tokens such as <image>.
     """
     lower = error_str.lower()
     markers = [i for i in (lower.find("<!doctype"), lower.find("<html")) if i != -1]
     if not markers:
-        return error_str
+        return error_str, False
 
     try:
         converter = html2text.HTML2Text()
@@ -57,9 +63,35 @@ def _error_body(error_str):
         body = converter.handle(error_str[start:]).strip()
         text = f"{prefix}\n\n{body}".strip() if prefix else body
     except Exception:
-        return error_str
+        return error_str, False
 
-    return text or error_str
+    if not text:
+        return error_str, False
+    return text, True
+
+
+def _error_body(error_str):
+    """Return the provider's error as plain text, unwrapping an HTML body.
+
+    Gateways often answer with an HTML page; the useful part is buried under
+    <!DOCTYPE html>... Plain messages pass through unchanged.
+    """
+    return _error_body_parts(error_str)[0]
+
+
+def _print_provider_error(renderable, *, ascii_only=False, console=None):
+    panel_options = {"box": box.ASCII} if ascii_only else {}
+    panel = Panel(
+        renderable,
+        border_style="red",
+        title="Provider error",
+        title_align="left",
+        **panel_options,
+    )
+    if console is None:
+        rich_print(panel)
+    else:
+        console.print(panel)
 
 
 def display_provider_error(error):
@@ -76,14 +108,31 @@ def display_provider_error(error):
         # use than an empty box.
         error_str = type(error).__name__
 
-    rich_print(
-        Panel(
-            Markdown(_error_body(error_str)),
-            border_style="red",
-            title="Provider error",
-            title_align="left",
-        )
-    )
+    body, converted_from_html = _error_body_parts(error_str)
+    renderable = Markdown(body) if converted_from_html else Text(body)
+    try:
+        _print_provider_error(renderable)
+    except Exception:
+        # A strict ASCII stdout cannot encode a non-ASCII provider message.
+        # Fall back to escaped text so displaying the error never replaces the
+        # caller's original exception with an encoding failure.
+        escaped = body.encode("ascii", "backslashreplace").decode("ascii")
+        # Rich keeps the failed write in its global buffer, so every later print
+        # on that console retries the same unencodable text. Discard it before
+        # rendering elsewhere, or the next message fails too.
+        try:
+            get_console()._buffer.clear()
+        except Exception:
+            pass
+        try:
+            # A fresh console avoids the poisoned buffer and uses the same
+            # ASCII-only panel to match the terminal's encoding.
+            _print_provider_error(Text(escaped), ascii_only=True, console=Console())
+        except Exception:
+            try:
+                print(f"Provider error: {escaped}", file=sys.stderr)
+            except Exception:
+                pass
 
 
 def _provider_hint(error, interpreter):

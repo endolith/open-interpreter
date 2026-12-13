@@ -1,8 +1,12 @@
+import io
 import itertools
 from types import SimpleNamespace
 from unittest import mock
 
 import pytest
+from rich.console import Console
+from rich.markdown import Markdown
+from rich.text import Text
 
 from interpreter import OpenInterpreter
 from interpreter.core.respond import (
@@ -210,6 +214,22 @@ def _hint_text(interpreter):
         for call in interpreter.display_message.call_args_list
         if call.args
     )
+
+
+def _render_panel(panel, encoding="utf-8"):
+    """Render a Panel the way Rich would and return the visible text."""
+    raw = io.BytesIO()
+    stream = io.TextIOWrapper(raw, encoding=encoding, write_through=True)
+    console = Console(
+        file=stream,
+        force_terminal=False,
+        color_system=None,
+        width=80,
+        legacy_windows=False,
+    )
+    console.print(panel)
+    stream.flush()
+    return raw.getvalue().decode(encoding)
 
 
 def test_respond_handles_budget_exceeded():
@@ -455,6 +475,69 @@ def test_display_provider_error_leaves_plain_text_alone():
     """A normal error message is passed through untouched."""
     error = "litellm.BadRequestError: unsupported parameter: 'reasoning_effort'"
     assert _error_body(error) == error
+
+
+def test_display_provider_error_preserves_diagnostic_tokens():
+    """Plain provider text must be rendered literally, not parsed as Markdown.
+
+    Rich Markdown drops tokens like ``<image>``, turning an actionable provider
+    message into a confusing one. The panel must use Text for plain errors and
+    the rendered output must still contain the token.
+    """
+    error = Exception("Unexpected token <image> in prompt")
+    with mock.patch("interpreter.core.respond.rich_print") as rich:
+        display_provider_error(error)
+
+    panel = rich.call_args[0][0]
+    assert isinstance(panel.renderable, Text)
+    assert "<image>" in _render_panel(panel)
+
+
+def test_display_provider_error_uses_markdown_for_converted_html():
+    """HTML error pages stay readable after being converted to Markdown."""
+    error = Exception(
+        "litellm.APIError: OpenrouterException - <!DOCTYPE html><html><body>"
+        "<h1>502 Bad Gateway</h1></body></html>"
+    )
+    with mock.patch("interpreter.core.respond.rich_print") as rich:
+        display_provider_error(error)
+
+    panel = rich.call_args[0][0]
+    assert isinstance(panel.renderable, Markdown)
+    rendered = _render_panel(panel)
+    assert "502 Bad Gateway" in rendered
+    assert "<h1>" not in rendered
+
+
+def test_display_provider_error_escapes_unencodable_text(capsys):
+    """Strict ASCII stdout must still get a readable, non-crashing error panel.
+
+    A provider message can contain characters the terminal cannot encode. The
+    first rendering raises UnicodeEncodeError; the escaped fallback must print
+    the message instead, so display_provider_error does not replace the
+    original provider failure.
+    """
+    encoding_error = UnicodeEncodeError(
+        "ascii", "modèle", 0, 1, "ordinal not in range(128)"
+    )
+    with mock.patch(
+        "interpreter.core.respond.rich_print", side_effect=encoding_error
+    ):
+        display_provider_error(Exception("modèle 不可用"))
+
+    rendered = capsys.readouterr().out
+    assert "mod\\xe8le" in rendered
+    assert "\\u4e0d\\u53ef\\u7528" in rendered
+    assert "Provider error" in rendered
+
+
+def test_display_provider_error_never_masks_the_original_error():
+    """Even when Rich cannot print either panel, display fails silently."""
+    encoding_error = UnicodeEncodeError(
+        "ascii", "modèle", 0, 1, "ordinal not in range(128)"
+    )
+    with mock.patch("interpreter.core.respond.rich_print", side_effect=encoding_error):
+        display_provider_error(Exception("modèle 不可用"))
 
 
 def test_respond_offline_errors_are_re_raised():
