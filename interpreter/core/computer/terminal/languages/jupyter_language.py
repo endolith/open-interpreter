@@ -21,6 +21,15 @@ from ..base_language import BaseLanguage
 
 DEBUG_MODE = False
 
+# How long a run waits for the client channels to come up before giving up.
+# A dead client means the kernel never started, so the wait must end rather
+# than spin; tests shrink it.
+KERNEL_WAIT_SECONDS = 10
+
+# One wording for "the kernel died under us": the listener and the consumer both
+# report it, and whichever gets there first is the one the user sees.
+_KERNEL_EXIT_NOTICE = "The Python kernel exited. It will restart on the next run."
+
 # When running from an executable, ipykernel calls itself infinitely
 # This is a workaround to detect it and launch it manually
 if "ipykernel_launcher" in sys.argv:
@@ -92,16 +101,47 @@ class JupyterLanguage(BaseLanguage):
     # messages. Class-level so a freshly built language is in a known state.
     _execution_id = None
     _listener_generation = 0
+    # True once __init__ has finished wiring the kernel. A manager can be alive
+    # while its channels never came up, so liveness alone must not mark it
+    # reusable. Class-level defaults keep hand-built instances (tests, custom
+    # languages) treated as ready.
+    _kernel_ready = True
+    _kernel_restart_error = None
+    # IOPub messages a drain had to take off the channel to reach this
+    # request's output. They belong to another request and must be delivered
+    # to its listener, but the live channel reads from a socket and has no
+    # queue to put them back on, so they wait here. None until first used so
+    # hand-built instances (tests) need no constructor.
+    _deferred_iopub = None
 
     def __init__(self, computer):
         self.computer = computer
 
+        self._kernel_ready = False
+        self._deferred_iopub = []
         self.km = KernelManager(kernel_name="python3")
         self.km.start_kernel()
         self.kc = self.km.client()
         self.kc.start_channels()
-        while not self.kc.is_alive():
+        # A replacement process can exit before its channels come up. A bare
+        # `while not is_alive(): sleep` then waits forever, so the caller never
+        # reaches its own timeout and can never report the failure.
+        deadline = time.time() + KERNEL_WAIT_SECONDS
+        while not self.kc.is_alive() and time.time() < deadline:
+            if not self._kernel_is_alive():
+                break
             time.sleep(0.1)
+        if not self.kc.is_alive():
+            # Terminal never receives this instance, so its normal terminate()
+            # path cannot reach the channels and process started above. Release
+            # each resource independently — a channels failure must not strand
+            # the kernel process — but keep the startup error as the one the
+            # caller sees.
+            self._release_kernel_resources(now=True)
+            raise RuntimeError(
+                "The Python kernel did not start; its channels never came up."
+            )
+        self._kernel_ready = True
         time.sleep(0.5)
 
         self.listener_thread = None
@@ -156,8 +196,32 @@ import matplotlib.pyplot as plt
         # self.run(code)
 
     def terminate(self):
-        self.kc.stop_channels()
-        self.km.shutdown_kernel()
+        self._release_kernel_resources(now=False)
+
+    def _release_kernel_resources(self, *, now):
+        """Stop the channels and shut the kernel down, each independently.
+
+        If one step raises (the channels may already be closed, or the process
+        already gone), the other must still be attempted: a leaked kernel
+        process keeps consuming resources for the rest of the session, and the
+        constructor's failure path has no later chance to release it.
+        """
+        kc = getattr(self, "kc", None)
+        if kc is not None:
+            try:
+                kc.stop_channels()
+            except Exception:
+                pass
+        # Deferred messages came off the channels being closed; no listener
+        # can still consume them, and a replacement kernel must not inherit
+        # parent ids from the one that died.
+        self._deferred_iopub = []
+        km = getattr(self, "km", None)
+        if km is not None:
+            try:
+                km.shutdown_kernel(now=now)
+            except Exception:
+                pass
 
     def _cleanup_after_interrupted_startup(self):
         """Stop the listener and kernel when Ctrl-C interrupts __init__ warm-up."""
@@ -167,8 +231,126 @@ import matplotlib.pyplot as plt
             listener.join(timeout=10)
         self.terminate()
 
+    def _kernel_is_alive(self):
+        """Whether the kernel process is still running.
+
+        Client channels can stay open after the process exits, so checking
+        `kc.is_alive()` is not enough: `os._exit(0)` leaves them open and the
+        run then waits forever for an idle message that cannot arrive.
+        """
+        km = getattr(self, "km", None)
+        if km is None:
+            return True
+        try:
+            return bool(km.is_alive())
+        except Exception as error:
+            # Fail open: a spurious restart would discard the user's live
+            # session state. Under verbose, surface the failure so a probe that
+            # fails consistently is distinguishable from a healthy kernel.
+            if getattr(getattr(self, "computer", None), "verbose", False):
+                print(f"Kernel liveness check failed: {error}")
+            return True
+
+    def _ensure_kernel(self):
+        """Recreate the kernel after a hard exit, with OI's setup applied.
+
+        Re-running `__init__` is deliberate: a bare restart would leave the new
+        kernel without the matplotlib backend or the display formatter, and the
+        model depends on both.
+        """
+        # `__init__` warms up by calling run(), which asks this method to
+        # recover. Recovering there re-enters `__init__` from inside its own
+        # warm-up; if the replacement keeps dying after its channels pass, the
+        # nesting repeats and each level starts another kernel process. The
+        # warm-up run reports the death instead, and later user runs (once the
+        # flag is cleared) still recover normally.
+        if getattr(self, "_startup_warmup", False):
+            return
+        # Replaying the framework imports below runs through run(); if the
+        # replacement also dies, recovering inside that replay would start a
+        # new kernel per level. Let the replay report the death instead.
+        if getattr(self, "_restoring_framework_imports", False):
+            return
+        # Completeness, not liveness: a manager whose channels never came up is
+        # alive enough to pass an is_alive() check but cannot serve a run.
+        if self._kernel_is_alive() and getattr(self, "_kernel_ready", True):
+            return
+        # Supersede the old listener before its kernel is replaced. It may be
+        # blocked in the input-patience model call, and once it resumes it must
+        # not set finish_flag or send input through self.kc, which now belongs
+        # to the replacement kernel.
+        self._listener_generation = getattr(self, "_listener_generation", 0) + 1
+        self.finish_flag = True
+        self._release_kernel_resources(now=True)
+        try:
+            self.__init__(self.computer)
+        except Exception as exc:
+            # Escaping from here would abort run() before it can say what went
+            # wrong, and would leave the half-built manager to be reused.
+            self._kernel_restart_error = exc
+            self._kernel_ready = False
+            return
+        self._kernel_restart_error = None
+        self._kernel_ready = True
+        self._restore_framework_imports()
+
+    def _restore_framework_imports(self):
+        """Replay OI's namespace setup into a replacement kernel.
+
+        The computer's initialization flags describe the old namespace, so a
+        restart leaves them true: Terminal.run() skips initialization even
+        though the replacement kernel has neither ``computer`` nor the imported
+        skills. Restore them before the pending block executes; clearing the
+        flags would not help because Terminal already consulted them.
+        """
+        computer = self.computer
+        restore_api = getattr(computer, "import_computer_api", False) and getattr(
+            computer, "_has_imported_computer_api", False
+        )
+        restore_skills = getattr(computer, "import_skills", False) and getattr(
+            computer, "_has_imported_skills", False
+        )
+        if not (restore_api or restore_skills):
+            return
+
+        self._restoring_framework_imports = True
+        try:
+            if restore_api:
+                # Imported lazily: terminal imports the language modules, so a
+                # module-level import here would be circular.
+                from interpreter.core.computer.terminal.terminal import (
+                    import_computer_api_code,
+                )
+
+                for _ in self.run(import_computer_api_code):
+                    pass
+            if restore_skills:
+                computer.skills.import_skills()
+        finally:
+            self._restoring_framework_imports = False
+
     def run(self, code):
-        while not self.kc.is_alive():
+        self._ensure_kernel()
+        restart_error = getattr(self, "_kernel_restart_error", None)
+        if restart_error is not None:
+            # The liveness check can pass on a manager that never finished
+            # setup, so report the recorded failure instead of proceeding.
+            self._kernel_restart_error = None
+            yield {
+                "type": "console",
+                "format": "output",
+                "content": f"The Python kernel could not be restarted: {restart_error}",
+            }
+            return
+        if not self._kernel_is_alive():
+            yield {
+                "type": "console",
+                "format": "output",
+                "content": "The Python kernel could not be restarted.",
+            }
+            return
+        deadline = time.time() + KERNEL_WAIT_SECONDS
+        while not self.kc.is_alive() and time.time() < deadline:
             time.sleep(0.1)
 
         self.last_output_time = time.time()
@@ -278,6 +460,23 @@ import matplotlib.pyplot as plt
             # overwrites self._execution_id.
             max_retries = 100
             while True:
+                # A hard exit (os._exit, OOM, segfault) leaves the channels
+                # open with no idle coming; stop waiting and report it.
+                if not self._kernel_is_alive():
+                    # A stream message can already be buffered in iopub while
+                    # the process is gone. Copy this request's output before
+                    # the notice: the next recovery closes these channels, and
+                    # capture only drains message_queue.
+                    self._drain_buffered_iopub(execution_id, message_queue)
+                    message_queue.put(
+                        {
+                            "type": "console",
+                            "format": "output",
+                            "content": _KERNEL_EXIT_NOTICE,
+                        }
+                    )
+                    self.finish_flag = True
+                    return
                 if generation != self._listener_generation:
                     # A newer request started: stop consuming the channel so
                     # the current listener gets this run's messages.
@@ -334,6 +533,13 @@ import matplotlib.pyplot as plt
                             if type(content) == str:
                                 response += content
 
+                        if generation != self._listener_generation:
+                            # Recovery replaced this listener's kernel, or a
+                            # newer request superseded it, while the model call
+                            # blocked. Its answer must not set finish_flag or
+                            # send input to the replacement kernel.
+                            return
+
                         # Parse the response for input tags
                         input_match = re.search(r"<input>(.*?)</input>", response)
                         if input_match:
@@ -345,12 +551,15 @@ import matplotlib.pyplot as plt
                             else:
                                 self.kc.input(user_input)
 
-                    msg = self.kc.iopub_channel.get_msg(timeout=0.05)
+                    msg = self._next_iopub_message(timeout=0.05)
                 except queue.Empty:
                     continue
                 except Exception as e:
                     max_retries -= 1
                     if max_retries < 0:
+                        # Nothing will set it from this thread again, so let
+                        # the consumer leave its loop instead of waiting.
+                        self.finish_flag = True
                         raise
                     print("Jupyter error, retrying:", str(e))
                     continue
@@ -382,35 +591,7 @@ import matplotlib.pyplot as plt
                     self.finish_flag = True
                     return
 
-                content = msg["content"]
-
-                if msg["msg_type"] == "stream":
-                    line, active_line = self.detect_active_line(content["text"])
-                    if active_line:
-                        message_queue.put(
-                            {
-                                "type": "console",
-                                "format": "active_line",
-                                "content": active_line,
-                            }
-                        )
-                    message_queue.put(
-                        {"type": "console", "format": "output", "content": line}
-                    )
-                elif msg["msg_type"] == "error":
-                    content = "\n".join(content["traceback"])
-                    # Remove color codes
-                    ansi_escape = re.compile(r"\x1B\[[0-?]*[ -/]*[@-~]")
-                    content = ansi_escape.sub("", content)
-                    message_queue.put(
-                        {
-                            "type": "console",
-                            "format": "output",
-                            "content": content,
-                        }
-                    )
-                elif msg["msg_type"] in ["display_data", "execute_result"]:
-                    message_queue.put(_display_data_chunk(content["data"]))
+                self._queue_iopub_output(msg, message_queue)
 
         self.listener_thread = threading.Thread(target=iopub_message_listener)
         # self.listener_thread.daemon = True
@@ -421,6 +602,111 @@ import matplotlib.pyplot as plt
             print(
                 "thread is on:", self.listener_thread.is_alive(), self.listener_thread
             )
+
+    def _queue_iopub_output(self, msg, message_queue):
+        """Translate one non-idle iopub message into capture chunks."""
+        content = msg["content"]
+        if msg["msg_type"] == "stream":
+            line, active_line = self.detect_active_line(content["text"])
+            if active_line:
+                message_queue.put(
+                    {
+                        "type": "console",
+                        "format": "active_line",
+                        "content": active_line,
+                    }
+                )
+            message_queue.put(
+                {"type": "console", "format": "output", "content": line}
+            )
+        elif msg["msg_type"] == "error":
+            content = "\n".join(content["traceback"])
+            # Remove color codes
+            ansi_escape = re.compile(r"\x1B\[[0-?]*[ -/]*[@-~]")
+            content = ansi_escape.sub("", content)
+            message_queue.put(
+                {
+                    "type": "console",
+                    "format": "output",
+                    "content": content,
+                }
+            )
+        elif msg["msg_type"] in ["display_data", "execute_result"]:
+            message_queue.put(_display_data_chunk(content["data"]))
+
+    def _next_iopub_message(self, timeout):
+        """Return the next iopub message for the listening request.
+
+        A drain that had to step over another request's output leaves it in
+        `_deferred_iopub`; that request's listener must see it before anything
+        newer, so the buffer is drained first.
+        """
+        if self._deferred_iopub is None:
+            self._deferred_iopub = []
+        if self._deferred_iopub:
+            return self._deferred_iopub.pop(0)
+        return self.kc.iopub_channel.get_msg(timeout=timeout)
+
+    @staticmethod
+    def _iopub_message_is_for(msg, execution_id):
+        """Whether an iopub message belongs to this request's execution."""
+        parent_id = (msg.get("parent_header") or {}).get("msg_id")
+        return not parent_id or parent_id == execution_id
+
+    def _drain_buffered_iopub(self, execution_id, message_queue, limit=100):
+        """Copy output already buffered in iopub for this request.
+
+        The liveness check can fire while a stream message sits in the channel
+        unread; capture only sees message_queue, so without this the run's last
+        output disappears when the next recovery closes the channels. The
+        drain is bounded and non-blocking because the process is gone: no
+        further output can arrive and waiting for idle would hang.
+
+        Another request's messages have to be taken out of the FIFO before
+        this request's can be reached, but they belong to that request's
+        listener, so they are deferred to `_deferred_iopub` instead of being
+        discarded. An earlier drain can leave output for this request there
+        too; it is older than anything still in the channel, so it is copied
+        first.
+        """
+        if self._deferred_iopub:
+            still_deferred = []
+            for msg in self._deferred_iopub:
+                if self._iopub_message_is_for(msg, execution_id):
+                    self.last_output_time = time.time()
+                    self._queue_iopub_output(msg, message_queue)
+                else:
+                    still_deferred.append(msg)
+            self._deferred_iopub = still_deferred
+
+        deferred = []
+        try:
+            for _ in range(limit):
+                try:
+                    msg = self.kc.iopub_channel.get_msg(timeout=0)
+                except queue.Empty:
+                    return
+                except Exception:
+                    return
+                if not self._iopub_message_is_for(msg, execution_id):
+                    deferred.append(msg)
+                    continue
+                if (
+                    msg["header"]["msg_type"] == "status"
+                    and msg["content"].get("execution_state") == "idle"
+                ):
+                    return
+                self.last_output_time = time.time()
+                self._queue_iopub_output(msg, message_queue)
+        finally:
+            # The drain read the channel directly, so these messages are
+            # already consumed: hand them to the buffer the listener reads
+            # from. Bounded like the drain itself; the newest are kept.
+            if deferred:
+                if self._deferred_iopub is None:
+                    self._deferred_iopub = []
+                self._deferred_iopub.extend(deferred)
+                del self._deferred_iopub[:-limit]
 
     def detect_active_line(self, line):
         if "##active_line" in line:
@@ -438,6 +724,10 @@ import matplotlib.pyplot as plt
         return line, None
 
     def _capture_output(self, message_queue):
+        # Whether the exit notice has reached the caller during this capture.
+        # The listener usually queues it, but the dead-kernel fallback can also
+        # produce it; tracking the flag here keeps it from being said twice.
+        exit_notice_delivered = False
         while True:
             time.sleep(0.1)
 
@@ -454,9 +744,57 @@ import matplotlib.pyplot as plt
                     output = message_queue.get(timeout=0.1)
                     if DEBUG_MODE:
                         print(output)
+                    if output.get("content") == _KERNEL_EXIT_NOTICE:
+                        exit_notice_delivered = True
                     yield output
 
                 except queue.Empty:
+                    if not self._kernel_is_alive():
+                        # A listener that noticed the exit may still be copying
+                        # buffered iopub output. Wait for it briefly so that
+                        # output is not dropped, but not indefinitely: it may be
+                        # stuck in the input-patience model call.
+                        listener = self.listener_thread
+                        if listener is not None and listener.is_alive():
+                            # One second is not always enough: the listener may
+                            # be blocked in the input-patience model call, and
+                            # a recovery can supersede it before it ever gets to
+                            # its own drain. Copy what is still in the channel
+                            # here as a bounded fallback.
+                            listener.join(timeout=1)
+                        execution_id = getattr(self, "_execution_id", None)
+                        if execution_id is not None:
+                            self._drain_buffered_iopub(execution_id, message_queue)
+                        drained = []
+                        while not message_queue.empty():
+                            drained.append(message_queue.get())
+                        for chunk in drained:
+                            if chunk.get("content") == _KERNEL_EXIT_NOTICE:
+                                exit_notice_delivered = True
+                            yield chunk
+                        self.finish_flag = True
+                        # The listener may not have enqueued its notice yet, and
+                        # waiting for it could block on a thread that already
+                        # died. Deliver it here instead — unless it was already
+                        # yielded, in which case a second copy would repeat the
+                        # same sentence in non-streaming output.
+                        if not exit_notice_delivered:
+                            exit_notice_delivered = True
+                            yield {
+                                "type": "console",
+                                "format": "output",
+                                "content": _KERNEL_EXIT_NOTICE,
+                            }
+                        break
+                    if (
+                        self.listener_thread is not None
+                        and not self.listener_thread.is_alive()
+                        and message_queue.empty()
+                    ):
+                        # The listener died without setting finish_flag; the
+                        # run must not wait forever for output that cannot come.
+                        self.finish_flag = True
+                        break
                     if self.finish_flag:
                         time.sleep(0.1)
 
