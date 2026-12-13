@@ -276,6 +276,7 @@ $ interpreter
 - `%save_message [path]`：将消息保存到指定的 JSON 路径。如果未提供路径，默认为 'messages.json'。
 - `%load_message [path]`：从指定的 JSON 路径加载消息。如果未提供路径，默认为 'messages.json'。
 - `%tokens [prompt]`：（_实验性_）计算将作为上下文随下一条提示发送的 token 数并估算其成本。如果提供了 `prompt`，还可选计算该提示的 token 数和估算成本。估算成本依赖 [LiteLLM 的 `cost_per_token()` 方法](https://docs.litellm.ai/docs/completion/token_usage#2-cost_per_token)。
+- `%usage`：显示上一次模型响应的 token 使用量，包括提示/补全总数以及返回时提供的提供商详情。
 - `%jupyter`：将对话导出为 Jupyter 笔记本文件。
 - `%markdown [path]`：将对话导出到指定的 Markdown 路径。如果未提供路径，将保存到 Downloads 文件夹并使用生成的对话名称。
 - `%info`：显示系统和解释器信息。

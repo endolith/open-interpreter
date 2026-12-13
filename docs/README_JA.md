@@ -276,6 +276,7 @@ $ interpreter
 - `%save_message [path]`: メッセージを指定した JSON パスに保存します。パスが指定されていない場合、デフォルトは `messages.json` です。
 - `%load_message [path]`: 指定した JSON パスからメッセージを読み込みます。パスが指定されていない場合、デフォルトは `messages.json` です。
 - `%tokens [prompt]`: （_実験的_）次のプロンプトのコンテキストとして送信されるトークンを計算し、コストを見積もります。`prompt` が指定された場合は、そのトークン数と見積もりコストも計算します。見積もりコストは [LiteLLM の `cost_per_token()` メソッド](https://docs.litellm.ai/docs/completion/token_usage#2-cost_per_token)に依存します。
+- `%usage`: 最後のモデル応答のトークン使用量を表示します。プロンプト/補完の合計と、返却された場合はプロバイダーの詳細も含みます。
 - `%jupyter`: 会話を Jupyter ノートブックファイルにエクスポートします。
 - `%markdown [path]`: 会話を指定した Markdown パスにエクスポートします。パスが指定されていない場合、生成された会話名で Downloads フォルダに保存されます。
 - `%info`: システムとインタープリタの情報を表示します。
