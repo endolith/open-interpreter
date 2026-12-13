@@ -68,6 +68,37 @@ def test_terminal_interface_yields_chunks_and_renders_code_block():
     assert chunks[-1]["type"] == "code"
 
 
+def test_terminal_interface_ends_block_when_error_propagates():
+    """An escaping refusal ends the open block before re-raising.
+
+    The integration approval guard raises a ``BaseException`` subclass so a
+    refusal fails the run instead of being rendered as console output. Once
+    that signal escapes ``respond`` it also leaves the render loop through the
+    bare ``except`` handler, which used to re-raise without ending the block.
+    An unterminated Rich ``Live`` keeps stdout/stderr redirected and the
+    cursor hidden, so the handler must end the block first.
+    """
+    import interpreter.terminal_interface.terminal_interface as ti
+
+    class Refusal(BaseException):
+        """Stand-in for pytest.fail's Failed raised by the approval guard."""
+
+    interpreter = _make_interpreter()
+
+    def chat(message, display=False, stream=True):
+        """Start a code block, then raise the refusal mid-stream."""
+        yield {"type": "code", "role": "assistant", "format": "python", "start": True}
+        raise Refusal()
+
+    interpreter.chat = chat
+
+    with mock.patch.object(ti, "CodeBlock") as block:
+        with pytest.raises(Refusal):
+            list(terminal_interface(interpreter, "run code"))
+
+    block.return_value.end.assert_called_once_with()
+
+
 def _intro_interpreter():
     """An interpreter that shows the interactive intro message (needs approval)."""
     interpreter = _make_interpreter()

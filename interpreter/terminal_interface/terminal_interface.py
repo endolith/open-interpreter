@@ -563,4 +563,11 @@ def terminal_interface(interpreter, message):
         except:
             if interpreter.debug:
                 system_info(interpreter)
+            # End the block before re-raising: an escaping error (e.g. the
+            # integration approval guard's refusal) must not leave the Live
+            # display active, still redirecting stdout/stderr and hiding the
+            # cursor.
+            if "active_block" in locals() and active_block:
+                active_block.end()
+                active_block = None
             raise
