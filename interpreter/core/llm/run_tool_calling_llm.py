@@ -74,6 +74,20 @@ def _tool_call_entry_key(entry, position):
     return getattr(entry, "id", None) or ("pos", position)
 
 
+def _queued_call_owns_index(llm, entry_index):
+    """Whether a call waiting in the queue already claimed this index.
+
+    Providers restamp tool-call indexes per chunk, so an index alone
+    identifies nothing: two calls can share one (see
+    ``tests/test_parallel_tool_calls.py``). A fragment carrying only an
+    index continues the call that claimed it, which may be a queued call
+    rather than the primary one; assigning it to the primary would leave
+    the queued call truncated and corrupt the primary's arguments.
+    """
+    queue = getattr(llm.interpreter, "_pending_tool_calls", None) or ()
+    return any(queued.get("index") == entry_index for queued in queue)
+
+
 def _queue_extra_tool_call(llm, entry, key):
     """Stash one extra parallel tool call for a later turn.
 
@@ -393,19 +407,30 @@ def run_tool_calling_llm(llm, request_params):
                     chosen = i
                     break
                 if chosen is None:
-                    chosen = 0
-                primary_call_key = _tool_call_entry_key(entries[chosen], chosen)
-                entry_id, entry_index = _tool_call_entry_identity(entries[chosen])
-                if entry_id is not None:
-                    primary_call_ids.add(entry_id)
-                if entry_index is not None:
-                    primary_call_index = entry_index
-                primary_entries = [(primary_call_key, entries[chosen])]
-                extras = [
-                    (_tool_call_entry_key(entry, i), entry)
-                    for i, entry in enumerate(entries)
-                    if i != chosen
-                ]
+                    # No entry in this chunk carries usable function content
+                    # yet: leave the primary call unselected and reserve
+                    # nothing. Providers stream a call's identity before its
+                    # arguments, so committing to the empty entry here would
+                    # make a call completed by a later fragment look like a
+                    # second, parallel call and queue it instead of running
+                    # it (the #254 symptom, one chunk later).
+                    primary_entries = []
+                    extras = []
+                else:
+                    primary_call_key = _tool_call_entry_key(entries[chosen], chosen)
+                    entry_id, entry_index = _tool_call_entry_identity(
+                        entries[chosen]
+                    )
+                    if entry_id is not None:
+                        primary_call_ids.add(entry_id)
+                    if entry_index is not None:
+                        primary_call_index = entry_index
+                    primary_entries = [(primary_call_key, entries[chosen])]
+                    extras = [
+                        (_tool_call_entry_key(entry, i), entry)
+                        for i, entry in enumerate(entries)
+                        if i != chosen
+                    ]
             else:
                 # Match fragments the way merge_deltas does: the id is the
                 # identity that holds, the index is a fallback, and it may
@@ -431,7 +456,15 @@ def run_tool_calling_llm(llm, request_params):
                             # receive one with a later fragment.
                             belongs = True
                     elif entry_index is not None:
-                        belongs = (
+                        # An index-only fragment continues whichever call
+                        # claimed that index. Providers restamp indexes per
+                        # chunk, so the primary call and a queued call can
+                        # share one; a queued call that claimed it keeps its
+                        # fragments, and only an unclaimed index falls back
+                        # to the primary call.
+                        belongs = not _queued_call_owns_index(
+                            llm, entry_index
+                        ) and (
                             primary_call_index is None
                             or entry_index == primary_call_index
                         )

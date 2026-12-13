@@ -301,3 +301,76 @@ def test_queued_call_absorbs_a_late_id_and_name():
     assert queued[0]["name"] == "execute"
     assert queued[0]["ids"] == ["call_2"]
     assert json.loads(queued[0]["arguments"])["code"] == "print('two')"
+
+
+def test_empty_function_entry_does_not_reserve_the_primary_call():
+    """An entry with no usable function content leaves the primary slot open.
+
+    Providers stream a call's identity before its arguments, so the first
+    chunk can carry an entry whose function is present but empty. Selecting
+    it would reserve the primary call; a call completed in the next chunk
+    then looks parallel, is queued, and — because no code was produced this
+    turn — never runs. The open slot must instead be filled by the first
+    entry that carries usable function content.
+    """
+    empty = SimpleNamespace(
+        id="call_1",
+        index=0,
+        function=SimpleNamespace(name=None, arguments=""),
+    )
+    complete = _tool_entry("call_2", "print('two')", index=1)
+    llm = _fake_llm(
+        [
+            {"choices": [{"delta": {"tool_calls": [empty]}}]},
+            {"choices": [{"delta": {"tool_calls": [complete]}}]},
+        ]
+    )
+
+    chunks = list(
+        run_tool_calling_llm(llm, {"messages": [{"role": "user", "content": "go"}]})
+    )
+
+    assert "print('two')" in _code_contents(chunks)
+    assert getattr(llm.interpreter, "_pending_tool_calls", []) == []
+
+
+def test_index_only_fragment_continues_the_queued_call_not_the_primary():
+    """A queued call keeps an index-only fragment even when it shares the index.
+
+    Two calls can carry distinct ids but the same provider-restamped index.
+    When the queued call's continuation arrives without an id, its index
+    still names the queued call; falling back to the primary call's index
+    would corrupt the primary's arguments and leave the queued call
+    truncated.
+    """
+    one = json.dumps({"language": "python", "code": "print('one')"})
+    two = json.dumps({"language": "python", "code": "print(2)"})
+    first = SimpleNamespace(
+        id="call_1",
+        index=0,
+        function=SimpleNamespace(name="execute", arguments=one),
+    )
+    second_open = SimpleNamespace(
+        id="call_2",
+        index=0,
+        function=SimpleNamespace(name="execute", arguments=two[:20]),
+    )
+    second_tail = SimpleNamespace(
+        index=0,
+        function=SimpleNamespace(name=None, arguments=two[20:]),
+    )
+    llm = _fake_llm(
+        [
+            {"choices": [{"delta": {"tool_calls": [first, second_open]}}]},
+            {"choices": [{"delta": {"tool_calls": [second_tail]}}]},
+        ]
+    )
+
+    chunks = list(
+        run_tool_calling_llm(llm, {"messages": [{"role": "user", "content": "go"}]})
+    )
+
+    assert _code_contents(chunks).strip() == "print('one')"
+    queued = llm.interpreter._pending_tool_calls
+    assert len(queued) == 1
+    assert json.loads(queued[0]["arguments"])["code"] == "print(2)"
