@@ -254,6 +254,7 @@ class Llm:
             vision=vision_for_run,
             shrink_images=self.interpreter.shrink_images,
             interpreter=self.interpreter,
+            auxiliary=auxiliary_title_request,
         )
 
         system_message = messages[0]["content"]

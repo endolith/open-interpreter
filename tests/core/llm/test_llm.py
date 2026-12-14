@@ -974,3 +974,74 @@ def test_run_prepends_empty_system_message():
 
     assert captured["params"]["messages"][0]["role"] == "system"
     assert captured["params"]["messages"][0]["content"] == ""
+
+def test_auxiliary_title_request_skips_the_profile_user_template():
+    """A title request must not be wrapped in a profile's code-snippet template.
+
+    With the Qwen/Gemma2 profile active the user template asks for a Python
+    snippet, so a title request sent through it can come back as code instead
+    of a short title. The auxiliary flag has to reach the converter, while
+    ordinary user turns keep the template.
+    """
+    interpreter = SimpleNamespace(
+        shrink_images=False,
+        os=False,
+        verbose=False,
+        debug=False,
+        in_terminal_interface=False,
+        display_message=mock.Mock(),
+        user_message_template=(
+            "Write a ```python code snippet that would answer this query: {content}"
+        ),
+        always_apply_user_message_template=False,
+        code_output_template="Output:\n{content}",
+        empty_code_output_template="(no output)",
+        code_output_sender="user",
+        computer=SimpleNamespace(
+            vision=SimpleNamespace(query=mock.Mock(), ocr=mock.Mock()),
+            import_computer_api=False,
+        ),
+    )
+    llm = Llm(interpreter)
+    llm._is_loaded = True
+    llm.supports_functions = False
+    llm.supports_vision = False
+
+    captured = {}
+
+    def capture_params(**params):
+        captured["params"] = params
+        return iter(())
+
+    llm.completions = capture_params
+    messages = [
+        {"role": "system", "type": "message", "content": "sys"},
+        {"role": "user", "type": "message", "content": "Give a title"},
+    ]
+
+    list(llm.run(messages, auxiliary_title_request=True))
+
+    user_contents = [
+        message["content"]
+        for message in captured["params"]["messages"]
+        if message["role"] == "user"
+    ]
+    assert user_contents == ["Give a title"]
+    # ``run_text_llm`` pops the plain-stream and skip-instructions flags before
+    # calling completions, so check one that survives: only the auxiliary
+    # branch tightens the timeout.
+    assert captured["params"]["timeout"] == 120
+
+    list(llm.run(messages))
+
+    user_contents = [
+        message["content"]
+        for message in captured["params"]["messages"]
+        if message["role"] == "user"
+    ]
+    assert user_contents == [
+        "Write a ```python code snippet that would answer this query: Give a title"
+    ]
+    assert "timeout" not in captured["params"]
+
+
