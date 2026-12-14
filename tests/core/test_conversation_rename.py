@@ -1104,3 +1104,96 @@ def test_title_helpers_filter_injected_messages_and_normalise_the_slug():
     )
     long_slug = oi._sanitize_conversation_title_slug("x" * 100)
     assert len(long_slug) == 80
+
+
+def test_conversation_title_filename_fits_the_reserve_sentinel(tmp_path):
+    """Generated names leave room for the `.reserve` sentinel beside them.
+
+    The character cap alone is not enough: 80 CJK characters encode to 240
+    UTF-8 bytes, and the date segment plus `.json.reserve` push the sentinel
+    past the 255-byte per-component limit, so the rename fails even though
+    the JSON name itself fits. The builder must trim the slug by encoded
+    length so both the JSON name and its sentinel can be created.
+    """
+    oi = OpenInterpreter()
+    oi.conversation_history_path = str(tmp_path)
+    date_segment = "September_30_2026_23-59-59"
+
+    filename = oi._conversation_title_filename("中" * 80, date_segment)
+
+    name_max = os.pathconf(str(tmp_path), "PC_NAME_MAX")
+    assert len((filename + ".reserve").encode("utf-8")) <= name_max
+    assert filename.startswith("中")
+    assert filename.endswith(f"__{date_segment}.json")
+
+
+def test_conversation_title_filename_budgets_collision_suffixes(tmp_path):
+    """A collision suffix is budgeted against the same filename limit.
+
+    Automatic titling appends `_{n}` when the name is taken. A slug that
+    already consumes the byte budget must shrink further to leave room for
+    that suffix and the sentinel.
+    """
+    oi = OpenInterpreter()
+    oi.conversation_history_path = str(tmp_path)
+    date_segment = "September_30_2026_23-59-59"
+
+    filename = oi._conversation_title_filename(
+        "中" * 80, date_segment, collision_index=100
+    )
+
+    name_max = os.pathconf(str(tmp_path), "PC_NAME_MAX")
+    assert filename.endswith(f"__{date_segment}_100.json")
+    assert len((filename + ".reserve").encode("utf-8")) <= name_max
+
+
+def test_rename_fits_an_over_long_utf8_title(tmp_path):
+    """%rename succeeds for a CJK title that overflows the sentinel name.
+
+    A slug of 80 CJK characters passes the character cap, but the `.reserve`
+    sentinel beside its JSON name exceeds NAME_MAX. The rename must fit the
+    name instead of reporting `ENAMETOOLONG`, and the saved file must be the
+    only JSON left in the directory.
+    """
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.conversation_filename = "untitled__September_30_2026_23-59-59.json"
+    oi.display_message = lambda _message: None
+    (tmp_path / oi.conversation_filename).write_text(
+        json.dumps({"messages": []}), encoding="utf-8"
+    )
+
+    assert oi.rename_conversation_file_from_llm_title(manual_title="中" * 80)
+
+    written = [p.name for p in tmp_path.glob("*.json")]
+    assert written == [oi.conversation_filename]
+    assert oi.conversation_filename != "untitled__September_30_2026_23-59-59.json"
+    assert len(oi.conversation_filename.encode("utf-8")) <= 255
+    assert list(tmp_path.glob("*.reserve")) == []
+
+
+def test_auto_title_fits_an_over_long_utf8_title(interpreter_with_conversation_file):
+    """Automatic titling fits a long CJK title instead of dropping the rename.
+
+    The automatic path treats `OSError` from the reservation as best-effort
+    and keeps the old name. An over-long UTF-8 title must therefore be fitted
+    at construction time, not left to fail after the turn was saved.
+    """
+    oi = interpreter_with_conversation_file
+    oi.offline = False
+    oi.messages = [
+        {"role": "user", "type": "message", "content": "First"},
+        {"role": "user", "type": "message", "content": "Second"},
+    ]
+    final_path = os.path.join(oi.conversation_history_path, oi.conversation_filename)
+
+    with mock.patch.object(
+        oi, "_run_llm_for_conversation_title_slug", return_value="中" * 80
+    ):
+        oi._maybe_upgrade_conversation_title(final_path)
+
+    assert oi.conversation_filename != "untitled__January_01_2025_12-00-00.json"
+    assert oi.conversation_filename.startswith("中")
+    assert len(oi.conversation_filename.encode("utf-8")) <= 255
+    assert len([n for n in os.listdir(oi.conversation_history_path) if n.endswith(".json")]) == 1
+    assert oi._conversation_title_upgraded is True
