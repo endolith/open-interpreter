@@ -705,6 +705,57 @@ def test_run_trims_to_context_window_when_max_tokens_unset():
     assert trim_kwargs["max_tokens"] == 2000
 
 
+def test_run_reserves_completion_budget_when_trimming_an_auxiliary_title_request():
+    """A title request must leave room in the context window for its own reply.
+
+    With max_tokens unset the prompt is trimmed to the whole context window, but
+    a title request still asks for up to 2048 completion tokens. Sending both
+    makes prompt plus completion exceed the window, which providers reject, so
+    the auxiliary trim has to subtract the completion budget (and LiteLLM's
+    buffer) from the prompt budget. Ordinary turns keep the full window.
+    """
+    trim_max_tokens = {}
+
+    def run_with(auxiliary):
+        interp = _interp()
+        llm = Llm(interp)
+        llm._is_loaded = True
+        llm.supports_functions = False
+        llm.supports_vision = False
+        llm.context_window = 4000
+        llm.max_tokens = None
+        trim_kwargs = {}
+
+        with mock.patch(
+            "interpreter.core.llm.llm.tt.trim",
+            side_effect=lambda msgs, **kwargs: (trim_kwargs.update(kwargs), msgs)[1],
+        ):
+            with mock.patch(
+                "interpreter.core.llm.llm.run_text_llm", return_value=iter(())
+            ):
+                with mock.patch(
+                    "interpreter.core.llm.llm.convert_to_openai_messages",
+                    side_effect=lambda msgs, **kwargs: msgs,
+                ):
+                    list(
+                        llm.run(
+                            [
+                                {"role": "system", "type": "message", "content": "s"},
+                                {"role": "user", "type": "message", "content": "hi"},
+                            ],
+                            auxiliary_title_request=auxiliary,
+                        )
+                    )
+        return trim_kwargs["max_tokens"]
+
+    trim_max_tokens["ordinary"] = run_with(False)
+    trim_max_tokens["auxiliary"] = run_with(True)
+
+    assert trim_max_tokens["ordinary"] == 4000
+    # 2048 completion tokens plus the 25-token buffer.
+    assert trim_max_tokens["auxiliary"] == 4000 - 2048 - 25
+
+
 def test_run_shows_terminal_hint_when_trim_unknown_model():
     """llm.run falls back to 8000 tokens and shows a hint when the model is unknown."""
     interp = _interp(in_terminal_interface=True)
@@ -891,6 +942,37 @@ def test_fixed_litellm_completions_exits_on_keyboard_interrupt():
     # The first KeyboardInterrupt terminates the generator via sys.exit(0);
     # assert it was called exactly once, so retries don't continue silently.
     exit_mock.assert_called_once_with(0)
+
+
+def test_fixed_litellm_completions_preserves_keyboard_interrupt_for_auxiliary_requests():
+    """An auxiliary request aborts only itself when Ctrl-C arrives.
+
+    A title is best-effort and must never end the user's session, so a request
+    that sets ``preserve_keyboard_interrupt`` re-raises instead of exiting. The
+    flag is not a LiteLLM kwarg and must be stripped before the call.
+    """
+    import interpreter.core.llm.llm as llm_mod
+    from interpreter.core.llm.llm import fixed_litellm_completions
+
+    seen_params = {}
+
+    def interrupt(**params):
+        seen_params.update(params)
+        raise KeyboardInterrupt
+
+    with mock.patch.object(llm_mod.litellm, "completion", side_effect=interrupt):
+        with mock.patch.object(llm_mod.sys, "exit") as exit_mock:
+            with pytest.raises(KeyboardInterrupt):
+                list(
+                    fixed_litellm_completions(
+                        model="gpt-4o",
+                        messages=[],
+                        preserve_keyboard_interrupt=True,
+                    )
+                )
+
+    exit_mock.assert_not_called()
+    assert "preserve_keyboard_interrupt" not in seen_params
 
 
 def test_run_verbose_logs_image_removal():

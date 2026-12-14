@@ -28,6 +28,10 @@ from .utils.convert_to_openai_messages import convert_to_openai_messages
 # Create or get the logger
 logger = logging.getLogger("LiteLLM")
 
+# A title request asks for one short line. One constant keeps the request cap,
+# the reserved completion budget, and their tests in agreement.
+AUXILIARY_TITLE_MAX_TOKENS = 2048
+
 
 class SuppressDebugFilter(logging.Filter):
     def filter(self, record):
@@ -272,11 +276,24 @@ class Llm:
                     max_tokens=trim_to_be_this_many_tokens,
                 )
             elif self.context_window and not self.max_tokens:
-                # Just trim to the context window if max_tokens not set
+                # Just trim to the context window if max_tokens not set. A
+                # title request still gets a completion back (capped below), so
+                # its prompt has to leave room for one or the provider rejects
+                # the prompt-plus-completion total.
+                trim_to_be_this_many_tokens = self.context_window
+                if auxiliary_title_request:
+                    # This branch only runs when max_tokens is unset, so the
+                    # request below gets AUXILIARY_TITLE_MAX_TOKENS.
+                    trim_to_be_this_many_tokens = max(
+                        0,
+                        trim_to_be_this_many_tokens
+                        - AUXILIARY_TITLE_MAX_TOKENS
+                        - 25,
+                    )
                 messages = tt.trim(
                     messages,
                     system_message=system_message,
-                    max_tokens=self.context_window,
+                    max_tokens=trim_to_be_this_many_tokens,
                 )
             else:
                 try:
@@ -355,7 +372,14 @@ Continuing...
 
         if auxiliary_title_request:
             params["timeout"] = 120
-            params["max_tokens"] = min(int(params.get("max_tokens") or 2048), 2048)
+            params["max_tokens"] = min(
+                int(params.get("max_tokens") or AUXILIARY_TITLE_MAX_TOKENS),
+                AUXILIARY_TITLE_MAX_TOKENS,
+            )
+            # A title is best-effort: Ctrl-C while waiting for it must abort the
+            # request, not the whole interpreter session. The flag is not a
+            # LiteLLM kwarg; ``fixed_litellm_completions`` pops it.
+            params["preserve_keyboard_interrupt"] = True
             params["skip_execution_instructions"] = True
             # ``run_text_llm`` treats ```...``` as executable code blocks and can yield zero
             # chunks when the model returns a one-line fenced title (no newline after the
@@ -560,6 +584,10 @@ def fixed_litellm_completions(**params):
     Hopefully they will fix this!
     """
 
+    # Not a LiteLLM kwarg: an auxiliary request sets it so that Ctrl-C aborts
+    # only that request instead of ending the whole session.
+    preserve_keyboard_interrupt = params.pop("preserve_keyboard_interrupt", False)
+
     if "local" in params.get("model"):
         # Kinda hacky, but this helps sometimes
         params["stop"] = ["<|assistant|>", "<|end|>", "<|eot_id|>"]
@@ -584,6 +612,8 @@ def fixed_litellm_completions(**params):
                 yield chunk
             return  # If the completion is successful, exit the function
         except KeyboardInterrupt:
+            if preserve_keyboard_interrupt:
+                raise
             print("Exiting...")
             sys.exit(0)
         except Exception as e:
