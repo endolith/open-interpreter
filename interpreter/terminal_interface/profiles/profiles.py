@@ -6,6 +6,7 @@ import platform
 import shutil
 import string
 import subprocess
+import tempfile
 import time
 
 import platformdirs
@@ -214,9 +215,26 @@ def _stamp_default_json_version(profile_path):
     with open(profile_path, "r", encoding="utf-8") as file:
         profile = json.load(file)
     profile["version"] = OI_VERSION
-    with open(profile_path, "w", encoding="utf-8") as file:
-        json.dump(profile, file, indent=2)
-        file.write("\n")
+    # Serialize to a sibling file and swap it in. Opening the profile with "w"
+    # first would truncate the user's only copy, so a failure partway through
+    # the dump would leave damaged JSON that the next launch cannot parse.
+    directory = os.path.dirname(profile_path) or "."
+    mode = os.stat(profile_path).st_mode & 0o7777
+    fd, temp_path = tempfile.mkstemp(
+        dir=directory, prefix=".default-json-", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
+            json.dump(profile, file, indent=2)
+            file.write("\n")
+        os.chmod(temp_path, mode)
+        os.replace(temp_path, profile_path)
+    except BaseException:
+        try:
+            os.unlink(temp_path)
+        except OSError:
+            pass
+        raise
     return profile
 
 

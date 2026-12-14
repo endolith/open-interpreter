@@ -85,6 +85,29 @@ def test_explicit_default_shorthand_ignores_default_json(tmp_path, monkeypatch):
     assert interpreter.llm.temperature != 0.9
 
 
+def test_stamp_failure_leaves_default_json_intact(tmp_path, monkeypatch):
+    """A failed version stamp must not truncate the user's default.json.
+
+    The helper serializes to a sibling temp file and replaces the original only
+    after the write succeeds, so a disk-full or serialization error leaves the
+    previous file (and no temp litter) behind.
+    """
+    profile_dir = _point_profiles_at(tmp_path, monkeypatch)
+    path = profile_dir / "default.json"
+    original = '{"version": "0.0.1", "llm": {"temperature": 0.35}}'
+    path.write_text(original)
+
+    def fail_to_serialize(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(profiles.json, "dump", fail_to_serialize)
+    with pytest.raises(OSError):
+        profiles._stamp_default_json_version(str(path))
+
+    assert path.read_text() == original
+    assert sorted(p.name for p in profile_dir.iterdir()) == ["default.json"]
+
+
 def test_bare_launch_uses_default_json_when_no_yaml(tmp_path, monkeypatch):
     """A bare launch (profile(None)) loads default.json when it is the user's
     only default profile, instead of ignoring it and creating default.yaml."""
