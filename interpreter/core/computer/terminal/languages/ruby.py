@@ -53,15 +53,16 @@ class Ruby(SubprocessLanguage):
         # the process is irb itself, so the base terminate() already stops it.
         self._launched_through_cmd = self.start_cmd != ["irb"]
 
-    def terminate(self):
+    def _terminate_process(self, process):
         """Stop irb, taking the cmd.exe wrapper's tree down on Windows.
 
         cmd.exe does not propagate termination to the program it launched, so
         terminating the wrapper alone leaves irb alive holding the pipes.
         taskkill /T ends the whole tree; the base implementation then reaps the
-        wrapper and closes the streams.
+        wrapper and closes the streams. The tree kill is skipped when irb was
+        not launched through cmd.exe, because the process is then irb itself.
         """
-        if self._launched_through_cmd and self.process and os.name == "nt":
+        if self._launched_through_cmd and os.name == "nt":
             try:
                 subprocess.run(
                     [
@@ -69,14 +70,14 @@ class Ruby(SubprocessLanguage):
                         "/T",
                         "/F",
                         "/PID",
-                        str(self.process.pid),
+                        str(process.pid),
                     ],
                     capture_output=True,
                     timeout=5,
                 )
             except Exception:
                 pass
-        super().terminate()
+        super()._terminate_process(process)
 
     def preprocess_code(self, code):
         """

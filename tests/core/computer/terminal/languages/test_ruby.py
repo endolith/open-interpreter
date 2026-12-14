@@ -1,4 +1,7 @@
+import subprocess
 from unittest import mock
+
+import pytest
 
 from interpreter.core.computer.terminal.languages.ruby import Ruby
 
@@ -120,8 +123,8 @@ def test_ruby_start_cmd_honors_comspec(monkeypatch):
 def test_ruby_terminate_kills_the_cmd_wrapper_tree_on_windows(monkeypatch):
     """Killing cmd.exe alone leaves the batch-launched irb running.
 
-    cmd.exe does not terminate the program it launched, so terminate() must
-    taskkill the tree before the base implementation reaps the wrapper.
+    cmd.exe does not terminate the program it launched, so teardown must
+    taskkill the tree, then still terminate the wrapper and close its streams.
     """
     calls = []
 
@@ -137,7 +140,7 @@ def test_ruby_terminate_kills_the_cmd_wrapper_tree_on_windows(monkeypatch):
     )
     monkeypatch.setenv("SystemRoot", r"D:\Windows")
     ruby = Ruby()
-    ruby.start_cmd = ["cmd.exe", "/d", "/c", r"C:\Ruby\bin\irb.cmd"]
+    ruby.start_cmd = r'"cmd.exe" /d /c ""C:\Ruby\bin\irb.cmd""'
     ruby._launched_through_cmd = True
     ruby.process = mock.Mock(pid=4321)
 
@@ -150,20 +153,22 @@ def test_ruby_terminate_kills_the_cmd_wrapper_tree_on_windows(monkeypatch):
         "/PID",
         "4321",
     ]
+    ruby.process.terminate.assert_called_once()
+    ruby.process.stdin.close.assert_called_once()
+    ruby.process.stdout.close.assert_called_once()
 
 
 def test_ruby_terminate_survives_a_failing_taskkill(monkeypatch):
     """A failing taskkill must not skip the base cleanup.
 
     taskkill can fail (missing binary, locked process, timeout); teardown still
-    has to reap the wrapper and close the streams, so terminate() swallows the
-    error and always calls the base implementation.
+    has to reap the wrapper and close the streams, so the error is swallowed
+    and the base implementation always runs.
     """
 
     def failing_run(argv, **kwargs):
         raise OSError("taskkill not found")
 
-    base_terminate = mock.Mock()
     monkeypatch.setattr(
         "interpreter.core.computer.terminal.languages.ruby.subprocess.run",
         failing_run,
@@ -171,17 +176,120 @@ def test_ruby_terminate_survives_a_failing_taskkill(monkeypatch):
     monkeypatch.setattr(
         "interpreter.core.computer.terminal.languages.ruby.os.name", "nt"
     )
-    monkeypatch.setattr(
-        "interpreter.core.computer.terminal.languages.subprocess_language.SubprocessLanguage.terminate",
-        base_terminate,
-    )
     ruby = Ruby()
     ruby._launched_through_cmd = True
     ruby.process = mock.Mock(pid=4321)
 
     ruby.terminate()
 
-    base_terminate.assert_called_once()
+    ruby.process.terminate.assert_called_once()
+    ruby.process.stdin.close.assert_called_once()
+    ruby.process.stdout.close.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "launched_through_cmd, os_name",
+    [(False, "nt"), (True, "posix")],
+    ids=["direct-launcher", "posix"],
+)
+def test_ruby_terminate_skips_taskkill_when_it_is_not_needed(
+    monkeypatch, launched_through_cmd, os_name
+):
+    """taskkill runs only for a cmd.exe wrapper, and only on Windows.
+
+    A directly launched irb is the process itself, and POSIX has no taskkill;
+    in both cases terminate() already stops the process, so shelling out would
+    add a failure mode for no benefit.
+    """
+    run = mock.Mock()
+    monkeypatch.setattr(
+        "interpreter.core.computer.terminal.languages.ruby.subprocess.run", run
+    )
+    monkeypatch.setattr(
+        "interpreter.core.computer.terminal.languages.ruby.os.name", os_name
+    )
+    ruby = Ruby()
+    ruby._launched_through_cmd = launched_through_cmd
+    ruby.process = mock.Mock(pid=4321)
+
+    ruby.terminate()
+
+    run.assert_not_called()
+    ruby.process.terminate.assert_called_once()
+
+
+def test_ruby_abort_stream_kills_the_cmd_wrapper_tree_on_windows(monkeypatch):
+    """A dead stdout reader must still take down the cmd.exe wrapper's tree.
+
+    _abort_stream clears self.process before cleanup, so the tree kill cannot
+    read the pid from the instance; it has to act on the detached process it is
+    given, or the batch-launched irb outlives the turn holding the pipes.
+    """
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        calls.append(argv)
+        return mock.Mock(returncode=0)
+
+    monkeypatch.setattr(
+        "interpreter.core.computer.terminal.languages.ruby.subprocess.run", fake_run
+    )
+    monkeypatch.setattr(
+        "interpreter.core.computer.terminal.languages.ruby.os.name", "nt"
+    )
+    monkeypatch.setenv("SystemRoot", r"D:\Windows")
+    ruby = Ruby()
+    ruby._launched_through_cmd = True
+    process = mock.Mock(pid=4321)
+    ruby.process = process
+
+    ruby._abort_stream(OSError("bad file descriptor"))
+
+    assert calls[0] == [
+        r"D:\Windows\System32\taskkill.exe",
+        "/T",
+        "/F",
+        "/PID",
+        "4321",
+    ]
+    process.terminate.assert_called_once()
+    assert ruby.process is None
+    assert ruby.done.is_set()
+
+
+@pytest.mark.windows_ci
+@pytest.mark.parametrize(
+    "subdir",
+    ["plain", "spaced path", "amp&ersand", "spaced & path"],
+    ids=["plain", "spaces", "ampersand", "spaces-and-ampersand"],
+)
+def test_ruby_start_cmd_runs_a_batch_launcher_through_cmd(
+    monkeypatch, tmp_path, subdir
+):
+    """cmd.exe actually runs the launcher the built command line names.
+
+    The unit tests pin the quoting string; this proves cmd accepts it for the
+    four path shapes that break the argv form: no space (left unquoted by
+    list2cmdline, so & split the command), a space (one quote pair, stripped by
+    cmd), and both together. A temp .cmd stands in for a real Ruby install.
+    """
+    launcher_dir = tmp_path / subdir
+    launcher_dir.mkdir()
+    launcher = launcher_dir / "irb.cmd"
+    launcher.write_text("@echo off\r\necho launcher-ran\r\n", encoding="ascii")
+    monkeypatch.setattr(
+        "interpreter.core.computer.terminal.languages.ruby.shutil.which",
+        lambda _name: str(launcher),
+    )
+
+    start_cmd = Ruby().start_cmd
+    assert isinstance(start_cmd, str)
+
+    result = subprocess.run(
+        start_cmd, capture_output=True, text=True, timeout=60
+    )
+    assert result.returncode == 0, result.stderr
+    assert "launcher-ran" in result.stdout
 
 
 def test_ruby_detect_end_of_execution_covers_error_marker():
