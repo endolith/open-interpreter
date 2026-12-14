@@ -45,10 +45,11 @@ def _existing_default_profile_name():
 
 
 def profile(interpreter, filename_or_url):
-    # A bare launch (None) or the literal "default" asks for the default
-    # profile, so load whichever default file the user actually has rather
-    # than always insisting on default.yaml (#614).
-    uses_default_profile = filename_or_url in (None, "default")
+    # A bare launch (None) asks for the default profile, so load whichever
+    # default file the user actually has rather than always insisting on
+    # default.yaml (#614). An explicit "default" stays on the shorthand path
+    # below and keeps resolving to default.yaml, as it always has.
+    uses_default_profile = filename_or_url is None
     if uses_default_profile:
         filename_or_url = _existing_default_profile_name()
     else:

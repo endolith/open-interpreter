@@ -68,6 +68,23 @@ def test_profile_default_shorthand_loads_local_default(tmp_path, monkeypatch):
     assert interpreter.offline is True
 
 
+def test_explicit_default_shorthand_ignores_default_json(tmp_path, monkeypatch):
+    """`--profile default` keeps resolving to default.yaml when only default.json
+    exists: automatic discovery applies to a bare launch, not to an explicitly
+    named profile, whose behavior must stay unchanged."""
+    profile_dir = _point_profiles_at(tmp_path, monkeypatch)
+    (profile_dir / "default.json").write_text(
+        '{"version": "0.2.5", "llm": {"temperature": 0.9}}'
+    )
+
+    interpreter = OpenInterpreter()
+    with mock.patch("builtins.input", return_value="n"):
+        profiles.profile(interpreter, "default")
+
+    assert (profile_dir / "default.yaml").exists()
+    assert interpreter.llm.temperature != 0.9
+
+
 def test_bare_launch_uses_default_json_when_no_yaml(tmp_path, monkeypatch):
     """A bare launch (profile(None)) loads default.json when it is the user's
     only default profile, instead of ignoring it and creating default.yaml."""
