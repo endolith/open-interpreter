@@ -546,6 +546,11 @@ class OpenInterpreter:
                 "> Conversation has not been saved to disk yet; trigger a save first."
             )
             return False
+        source_filename = self.conversation_filename
+        source_identity = (
+            self._conversation_file_identity
+            or self._conversation_file_identity_at(old_path)
+        )
 
         manual = (manual_title or "").strip()
         if manual:
@@ -576,14 +581,14 @@ class OpenInterpreter:
                 self.display_message("> Could not produce a title from the model.")
                 return False
 
-        base = self.conversation_filename[:-5]
+        base = source_filename[:-5]
         _, sep, date_segment = base.partition("__")
         if not sep or not date_segment:
             date_segment = datetime.now().strftime("%B_%d_%Y_%H-%M-%S")
 
         new_filename = self._conversation_title_filename(slug, date_segment)
 
-        if new_filename == self.conversation_filename:
+        if new_filename == source_filename:
             self.display_message("> Filename unchanged after sanitization.")
             return False
 
@@ -597,21 +602,40 @@ class OpenInterpreter:
             self.display_message("> A conversation with that title already exists.")
             return False
         try:
-            # A writer may have created the destination between the name
-            # calculation and this reservation. Holding the sentinel keeps
-            # other protocol-aware writers out while the final check runs.
-            if os.path.lexists(new_path):
-                self.display_message("> A conversation with that title already exists.")
-                return False
-            try:
-                os.replace(old_path, new_path)
-            except OSError as e:
-                self.display_message(f"> Could not rename conversation file: {e}")
-                return False
+            # The model call above runs unlocked. Recheck under the lock that a
+            # concurrent load, rename, or replacement did not swap this
+            # conversation or its file while the title was generated; moving a
+            # file that is no longer ours would rename someone else's log.
+            with self._conversation_lock:
+                if self.conversation_filename != source_filename:
+                    self.display_message(
+                        "> The conversation changed while its title was "
+                        "generated; not renaming."
+                    )
+                    return False
+                if self._conversation_file_identity_at(old_path) != source_identity:
+                    self.display_message(
+                        "> The conversation file was replaced while its title "
+                        "was generated; not renaming."
+                    )
+                    return False
+                # A writer may also have created the destination between the
+                # name calculation and this reservation. Holding the sentinel
+                # keeps other protocol-aware writers out while it is checked.
+                if os.path.lexists(new_path):
+                    self.display_message(
+                        "> A conversation with that title already exists."
+                    )
+                    return False
+                try:
+                    os.replace(old_path, new_path)
+                except OSError as e:
+                    self.display_message(f"> Could not rename conversation file: {e}")
+                    return False
+                self.conversation_filename = new_filename
+                self._conversation_title_upgraded = True
         finally:
             cleanup_error = self._release_conversation_reservation(reservation_path)
-        self.conversation_filename = new_filename
-        self._conversation_title_upgraded = True
         # The rename already succeeded. A sentinel the directory refused to
         # unlink must not undo it, but the user should know its name stays
         # reserved.
@@ -623,34 +647,55 @@ class OpenInterpreter:
         self.display_message(f"> Renamed saved conversation to `{new_filename}`")
         return True
 
-    def _maybe_upgrade_conversation_title(self, final_path):
-        if self.offline or self._conversation_title_upgraded:
-            return
-        if not self.conversation_filename or not self.conversation_filename.endswith(
-            ".json"
-        ):
-            return
-        n_user = sum(
-            1
-            for m in self.messages
-            if self._is_user_message_for_conversation_title(m)
-            and isinstance(m.get("content"), str)
-        )
-        if n_user < _CONVERSATION_AUTO_TITLE_MIN_USER_MESSAGES:
-            return
+    def _maybe_upgrade_conversation_title(self, final_path, source_identity=None):
+        """Rename the saved file to an LLM-generated title, once per conversation.
 
-        base = self.conversation_filename[:-5]
-        _, sep, date_segment = base.partition("__")
-        if not sep or not date_segment:
-            return
+        ``source_identity`` is the identity of the file this save wrote, taken
+        while the save lock was held. Another process can replace
+        ``final_path`` with a same-named file after the save, so the name alone
+        cannot prove the file still belongs to this conversation.
+        """
+        with self._conversation_lock:
+            if self.offline or self._conversation_title_upgraded:
+                return
+            if not self.conversation_filename or not self.conversation_filename.endswith(
+                ".json"
+            ):
+                return
+            # A concurrent load or rename may have pointed this interpreter at
+            # another file while the save was finishing.
+            if self.conversation_filename != os.path.basename(final_path):
+                return
+            if (
+                source_identity is not None
+                and self._conversation_file_identity_at(final_path)
+                != source_identity
+            ):
+                return
+            n_user = sum(
+                1
+                for m in self.messages
+                if self._is_user_message_for_conversation_title(m)
+                and isinstance(m.get("content"), str)
+            )
+            if n_user < _CONVERSATION_AUTO_TITLE_MIN_USER_MESSAGES:
+                return
 
-        transcript = self._conversation_auto_title_transcript()
-        if not transcript:
-            return
+            base = self.conversation_filename[:-5]
+            _, sep, date_segment = base.partition("__")
+            if not sep or not date_segment:
+                return
 
-        # One attempt per conversation, whether or not it succeeds. Retrying a
-        # provider failure on every save can block chat for minutes.
-        self._conversation_title_upgraded = True
+            transcript = self._conversation_auto_title_transcript()
+            if not transcript:
+                return
+
+            # One attempt per conversation, whether or not it succeeds.
+            # Retrying a provider failure on every save can block chat for
+            # minutes. Claiming it under the lock stops a concurrent save from
+            # starting a second attempt while the model call below is in flight.
+            self._conversation_title_upgraded = True
+
         slug = self._run_llm_for_conversation_title_slug(transcript)
         if not slug:
             return
@@ -689,6 +734,12 @@ class OpenInterpreter:
                     if os.path.lexists(new_path):
                         continue
                     if self.conversation_filename != os.path.basename(final_path):
+                        return
+                    if (
+                        source_identity is not None
+                        and self._conversation_file_identity_at(final_path)
+                        != source_identity
+                    ):
                         return
                     try:
                         os.replace(final_path, new_path)
@@ -888,6 +939,8 @@ class OpenInterpreter:
                             break
 
             completed = False
+            saved_filename = None
+            saved_identity = None
             try:
                 # This is where it all happens!
                 yield from self._respond_and_store()
@@ -966,6 +1019,8 @@ class OpenInterpreter:
                                 self._conversation_file_identity = (
                                     self._conversation_file_identity_at(final_path)
                                 )
+                                saved_filename = self.conversation_filename
+                                saved_identity = self._conversation_file_identity
                             except BaseException:
                                 # Only a name this call allocated and never
                                 # committed is unowned; an established name still
@@ -989,11 +1044,10 @@ class OpenInterpreter:
                     # creation failed or a concurrent reset dropped the name
                     # before the save ran, or the name stays refused.
                     self._release_conversation_reservation(reservation_path)
-            if completed and self.conversation_history and self.conversation_filename:
+            if completed and self.conversation_history and saved_filename is not None:
                 self._maybe_upgrade_conversation_title(
-                    os.path.join(
-                        self.conversation_history_path, self.conversation_filename
-                    )
+                    os.path.join(self.conversation_history_path, saved_filename),
+                    source_identity=saved_identity,
                 )
             return
 

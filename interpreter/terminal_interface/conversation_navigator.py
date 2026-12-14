@@ -76,9 +76,14 @@ def conversation_navigator(interpreter):
 
     selected_filename = readable_names_and_filenames[answers["name"]]
 
-    # Open the selected file and load the JSON data
-    with open(os.path.join(conversations_dir, selected_filename), "r") as f:
+    # Open the selected file and load the JSON data. Stat while the handle is
+    # open: another process can replace the path during the read, and the
+    # identity of the file actually read is what the next save must compare
+    # against.
+    selected_path = os.path.join(conversations_dir, selected_filename)
+    with open(selected_path, "r") as f:
         messages = json.load(f)
+        selected_stat = os.fstat(f.fileno())
 
     # Pass the data into render_past_conversation
     render_past_conversation(messages)
@@ -93,6 +98,10 @@ def conversation_navigator(interpreter):
         interpreter.conversation_filename = selected_filename
         # Do not run one-shot LLM rename on resumed logs (filename is already chosen on disk).
         interpreter._conversation_title_upgraded = True
+        interpreter._conversation_file_identity = (
+            selected_stat.st_dev,
+            selected_stat.st_ino,
+        )
 
     # Start the chat
     interpreter.chat()

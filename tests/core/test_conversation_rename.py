@@ -514,7 +514,7 @@ def test_streaming_chat_saves_and_titles_after_normal_completion(tmp_path):
     oi._respond_and_store = respond
     snapshots = []
 
-    def require_saved_snapshot(final_path):
+    def require_saved_snapshot(final_path, source_identity=None):
         # Reading at invocation proves the save ran before the title request.
         with open(final_path, encoding="utf-8") as f:
             snapshots.append(json.load(f))
@@ -529,7 +529,9 @@ def test_streaming_chat_saves_and_titles_after_normal_completion(tmp_path):
     assert path.is_file()
     assert json.loads(path.read_text(encoding="utf-8"))
     assert snapshots == [json.loads(json.dumps(oi.messages))]
-    oi._maybe_upgrade_conversation_title.assert_called_once_with(str(path))
+    oi._maybe_upgrade_conversation_title.assert_called_once_with(
+        str(path), source_identity=oi._conversation_file_identity
+    )
 
 
 def test_streaming_chat_saves_but_does_not_title_an_interrupted_stream(tmp_path):
@@ -1738,3 +1740,160 @@ def test_streaming_chat_forgets_a_name_when_history_is_disabled_mid_stream(tmp_p
     assert oi.conversation_filename is None
     assert list(tmp_path.glob("*.json")) == []
     assert list(tmp_path.glob("*.reserve")) == []
+
+
+def test_rename_rejected_when_the_file_is_replaced_during_the_title_request(
+    interpreter_with_conversation_file,
+):
+    """A title request must not rename a file another process took over.
+
+    The model call runs without the lock. If the path is replaced while the
+    model runs, moving it would rename the other conversation's log and leave
+    this one pointing at a name it does not own.
+    """
+    oi = interpreter_with_conversation_file
+    oi.offline = False
+    oi.messages = [
+        {"role": "user", "type": "message", "content": "Plan a trip"},
+        {"role": "assistant", "type": "message", "content": "Sure"},
+    ]
+    old_path = os.path.join(oi.conversation_history_path, oi.conversation_filename)
+
+    def replace_then_title(transcript, announce=False):
+        decoy = os.path.join(oi.conversation_history_path, "decoy.tmp")
+        with open(decoy, "w", encoding="utf-8") as f:
+            json.dump({"messages": ["theirs"]}, f)
+        os.replace(decoy, old_path)
+        return "Trip_planning"
+
+    with mock.patch.object(
+        oi, "_run_llm_for_conversation_title_slug", side_effect=replace_then_title
+    ):
+        assert not oi.rename_conversation_file_from_llm_title()
+
+    assert oi.conversation_filename == "untitled__January_01_2025_12-00-00.json"
+    with open(old_path, encoding="utf-8") as f:
+        assert json.load(f) == {"messages": ["theirs"]}
+    assert not os.path.exists(
+        os.path.join(
+            oi.conversation_history_path,
+            "Trip_planning__January_01_2025_12-00-00.json",
+        )
+    )
+    assert not any(
+        name.endswith(".reserve") for name in os.listdir(oi.conversation_history_path)
+    )
+
+
+def test_rename_rejected_when_another_conversation_is_loaded_during_the_title_request(
+    interpreter_with_conversation_file,
+):
+    """A load that wins the race makes the pending rename stale.
+
+    The file still belongs to the old conversation, but the interpreter now
+    points at the loaded one; renaming the old file would claim it for a
+    conversation the user is no longer in.
+    """
+    oi = interpreter_with_conversation_file
+    oi.offline = False
+    oi.messages = [
+        {"role": "user", "type": "message", "content": "Plan a trip"},
+        {"role": "assistant", "type": "message", "content": "Sure"},
+    ]
+    old_path = os.path.join(oi.conversation_history_path, oi.conversation_filename)
+
+    def load_then_title(transcript, announce=False):
+        oi.conversation_filename = "loaded__January_01_2025_12-00-00.json"
+        return "Trip_planning"
+
+    with mock.patch.object(
+        oi, "_run_llm_for_conversation_title_slug", side_effect=load_then_title
+    ):
+        assert not oi.rename_conversation_file_from_llm_title()
+
+    assert oi.conversation_filename == "loaded__January_01_2025_12-00-00.json"
+    assert os.path.isfile(old_path)
+    assert not os.path.exists(
+        os.path.join(
+            oi.conversation_history_path,
+            "Trip_planning__January_01_2025_12-00-00.json",
+        )
+    )
+
+
+def test_maybe_upgrade_skips_a_conversation_it_did_not_save(
+    interpreter_with_conversation_file,
+):
+    """Entry checks reject a swapped name or file without spending a model call.
+
+    A save issues its title request with the name and identity of the file it
+    wrote. If a load or another save has since pointed the interpreter
+    elsewhere, the request must return before calling the model and without
+    claiming the one-shot upgrade.
+    """
+    oi = interpreter_with_conversation_file
+    oi.offline = False
+    oi.messages = [
+        {"role": "user", "type": "message", "content": "One"},
+        {"role": "user", "type": "message", "content": "Two"},
+        {"role": "user", "type": "message", "content": "Three"},
+        {"role": "user", "type": "message", "content": "Four"},
+    ]
+    final_path = os.path.join(oi.conversation_history_path, oi.conversation_filename)
+
+    with mock.patch.object(oi, "_run_llm_for_conversation_title_slug") as generate:
+        oi.conversation_filename = "other__January_01_2025_12-00-00.json"
+        oi._maybe_upgrade_conversation_title(final_path, source_identity=None)
+
+        oi.conversation_filename = os.path.basename(final_path)
+        oi._maybe_upgrade_conversation_title(final_path, source_identity=(0, 0))
+
+        generate.assert_not_called()
+        assert oi._conversation_title_upgraded is False
+
+
+def test_maybe_upgrade_does_not_rename_a_file_replaced_during_the_title_request(
+    interpreter_with_conversation_file,
+):
+    """The post-model check must not move a file replaced while the model ran.
+
+    The name can still match after another process replaces the path with a
+    same-named file; only the inode identity proves the file is the one this
+    save wrote. Without the check the upgrade would rename the other
+    conversation's log and leave this one pointing at a file it does not own.
+    """
+    oi = interpreter_with_conversation_file
+    oi.offline = False
+    oi.messages = [
+        {"role": "user", "type": "message", "content": "Plan a trip"},
+        {"role": "assistant", "type": "message", "content": "Sure"},
+        {"role": "user", "type": "message", "content": "Book the hotel"},
+    ]
+    final_path = os.path.join(oi.conversation_history_path, oi.conversation_filename)
+    source_identity = oi._conversation_file_identity_at(final_path)
+    assert source_identity is not None
+
+    def replace_then_title(transcript, announce=False):
+        decoy = os.path.join(oi.conversation_history_path, "decoy.tmp")
+        with open(decoy, "w", encoding="utf-8") as f:
+            json.dump({"messages": ["theirs"]}, f)
+        os.replace(decoy, final_path)
+        return "Trip_planning"
+
+    with mock.patch.object(
+        oi, "_run_llm_for_conversation_title_slug", side_effect=replace_then_title
+    ):
+        oi._maybe_upgrade_conversation_title(final_path, source_identity=source_identity)
+
+    with open(final_path, encoding="utf-8") as f:
+        assert json.load(f) == {"messages": ["theirs"]}
+    assert oi.conversation_filename == "untitled__January_01_2025_12-00-00.json"
+    assert not os.path.exists(
+        os.path.join(
+            oi.conversation_history_path,
+            "Trip_planning__January_01_2025_12-00-00.json",
+        )
+    )
+    assert not any(
+        name.endswith(".reserve") for name in os.listdir(oi.conversation_history_path)
+    )

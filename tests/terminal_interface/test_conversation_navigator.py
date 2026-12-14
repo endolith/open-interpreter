@@ -1,7 +1,11 @@
 import json
+import os
+import sys
 import threading
 from types import SimpleNamespace
 from unittest import mock
+
+import pytest
 
 from interpreter.terminal_interface.conversation_navigator import (
     conversation_navigator,
@@ -149,3 +153,72 @@ def test_open_folder_windows():
         ) as startfile:
             open_folder("C:\\conversations")
     startfile.assert_called_once_with("C:\\conversations")
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Windows denies replacing a file that is open, so this race cannot be simulated",
+)
+def test_conversation_navigator_records_the_identity_of_the_file_it_read(tmp_path):
+    """Identity must come from the opened handle, not the path after loading.
+
+    Another process can replace the JSON while it is being read. Taking the
+    identity from the path afterwards would record the replacement file, and
+    the next save would then write over the conversation that just landed
+    there.
+
+    Windows refuses to replace a file that is still open, so the swap in the
+    middle of the read cannot happen there and the test is skipped; the
+    handle-derived identity is exercised by the normal load test instead.
+    """
+    conv_dir = tmp_path / "conversations"
+    conv_dir.mkdir()
+    path = conv_dir / "test_chat__2024.json"
+    messages = [{"role": "user", "type": "message", "content": "hi"}]
+    path.write_text(json.dumps(messages))
+    read_stat = os.stat(path)
+
+    interpreter = SimpleNamespace(
+        display_message=mock.Mock(),
+        messages=[],
+        chat=mock.Mock(),
+        conversation_filename=None,
+        _conversation_title_upgraded=False,
+        _conversation_lock=threading.RLock(),
+    )
+
+    real_load = json.load
+
+    def load_then_replace(handle):
+        loaded = real_load(handle)
+        decoy = conv_dir / "decoy.tmp"
+        decoy.write_text(json.dumps([{"role": "user", "content": "theirs"}]))
+        os.replace(decoy, path)
+        return loaded
+
+    with mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.get_storage_path",
+        return_value=str(conv_dir),
+    ):
+        with mock.patch(
+            "interpreter.terminal_interface.conversation_navigator.inquirer.prompt",
+            return_value={"name": "test chat... (2024)"},
+        ):
+            with mock.patch(
+                "interpreter.terminal_interface.conversation_navigator.render_past_conversation"
+            ):
+                with mock.patch(
+                    "interpreter.terminal_interface.conversation_navigator.json.load",
+                    side_effect=load_then_replace,
+                ):
+                    conversation_navigator(interpreter)
+
+    current = os.stat(path)
+    assert interpreter._conversation_file_identity == (
+        read_stat.st_dev,
+        read_stat.st_ino,
+    )
+    assert interpreter._conversation_file_identity != (
+        current.st_dev,
+        current.st_ino,
+    )
