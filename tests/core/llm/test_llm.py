@@ -974,3 +974,106 @@ def test_run_prepends_empty_system_message():
 
     assert captured["params"]["messages"][0]["role"] == "system"
     assert captured["params"]["messages"][0]["content"] == ""
+
+def test_auxiliary_title_request_skips_the_profile_user_template():
+    """A title request must not be wrapped in a profile's code-snippet template.
+
+    With the Qwen/Gemma2 profile active the user template asks for a Python
+    snippet, so a title request sent through it can come back as code instead
+    of a short title. The auxiliary flag has to reach the converter, while
+    ordinary user turns keep the template.
+    """
+    interpreter = SimpleNamespace(
+        shrink_images=False,
+        os=False,
+        verbose=False,
+        debug=False,
+        in_terminal_interface=False,
+        display_message=mock.Mock(),
+        user_message_template=(
+            "Write a ```python code snippet that would answer this query: {content}"
+        ),
+        always_apply_user_message_template=False,
+        code_output_template="Output:\n{content}",
+        empty_code_output_template="(no output)",
+        code_output_sender="user",
+        computer=SimpleNamespace(
+            vision=SimpleNamespace(query=mock.Mock(), ocr=mock.Mock()),
+            import_computer_api=False,
+        ),
+    )
+    llm = Llm(interpreter)
+    llm._is_loaded = True
+    llm.supports_functions = False
+    llm.supports_vision = False
+
+    captured = {}
+
+    def capture_params(**params):
+        captured["params"] = params
+        return iter(())
+
+    llm.completions = capture_params
+    messages = [
+        {"role": "system", "type": "message", "content": "sys"},
+        {"role": "user", "type": "message", "content": "Give a title"},
+    ]
+
+    list(llm.run(messages, auxiliary_title_request=True))
+
+    user_contents = [
+        message["content"]
+        for message in captured["params"]["messages"]
+        if message["role"] == "user"
+    ]
+    assert user_contents == ["Give a title"]
+    # ``run_text_llm`` pops the plain-stream flag before calling completions, so
+    # check one that survives: only the auxiliary branch sets it.
+    assert captured["params"]["no_partial_retry"] is True
+
+    list(llm.run(messages))
+
+    user_contents = [
+        message["content"]
+        for message in captured["params"]["messages"]
+        if message["role"] == "user"
+    ]
+    assert user_contents == [
+        "Write a ```python code snippet that would answer this query: Give a title"
+    ]
+    assert "no_partial_retry" not in captured["params"]
+
+
+def test_fixed_litellm_completions_does_not_replay_a_partial_title_stream():
+    """A title stream that fails after a delta must not be replayed.
+
+    The title collector concatenates deltas, so a second attempt would produce
+    "TripTrip planning" and that string would become the conversation name.
+    Retries stay enabled for failures before the first forwarded delta.
+    """
+    from interpreter.core.llm.llm import fixed_litellm_completions
+
+    calls = []
+
+    def flaky_completion(**params):
+        calls.append(params)
+
+        def chunks():
+            yield {"choices": [{"delta": {"content": "Trip"}}]}
+            raise RuntimeError("connection reset")
+
+        return chunks()
+
+    collected = []
+    with mock.patch(
+        "interpreter.core.llm.llm.litellm.completion", side_effect=flaky_completion
+    ):
+        with pytest.raises(RuntimeError, match="connection reset"):
+            for chunk in fixed_litellm_completions(
+                model="gpt-4o", messages=[], no_partial_retry=True
+            ):
+                collected.append(chunk)
+
+    assert [chunk["choices"][0]["delta"]["content"] for chunk in collected] == ["Trip"]
+    assert len(calls) == 1
+    assert "no_partial_retry" not in calls[0]

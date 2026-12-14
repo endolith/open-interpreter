@@ -248,6 +248,7 @@ class Llm:
             vision=vision_for_run,
             shrink_images=self.interpreter.shrink_images,
             interpreter=self.interpreter,
+            auxiliary=auxiliary_title_request,
         )
 
         system_message = messages[0]["content"]
@@ -355,6 +356,11 @@ Continuing...
             # fence). Plain streaming maps ``delta.content`` directly to messages for
             # ``%rename`` / auto-title only.
             params["conversation_title_plain_stream"] = True
+            # The title prompt is a single turn and a retry replays the whole
+            # completion. Once any delta reached the caller, a retry would
+            # duplicate it ("Trip" + "Trip planning"), so stop after one
+            # partial stream instead.
+            params["no_partial_retry"] = True
 
         # Set some params directly on LiteLLM
         if self.max_budget:
@@ -568,15 +574,23 @@ def fixed_litellm_completions(**params):
     first_error = None
 
     params["num_retries"] = 0
+    no_partial_retry = params.pop("no_partial_retry", False)
 
     for attempt in range(attempts):
+        streamed = False
         try:
-            yield from litellm.completion(**params)
+            for chunk in litellm.completion(**params):
+                streamed = True
+                yield chunk
             return  # If the completion is successful, exit the function
         except KeyboardInterrupt:
             print("Exiting...")
             sys.exit(0)
         except Exception as e:
+            if streamed and no_partial_retry:
+                # The caller already saw part of this completion; replaying the
+                # request would repeat that text rather than replace it.
+                raise
             if attempt == 0:
                 # Store the first error
                 first_error = e
