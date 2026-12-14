@@ -483,6 +483,34 @@ def test_non_string_code_is_reported_instead_of_crashing():
     assert chunks[0][UNRUNNABLE_TOOL_CALL_KEY] is True
 
 
+@pytest.mark.parametrize("name", ["python", "functions"])
+@pytest.mark.parametrize("payload", ['[1, 2]', '"a"'])
+def test_non_dict_arguments_stream_as_legacy_code(name, payload):
+    """A non-dict `arguments` payload still streams, without raising.
+
+    The `python`/`functions` aliases carry raw code in `arguments`, so a
+    payload like `[1, 2]` is emitted as the code delta. `parse_partial_json`
+    then returns a list or string, and the `code` check called `.get` on it,
+    raising `AttributeError` after the code had already streamed — the
+    exception aborted the turn before `respond()` could run it (#629). The
+    container check keeps that legacy behavior and lets the run continue.
+    """
+    llm = _make_llm()
+
+    def chat(*args, **kwargs):
+        yield {
+            "choices": [
+                {"delta": {"function_call": {"name": name, "arguments": payload}}}
+            ]
+        }
+
+    llm.completions = chat
+
+    chunks = list(run_tool_calling_llm(llm, {"messages": []}))
+
+    assert chunks == [{"type": "code", "format": "python", "content": payload}]
+
+
 def test_legacy_function_call_delta_is_reported():
     """A legacy `function_call` delta that cannot run is reported like a tool call.
 

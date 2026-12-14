@@ -402,8 +402,10 @@ def run_tool_calling_llm(llm, request_params):
                     # A non-string `code` (seen with malformed provider output)
                     # must not reach the slice below: the exception would skip
                     # the report and the turn would end blank (#629).
-                    if language is not None and isinstance(
-                        arguments.get("code"), str
+                    if (
+                        language is not None
+                        and isinstance(arguments, dict)
+                        and isinstance(arguments.get("code"), str)
                     ):
                         # Calculate the delta (new characters only)
                         code_delta = arguments["code"][len(code) :]
