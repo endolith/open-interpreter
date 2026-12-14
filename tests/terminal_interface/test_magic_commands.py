@@ -609,3 +609,21 @@ def test_jupyter_handles_assistant_markdown_and_default_language(tmp_path):
     cells = captured["nb"]["cells"]
     assert cells[0] == {"cell_type": "markdown", "source": "assistant note"}
     assert cells[1].metadata == {"language": "python"}
+
+
+def test_handle_load_message_seeds_readline_history(tmp_path):
+    """%load_message prefills readline history with the loaded conversation's prompts."""
+    loaded = tmp_path / "loaded.json"
+    messages = [
+        {"role": "user", "type": "message", "content": "first question"},
+        {"role": "assistant", "type": "message", "content": "answer"},
+    ]
+    loaded.write_text(json.dumps(messages))
+    interpreter = _interpreter()
+
+    with mock.patch(
+        "interpreter.terminal_interface.terminal_interface._seed_readline_history_from_messages"
+    ) as seed_history:
+        magic_commands.handle_load_message(interpreter, str(loaded))
+
+    seed_history.assert_called_once_with(messages)

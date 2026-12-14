@@ -77,6 +77,37 @@ def _seed_readline_history():
         readline.add_history(example)
 
 
+def _seed_readline_history_from_messages(messages):
+    """Append a loaded conversation's real user prompts to readline history.
+
+    When a conversation is resumed from disk, up-arrow should recall what the
+    user actually asked rather than only the generic examples. The examples
+    are seeded first so they sit deeper in the history, and UI-injected
+    terminal entries (system alerts, declined-run markers) and non-text
+    messages are skipped. Terminal escape junk is stripped so a poisoned log
+    cannot re-arm reporting through history recall.
+    """
+    readline = _readline()
+    if readline is None:
+        return
+    _seed_readline_history()
+    for message in messages or []:
+        if not isinstance(message, dict):
+            continue
+        if (
+            message.get("role") != "user"
+            or message.get("type") != "message"
+            or message.get("source", "user") != "user"
+        ):
+            continue
+        content = message.get("content")
+        if not isinstance(content, str):
+            continue
+        content = sanitize_terminal_input(content).strip()
+        if content:
+            readline.add_history(content)
+
+
 def _looks_like_unified_diff(output):
     """True if the preview body is a unified diff rather than a file's contents.
 

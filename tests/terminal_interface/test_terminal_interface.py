@@ -623,3 +623,67 @@ def test_terminal_interface_message_content_without_start_crashes():
     interpreter.chat = chat
     # Classic tolerates an orphan content chunk instead of dereferencing None.
     list(terminal_interface(interpreter, "hi"))
+
+
+def test_seed_readline_history_from_messages_queues_real_user_prompts(monkeypatch):
+    """Resumed conversations queue their own user prompts after the seeded examples.
+
+    Up-arrow should recall the conversation's real messages (newest last), while
+    skipped entries (assistant text, UI-injected terminal alerts, images,
+    blank/non-string content, non-message entries) never enter history, and
+    terminal escape junk is stripped before recall.
+    """
+    import interpreter.terminal_interface.terminal_interface as ti
+
+    class FakeReadline:
+        def __init__(self):
+            self.history = []
+
+        def add_history(self, line):
+            self.history.append(line)
+
+    fake = FakeReadline()
+    monkeypatch.setattr(ti, "_readline", lambda: fake)
+    monkeypatch.setattr(
+        ti, "_seed_readline_history", lambda: fake.add_history("<example>")
+    )
+
+    ti._seed_readline_history_from_messages(
+        [
+            {"role": "user", "type": "message", "content": "first question"},
+            {"role": "assistant", "type": "message", "content": "answer"},
+            {
+                "role": "user",
+                "type": "message",
+                "content": "resume alert",
+                "source": "terminal",
+            },
+            {"role": "user", "type": "image", "content": "image.png"},
+            {
+                "role": "user",
+                "type": "message",
+                "content": "second question\x1b[<35;25;57M",
+            },
+            {"role": "user", "type": "message", "content": "   "},
+            {"role": "user", "type": "message", "content": ["not", "text"]},
+            "not a dict",
+            {"role": "user", "content": "missing type"},
+        ]
+    )
+
+    assert fake.history == ["<example>", "first question", "second question"]
+
+
+def test_seed_readline_history_from_messages_skips_without_readline(monkeypatch):
+    """Platforms without readline (e.g. Windows) skip history prefill cleanly."""
+    import interpreter.terminal_interface.terminal_interface as ti
+
+    seed_examples = mock.Mock()
+    monkeypatch.setattr(ti, "_readline", lambda: None)
+    monkeypatch.setattr(ti, "_seed_readline_history", seed_examples)
+
+    ti._seed_readline_history_from_messages(
+        [{"role": "user", "type": "message", "content": "hello"}]
+    )
+
+    seed_examples.assert_not_called()

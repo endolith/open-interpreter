@@ -79,3 +79,44 @@ def test_open_folder_windows():
         ) as startfile:
             open_folder("C:\\conversations")
     startfile.assert_called_once_with("C:\\conversations")
+
+
+def test_conversation_navigator_seeds_readline_history_from_loaded_prompts(tmp_path):
+    """Resuming a conversation prefills readline history with its user prompts."""
+    conv_dir = tmp_path / "conversations"
+    conv_dir.mkdir()
+    messages = [
+        {"role": "user", "type": "message", "content": "first question"},
+        {"role": "assistant", "type": "message", "content": "answer"},
+        {"role": "user", "type": "message", "content": "second question"},
+    ]
+    (conv_dir / "test_chat__2024.json").write_text(json.dumps(messages))
+
+    interpreter = SimpleNamespace(
+        display_message=mock.Mock(),
+        messages=[],
+        chat=mock.Mock(),
+        conversation_filename=None,
+    )
+
+    with mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.get_storage_path",
+        return_value=str(conv_dir),
+    ):
+        with mock.patch(
+            "interpreter.terminal_interface.conversation_navigator.inquirer.prompt",
+            side_effect=[{"search": ""}, {"name": "test chat... (2024)"}],
+        ):
+            with mock.patch(
+                "interpreter.terminal_interface.conversation_navigator.render_past_conversation"
+            ):
+                with mock.patch(
+                    "interpreter.terminal_interface.conversation_navigator._seed_readline_history_from_messages"
+                ) as seed_history:
+                    captured = []
+                    seed_history.side_effect = lambda loaded: captured.append(
+                        list(loaded)
+                    )
+                    conversation_navigator(interpreter)
+
+    assert captured == [messages]

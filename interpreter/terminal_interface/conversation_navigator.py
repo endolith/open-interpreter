@@ -10,6 +10,7 @@ import subprocess
 import inquirer
 
 from .render_past_conversation import render_past_conversation
+from .terminal_interface import _seed_readline_history_from_messages
 from .utils.local_storage_path import get_storage_path
 
 
@@ -129,6 +130,8 @@ def conversation_navigator(interpreter):
         for m in interpreter.messages
         if m.get("alert_kind") != "conversation_resumed"
     ]
+
+    _seed_readline_history_from_messages(interpreter.messages)
 
     current_cwd = os.getcwd()
 

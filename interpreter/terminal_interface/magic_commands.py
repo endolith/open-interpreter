@@ -268,6 +268,10 @@ def handle_load_message(self, json_path):
         drop = set(resume_idxs[:-1])
         self.messages = [m for i, m in enumerate(self.messages) if i not in drop]
 
+    from .terminal_interface import _seed_readline_history_from_messages
+
+    _seed_readline_history_from_messages(self.messages)
+
     self.display_message(f"> messages json loaded from {os.path.abspath(json_path)}")
 
 
