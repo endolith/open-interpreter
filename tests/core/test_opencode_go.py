@@ -206,6 +206,29 @@ def test_request_headers_exposes_the_session_header_for_side_channels(monkeypatc
     assert headers["x-opencode-session"] == interpreter.conversation_id
 
 
+def test_switching_away_from_go_clears_the_route_flag(monkeypatch):
+    """Changing to another model must drop the Go-only wire facts.
+
+    load() runs again on a model change. If the flag stayed True, the new model
+    would be sent to LiteLLM as a bare id with custom_llm_provider=openai and
+    carry the Go-only session header, so the request would be misrouted or
+    rejected.
+    """
+    interpreter = _configure(
+        "opencode_go/deepseek-v4-flash", monkeypatch, OPENCODE_GO_API_KEY="k"
+    )
+    interpreter.llm.load()
+    assert interpreter.llm._is_opencode_go is True
+
+    interpreter.llm.model = "openai/gpt-4o"
+    interpreter.llm.load()
+
+    assert interpreter.llm._is_opencode_go is False
+    assert interpreter.llm.wire_model_name() == "openai/gpt-4o"
+    assert interpreter.llm.wire_provider() is None
+    assert interpreter.llm.request_headers() is None
+
+
 def test_missing_api_key_fails_loudly(monkeypatch):
     """A missing Go key raises instead of falling back to OPENAI_API_KEY.
 

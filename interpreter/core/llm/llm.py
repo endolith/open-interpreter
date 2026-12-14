@@ -1128,6 +1128,11 @@ Continuing...
         # Clear before detection so switching away from a region alias cannot
         # leave a stale wire name behind (load() may run more than once).
         self._dashscope_wire_model = None
+        # Same reasoning for the OpenCode Go route: the flag drives the wire
+        # name, provider, and required session header, so a stale True after
+        # switching to another model would strip its provider prefix and attach
+        # a Go-only header to its requests.
+        self._is_opencode_go = False
         if model_lower.startswith("dashscope-intl/"):
             dashscope_route = (
                 self.model.split("/", 1)[1].lower(),
