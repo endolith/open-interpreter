@@ -566,7 +566,7 @@ def test_streaming_chat_cleans_up_temp_file_when_save_fails(tmp_path):
     oi._respond_and_store = respond
 
     with mock.patch(
-        "interpreter.core.core.os.replace", side_effect=OSError("disk full")
+        "interpreter.core.core.json.dump", side_effect=OSError("disk full")
     ):
         with pytest.raises(OSError, match="disk full"):
             list(oi._streaming_chat(message="hi", display=False))
@@ -1666,3 +1666,75 @@ def test_streaming_chat_writes_under_a_new_name_when_the_file_was_replaced(tmp_p
     assert json.loads(original.read_text(encoding="utf-8")) == {"messages": ["theirs"]}
     saved = tmp_path / oi.conversation_filename
     assert json.loads(saved.read_text(encoding="utf-8")) != {"messages": ["theirs"]}
+
+
+def test_streaming_chat_keeps_its_name_when_the_replacement_save_fails(tmp_path):
+    """A failed save must not adopt the sibling name it reserved.
+
+    The takeover is detected before writing, so the sibling name is reserved
+    first. If the JSON write then fails, the conversation still owns the
+    original path: keeping that name lets the next save detect the takeover
+    again instead of silently continuing under a sibling file that was never
+    written.
+    """
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+    original = tmp_path / "untitled__January_01_2025_12-00-00.json"
+    original.write_text(json.dumps({"messages": ["ours"]}), encoding="utf-8")
+    oi.conversation_filename = original.name
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(original))
+
+    # Another process takes over the path while this session holds it.
+    theirs = tmp_path / "replacement.tmp"
+    theirs.write_text(json.dumps({"messages": ["theirs"]}), encoding="utf-8")
+    os.replace(theirs, original)
+
+    def respond():
+        yield {"type": "message", "content": "reply"}
+
+    oi._respond_and_store = respond
+
+    # Fail at the rename that commits the file, not at json.dump: only a
+    # failure at or after the commit point proves the name is adopted last.
+    with mock.patch(
+        "interpreter.core.core.os.replace", side_effect=OSError("disk full")
+    ):
+        with pytest.raises(OSError, match="disk full"):
+            list(oi._streaming_chat(message="hi", display=False))
+
+    assert oi.conversation_filename == original.name
+    assert json.loads(original.read_text(encoding="utf-8")) == {"messages": ["theirs"]}
+    assert not (tmp_path / "untitled__January_01_2025_12-00-00_2.json").exists()
+    assert list(tmp_path.glob("*.reserve")) == []
+
+    # A later save detects the takeover again and lands on a sibling.
+    list(oi._streaming_chat(message="again", display=False))
+
+    assert oi.conversation_filename == "untitled__January_01_2025_12-00-00_2.json"
+    assert json.loads(original.read_text(encoding="utf-8")) == {"messages": ["theirs"]}
+
+
+def test_streaming_chat_forgets_a_name_when_history_is_disabled_mid_stream(tmp_path):
+    """Disabling history mid-stream must not leave an unwritten name attached.
+
+    The name is reserved before streaming so an interrupted stream can still
+    save. If a callback turns conversation_history off, nothing is saved, and
+    keeping the name would make a later session write a brand-new file under a
+    name this one never used.
+    """
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+
+    def respond():
+        oi.conversation_history = False
+        yield {"type": "message", "content": "reply"}
+
+    oi._respond_and_store = respond
+
+    list(oi._streaming_chat(message="Hello there world", display=False))
+
+    assert oi.conversation_filename is None
+    assert list(tmp_path.glob("*.json")) == []
+    assert list(tmp_path.glob("*.reserve")) == []

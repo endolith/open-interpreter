@@ -806,6 +806,7 @@ class OpenInterpreter:
             # stream is interrupted before normal completion (Ctrl-C, early break, etc).
             reservation_path = None
             allocated_filename = False
+            allocated_candidate = None
             if self.conversation_history:
                 if not os.path.exists(self.conversation_history_path):
                     os.makedirs(self.conversation_history_path)
@@ -854,6 +855,7 @@ class OpenInterpreter:
                             continue
                         self.conversation_filename = candidate
                         allocated_filename = True
+                        allocated_candidate = candidate
                         break
                     else:
                         # Pathological: 100 conversations with the same opening
@@ -882,6 +884,7 @@ class OpenInterpreter:
                                 continue
                             self.conversation_filename = candidate
                             allocated_filename = True
+                            allocated_candidate = candidate
                             break
 
             completed = False
@@ -908,6 +911,7 @@ class OpenInterpreter:
                             # allocate (and reserve) a fresh name instead of
                             # replacing whichever conversation takes the freed one.
                             first_save = allocated_filename and on_disk is None
+                            replacement_filename = None
                             if (
                                 not first_save
                                 and self._conversation_file_identity is not None
@@ -928,7 +932,12 @@ class OpenInterpreter:
                                     self._release_conversation_reservation(
                                         reservation_path
                                     )
-                                    self.conversation_filename = replacement_filename
+                                    # Only adopt the name once the JSON lands
+                                    # below: a failed save must leave the
+                                    # conversation pointing at the file it
+                                    # still has, so the next save re-detects
+                                    # the takeover instead of writing a new
+                                    # file under the sibling name.
                                     reservation_path = replacement_reservation
                                     final_path = os.path.join(
                                         self.conversation_history_path,
@@ -947,6 +956,10 @@ class OpenInterpreter:
                                         json.dump(self.messages, f)
                                     os.replace(tmp_path, final_path)
                                     committed = True
+                                    if replacement_filename is not None:
+                                        self.conversation_filename = (
+                                            replacement_filename
+                                        )
                                 finally:
                                     if os.path.exists(tmp_path):
                                         os.unlink(tmp_path)
@@ -961,6 +974,16 @@ class OpenInterpreter:
                                 if first_save and not committed:
                                     self.conversation_filename = None
                                 raise
+                        elif (
+                            allocated_filename
+                            and self.conversation_filename == allocated_candidate
+                        ):
+                            # History was switched off after this call reserved
+                            # a name, so no file was written. Drop the name the
+                            # way a failed first save does; the reservation is
+                            # released below. Comparing the name first keeps a
+                            # concurrent reset or load from being undone.
+                            self.conversation_filename = None
                 finally:
                     # The sentinel must be released even when temporary-file
                     # creation failed or a concurrent reset dropped the name
