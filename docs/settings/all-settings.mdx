@@ -269,8 +269,10 @@ llm:
 </CodeGroup>
 
 Open Interpreter sends the `x-opencode-session` header Go requires, using a
-stable per-conversation id so provider routing and prompt caching stay warm. A
-`%reset` starts a new conversation and therefore a new session id.
+stable per-conversation id so provider routing and prompt caching stay warm. It
+is attached to every request to the gateway, including the background
+stdin-prompt check made while a program is running. A `%reset` starts a new
+conversation and therefore a new session id.
 
 Go serves each model over one specific endpoint. Open Interpreter speaks chat
 completions, so the DeepSeek, GLM, Kimi, MiMo, LongCat and Hy families work.

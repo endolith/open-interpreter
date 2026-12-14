@@ -688,8 +688,9 @@ ip.display_formatter.active_types = ['text/markdown', 'text/plain']
             params["api_base"] = self.interpreter.llm.api_base
         if self.interpreter.llm.api_version:
             params["api_version"] = self.interpreter.llm.api_version
-        if self.interpreter.llm.extra_headers:
-            params["extra_headers"] = dict(self.interpreter.llm.extra_headers)
+        headers = self.interpreter.llm.request_headers()
+        if headers:
+            params["extra_headers"] = headers
 
         response = ""
         for chunk in litellm.completion(**params):

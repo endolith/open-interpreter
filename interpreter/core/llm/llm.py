@@ -914,14 +914,8 @@ Continuing...
             params["api_base"] = self.api_base
         if self.api_version:
             params["api_version"] = self.api_version
-        if self.extra_headers or self._is_opencode_go:
-            # Copied per request so the session header tracks conversation_id
-            # across a %reset, and so the caller's own dict is never mutated.
-            headers = dict(self.extra_headers or {})
-            if self._is_opencode_go:
-                headers.setdefault(
-                    "x-opencode-session", self.interpreter.conversation_id
-                )
+        headers = self.request_headers()
+        if headers:
             params["extra_headers"] = headers
         if self.max_tokens:
             params["max_tokens"] = self.max_tokens
@@ -1054,6 +1048,20 @@ Continuing...
         if self._dashscope_wire_model or self._is_opencode_go:
             return "openai"
         return None
+
+    def request_headers(self):
+        """Outbound HTTP headers required by the current route, or None.
+
+        Built per request so the OpenCode Go session header tracks
+        conversation_id across a %reset and the caller's extra_headers dict is
+        never mutated. Anything bypassing run() (the Jupyter stdin side-channel)
+        must use this too, or the gateway rejects its requests with
+        missing_session_id.
+        """
+        headers = dict(self.extra_headers or {})
+        if self._is_opencode_go:
+            headers.setdefault("x-opencode-session", self.interpreter.conversation_id)
+        return headers or None
 
     def _openrouter_model_entry(self, model):
         """

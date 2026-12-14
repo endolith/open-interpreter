@@ -77,6 +77,7 @@ def _language(*, finish_after_first_poll=True, patience=15):
                 api_base=None,
                 api_version=None,
                 extra_headers=None,
+                request_headers=lambda: None,
             ),
         )
     lang.km = SimpleNamespace(interrupt_kernel=mock.Mock())
@@ -217,6 +218,32 @@ def test_non_string_stream_chunks_are_ignored(monkeypatch):
     _join_listener(lang)
 
     lang.kc.input.assert_called_once_with("y")
+
+
+def test_the_route_headers_are_forwarded(monkeypatch):
+    """The side channel sends llm.request_headers(), including route-required headers.
+
+    This call bypasses llm.run(), so forwarding only extra_headers would omit
+    opencode_go/'s x-opencode-session header and the gateway would reject the
+    request with missing_session_id while the user waits on stdin.
+    """
+    lang = _language()
+    lang.interpreter.llm.request_headers = lambda: {
+        "x-opencode-session": "conversation-123"
+    }
+    completion = _run_listener(lang, monkeypatch, completion_response=[])
+
+    assert completion.call_args.kwargs["extra_headers"] == {
+        "x-opencode-session": "conversation-123"
+    }
+
+
+def test_no_extra_headers_key_when_the_route_needs_none(monkeypatch):
+    """When the route needs no headers, extra_headers is omitted rather than None."""
+    lang = _language()
+    completion = _run_listener(lang, monkeypatch, completion_response=[])
+
+    assert "extra_headers" not in completion.call_args.kwargs
 
 
 def test_the_api_key_is_only_sent_when_one_is_configured(monkeypatch):

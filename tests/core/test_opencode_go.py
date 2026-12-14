@@ -194,6 +194,18 @@ def test_session_header_follows_a_reset(monkeypatch):
     assert after != before
 
 
+def test_request_headers_exposes_the_session_header_for_side_channels(monkeypatch):
+    """Side channels that bypass run() read the session header from request_headers().
+
+    The Jupyter stdin prompt is one such call; without the header the gateway
+    rejects it with missing_session_id.
+    """
+    interpreter = _configure("opencode_go/deepseek-v4-flash", monkeypatch, OPENCODE_GO_API_KEY="k")
+    interpreter.llm.load()
+    headers = interpreter.llm.request_headers()
+    assert headers["x-opencode-session"] == interpreter.conversation_id
+
+
 def test_missing_api_key_fails_loudly(monkeypatch):
     """A missing Go key raises instead of falling back to OPENAI_API_KEY.
 
