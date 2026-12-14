@@ -563,6 +563,85 @@ def test_streaming_chat_cleans_up_temp_file_when_save_fails(tmp_path):
     assert not list(tmp_path.glob("*.tmp"))
 
 
+def test_streaming_chat_releases_the_reservation_when_temp_creation_fails(tmp_path):
+    """An ENOSPC from mkstemp must not orphan the .reserve sentinel.
+
+    The sentinel is created before streaming, and the cleanup used to run only
+    after mkstemp succeeded. If temporary-file creation fails, the name stays
+    reserved forever and later renames to it are refused.
+    """
+    oi = OpenInterpreter(conversation_history=True, offline=False)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+
+    def respond():
+        yield {"type": "message", "content": "reply"}
+
+    oi._respond_and_store = respond
+
+    with mock.patch(
+        "tempfile.mkstemp", side_effect=OSError(errno.ENOSPC, "no space")
+    ):
+        with pytest.raises(OSError):
+            list(oi._streaming_chat(message="Hello there world", display=False))
+
+    assert list(tmp_path.glob("*.reserve")) == []
+    assert oi.conversation_filename is None
+
+
+def test_streaming_chat_forgets_a_new_name_when_the_first_save_fails(tmp_path):
+    """A failed first save must not leave a name a retry could overwrite with.
+
+    The reservation is released in the cleanup. Keeping the allocated name
+    would let the next call skip allocation and replace whichever conversation
+    takes the freed name in the meantime.
+    """
+    oi = OpenInterpreter(conversation_history=True, offline=False)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+
+    def respond():
+        yield {"type": "message", "content": "reply"}
+
+    oi._respond_and_store = respond
+
+    with mock.patch(
+        "interpreter.core.core.json.dump", side_effect=OSError("disk full")
+    ):
+        with pytest.raises(OSError, match="disk full"):
+            list(oi._streaming_chat(message="Hello there world", display=False))
+
+    assert oi.conversation_filename is None
+    assert list(tmp_path.glob("*.reserve")) == []
+    assert list(tmp_path.glob("*.json")) == []
+
+
+def test_streaming_chat_keeps_an_established_name_when_a_later_save_fails(tmp_path):
+    """A save failure keeps the name of a conversation already on disk.
+
+    Only a name allocated by the failing call is uncommitted. An established
+    conversation still owns its file, so retrying must reuse the same name.
+    """
+    oi = OpenInterpreter(conversation_history=True, offline=False)
+    oi.conversation_history_path = str(tmp_path)
+    oi.conversation_filename = "untitled__January_01_2025_12-00-00.json"
+    oi.display_message = lambda _message: None
+    (tmp_path / oi.conversation_filename).write_text("{}", encoding="utf-8")
+
+    def respond():
+        yield {"type": "message", "content": "reply"}
+
+    oi._respond_and_store = respond
+
+    with mock.patch(
+        "interpreter.core.core.json.dump", side_effect=OSError("disk full")
+    ):
+        with pytest.raises(OSError, match="disk full"):
+            list(oi._streaming_chat(message="hi", display=False))
+
+    assert oi.conversation_filename == "untitled__January_01_2025_12-00-00.json"
+
+
 def test_streaming_chat_uses_a_short_temp_prefix(tmp_path):
     """Atomic saves use a fixed short prefix even for a near-NAME_MAX name.
 
