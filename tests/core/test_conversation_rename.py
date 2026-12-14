@@ -1185,6 +1185,23 @@ def test_title_helpers_filter_injected_messages_and_normalise_the_slug():
     assert len(long_slug) == 80
 
 
+def test_conversation_filename_budget_falls_back_without_pathconf(tmp_path):
+    """Windows has no os.pathconf, so the budget falls back to 255 units.
+
+    `os.pathconf` is Unix-only. Without the fallback, conversation history
+    would crash on Windows instead of writing a file.
+    """
+    oi = OpenInterpreter()
+    oi.conversation_history_path = str(tmp_path)
+
+    with mock.patch(
+        "interpreter.core.core.os.pathconf",
+        side_effect=AttributeError,
+        create=True,
+    ):
+        assert oi._conversation_filename_byte_budget() == 255
+
+
 def test_conversation_title_filename_fits_the_reserve_sentinel(tmp_path):
     """Generated names leave room for the `.reserve` sentinel beside them.
 
@@ -1200,7 +1217,7 @@ def test_conversation_title_filename_fits_the_reserve_sentinel(tmp_path):
 
     filename = oi._conversation_title_filename("中" * 80, date_segment)
 
-    name_max = os.pathconf(str(tmp_path), "PC_NAME_MAX")
+    name_max = oi._conversation_filename_byte_budget()
     assert len((filename + ".reserve").encode("utf-8")) <= name_max
     assert filename.startswith("中")
     assert filename.endswith(f"__{date_segment}.json")
@@ -1221,7 +1238,7 @@ def test_conversation_title_filename_budgets_collision_suffixes(tmp_path):
         "中" * 80, date_segment, collision_index=100
     )
 
-    name_max = os.pathconf(str(tmp_path), "PC_NAME_MAX")
+    name_max = oi._conversation_filename_byte_budget()
     assert filename.endswith(f"__{date_segment}_100.json")
     assert len((filename + ".reserve").encode("utf-8")) <= name_max
 
