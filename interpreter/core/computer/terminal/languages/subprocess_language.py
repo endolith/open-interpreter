@@ -41,9 +41,17 @@ class SubprocessLanguage(BaseLanguage):
         """
         return code
 
+    def _terminate_process(self, process):
+        """Stop one launched process.
+
+        Override when the direct child is only a wrapper whose own children
+        outlive it: terminating the wrapper would leave them running.
+        """
+        process.terminate()
+
     def terminate(self):
         if self.process:
-            self.process.terminate()
+            self._terminate_process(self.process)
             self.process.stdin.close()
             self.process.stdout.close()
 
@@ -303,7 +311,7 @@ class SubprocessLanguage(BaseLanguage):
         process, self.process = self.process, None
         if process is not None:
             try:
-                process.terminate()
+                self._terminate_process(process)
             except Exception:
                 pass
 
