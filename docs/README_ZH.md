@@ -293,7 +293,7 @@ Open Interpreter 允许您使用 `yaml` 文件设置默认行为。
 interpreter --profiles
 ```
 
-您可以在那里添加 `yaml` 文件。默认配置文件名为 `default.yaml`。
+您可以在那里添加 `yaml` 文件。默认配置文件为 `default.yaml`；如果它不存在，则依次使用 `default.json` 和 `default.py`。
 
 #### 多个配置文件
 

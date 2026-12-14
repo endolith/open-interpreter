@@ -28,7 +28,9 @@ def start_terminal_interface(interpreter):
             "nickname": "p",
             "help_text": "name of profile. run `--profiles` to open profile directory",
             "type": str,
-            "default": "default.yaml",
+            # None means "the default profile": profile() then picks the
+            # default.yaml/json/py the user actually has.
+            "default": None,
         },
         {
             "name": "custom_instructions",
@@ -451,10 +453,7 @@ Use """ to write multi-line messages.
     if args.groq:
         args.profile = "groq.py"
 
-    interpreter = profile(
-        interpreter,
-        args.profile or get_argument_dictionary(arguments, "profile")["default"],
-    )
+    interpreter = profile(interpreter, args.profile)
 
     ### Set attributes on interpreter, because the arguments passed in via the CLI should override profile
 

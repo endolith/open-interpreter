@@ -120,9 +120,14 @@ interpreter --profiles
 You can use this to set your default language model, system message (custom instructions), max budget, etc.
 
 <Info>
-  **Note:** The Python library will also inherit settings from the default
-  profile file. You can change it by running `interpreter --profiles` and
-  editing `default.yaml`.
+  **Note:** The default profile files configure the `interpreter` command only.
+  Library users (`from interpreter import interpreter`) must set options in code.
+  You can change the CLI defaults by running `interpreter --profiles` and editing
+  the default profile that is actually in use: `default.yaml` when it exists,
+  otherwise `default.json` when present, and `default.py` only when neither
+  exists. Creating `default.yaml` when only a JSON or Python default exists makes
+  the new YAML file take precedence, so the existing settings stop applying; edit
+  the file that is already there instead.
 </Info>
 
 ---

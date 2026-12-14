@@ -293,7 +293,7 @@ Führen Sie den folgenden Befehl aus, um das Profilverzeichnis zu öffnen:
 interpreter --profiles
 ```
 
-Sie können dort `yaml`-Dateien hinzufügen. Das Standardprofil heißt `default.yaml`.
+Sie können dort `yaml`-Dateien hinzufügen. Das Standardprofil ist `default.yaml`; fehlt diese Datei, wird `default.json` und danach `default.py` verwendet.
 
 #### Mehrere Profile
 

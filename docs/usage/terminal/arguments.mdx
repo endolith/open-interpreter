@@ -271,6 +271,8 @@ interpreter --profile "default.yaml"
 
 </CodeGroup>
 
+With no `--profile`, the default profile is loaded in this order: `default.yaml` first, then `default.json`, then `default.py` (the first file that exists wins). Profile shortcuts such as `--local`, `--fast`, and `--os` select their own profile first, so they do not load your default profile.
+
 #### `--custom_instructions` or `-ci`
 
 Appends custom instructions to the system message. This is useful for adding information about the your system, preferred languages, etc.

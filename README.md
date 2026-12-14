@@ -297,7 +297,7 @@ Run the following command to open the profiles directory:
 interpreter --profiles
 ```
 
-You can add `yaml` files there. The default profile is named `default.yaml`.
+You can add `yaml` files there. The default profile is `default.yaml`; if it is missing, `default.json` and then `default.py` are used instead.
 
 #### Multiple Profiles
 

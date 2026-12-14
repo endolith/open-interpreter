@@ -293,7 +293,7 @@ Chạy lệnh sau để mở thư mục hồ sơ:
 interpreter --profiles
 ```
 
-Bạn có thể thêm tệp `yaml` ở đó. Hồ sơ mặc định có tên `default.yaml`.
+Bạn có thể thêm tệp `yaml` ở đó. Hồ sơ mặc định là `default.yaml`; nếu không có, `default.json` và sau đó là `default.py` sẽ được dùng.
 
 #### Nhiều hồ sơ
 

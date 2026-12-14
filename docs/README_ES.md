@@ -293,7 +293,7 @@ Ejecute el siguiente comando para abrir el directorio de perfiles:
 interpreter --profiles
 ```
 
-Puede agregar archivos `yaml` allí. El perfil predeterminado se llama `default.yaml`.
+Puede agregar archivos `yaml` allí. El perfil predeterminado es `default.yaml`; si no existe, se usa `default.json` y, por último, `default.py`.
 
 #### Perfiles Múltiples
 
