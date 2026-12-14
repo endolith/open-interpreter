@@ -265,6 +265,33 @@ def test_chat_completion_list_text_content(client, server_pair):
     ), "the text part should become a message"
 
 
+def test_chat_completion_non_string_text_part_is_stored_as_string(
+    client_no_raise, interpreter
+):
+    """A numeric text part is stored as a string so the real respond() can inspect it.
+
+    The parts list is typed as Dict[str, Any], so clients can send a non-string
+    `text`. respond() calls .strip() on every message's content, so storing the
+    int unchanged raised AttributeError and turned the request into a 500.
+    This drives the real _respond_and_store()/respond() path, not a mock.
+    """
+    interpreter.llm.run = lambda msgs: iter(
+        [{"role": "assistant", "type": "message", "content": "ok"}]
+    )
+
+    response = client_no_raise.post(
+        "/openai/chat/completions",
+        json={
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": 123}]}
+            ]
+        },
+    )
+
+    assert response.status_code == 200
+    assert interpreter.messages[0]["content"] == "123"
+
+
 def test_chat_completion_list_base64_image(client, server_pair):
     """A content list with a base64 image becomes an image message."""
     _, interpreter = server_pair

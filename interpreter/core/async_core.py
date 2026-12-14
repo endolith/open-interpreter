@@ -1199,14 +1199,19 @@ def create_router(async_interpreter):
             else:
                 for content in last_message.content:
                     if content["type"] == "text":
+                        # ChatMessage only types the parts list as Dict[str, Any],
+                        # so a client can send a non-string `text` (e.g. a number).
+                        # Store the string form: respond() calls .strip() on every
+                        # message's content, and an int there raises a 500.
+                        text = str(content.get("text", ""))
                         async_interpreter.messages.append(
                             {
                                 "role": "user",
                                 "type": "message",
-                                "content": content.get("text", ""),
+                                "content": text,
                             }
                         )
-                        print(">", content.get("text", ""))
+                        print(">", text)
                         appended = True
                     elif content["type"] == "image_url":
                         if "url" not in content["image_url"]:
