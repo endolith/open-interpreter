@@ -1,13 +1,20 @@
 import json
 import os
 import re
+import sys
 import time
 import traceback
 
 os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
+import html2text
 import litellm
+from rich import box, get_console
+from rich import print as rich_print
+from rich.console import Console
+from rich.markdown import Markdown
+from rich.panel import Panel
+from rich.text import Text
 
-from ..terminal_interface.utils.display_markdown_message import display_markdown_message
 from .render_message import render_message
 
 
@@ -30,6 +37,151 @@ def _pending_code_message(messages):
             continue
         return None
     return None
+
+
+def _error_body_parts(error_str):
+    """Return the provider's error text and whether it came from HTML.
+
+    Gateways (OpenRouter, Cloudflare, nginx) often answer a failed request with
+    an HTML error page rather than JSON, and the useful part is buried under
+    <!DOCTYPE html>... The flag lets the display path use Markdown only for that
+    converted body; a plain provider message needs a literal Text renderable so
+    Rich does not consume diagnostic tokens such as <image>.
+    """
+    lower = error_str.lower()
+    markers = [i for i in (lower.find("<!doctype"), lower.find("<html")) if i != -1]
+    if not markers:
+        return error_str, False
+
+    try:
+        converter = html2text.HTML2Text()
+        converter.body_width = 0  # Let Rich handle reflowing
+        start = min(markers)
+        # The text before the markup names the exception class and provider,
+        # which is the context this panel exists to show. Keep it.
+        prefix = error_str[:start].strip()
+        body = converter.handle(error_str[start:]).strip()
+        text = f"{prefix}\n\n{body}".strip() if prefix else body
+    except Exception:
+        return error_str, False
+
+    if not text:
+        return error_str, False
+    return text, True
+
+
+def _error_body(error_str):
+    """Return the provider's error as plain text, unwrapping an HTML body.
+
+    Gateways often answer with an HTML page; the useful part is buried under
+    <!DOCTYPE html>... Plain messages pass through unchanged.
+    """
+    return _error_body_parts(error_str)[0]
+
+
+def _print_provider_error(renderable, *, ascii_only=False, console=None):
+    panel_options = {"box": box.ASCII} if ascii_only else {}
+    panel = Panel(
+        renderable,
+        border_style="red",
+        title="Provider error",
+        title_align="left",
+        **panel_options,
+    )
+    if console is None:
+        rich_print(panel)
+    else:
+        console.print(panel)
+
+
+def display_provider_error(error):
+    """Show the provider's own error message, boxed, instead of paraphrasing it.
+
+    The provider knows what went wrong and has usually already said it well.
+    Substituting our own prose loses the detail that makes the error
+    actionable (which parameter, which model, which account) and, when the
+    guess is wrong, actively misleads.
+    """
+    error_str = str(error)
+    if not error_str.strip():
+        # Some providers raise with no message at all. Naming the type is more
+        # use than an empty box.
+        error_str = type(error).__name__
+
+    body, converted_from_html = _error_body_parts(error_str)
+    renderable = Markdown(body) if converted_from_html else Text(body)
+    try:
+        _print_provider_error(renderable)
+    except Exception:
+        # A strict ASCII stdout cannot encode a non-ASCII provider message.
+        # Fall back to escaped text so displaying the error never replaces the
+        # caller's original exception with an encoding failure.
+        escaped = body.encode("ascii", "backslashreplace").decode("ascii")
+        # Rich keeps the failed write in its global buffer, so every later print
+        # on that console retries the same unencodable text. Discard it before
+        # rendering elsewhere, or the next message fails too.
+        try:
+            get_console()._buffer.clear()
+        except Exception:
+            pass
+        try:
+            # A fresh console avoids the poisoned buffer and uses the same
+            # ASCII-only panel to match the terminal's encoding.
+            _print_provider_error(Text(escaped), ascii_only=True, console=Console())
+        except Exception:
+            try:
+                print(f"Provider error: {escaped}", file=sys.stderr)
+            except Exception:
+                pass
+
+
+def _provider_hint(error, interpreter):
+    """Return a provider-agnostic hint for a recognized failure, or None.
+
+    The panel carries the provider's own message; this only adds advice that is
+    true across providers. It deliberately does not guess at a billing page or
+    offer the removed hosted model.
+    """
+    message = str(error).lower()
+    if (
+        isinstance(error, litellm.exceptions.AuthenticationError)
+        or "authenticationerror" in message
+    ):
+        hint = "Check the API key for this provider."
+        if getattr(interpreter.llm, "api_key", None):
+            hint += (
+                " `llm.api_key` is set in your profile/config; if you pass a "
+                "different `--model` or `--api_key` on the command line, they "
+                "must match the same provider."
+            )
+        return hint
+    if (
+        isinstance(error, litellm.exceptions.RateLimitError)
+        or any(
+            marker in message
+            for marker in ("rate limit", "rate-limit", "rate limited", "quota")
+        )
+        or re.search(r"\b429\b", message)
+    ):
+        return (
+            "The provider rate-limited this request or your quota is exhausted; "
+            "retry later or check the provider's billing."
+        )
+    if isinstance(error, litellm.exceptions.NotFoundError) or re.search(
+        r"\bmodel\b.{0,80}\b(does not exist|not found|unknown model|no such model)\b",
+        message,
+    ):
+        return "Check the model name."
+    if "do not have access" in message or "does not have access" in message:
+        return "Check the model name and that your account has access to it."
+    return None
+
+
+def display_provider_hint(error, interpreter):
+    """Print a provider-agnostic hint after the provider's own error panel."""
+    hint = _provider_hint(error, interpreter)
+    if hint:
+        interpreter.display_message(f"> **Hint:** {hint}")
 
 
 def respond(interpreter):
@@ -134,65 +286,13 @@ def respond(interpreter):
                 break
 
             except Exception as e:
-                error_message = str(e).lower()
-                if (
-                    interpreter.offline == False
-                    and ("auth" in error_message or
-                         "api key" in error_message)
-                ):
-                    # Provide extra information on how to change API keys, if
-                    # we encounter that error (Many people writing GitHub
-                    # issues were struggling with this)
-                    output = traceback.format_exc()
-                    raise Exception(
-                        f"{output}\n\nThere might be an issue with your API key(s).\n\nTo reset your API key (we'll use OPENAI_API_KEY for this example, but you may need to reset your ANTHROPIC_API_KEY, HUGGINGFACE_API_KEY, etc):\n        Mac/Linux: 'export OPENAI_API_KEY=your-key-here'. Update your ~/.zshrc on MacOS or ~/.bashrc on Linux with the new key if it has already been persisted there.,\n        Windows: 'setx OPENAI_API_KEY your-key-here' then restart terminal.\n\n"
-                    )
-                elif (
-                    isinstance(e, litellm.exceptions.RateLimitError)
-                    and ("exceeded" in str(e).lower() or
-                         "insufficient_quota" in str(e).lower())
-                ):
-                    display_markdown_message(
-                        f""" > You ran out of current quota for OpenAI's API, please check your plan and billing details. You can either wait for the quota to reset or upgrade your plan.
-
-                        To check your current usage and billing details, visit the [OpenAI billing page](https://platform.openai.com/settings/organization/billing/overview).
-
-                        You can also use `interpreter --max_budget [higher USD amount]` to set a budget for your sessions.
-                        """
-                    )
-
-                elif (
-                    interpreter.offline == False and "not have access" in str(e).lower()
-                ):
-                    # Check for invalid model in error message and then fallback.
-                    if (
-                        "invalid model" in error_message
-                        or "model does not exist" in error_message
-                    ):
-                        provider_message = f"\n\nThe model '{interpreter.llm.model}' does not exist or is invalid. Please check the model name and try again.\n\nWould you like to try Open Interpreter's hosted `i` model instead? (y/n)\n\n  "
-                    elif "groq" in error_message:
-                        provider_message = f"\n\nYou do not have access to {interpreter.llm.model}. Please check with Groq for more details.\n\nWould you like to try Open Interpreter's hosted `i` model instead? (y/n)\n\n  "
-                    else:
-                        provider_message = f"\n\nYou do not have access to {interpreter.llm.model}. If you are using an OpenAI model, you may need to add a payment method and purchase credits for the OpenAI API billing page (this is different from ChatGPT Plus).\n\nhttps://platform.openai.com/account/billing/overview\n\nWould you like to try Open Interpreter's hosted `i` model instead? (y/n)\n\n"
-
-                    print(provider_message)
-
-                    response = input()
-                    print("")  # <- Aesthetic choice
-
-                    if response.strip().lower() == "y":
-                        interpreter.llm.model = "i"
-                        interpreter.display_message(f"> Model set to `i`")
-                        interpreter.display_message(
-                            "***Note:*** *Conversations with this model will be used to train our open-source model.*\n"
-                        )
-
-                    else:
-                        raise
-                elif interpreter.offline and not interpreter.os:
-                    raise
-                else:
-                    raise
+                display_provider_error(e)
+                display_provider_hint(e, interpreter)
+                try:
+                    e._oi_provider_error_displayed = True
+                except Exception:
+                    pass
+                raise
 
         ### RUN CODE (if it's there) ###
 

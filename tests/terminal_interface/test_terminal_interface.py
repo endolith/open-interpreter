@@ -2,7 +2,9 @@ import os
 from unittest import mock
 
 import pytest
+from rich.errors import MarkupError
 
+from interpreter.terminal_interface.components.code_block import CodeBlock
 from interpreter.terminal_interface.terminal_interface import terminal_interface
 
 
@@ -641,3 +643,171 @@ def test_terminal_interface_message_content_without_start_crashes():
     interpreter.chat = chat
     with pytest.raises(AttributeError):
         list(terminal_interface(interpreter, "hi"))
+
+
+def test_terminal_interface_returns_to_prompt_after_provider_error():
+    """A provider error in interactive mode returns to the prompt.
+
+    terminal_interface() used to re-raise chat() errors unconditionally, so
+    one failed request killed the CLI. It now closes any active block and
+    continues the prompt loop when interactive, mirroring the
+    KeyboardInterrupt branch. The KeyboardInterrupt from the second prompt
+    proves the loop survived the RuntimeError and exited gracefully.
+    """
+    interpreter = _make_interpreter()
+    interpreter.chat = mock.Mock(side_effect=RuntimeError("Provider error"))
+
+    with mock.patch("builtins.input", side_effect=["hi", KeyboardInterrupt()]):
+        with pytest.raises(KeyboardInterrupt):
+            list(terminal_interface(interpreter, ""))
+
+    interpreter.chat.assert_called_once_with("hi", display=False, stream=True)
+
+
+def test_terminal_interface_reraises_provider_error_when_not_interactive():
+    """A single-message (non-interactive) run still surfaces chat() errors.
+
+    Scripts driving a one-shot message must see the failure, so the generic
+    handler preserves the re-raise when there is no prompt loop to return to.
+    """
+    interpreter = _make_interpreter()
+    interpreter.chat = mock.Mock(side_effect=RuntimeError("Provider error"))
+
+    with pytest.raises(RuntimeError, match="Provider error"):
+        list(terminal_interface(interpreter, "hi"))
+
+
+def test_terminal_interface_provider_error_closes_active_block():
+    """A provider error mid-block still closes the open code block.
+
+    If the failure lands after a start chunk created a live block, the
+    generic handler ends it before returning to the prompt, so the next
+    turn does not inherit a half-open render.
+    """
+    interpreter = _make_interpreter()
+
+    def chat(message, display=False, stream=True):
+        yield {"type": "code", "role": "assistant", "start": True, "format": "python"}
+        raise RuntimeError("Provider error")
+
+    interpreter.chat = mock.Mock(side_effect=chat)
+
+    with mock.patch("builtins.input", side_effect=["hi", KeyboardInterrupt()]):
+        with pytest.raises(KeyboardInterrupt):
+            list(terminal_interface(interpreter, ""))
+
+    interpreter.chat.assert_called_once_with("hi", display=False, stream=True)
+
+
+def test_terminal_interface_survives_block_cleanup_failure():
+    """A block that fails to close must not mask the provider error.
+
+    CodeBlock.end() can repeat the Rich rendering failure that triggered the
+    handler, for example a MarkupError from unbalanced markup. Cleanup is
+    best-effort: the block is cleared, its live display is stopped so stdout is
+    restored, the provider error is reported, and the prompt loop keeps
+    running.
+    """
+    interpreter = _make_interpreter()
+    blocks = []
+    original_init = CodeBlock.__init__
+
+    def recording_init(block, *args, **kwargs):
+        original_init(block, *args, **kwargs)
+        blocks.append(block)
+
+    def chat(message, display=False, stream=True):
+        yield {"type": "code", "role": "assistant", "start": True, "format": "python"}
+        raise RuntimeError("Provider error")
+
+    interpreter.chat = mock.Mock(side_effect=chat)
+
+    with mock.patch.object(CodeBlock, "__init__", recording_init):
+        with mock.patch.object(
+            CodeBlock, "end", side_effect=MarkupError("bad markup")
+        ):
+            with mock.patch("builtins.input", side_effect=["hi", KeyboardInterrupt()]):
+                with pytest.raises(KeyboardInterrupt):
+                    list(terminal_interface(interpreter, ""))
+
+    assert any(
+        "Provider error" in str(call.args[0])
+        for call in interpreter.display_message.call_args_list
+        if call.args
+    )
+    assert blocks
+    assert all(not block.live.is_started for block in blocks)
+
+
+def test_terminal_interface_reports_undisplayed_errors():
+    """A non-provider failure in interactive mode is shown, not swallowed."""
+    interpreter = _make_interpreter()
+    interpreter.chat = mock.Mock(side_effect=RuntimeError("render exploded"))
+
+    with mock.patch("builtins.input", side_effect=["hi", KeyboardInterrupt()]):
+        with pytest.raises(KeyboardInterrupt):
+            list(terminal_interface(interpreter, ""))
+
+    assert any(
+        "render exploded" in str(call.args[0])
+        for call in interpreter.display_message.call_args_list
+        if call.args
+    )
+
+
+def test_terminal_interface_does_not_repeat_a_displayed_provider_error():
+    """A provider error already shown by respond() is not printed again."""
+    interpreter = _make_interpreter()
+    error = RuntimeError("provider said no")
+    error._oi_provider_error_displayed = True
+    interpreter.chat = mock.Mock(side_effect=error)
+
+    with mock.patch("builtins.input", side_effect=["hi", KeyboardInterrupt()]):
+        with pytest.raises(KeyboardInterrupt):
+            list(terminal_interface(interpreter, ""))
+
+    assert not any(
+        "provider said no" in str(call.args[0])
+        for call in interpreter.display_message.call_args_list
+        if call.args
+    )
+
+
+def test_terminal_interface_keyboard_interrupt_closes_active_block():
+    """Ctrl-C mid-block closes the open block before leaving the turn.
+
+    A KeyboardInterrupt after a start chunk must not leave a live block behind;
+    the next turn would otherwise render into a half-open block.
+    """
+    interpreter = _make_interpreter()
+
+    def chat(message, display=False, stream=True):
+        yield {"type": "code", "role": "assistant", "start": True, "format": "python"}
+        raise KeyboardInterrupt
+
+    interpreter.chat = mock.Mock(side_effect=chat)
+
+    with mock.patch(
+        "interpreter.terminal_interface.terminal_interface._end_active_block",
+        return_value=None,
+    ) as end_block:
+        list(terminal_interface(interpreter, "hi"))
+
+    end_block.assert_called_once()
+
+
+def test_end_active_block_tolerates_a_failing_live_stop():
+    """Block cleanup stops the live display even when end() fails again.
+
+    CodeBlock.end() can repeat the rendering error; Live.stop() restores
+    redirected streams, so it is called directly and its own failure is
+    swallowed so recovery can report the original error.
+    """
+    from interpreter.terminal_interface.terminal_interface import _end_active_block
+
+    block = mock.Mock()
+    block.end.side_effect = MarkupError("unbalanced markup")
+    block.live.stop.side_effect = RuntimeError("stop failed")
+
+    assert _end_active_block(block) is None
+    block.live.stop.assert_called_once_with()

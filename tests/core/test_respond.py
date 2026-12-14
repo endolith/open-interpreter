@@ -1,11 +1,20 @@
+import io
 import itertools
 from types import SimpleNamespace
 from unittest import mock
 
 import pytest
+from rich.console import Console
+from rich.markdown import Markdown
+from rich.text import Text
 
 from interpreter import OpenInterpreter
-from interpreter.core.respond import _pending_code_message, respond
+from interpreter.core.respond import (
+    _error_body,
+    _pending_code_message,
+    display_provider_error,
+    respond,
+)
 
 
 class FakeLanguage:
@@ -186,6 +195,43 @@ def test_respond_assembles_full_system_message():
     assert "COMPUTER MSG" in content
 
 
+def _panel_text(mock_rich_print):
+    """Return the text a Panel was asked to render.
+
+    str(Panel) is just the object repr, so assertions reach into the Markdown
+    renderable the Panel wraps and read its source text -- that is what the
+    user ends up looking at once Rich renders it.
+    """
+    panel = mock_rich_print.call_args[0][0]
+    renderable = panel.renderable
+    return str(getattr(renderable, "markup", renderable))
+
+
+def _hint_text(interpreter):
+    """Return the hint messages respond() passed to display_message."""
+    return " ".join(
+        str(call.args[0])
+        for call in interpreter.display_message.call_args_list
+        if call.args
+    )
+
+
+def _render_panel(panel, encoding="utf-8"):
+    """Render a Panel the way Rich would and return the visible text."""
+    raw = io.BytesIO()
+    stream = io.TextIOWrapper(raw, encoding=encoding, write_through=True)
+    console = Console(
+        file=stream,
+        force_terminal=False,
+        color_system=None,
+        width=80,
+        legacy_windows=False,
+    )
+    console.print(panel)
+    stream.flush()
+    return raw.getvalue().decode(encoding)
+
+
 def test_respond_handles_budget_exceeded():
     """respond() reports the session/max budget and stops on BudgetExceededError.
 
@@ -211,24 +257,40 @@ def test_respond_handles_budget_exceeded():
     assert "5" in shown  # the limit is reported, not swallowed by an AttributeError
 
 
-def test_respond_auth_error_raises_with_key_instructions():
-    """Auth/api-key errors are re-raised with instructions for resetting the key."""
+def test_respond_shows_the_providers_own_auth_error():
+    """An auth error is shown verbatim and re-raised, not rewritten as OpenAI advice.
+
+    The provider's message names the provider and the credential that failed,
+    which is what the reader needs. Substituting generic "issue with your API
+    key" text lost that, and pointed users at OPENAI_API_KEY regardless of
+    which provider had actually refused the request.
+    """
     interpreter = _message_interpreter()
     interpreter.offline = False
 
     def run(msgs):
-        raise Exception("invalid api key")
+        raise Exception("litellm.AuthenticationError: anthropic api key sk-ant-... invalid")
 
     interpreter.llm.run = run
-    with pytest.raises(Exception, match="To reset your API key"):
-        list(respond(interpreter))
+    with mock.patch("interpreter.core.respond.rich_print") as rich:
+        with pytest.raises(Exception, match="anthropic api key"):
+            list(respond(interpreter))
+
+    assert "anthropic api key" in _panel_text(rich)
+    assert "Check the API key" in _hint_text(interpreter)
 
 
-def test_respond_rate_limit_quota_shows_billing_message():
-    """Rate-limit/quota errors print the OpenAI billing hint instead of raising."""
+def test_respond_does_not_swallow_a_rate_limit_error():
+    """A quota failure reaches the caller instead of ending the session silently.
+
+    The old handler printed a billing paragraph and did not re-raise, so a rate
+    limit ended the turn with no output and no exception -- the user saw a
+    message and then nothing else happened.
+    """
     import litellm
 
     interpreter = _message_interpreter()
+    interpreter.offline = False
 
     def run(msgs):
         raise litellm.exceptions.RateLimitError(
@@ -236,48 +298,78 @@ def test_respond_rate_limit_quota_shows_billing_message():
         )
 
     interpreter.llm.run = run
-    with mock.patch("interpreter.core.respond.display_markdown_message") as dm:
-        list(respond(interpreter))
+    with mock.patch("interpreter.core.respond.rich_print") as rich:
+        with pytest.raises(litellm.exceptions.RateLimitError):
+            list(respond(interpreter))
 
-    dm.assert_called_once()
-    assert "quota" in dm.call_args[0][0].lower()
+    assert "exceeded your current quota" in _panel_text(rich)
+    assert "rate-limited" in _hint_text(interpreter)
 
 
-def test_respond_model_access_prompt_switches_to_i_model():
-    """Accepting the 'no access' prompt switches the model to hosted `i`."""
+def test_respond_reports_a_mistyped_model_as_a_mistyped_model():
+    """A wrong model name is reported as a wrong model name, not a billing problem.
+
+    The provider says "The model 'gpt-4oo' does not exist or you do not have
+    access to it". The old handler looked for the literal substring "model does
+    not exist", which does not appear there, so it fell through to its default
+    branch and told the user to add a payment method.
+    """
     interpreter = _message_interpreter()
     interpreter.offline = False
+    interpreter.llm.model = "gpt-4oo"
+
+    def run(msgs):
+        raise Exception(
+            "litellm.BadRequestError: The model `gpt-4oo` does not exist "
+            "or you do not have access to it."
+        )
+
+    interpreter.llm.run = run
+    with mock.patch("interpreter.core.respond.rich_print") as rich:
+        with pytest.raises(Exception, match="does not exist"):
+            list(respond(interpreter))
+
+    rendered = _panel_text(rich)
+    assert "does not exist" in rendered
+    assert "payment method" not in rendered
+    assert "billing" not in rendered.lower()
+    assert "Check the model name" in _hint_text(interpreter)
+
+
+def test_respond_reraises_an_error_that_rejects_the_displayed_marker():
+    """An exception type that rejects new attributes still reaches the caller.
+
+    respond() marks the error it has already shown so the interactive loop does
+    not print it a second time. That marker is best-effort: when the exception's
+    type forbids new attributes, the provider's error must still propagate
+    rather than being replaced by the marker's AttributeError.
+    """
+
+    class ReadOnlyError(Exception):
+        def __setattr__(self, name, value):
+            raise AttributeError(f"{name} is read-only")
+
+    interpreter = _message_interpreter()
     interpreter.llm.model = "gpt-4o"
 
     def run(msgs):
-        raise Exception("You do not have access to this model")
+        raise ReadOnlyError("provider refused")
 
     interpreter.llm.run = run
-    with mock.patch("builtins.input", return_value="y"):
-        list(respond(interpreter))
-
-    assert interpreter.llm.model == "i"
-    assert "Model set to `i`" in interpreter.display_message.call_args_list[0][0][0]
-
-
-def test_respond_model_access_prompt_no_raises():
-    """Declining the 'no access' prompt re-raises the original error."""
-    interpreter = _message_interpreter()
-    interpreter.offline = False
-    interpreter.llm.model = "gpt-4o"
-
-    def run(msgs):
-        raise Exception("You do not have access to this model")
-
-    interpreter.llm.run = run
-    with mock.patch("builtins.input", return_value="n"):
-        with pytest.raises(Exception, match="have access"):
+    with mock.patch("interpreter.core.respond.rich_print"):
+        with pytest.raises(ReadOnlyError, match="provider refused"):
             list(respond(interpreter))
 
 
-def test_respond_offline_errors_are_re_raised():
-    """Offline sessions re-raise model-access errors rather than prompting."""
+def test_respond_error_does_not_prompt_or_change_the_model():
+    """An access error shows the provider's message and re-raises, with no prompt.
+
+    The old handler asked whether to switch to Open Interpreter's hosted `i`
+    model and blocked on input(), which also broke headless runs. Nothing is
+    asked and the configured model is left alone.
+    """
     interpreter = _message_interpreter()
+    interpreter.offline = False
     interpreter.llm.model = "gpt-4o"
 
     def run(msgs):
@@ -285,10 +377,181 @@ def test_respond_offline_errors_are_re_raised():
 
     interpreter.llm.run = run
     with mock.patch("builtins.input") as prompt:
-        with pytest.raises(Exception, match="have access"):
-            list(respond(interpreter))
+        with mock.patch("interpreter.core.respond.rich_print"):
+            with pytest.raises(Exception, match="have access"):
+                list(respond(interpreter))
 
     prompt.assert_not_called()
+    assert interpreter.llm.model == "gpt-4o"
+    assert "account has access" in _hint_text(interpreter)
+
+
+def test_respond_generic_error_adds_no_hint():
+    """An unrecognized failure shows only the provider's panel, with no guessed advice."""
+    interpreter = _message_interpreter()
+    interpreter.offline = False
+
+    def run(msgs):
+        raise Exception("something odd happened")
+
+    interpreter.llm.run = run
+    with mock.patch("interpreter.core.respond.rich_print"):
+        with pytest.raises(Exception, match="something odd"):
+            list(respond(interpreter))
+
+    assert "Hint:" not in _hint_text(interpreter)
+
+
+def test_respond_auth_hint_mentions_a_profile_api_key():
+    """When llm.api_key is configured, the auth hint explains the provider mismatch."""
+    import litellm
+
+    interpreter = _message_interpreter()
+    interpreter.offline = False
+    interpreter.llm.api_key = "configured"
+
+    def run(msgs):
+        raise litellm.exceptions.AuthenticationError(
+            "invalid key", "anthropic", "claude"
+        )
+
+    interpreter.llm.run = run
+    with mock.patch("interpreter.core.respond.rich_print"):
+        with pytest.raises(litellm.exceptions.AuthenticationError):
+            list(respond(interpreter))
+
+    assert "llm.api_key" in _hint_text(interpreter)
+
+
+def test_respond_not_found_error_hints_at_the_model_name():
+    """A 404 from the provider adds a model-name hint without billing advice."""
+    import litellm
+
+    interpreter = _message_interpreter()
+    interpreter.offline = False
+
+    def run(msgs):
+        raise litellm.exceptions.NotFoundError("model not found", "openai", "gpt-x")
+
+    interpreter.llm.run = run
+    with mock.patch("interpreter.core.respond.rich_print"):
+        with pytest.raises(litellm.exceptions.NotFoundError):
+            list(respond(interpreter))
+
+    assert "Check the model name" in _hint_text(interpreter)
+    assert "billing" not in _hint_text(interpreter).lower()
+
+
+def test_display_provider_error_names_the_exception_type_when_there_is_no_message():
+    """A provider that raises without a message still produces a usable panel.
+
+    Empty-string errors are rare but real; an empty box tells the user nothing
+    about what failed.
+    """
+    with mock.patch("interpreter.core.respond.rich_print") as rich:
+        display_provider_error(Exception(""))
+
+    assert "Exception" in _panel_text(rich)
+
+
+def test_display_provider_error_unwraps_an_html_body():
+    """An HTML error page is converted to readable text instead of shown as markup.
+
+    Gateways commonly answer a failed request with an HTML page. Rendered as
+    Markdown, the markup is noise that buries the status line the user needs.
+    """
+    error = (
+        "litellm.APIError: OpenrouterException - <!DOCTYPE html><html><body>"
+        "<h1>502 Bad Gateway</h1></body></html>"
+    )
+    rendered = str(_error_body(error))
+
+    assert "502 Bad Gateway" in rendered
+    assert "OpenrouterException" in rendered
+    assert "<!DOCTYPE" not in rendered
+
+
+def test_display_provider_error_leaves_plain_text_alone():
+    """A normal error message is passed through untouched."""
+    error = "litellm.BadRequestError: unsupported parameter: 'reasoning_effort'"
+    assert _error_body(error) == error
+
+
+def test_display_provider_error_preserves_diagnostic_tokens():
+    """Plain provider text must be rendered literally, not parsed as Markdown.
+
+    Rich Markdown drops tokens like ``<image>``, turning an actionable provider
+    message into a confusing one. The panel must use Text for plain errors and
+    the rendered output must still contain the token.
+    """
+    error = Exception("Unexpected token <image> in prompt")
+    with mock.patch("interpreter.core.respond.rich_print") as rich:
+        display_provider_error(error)
+
+    panel = rich.call_args[0][0]
+    assert isinstance(panel.renderable, Text)
+    assert "<image>" in _render_panel(panel)
+
+
+def test_display_provider_error_uses_markdown_for_converted_html():
+    """HTML error pages stay readable after being converted to Markdown."""
+    error = Exception(
+        "litellm.APIError: OpenrouterException - <!DOCTYPE html><html><body>"
+        "<h1>502 Bad Gateway</h1></body></html>"
+    )
+    with mock.patch("interpreter.core.respond.rich_print") as rich:
+        display_provider_error(error)
+
+    panel = rich.call_args[0][0]
+    assert isinstance(panel.renderable, Markdown)
+    rendered = _render_panel(panel)
+    assert "502 Bad Gateway" in rendered
+    assert "<h1>" not in rendered
+
+
+def test_display_provider_error_escapes_unencodable_text(capsys):
+    """Strict ASCII stdout must still get a readable, non-crashing error panel.
+
+    A provider message can contain characters the terminal cannot encode. The
+    first rendering raises UnicodeEncodeError; the escaped fallback must print
+    the message instead, so display_provider_error does not replace the
+    original provider failure.
+    """
+    encoding_error = UnicodeEncodeError(
+        "ascii", "modèle", 0, 1, "ordinal not in range(128)"
+    )
+    with mock.patch(
+        "interpreter.core.respond.rich_print", side_effect=encoding_error
+    ):
+        display_provider_error(Exception("modèle 不可用"))
+
+    rendered = capsys.readouterr().out
+    assert "mod\\xe8le" in rendered
+    assert "\\u4e0d\\u53ef\\u7528" in rendered
+    assert "Provider error" in rendered
+
+
+def test_display_provider_error_never_masks_the_original_error():
+    """Even when Rich cannot print either panel, display fails silently."""
+    encoding_error = UnicodeEncodeError(
+        "ascii", "modèle", 0, 1, "ordinal not in range(128)"
+    )
+    with mock.patch("interpreter.core.respond.rich_print", side_effect=encoding_error):
+        display_provider_error(Exception("modèle 不可用"))
+
+
+def test_respond_offline_errors_are_re_raised():
+    """Offline sessions re-raise errors rather than swallowing them."""
+    interpreter = _message_interpreter()
+    interpreter.llm.model = "gpt-4o"
+
+    def run(msgs):
+        raise Exception("You do not have access to this model")
+
+    interpreter.llm.run = run
+    with mock.patch("interpreter.core.respond.rich_print"):
+        with pytest.raises(Exception, match="have access"):
+            list(respond(interpreter))
 
 
 def test_respond_rewrites_import_computer():
@@ -548,3 +811,153 @@ def test_alias_normalization_updates_the_code_message_not_trailing_reasoning():
 
     assert code["format"] == "python"
     assert "format" not in reasoning
+
+
+def test_error_body_without_prefix_returns_converted_body():
+    """An error that starts with markup converts without a prefix line.
+
+    When there is no exception text before the HTML marker, the converted
+    body stands alone instead of gaining a leading blank line.
+    """
+    error = "<!DOCTYPE html><html><body><h1>502 Bad Gateway</h1></body></html>"
+    rendered = str(_error_body(error))
+
+    assert "502 Bad Gateway" in rendered
+    assert "<!DOCTYPE" not in rendered
+
+
+def test_error_body_returns_original_when_conversion_fails(monkeypatch):
+    """A crashing HTML converter falls back to the raw error text.
+
+    The panel must never hide the provider's message behind a converter
+    bug, so _error_body returns the input untouched on failure.
+    """
+    import interpreter.core.respond as respond_module
+
+    class _BoomConverter:
+        body_width = 0
+
+        def handle(self, *_args, **_kwargs):
+            raise ValueError("converter blew up")
+
+    monkeypatch.setattr(respond_module.html2text, "HTML2Text", _BoomConverter)
+    error = "litellm.APIError: Problem - <!DOCTYPE html><html><body>x</body></html>"
+
+    assert _error_body(error) == error
+
+
+def test_error_body_returns_original_when_conversion_yields_no_text(monkeypatch):
+    """A converter that strips the whole page must not blank out the error.
+
+    _error_body_parts only switches to Markdown when it has text to show; an
+    empty conversion falls back to the original string so the panel still
+    names the failure instead of rendering an empty box.
+    """
+    import interpreter.core.respond as respond_module
+
+    class _EmptyConverter:
+        body_width = 0
+
+        def handle(self, *_args, **_kwargs):
+            return "   "
+
+    monkeypatch.setattr(respond_module.html2text, "HTML2Text", _EmptyConverter)
+    error = "<!DOCTYPE html><html><body></body></html>"
+
+    assert _error_body(error) == error
+
+
+def test_display_provider_error_survives_a_failing_buffer_clear(monkeypatch):
+    """Clearing Rich's poisoned buffer is best-effort, not a new failure path.
+
+    A console without a clearable buffer must not replace the provider's error
+    with a cleanup exception; the escaped fallback still renders on a fresh
+    ASCII console.
+    """
+    import interpreter.core.respond as respond_module
+
+    encoding_error = UnicodeEncodeError(
+        "ascii", "modèle", 0, 1, "ordinal not in range(128)"
+    )
+
+    class _NoBufferConsole:
+        class _buffer:
+            @staticmethod
+            def clear():
+                raise RuntimeError("no buffer")
+
+    printed = []
+
+    class _RecordingConsole:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def print(self, renderable):
+            printed.append(renderable)
+
+    monkeypatch.setattr(
+        respond_module, "rich_print", mock.Mock(side_effect=encoding_error)
+    )
+    monkeypatch.setattr(respond_module, "get_console", lambda: _NoBufferConsole())
+    monkeypatch.setattr(respond_module, "Console", _RecordingConsole)
+
+    display_provider_error(Exception("modèle 不可用"))
+
+    assert len(printed) == 1
+    assert "mod\\xe8le" in printed[0].renderable.plain
+
+
+def test_display_provider_error_falls_back_to_stderr_when_the_console_is_dead(
+    monkeypatch, capsys
+):
+    """If even the fresh ASCII console fails, the message still reaches stderr.
+
+    Losing the panel is acceptable; losing the provider's message is not.
+    """
+    import interpreter.core.respond as respond_module
+
+    encoding_error = UnicodeEncodeError(
+        "ascii", "modèle", 0, 1, "ordinal not in range(128)"
+    )
+
+    class _BrokenConsole:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def print(self, *_args, **_kwargs):
+            raise RuntimeError("console is dead")
+
+    monkeypatch.setattr(
+        respond_module, "rich_print", mock.Mock(side_effect=encoding_error)
+    )
+    monkeypatch.setattr(respond_module, "Console", _BrokenConsole)
+
+    display_provider_error(Exception("modèle 不可用"))
+
+    err = capsys.readouterr().err
+    assert "Provider error:" in err
+    assert "mod\\xe8le" in err
+
+
+def test_display_provider_error_swallows_a_failing_last_resort_print(monkeypatch):
+    """A closed stderr must not let error display mask the original failure."""
+    import interpreter.core.respond as respond_module
+
+    encoding_error = UnicodeEncodeError(
+        "ascii", "modèle", 0, 1, "ordinal not in range(128)"
+    )
+
+    class _BrokenConsole:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def print(self, *_args, **_kwargs):
+            raise RuntimeError("console is dead")
+
+    monkeypatch.setattr(
+        respond_module, "rich_print", mock.Mock(side_effect=encoding_error)
+    )
+    monkeypatch.setattr(respond_module, "Console", _BrokenConsole)
+    monkeypatch.setattr("builtins.print", mock.Mock(side_effect=OSError("closed")))
+
+    display_provider_error(Exception("modèle 不可用"))

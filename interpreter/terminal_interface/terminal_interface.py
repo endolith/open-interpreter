@@ -45,6 +45,31 @@ except:
     pass
 
 
+def _end_active_block(active_block):
+    """End a render block without letting its own failure escape.
+
+    CodeBlock.end() can repeat the rendering error that got us here (for
+    example, unbalanced markup such as ``[/unexpected]``). Error recovery must
+    still report the original failure and return to the prompt, so cleanup is
+    best-effort and the caller can clear its reference unconditionally.
+    """
+    if active_block is not None:
+        try:
+            active_block.end()
+        except Exception:
+            # CodeBlock.end() refreshes before BaseBlock.end() reaches
+            # live.stop(). If that refresh fails, the live display stays
+            # started and Rich keeps stdout redirected, so even reporting the
+            # original error can raise the same rendering failure. Stop the
+            # display directly; Live.stop() restores redirected streams in its
+            # own finally block even when its final refresh also fails.
+            try:
+                active_block.live.stop()
+            except Exception:
+                pass
+    return None
+
+
 def terminal_interface(interpreter, message):
     # Auto run and offline (this.. this isn't right) don't display messages.
     # Probably worth abstracting this to something like "debug_cli" at some point.
@@ -551,16 +576,32 @@ def terminal_interface(interpreter, message):
 
         except KeyboardInterrupt:
             # Exit gracefully
-            if "active_block" in locals() and active_block:
-                active_block.end()
-                active_block = None
+            if "active_block" in locals():
+                active_block = _end_active_block(active_block)
 
             if interactive:
                 # (this cancels LLM, returns to the interactive "> " input)
                 continue
             else:
                 break
-        except:
+        except Exception as e:
+            # A provider error mid-turn should return to the prompt, not kill
+            # the CLI. Mirror the KeyboardInterrupt branch: close any active
+            # block, continue when interactive, re-raise otherwise.
+            if "active_block" in locals():
+                active_block = _end_active_block(active_block)
+
+            # respond() already showed provider errors in their panel. Any
+            # other failure (render/display/etc.) would otherwise return the
+            # user to a prompt with no explanation.
+            if not getattr(e, "_oi_provider_error_displayed", False):
+                interpreter.display_message(
+                    f"> **Error:** {type(e).__name__}: {e}"
+                )
+
             if interpreter.debug:
                 system_info(interpreter)
+
+            if interactive:
+                continue
             raise

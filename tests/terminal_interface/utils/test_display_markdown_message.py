@@ -1,7 +1,10 @@
+import io
+
 import pytest
 from interpreter.terminal_interface.utils.display_markdown_message import (
     display_markdown_message,
 )
+from rich.console import Console
 
 
 def test_display_markdown_message_renders_without_error(capsys):
@@ -114,6 +117,32 @@ def test_unicode_encode_error_falls_back_to_a_plain_line(capsys):
     assert "Error displaying line: unencodable line" in out
 
 
+def test_unicode_encode_error_clears_the_rich_console_buffer(capsys):
+    """A failed Rich write must not poison later output on the same console.
+
+    Rich keeps the unencodable segment in its global buffer. Without clearing
+    it, the provider hint that follows an error panel retries the failed hint
+    decoration and raises again on strict ASCII stdout.
+    """
+    raw = io.BytesIO()
+    stream = io.TextIOWrapper(raw, encoding="ascii", errors="strict", write_through=True)
+    console = Console(
+        file=stream,
+        force_terminal=False,
+        color_system=None,
+        width=80,
+        legacy_windows=False,
+    )
+    with mock.patch.object(dmm, "rich_print", console.print):
+        with mock.patch.object(dmm, "get_console", return_value=console):
+            dmm.display_markdown_message("bad modèle line")
+            console.print("later ASCII output")
+
+    stream.flush()
+    assert b"later ASCII output" in raw.getvalue()
+    assert "Error displaying line:" in capsys.readouterr().out
+
+
 def test_non_unicode_errors_are_not_swallowed():
     """Only UnicodeEncodeError is caught; other exceptions keep propagating.
 
@@ -196,3 +225,21 @@ def test_surrogate_line_degrades_to_escaped_placeholder(capsys):
 def test_real_surrogate_line_does_not_raise(capsys):
     """End to end: a lone surrogate in the message never escapes display (issue #384)."""
     dmm.display_markdown_message("bad \ud800 line")
+
+
+def test_a_failing_console_lookup_does_not_block_the_fallback(capsys):
+    """Clearing the poisoned buffer is best-effort when no console is available.
+
+    get_console() can itself fail (for example on a detached stream). The
+    escaped line must still print so one bad character never aborts the
+    display path.
+    """
+    with mock.patch.object(
+        dmm, "rich_print", side_effect=UnicodeEncodeError("ascii", "x", 0, 1, "boom")
+    ):
+        with mock.patch.object(
+            dmm, "get_console", side_effect=RuntimeError("no console")
+        ):
+            assert dmm.display_markdown_message("unencodable line") is None
+
+    assert "Error displaying line: unencodable line" in capsys.readouterr().out
