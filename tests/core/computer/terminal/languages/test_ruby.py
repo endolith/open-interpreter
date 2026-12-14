@@ -152,6 +152,38 @@ def test_ruby_terminate_kills_the_cmd_wrapper_tree_on_windows(monkeypatch):
     ]
 
 
+def test_ruby_terminate_survives_a_failing_taskkill(monkeypatch):
+    """A failing taskkill must not skip the base cleanup.
+
+    taskkill can fail (missing binary, locked process, timeout); teardown still
+    has to reap the wrapper and close the streams, so terminate() swallows the
+    error and always calls the base implementation.
+    """
+
+    def failing_run(argv, **kwargs):
+        raise OSError("taskkill not found")
+
+    base_terminate = mock.Mock()
+    monkeypatch.setattr(
+        "interpreter.core.computer.terminal.languages.ruby.subprocess.run",
+        failing_run,
+    )
+    monkeypatch.setattr(
+        "interpreter.core.computer.terminal.languages.ruby.os.name", "nt"
+    )
+    monkeypatch.setattr(
+        "interpreter.core.computer.terminal.languages.subprocess_language.SubprocessLanguage.terminate",
+        base_terminate,
+    )
+    ruby = Ruby()
+    ruby._launched_through_cmd = True
+    ruby.process = mock.Mock(pid=4321)
+
+    ruby.terminate()
+
+    base_terminate.assert_called_once()
+
+
 def test_ruby_detect_end_of_execution_covers_error_marker():
     """The Ruby end detector treats both the end and error markers as completion.
 
