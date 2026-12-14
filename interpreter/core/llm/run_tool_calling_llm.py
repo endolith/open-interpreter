@@ -88,6 +88,17 @@ def _queued_call_owns_index(llm, entry_index):
     return any(queued.get("index") == entry_index for queued in queue)
 
 
+def _queued_call_owns_id(llm, entry_id):
+    """Whether a call waiting in the queue already claimed this id.
+
+    Explicit ids are authoritative, so a late id on the primary call must
+    not be adopted when a queued call already owns it: the fragment is that
+    queued call's continuation, not the primary's.
+    """
+    queue = getattr(llm.interpreter, "_pending_tool_calls", None) or ()
+    return any(entry_id in (queued.get("ids") or ()) for queued in queue)
+
+
 def _queue_extra_tool_call(llm, entry, key):
     """Stash one extra parallel tool call for a later turn.
 
@@ -447,13 +458,18 @@ def run_tool_calling_llm(llm, request_params):
                     if entry_id is not None:
                         if entry_id in primary_call_ids:
                             belongs = True
-                        elif not primary_call_ids and (
-                            entry_index is None
-                            or primary_call_index is None
-                            or entry_index == primary_call_index
+                        elif (
+                            not primary_call_ids
+                            and not _queued_call_owns_id(llm, entry_id)
+                            and (
+                                entry_index is None
+                                or primary_call_index is None
+                                or entry_index == primary_call_index
+                            )
                         ):
                             # The call opened without an id; it may still
-                            # receive one with a later fragment.
+                            # receive one with a later fragment unless that
+                            # id already names a queued call.
                             belongs = True
                     elif entry_index is not None:
                         # An index-only fragment continues whichever call
@@ -469,9 +485,16 @@ def run_tool_calling_llm(llm, request_params):
                             or entry_index == primary_call_index
                         )
                     else:
-                        # A lone identity-less entry is a continuation, not a
-                        # new call.
-                        belongs = len(entries) == 1
+                        # An identity-less entry continues the active call.
+                        # When a parallel call is queued, queue regardless of
+                        # chunk shape (the multi-entry case already routes it
+                        # through _queue_extra_tool_call, which attaches it to
+                        # the latest queued call). Only with nothing queued
+                        # does a lone entry fall back to the primary call.
+                        belongs = len(entries) == 1 and not (
+                            getattr(llm.interpreter, "_pending_tool_calls", None)
+                            or ()
+                        )
                     if belongs:
                         primary_entries.append((key, entry))
                         if entry_id is not None:

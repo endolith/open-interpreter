@@ -307,8 +307,11 @@ def respond(interpreter):
                     if code != last_unsupported_code:
                         last_unsupported_code = code
                         continue
-                    else:
-                        break
+                    if getattr(interpreter, "_pending_tool_calls", None):
+                        # Do not strand queued sibling calls when the primary
+                        # response repeats an unsupported block.
+                        continue
+                    break
 
                 # Is there any code at all?
                 if code.strip() == "":
@@ -320,6 +323,11 @@ def respond(interpreter):
                     }
                     # Without breaking, the loop re-enters this branch forever because
                     # the code message is still empty.
+                    if getattr(interpreter, "_pending_tool_calls", None):
+                        # Empty primary code must not strand queued siblings;
+                        # the warning is stored, so the next iteration can
+                        # serve the queue.
+                        continue
                     break
 
                 # Yield a message, such that the user can stop code execution if they want to

@@ -46,6 +46,7 @@ def _interpreter_with_code(code, language="python"):
         os=False,
         display_message=mock.Mock(),
         max_budget=0,
+        max_output=2800,
     )
 
 
@@ -137,3 +138,85 @@ def test_no_code_turn_serves_the_next_queued_call():
     assert "print(2)" in code
     assert interpreter._pending_tool_calls == []
     assert len(calls) >= 2
+
+
+def _execute_call(code, language="python", call_id="call_2"):
+    return {
+        "id": call_id,
+        "name": "execute",
+        "arguments": json.dumps({"language": language, "code": code}),
+    }
+
+
+def _code_chunk(code, language="python"):
+    return {"type": "code", "format": language, "content": code}
+
+
+def _record_computer_runs(interpreter):
+    executed = []
+
+    def computer_run(language, code, **kwargs):
+        executed.append((language, code))
+        return iter([])
+
+    interpreter.computer.run = computer_run
+    return executed
+
+
+def test_whitespace_only_primary_serves_pending_tool_call():
+    """Whitespace-only primary code must not strand queued sibling calls.
+
+    The warning is stored in the transcript, so continuing lets the next
+    iteration see no pending code message and serve the queued call.
+    """
+    interpreter = _interpreter_with_code("   ")
+    interpreter._pending_tool_calls = [_execute_call("print(2)")]
+    executed = _record_computer_runs(interpreter)
+
+    def run(messages):
+        if interpreter._pending_tool_calls:
+            interpreter._pending_tool_calls.pop(0)
+            yield _code_chunk("print(2)")
+
+    interpreter.llm.run = run
+
+    chunks = _drive(interpreter)
+
+    assert ("python", "print(2)") in executed
+    assert interpreter._pending_tool_calls == []
+    assert any("empty" in (chunk.get("content") or "").lower() for chunk in chunks)
+
+
+def test_repeated_unsupported_code_with_queue_serves_pending_tool_call():
+    """A repeated unsupported primary call must not strand queued siblings.
+
+    The first occurrence warns and retries. When the same unsupported block
+    recurs while a queued call remains, the loop continues to serve it
+    instead of breaking.
+    """
+    interpreter = _interpreter_without_code()
+    executed = _record_computer_runs(interpreter)
+    calls = []
+
+    def run(messages):
+        calls.append(messages)
+        if len(calls) == 1:
+            interpreter._pending_tool_calls.extend(
+                [
+                    _execute_call("puts 1", language="ruby", call_id="call_2"),
+                    _execute_call("print(2)", language="python", call_id="call_3"),
+                ]
+            )
+            yield _code_chunk("puts 1", language="ruby")
+            return
+        if interpreter._pending_tool_calls:
+            pending = interpreter._pending_tool_calls.pop(0)
+            arguments = json.loads(pending["arguments"])
+            yield _code_chunk(arguments["code"], language=arguments["language"])
+
+    interpreter.llm.run = run
+
+    _drive(interpreter)
+
+    assert ("python", "print(2)") in executed
+    assert interpreter._pending_tool_calls == []
