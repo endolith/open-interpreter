@@ -494,6 +494,14 @@ def respond(interpreter):
 
                 continue
 
+            if getattr(interpreter, "_pending_tool_calls", None):
+                # A response can queue complete calls and still yield no code,
+                # for example when the selected primary call arrived with no
+                # arguments. Ending here would leave those calls pending until
+                # the next user turn drops them as stale, so serve the next
+                # queued call instead of reporting the turn finished.
+                continue
+
             # Doesn't want to run code. We're done!
             break
 

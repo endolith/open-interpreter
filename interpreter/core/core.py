@@ -242,6 +242,12 @@ class OpenInterpreter:
             # List (this is like the OpenAI API)
             elif isinstance(message, list):
                 self.messages = message
+                # Replacing the history starts a different conversation, so
+                # calls queued against the old one must not replay into it.
+                # The runner's new-user-turn check cannot catch this: it only
+                # fires when the new history ends in a user message, and a
+                # replacement may well end in computer output.
+                self._pending_tool_calls = []
 
             # Now that the user's messages have been added, we set last_messages_count.
             # This way we will only return the messages after what they added.

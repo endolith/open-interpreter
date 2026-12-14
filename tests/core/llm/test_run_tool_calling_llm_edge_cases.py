@@ -491,6 +491,37 @@ def test_reset_clears_pending_tool_calls():
     assert interpreter._pending_tool_calls == []
 
 
+
+def test_replaced_history_clears_pending_tool_calls():
+    """Replacing the history drops queued calls from the old conversation.
+
+    chat(replacement_history, display=False) swaps interpreter.messages for a
+    different conversation. Calls queued against the old one would otherwise
+    replay into it, and the runner's new-user-turn check cannot catch that: it
+    only fires when the replacement ends in a user message, while a replacement
+    may well end in computer output.
+    """
+    from interpreter.core.core import OpenInterpreter
+
+    interpreter = OpenInterpreter.__new__(OpenInterpreter)
+    interpreter.messages = [{"role": "user", "content": "old"}]
+    interpreter.last_messages_count = 1
+    interpreter.conversation_history = False
+    interpreter._pending_tool_calls = [{"id": "stale"}]
+    replacement = [
+        {"role": "user", "type": "message", "content": "old"},
+        {"role": "assistant", "type": "code", "format": "python", "content": "1+1"},
+        {"role": "computer", "type": "console", "format": "output", "content": "2"},
+    ]
+
+    with mock.patch.object(
+        OpenInterpreter, "_respond_and_store", lambda self: iter(())
+    ):
+        list(interpreter._streaming_chat(message=replacement, display=False))
+
+    assert interpreter.messages is replacement
+    assert interpreter._pending_tool_calls == []
+
 def test_changed_user_messages_clear_stale_queued_calls():
     """Queued calls are served on an unchanged retry, cleared on new input.
 
