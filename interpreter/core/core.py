@@ -26,6 +26,9 @@ from .utils.truncate_output import truncate_output
 _CONVERSATION_AUTO_TITLE_MIN_USER_MESSAGES = 2
 # Slug segment before `__` + date (sanitized in code; navigator stays readable).
 _CONVERSATION_TITLE_SLUG_MAX_LEN = 80
+# Per-component filename limit: ext4, APFS, and tmpfs use 255 bytes, NTFS 255
+# UTF-16 units. `os.pathconf` only exists on Unix, so Windows uses this value.
+_CONVERSATION_FILENAME_MAX_BYTES = 255
 # Per-turn cap so code or tool dumps do not dominate the title prompt.
 _CONVERSATION_TITLE_TRANSCRIPT_CHUNK_CHARS = 2500
 _CONVERSATION_TITLE_TRANSCRIPT_TOTAL_CHARS = 12000
@@ -309,6 +312,41 @@ class OpenInterpreter:
             s = s[:max_len]
         return s.rstrip("._-")
 
+    def _conversation_filename_byte_budget(self):
+        """Return the conversation directory's per-component filename limit.
+
+        ext4, APFS, and tmpfs count 255 bytes and NTFS 255 UTF-16 units, so a
+        UTF-8 byte budget is safe on every supported platform. `os.pathconf`
+        only exists on Unix; Windows gets the standard 255-unit limit.
+        """
+        try:
+            return os.pathconf(self.conversation_history_path, "PC_NAME_MAX")
+        except (AttributeError, OSError, ValueError):
+            return _CONVERSATION_FILENAME_MAX_BYTES
+
+    def _conversation_title_filename(self, slug, date_segment, collision_index=0):
+        """Build a title's JSON filename, trimmed to fit the filesystem.
+
+        The slug is the only part of a conversation filename that varies, so
+        it absorbs the difference when the date, a collision suffix, or the
+        `.reserve` sentinel created beside the JSON would push the name past
+        the per-component limit. Trimming by UTF-8 length rather than by
+        character count is what keeps a CJK title from failing with
+        `ENAMETOOLONG` although its character count looks short.
+        """
+        collision_suffix = "" if collision_index == 0 else f"_{collision_index}"
+        fixed = f"__{date_segment}{collision_suffix}.json"
+        available = (
+            self._conversation_filename_byte_budget()
+            - len(fixed.encode("utf-8"))
+            - len(".reserve")
+        )
+        encoded = slug.encode("utf-8")
+        if len(encoded) > available:
+            slug = encoded[: max(available, 0)].decode("utf-8", "ignore")
+            slug = slug.rstrip("._-")
+        return f"{slug}{fixed}"
+
     def _reserve_conversation_path(self, path):
         """Mark a conversation path as being written.
 
@@ -429,7 +467,7 @@ class OpenInterpreter:
         if not sep or not date_segment:
             date_segment = datetime.now().strftime("%B_%d_%Y_%H-%M-%S")
 
-        new_filename = f"{slug}__{date_segment}.json"
+        new_filename = self._conversation_title_filename(slug, date_segment)
         old_path = os.path.join(
             self.conversation_history_path, self.conversation_filename
         )
@@ -503,7 +541,7 @@ class OpenInterpreter:
         if not slug:
             return
 
-        base_filename = f"{slug}__{date_segment}.json"
+        base_filename = self._conversation_title_filename(slug, date_segment)
         if base_filename == self.conversation_filename:
             return
 
@@ -512,7 +550,9 @@ class OpenInterpreter:
             if collision_index == 0:
                 new_filename = base_filename
             else:
-                new_filename = f"{slug}__{date_segment}_{collision_index}.json"
+                new_filename = self._conversation_title_filename(
+                    slug, date_segment, collision_index
+                )
             collision_index += 1
 
             new_path = os.path.join(self.conversation_history_path, new_filename)
