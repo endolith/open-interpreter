@@ -45,6 +45,10 @@ _CONVERSATION_TITLE_TRANSCRIPT_OMITTED_MARKER = (
 
 def _conversation_title_transcript_trim_to_cap(body, cap):
     """Keep start and end of the transcript under ``cap`` chars so topics that drift still surface."""
+    if cap <= 0:
+        # `body[-0:]` is the whole body, not an empty slice, so a zero or
+        # negative budget has to be handled before the length check.
+        return ""
     if len(body) <= cap:
         return body
     marker = _CONVERSATION_TITLE_TRANSCRIPT_OMITTED_MARKER
@@ -419,11 +423,23 @@ class OpenInterpreter:
         it had, leaving the conversation that took over the old file intact.
         """
         stem = final_path[: -len(".json")]
+        name_max = self._conversation_filename_byte_budget()
         for index in range(2, 102):
             candidate = f"{stem}_{index}.json"
+            if len((candidate + ".reserve").encode("utf-8")) > name_max:
+                # The stem was already near the per-component limit, so any
+                # numbered sibling is uncreatable. Numbering longer makes this
+                # worse, so fall through to the short mkstemp name instead of
+                # raising ENAMETOOLONG out of the save.
+                break
             if os.path.lexists(candidate):
                 continue
-            reserved = self._reserve_conversation_path(candidate)
+            try:
+                reserved = self._reserve_conversation_path(candidate)
+            except OSError:
+                # Same reason: an unusable name must not escape as an error
+                # from a save that has not happened yet.
+                break
             if reserved is None:
                 continue
             if os.path.lexists(candidate):

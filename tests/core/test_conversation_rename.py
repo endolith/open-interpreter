@@ -774,6 +774,20 @@ def test_title_transcript_trim_handles_tiny_cap():
     assert _conversation_title_transcript_trim_to_cap(body, 20) == body[-20:]
 
 
+def test_title_transcript_trim_handles_nonpositive_cap():
+    """A zero or negative cap yields nothing instead of the whole transcript.
+
+    `body[-0:]` is the entire string, and a negative cap is likewise not a
+    request for text. Sending a full transcript to the title model when the
+    configured budget is exhausted defeats the cap.
+    """
+    from interpreter.core.core import _conversation_title_transcript_trim_to_cap
+
+    body = "a" * 50 + "tail"
+    assert _conversation_title_transcript_trim_to_cap(body, 0) == ""
+    assert _conversation_title_transcript_trim_to_cap(body, -5) == ""
+
+
 def test_title_transcript_clips_individual_messages():
     """Per-message clipping caps long code/tool dumps."""
     oi = OpenInterpreter()
@@ -1261,6 +1275,56 @@ def test_conversation_title_filename_budgets_collision_suffixes(tmp_path):
     name_max = oi._conversation_filename_byte_budget()
     assert filename.endswith(f"__{date_segment}_100.json")
     assert len((filename + ".reserve").encode("utf-8")) <= name_max
+
+
+def test_replacement_name_falls_back_when_numbering_exceeds_the_budget(tmp_path):
+    """A near-limit stem must not make the replacement save raise ENAMETOOLONG.
+
+    Replacement names are built by appending `_{n}` to the existing stem. When
+    the stem already fills the per-component budget, every numbered sibling is
+    uncreatable, so the save has to use the short mkstemp name instead.
+    """
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+
+    stem = "x" * 50 + "__January_01_2025_12-00-00"
+    final_path = str(tmp_path / f"{stem}.json")
+    with mock.patch.object(oi, "_conversation_filename_byte_budget", return_value=60):
+        replacement = oi._reserve_replacement_conversation(final_path)
+
+    assert replacement is not None
+    filename, reservation = replacement
+    try:
+        assert filename.startswith(".conversation_")
+        assert len((filename + ".reserve").encode("utf-8")) <= 60
+        assert os.path.basename(reservation) == filename + ".reserve"
+    finally:
+        oi._release_conversation_reservation(reservation)
+
+
+def test_replacement_name_falls_back_when_reserving_raises(tmp_path):
+    """An OSError while reserving a sibling name must not abort the save.
+
+    The replacement runs from the save's cleanup, so an exception there would
+    mask the outcome of a save that has not happened yet.
+    """
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    final_path = str(tmp_path / "untitled__January_01_2025_12-00-00.json")
+
+    with mock.patch.object(
+        oi,
+        "_reserve_conversation_path",
+        side_effect=OSError(errno.ENAMETOOLONG, "name too long"),
+    ):
+        replacement = oi._reserve_replacement_conversation(final_path)
+
+    assert replacement is not None
+    filename, reservation = replacement
+    try:
+        assert filename.startswith(".conversation_")
+    finally:
+        oi._release_conversation_reservation(reservation)
 
 
 def test_rename_fits_an_over_long_utf8_title(tmp_path):
