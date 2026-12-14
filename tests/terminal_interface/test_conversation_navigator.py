@@ -35,7 +35,14 @@ def test_conversation_navigator_loads_selected_conversation(tmp_path):
         messages=[],
         chat=mock.Mock(),
         conversation_filename=None,
+        _conversation_title_upgraded=False,
     )
+    seen = {}
+
+    def capture_chat():
+        seen["upgraded"] = interpreter._conversation_title_upgraded
+
+    interpreter.chat = mock.Mock(side_effect=capture_chat)
 
     with mock.patch(
         "interpreter.terminal_interface.conversation_navigator.get_storage_path",
@@ -52,6 +59,8 @@ def test_conversation_navigator_loads_selected_conversation(tmp_path):
 
     assert interpreter.messages == messages
     interpreter.chat.assert_called_once()
+    # A resumed conversation already has a name; auto-titling must not rename it.
+    assert seen["upgraded"] is True
 
 
 def test_open_folder_linux():

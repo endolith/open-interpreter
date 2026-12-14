@@ -169,10 +169,13 @@ class OpenInterpreter:
         self.loop_message = loop_message
         self.loop_breakers = loop_breakers
 
-        # Conversation history
+        # Conversation history. The path must be set before the filename: the
+        # filename setter records which file the name currently points at.
         self.conversation_history = conversation_history
-        self.conversation_filename = conversation_filename
+        self._conversation_file_identity = None
+        self._conversation_lock = threading.RLock()
         self.conversation_history_path = conversation_history_path
+        self.conversation_filename = conversation_filename
         self._conversation_title_upgraded = False
 
         # OS control mode related attributes
@@ -233,6 +236,10 @@ class OpenInterpreter:
     def _is_user_message_for_conversation_title(self, m):
         if m.get("role") != "user":
             return False
+        # A message addressed elsewhere is output for another recipient (for
+        # example a terminal prompt), not something the user said.
+        if m.get("recipient", "assistant") != "assistant":
+            return False
         # Image turns carry the base64 payload in "content": counting them
         # inflates the user-message threshold and floods the title prompt.
         if m.get("type", "message") != "message":
@@ -251,6 +258,10 @@ class OpenInterpreter:
 
     def _is_assistant_message_for_conversation_title(self, m):
         if m.get("role") != "assistant":
+            return False
+        # Tool and computer output is addressed to someone other than the user;
+        # it is not the model's reply and does not belong in a title prompt.
+        if m.get("recipient", "assistant") != "assistant":
             return False
         if m.get("type") == "review":
             return False
@@ -312,6 +323,35 @@ class OpenInterpreter:
             s = s[:max_len]
         return s.rstrip("._-")
 
+    @property
+    def conversation_filename(self):
+        return self._conversation_filename
+
+    @conversation_filename.setter
+    def conversation_filename(self, value):
+        """Set the current conversation file and remember which file it is.
+
+        The identity (device, inode) lets a later save notice that the file
+        behind an established name was replaced by a different conversation
+        while this one was open, instead of overwriting it.
+        """
+        self._conversation_filename = value
+        self._conversation_file_identity = None
+        path = getattr(self, "conversation_history_path", None)
+        if value and path:
+            self._conversation_file_identity = self._conversation_file_identity_at(
+                os.path.join(path, value)
+            )
+
+    @staticmethod
+    def _conversation_file_identity_at(path):
+        """Return a file's (device, inode), or None when it does not exist."""
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        return (st.st_dev, st.st_ino)
+
     def _conversation_filename_byte_budget(self):
         """Return the conversation directory's per-component filename limit.
 
@@ -368,15 +408,58 @@ class OpenInterpreter:
         os.close(fd)
         return reservation_path
 
+    def _reserve_replacement_conversation(self, final_path):
+        """Reserve a sibling name for a conversation whose file was replaced.
+
+        Returns ``(filename, reservation_path)``, or None when no name could be
+        reserved. The caller saves under the returned name instead of the one
+        it had, leaving the conversation that took over the old file intact.
+        """
+        stem = final_path[: -len(".json")]
+        for index in range(2, 102):
+            candidate = f"{stem}_{index}.json"
+            if os.path.lexists(candidate):
+                continue
+            reserved = self._reserve_conversation_path(candidate)
+            if reserved is None:
+                continue
+            if os.path.lexists(candidate):
+                self._release_conversation_reservation(reserved)
+                continue
+            return os.path.basename(candidate), reserved
+        # Pathological: every numbered sibling is taken. A short mkstemp prefix
+        # cannot push the name past the filesystem's per-component limit.
+        while True:
+            fd, reserved = tempfile.mkstemp(
+                prefix=".conversation_",
+                suffix=".json.reserve",
+                dir=self.conversation_history_path,
+            )
+            os.close(fd)
+            candidate = os.path.basename(reserved)[: -len(".reserve")]
+            if os.path.lexists(os.path.join(self.conversation_history_path, candidate)):
+                self._release_conversation_reservation(reserved)
+                continue
+            return candidate, reserved
+
     @staticmethod
     def _release_conversation_reservation(reservation_path):
-        """Remove a reservation sentinel without failing on a lost race."""
+        """Remove a reservation sentinel without failing on a lost race.
+
+        Returns the OSError that kept the sentinel in place, or None. A lost
+        race is not an error. Cleanup must never mask the outcome of a save or
+        rename that already committed, so callers treat a returned error as
+        advisory information, not as a failure.
+        """
         if not reservation_path:
-            return
+            return None
         try:
             os.unlink(reservation_path)
         except FileNotFoundError:
-            pass
+            return None
+        except OSError as e:
+            return e
+        return None
 
     def _run_llm_for_conversation_title_slug(self, transcript, announce=False):
         """Ask the model for a title slug; only %rename announces it.
@@ -433,6 +516,18 @@ class OpenInterpreter:
             )
             return False
 
+        # Check before asking the model: a rename that cannot be applied wastes
+        # a request and makes the user wait for an error that was already
+        # knowable.
+        old_path = os.path.join(
+            self.conversation_history_path, self.conversation_filename
+        )
+        if not os.path.isfile(old_path):
+            self.display_message(
+                "> Conversation has not been saved to disk yet; trigger a save first."
+            )
+            return False
+
         manual = (manual_title or "").strip()
         if manual:
             slug = self._sanitize_conversation_title_slug(manual)
@@ -468,14 +563,6 @@ class OpenInterpreter:
             date_segment = datetime.now().strftime("%B_%d_%Y_%H-%M-%S")
 
         new_filename = self._conversation_title_filename(slug, date_segment)
-        old_path = os.path.join(
-            self.conversation_history_path, self.conversation_filename
-        )
-        if not os.path.isfile(old_path):
-            self.display_message(
-                "> Conversation has not been saved to disk yet; trigger a save first."
-            )
-            return False
 
         if new_filename == self.conversation_filename:
             self.display_message("> Filename unchanged after sanitization.")
@@ -503,9 +590,17 @@ class OpenInterpreter:
                 self.display_message(f"> Could not rename conversation file: {e}")
                 return False
         finally:
-            self._release_conversation_reservation(reservation_path)
+            cleanup_error = self._release_conversation_reservation(reservation_path)
         self.conversation_filename = new_filename
         self._conversation_title_upgraded = True
+        # The rename already succeeded. A sentinel the directory refused to
+        # unlink must not undo it, but the user should know its name stays
+        # reserved.
+        if cleanup_error is not None:
+            self.display_message(
+                "> Renamed the conversation, but its reservation could not be "
+                f"removed: {cleanup_error}"
+            )
         self.display_message(f"> Renamed saved conversation to `{new_filename}`")
         return True
 
@@ -567,15 +662,20 @@ class OpenInterpreter:
             if reservation_path is None:
                 continue
             try:
-                # The destination may have appeared after the reservation was
-                # requested. Hold the sentinel while checking, then write.
-                if os.path.lexists(new_path):
-                    continue
-                try:
-                    os.replace(final_path, new_path)
-                except OSError:
-                    return
-                self.conversation_filename = new_filename
+                # The conversation may have been reset, loaded, or renamed while
+                # the title model was running. Under the same lock those paths
+                # take, confirm the file still belongs to this conversation
+                # before moving it.
+                with self._conversation_lock:
+                    if os.path.lexists(new_path):
+                        continue
+                    if self.conversation_filename != os.path.basename(final_path):
+                        return
+                    try:
+                        os.replace(final_path, new_path)
+                    except OSError:
+                        return
+                    self.conversation_filename = new_filename
                 return
             finally:
                 self._release_conversation_reservation(reservation_path)
@@ -730,10 +830,12 @@ class OpenInterpreter:
                     else:
                         # Pathological: 100 conversations with the same opening
                         # words in one second. Fall back to a guaranteed-unique
-                        # temp name rather than reusing a reserved path.
+                        # temp name rather than reusing a reserved path. Keep a
+                        # date segment so the name stays eligible for the
+                        # automatic title upgrade.
                         while True:
                             fd, reservation_path = tempfile.mkstemp(
-                                prefix=f".{first_few_words}_",
+                                prefix=f".{first_few_words}__{date}_",
                                 suffix=".json.reserve",
                                 dir=self.conversation_history_path,
                             )
@@ -745,7 +847,9 @@ class OpenInterpreter:
                                 self.conversation_history_path, candidate
                             )
                             if os.path.lexists(candidate_path):
-                                os.unlink(reservation_path)
+                                self._release_conversation_reservation(
+                                    reservation_path
+                                )
                                 reservation_path = None
                                 continue
                             self.conversation_filename = candidate
@@ -759,38 +863,81 @@ class OpenInterpreter:
                 completed = True
             finally:
                 # Persist conversation even if the consumer stops reading the stream early.
-                if self.conversation_history and self.conversation_filename:
-                    final_path = os.path.join(
-                        self.conversation_history_path, self.conversation_filename
-                    )
-                    # A name allocated by this call is only committed once the
-                    # JSON lands on disk. If the save fails, forget it: the
-                    # reservation is released below, so a retry must allocate
-                    # (and reserve) a fresh name instead of replacing whichever
-                    # conversation takes the freed one.
-                    first_save = allocated_filename and not os.path.exists(final_path)
-                    try:
-                        fd, tmp_path = tempfile.mkstemp(
-                            prefix=".tmp-",
-                            suffix=".tmp",
-                            dir=self.conversation_history_path,
-                        )
-                        try:
-                            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                                json.dump(self.messages, f)
-                            os.replace(tmp_path, final_path)
-                        finally:
-                            if os.path.exists(tmp_path):
-                                os.unlink(tmp_path)
-                    except Exception:
-                        if first_save:
-                            self.conversation_filename = None
-                        raise
-                    finally:
-                        # The sentinel must be released even when temporary-file
-                        # creation itself failed, or the name stays refused.
-                        if reservation_path and os.path.exists(reservation_path):
-                            os.unlink(reservation_path)
+                # The lock covers the check-and-write so a concurrent reset()
+                # cannot clear the name between them; the title model call
+                # below runs outside it.
+                try:
+                    with self._conversation_lock:
+                        if self.conversation_history and self.conversation_filename:
+                            final_path = os.path.join(
+                                self.conversation_history_path,
+                                self.conversation_filename,
+                            )
+                            on_disk = self._conversation_file_identity_at(final_path)
+                            # A name allocated by this call is only committed once
+                            # the JSON lands on disk. If the save fails, forget it:
+                            # the reservation is released below, so a retry must
+                            # allocate (and reserve) a fresh name instead of
+                            # replacing whichever conversation takes the freed one.
+                            first_save = allocated_filename and on_disk is None
+                            if (
+                                not first_save
+                                and self._conversation_file_identity is not None
+                                and on_disk is not None
+                                and on_disk != self._conversation_file_identity
+                            ):
+                                # Another process replaced this conversation's
+                                # file while it was open. Writing over it would
+                                # destroy that conversation, so continue under a
+                                # free sibling name.
+                                replacement = self._reserve_replacement_conversation(
+                                    final_path
+                                )
+                                if replacement is not None:
+                                    replacement_filename, replacement_reservation = (
+                                        replacement
+                                    )
+                                    self._release_conversation_reservation(
+                                        reservation_path
+                                    )
+                                    self.conversation_filename = replacement_filename
+                                    reservation_path = replacement_reservation
+                                    final_path = os.path.join(
+                                        self.conversation_history_path,
+                                        replacement_filename,
+                                    )
+                                    on_disk = None
+                            committed = False
+                            try:
+                                fd, tmp_path = tempfile.mkstemp(
+                                    prefix=".tmp-",
+                                    suffix=".tmp",
+                                    dir=self.conversation_history_path,
+                                )
+                                try:
+                                    with os.fdopen(fd, "w", encoding="utf-8") as f:
+                                        json.dump(self.messages, f)
+                                    os.replace(tmp_path, final_path)
+                                    committed = True
+                                finally:
+                                    if os.path.exists(tmp_path):
+                                        os.unlink(tmp_path)
+                                self._conversation_file_identity = (
+                                    self._conversation_file_identity_at(final_path)
+                                )
+                            except BaseException:
+                                # Only a name this call allocated and never
+                                # committed is unowned; an established name still
+                                # names its file. BaseException covers Ctrl-C and
+                                # SystemExit during the save as well.
+                                if first_save and not committed:
+                                    self.conversation_filename = None
+                                raise
+                finally:
+                    # The sentinel must be released even when temporary-file
+                    # creation failed or a concurrent reset dropped the name
+                    # before the save ran, or the name stays refused.
+                    self._release_conversation_reservation(reservation_path)
             if completed and self.conversation_history and self.conversation_filename:
                 self._maybe_upgrade_conversation_title(
                     os.path.join(
@@ -962,16 +1109,17 @@ class OpenInterpreter:
     def reset(self):
         self.computer.terminate()  # Terminates all languages
         self.computer._has_imported_computer_api = False  # Flag reset
-        self.messages = []
-        self.last_messages_count = 0
-        # The autosave names the conversation file after the messages' first
-        # entry and keeps writing to that name, so it identifies the messages
-        # just dropped. Drop it with them, or the next turn overwrites the old
-        # conversation's file with the new conversation.
-        self.conversation_filename = None
-        # The title flag belongs to the conversation whose messages were just
-        # dropped; the next conversation should be eligible for an auto title.
-        self._conversation_title_upgraded = False
+        with self._conversation_lock:
+            self.messages = []
+            self.last_messages_count = 0
+            # The autosave names the conversation file after the messages' first
+            # entry and keeps writing to that name, so it identifies the messages
+            # just dropped. Drop it with them, or the next turn overwrites the old
+            # conversation's file with the new conversation.
+            self.conversation_filename = None
+            # The title flag belongs to the conversation whose messages were just
+            # dropped; the next conversation should be eligible for an auto title.
+            self._conversation_title_upgraded = False
 
     def display_message(self, markdown):
         # This is just handy for start_script in profiles.

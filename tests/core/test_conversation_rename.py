@@ -511,13 +511,23 @@ def test_streaming_chat_saves_and_titles_after_normal_completion(tmp_path):
         yield {"type": "message", "content": "reply"}
 
     oi._respond_and_store = respond
-    oi._maybe_upgrade_conversation_title = mock.Mock()
+    snapshots = []
+
+    def require_saved_snapshot(final_path):
+        # Reading at invocation proves the save ran before the title request.
+        with open(final_path, encoding="utf-8") as f:
+            snapshots.append(json.load(f))
+
+    oi._maybe_upgrade_conversation_title = mock.Mock(
+        side_effect=require_saved_snapshot
+    )
 
     list(oi._streaming_chat(message="hi", display=False))
 
     path = tmp_path / oi.conversation_filename
     assert path.is_file()
     assert json.loads(path.read_text(encoding="utf-8"))
+    assert snapshots == [json.loads(json.dumps(oi.messages))]
     oi._maybe_upgrade_conversation_title.assert_called_once_with(str(path))
 
 
@@ -1115,13 +1125,15 @@ def test_naming_falls_back_to_a_temp_name_when_every_candidate_is_reserved(tmp_p
         (tmp_path / f"{name}__{date}.json.reserve").write_text("", encoding="utf-8")
 
     real_mkstemp = _tempfile.mkstemp
-    raced = {"done": False}
+    raced = {"done": False, "path": None}
 
     def racing_mkstemp(*args, **kwargs):
         fd, path = real_mkstemp(*args, **kwargs)
         if not raced["done"]:
             raced["done"] = True
-            Path(str(path)[: -len(".reserve")]).write_text("raced", encoding="utf-8")
+            # Another process claims the name between mkstemp and the recheck.
+            raced["path"] = str(path)[: -len(".reserve")]
+            Path(raced["path"]).write_text("raced", encoding="utf-8")
         return fd, path
 
     with mock.patch("interpreter.core.core.datetime") as frozen:
@@ -1135,6 +1147,13 @@ def test_naming_falls_back_to_a_temp_name_when_every_candidate_is_reserved(tmp_p
         f"{(words if a == 1 else f'{words}_{a}')}__{date}.json" for a in range(1, 101)
     }
     assert (tmp_path / oi.conversation_filename).exists()
+    # The competing file survived and is not the one this conversation saved
+    # under: the recheck after mkstemp is what keeps both conversations.
+    assert raced["path"] is not None
+    assert Path(raced["path"]).read_text(encoding="utf-8") == "raced"
+    assert oi.conversation_filename != os.path.basename(raced["path"])
+    # The fallback keeps the date segment so automatic titling still accepts it.
+    assert f"__{date}_" in oi.conversation_filename
     # Only the 100 stale sentinels remain: the raced mkstemp reservation was
     # unlinked when it lost, and ours is unlinked once the stream finishes.
     assert len(list(tmp_path.glob("*.reserve"))) == 100
@@ -1293,3 +1312,247 @@ def test_auto_title_fits_an_over_long_utf8_title(interpreter_with_conversation_f
     assert len(oi.conversation_filename.encode("utf-8")) <= 255
     assert len([n for n in os.listdir(oi.conversation_history_path) if n.endswith(".json")]) == 1
     assert oi._conversation_title_upgraded is True
+
+
+def test_messages_addressed_to_another_recipient_are_not_title_eligible():
+    """Output for a terminal or computer is not what the user or model said.
+
+    The normal provider request drops messages whose recipient is not the
+    assistant. Title generation must apply the same rule, or a Python caller's
+    history sends terminal and tool output to the provider inside the title
+    prompt and inflates the user-message count that gates auto-titling.
+    """
+    oi = OpenInterpreter()
+    terminal_output = {
+        "role": "user",
+        "type": "message",
+        "content": "output for the terminal",
+        "recipient": "terminal",
+    }
+    computer_output = {
+        "role": "assistant",
+        "type": "message",
+        "content": "tool finished",
+        "recipient": "computer",
+    }
+
+    assert oi._is_user_message_for_conversation_title(terminal_output) is False
+    assert oi._is_assistant_message_for_conversation_title(computer_output) is False
+    assert (
+        oi._is_user_message_for_conversation_title(
+            {"role": "user", "type": "message", "content": "typed"}
+        )
+        is True
+    )
+    assert (
+        oi._is_assistant_message_for_conversation_title(
+            {"role": "assistant", "type": "message", "content": "spoken"}
+        )
+        is True
+    )
+
+
+def test_generated_rename_checks_the_file_before_asking_the_model(
+    interpreter_with_conversation_file,
+):
+    """An unsaved conversation is rejected without sending its transcript.
+
+    A stream can reserve a filename and hold messages before its first save.
+    Checking the source file only after the title request wastes a provider
+    call and exposes the transcript for a rename that cannot run.
+    """
+    oi = interpreter_with_conversation_file
+    oi.offline = False
+    os.remove(os.path.join(oi.conversation_history_path, oi.conversation_filename))
+    oi.llm = mock.Mock()
+    shown = []
+    oi.display_message = shown.append
+
+    assert oi.rename_conversation_file_from_llm_title() is False
+
+    oi.llm.run.assert_not_called()
+    assert any("has not been saved" in message for message in shown)
+
+
+def test_rename_reports_a_sentinel_that_cannot_be_removed(
+    interpreter_with_conversation_file,
+):
+    """A rename that moved the file stays committed when cleanup fails.
+
+    Raising from the cleanup block would leave `conversation_filename` on the
+    vacated name, so the next save could recreate the old path behind the
+    renamed conversation.
+    """
+    oi = interpreter_with_conversation_file
+    shown = []
+    oi.display_message = shown.append
+    real_unlink = os.unlink
+
+    def failing_unlink(path, *args, **kwargs):
+        if str(path).endswith(".reserve"):
+            raise PermissionError("read-only directory")
+        return real_unlink(path, *args, **kwargs)
+
+    with mock.patch("interpreter.core.core.os.unlink", side_effect=failing_unlink):
+        assert oi.rename_conversation_file_from_llm_title(manual_title="Some title")
+
+    new_filename = "Some_title__January_01_2025_12-00-00.json"
+    assert oi.conversation_filename == new_filename
+    assert os.path.isfile(os.path.join(oi.conversation_history_path, new_filename))
+    assert any("reservation could not be removed" in message for message in shown)
+
+
+def test_auto_title_does_not_rename_a_conversation_that_was_reset(
+    interpreter_with_conversation_file,
+):
+    """A reset during the title request must win over the stale completion.
+
+    The filename check and the move share the lock `reset()` takes, so the
+    returned title cannot rename the old file or hand its name to the new
+    conversation's next save.
+    """
+    oi = interpreter_with_conversation_file
+    oi.offline = False
+    oi.computer = mock.Mock()
+    oi.messages = [
+        {"role": "user", "type": "message", "content": "First"},
+        {"role": "assistant", "type": "message", "content": "One"},
+        {"role": "user", "type": "message", "content": "Second"},
+    ]
+    final_path = os.path.join(oi.conversation_history_path, oi.conversation_filename)
+
+    def reset_then_title(_transcript):
+        oi.reset()
+        return "Stale title"
+
+    with mock.patch.object(
+        oi, "_run_llm_for_conversation_title_slug", side_effect=reset_then_title
+    ):
+        oi._maybe_upgrade_conversation_title(final_path)
+
+    assert oi.conversation_filename is None
+    assert os.path.isfile(final_path)
+    assert not os.path.exists(
+        os.path.join(
+            oi.conversation_history_path, "Stale_title__January_01_2025_12-00-00.json"
+        )
+    )
+    assert [n for n in os.listdir(oi.conversation_history_path) if n.endswith(".reserve")] == []
+
+
+def test_reset_mid_stream_releases_the_reservation(tmp_path):
+    """A reset between chunks must not strand the stream's sentinel.
+
+    Closing a stream whose conversation was reset skips the save, but the
+    reservation was created before streaming and must still be removed, or the
+    name stays refused for the rest of the session.
+    """
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+    oi.computer = mock.Mock()
+
+    def respond():
+        yield {"type": "message", "content": "first"}
+        yield {"type": "message", "content": "second"}
+
+    oi._respond_and_store = respond
+
+    stream = oi._streaming_chat(message="Hello there world", display=False)
+    next(stream)
+    oi.reset()
+    stream.close()
+
+    assert oi.conversation_filename is None
+    assert list(tmp_path.glob("*.reserve")) == []
+    assert list(tmp_path.glob("*.json")) == []
+
+
+def test_streaming_chat_forgets_a_new_name_on_keyboard_interrupt(tmp_path):
+    """Ctrl-C during the first save must not leave an unowned filename.
+
+    `json.dump` raises KeyboardInterrupt, which is a BaseException, so an
+    `except Exception` cleanup never cleared the allocated name. The name was
+    already released, and a later turn could reuse it without reserving.
+    """
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+
+    def respond():
+        yield {"type": "message", "content": "reply"}
+
+    oi._respond_and_store = respond
+
+    with mock.patch("interpreter.core.core.json.dump", side_effect=KeyboardInterrupt):
+        with pytest.raises(KeyboardInterrupt):
+            list(oi._streaming_chat(message="Hello there world", display=False))
+
+    assert oi.conversation_filename is None
+    assert list(tmp_path.glob("*.reserve")) == []
+
+
+def test_streaming_chat_keeps_a_committed_name_when_temp_cleanup_fails(tmp_path):
+    """A temp-file unlink failure after `os.replace` must keep the name.
+
+    The JSON is already committed at that point; clearing the filename would
+    make a later turn allocate a new name while the saved file stays orphaned
+    under the old one.
+    """
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+
+    def respond():
+        yield {"type": "message", "content": "reply"}
+
+    oi._respond_and_store = respond
+    real_exists = os.path.exists
+    real_unlink = os.unlink
+
+    def still_exists(path):
+        if str(path).endswith(".tmp"):
+            return True
+        return real_exists(path)
+
+    def failing_unlink(path, *args, **kwargs):
+        if str(path).endswith(".tmp"):
+            raise OSError("temporary file busy")
+        return real_unlink(path, *args, **kwargs)
+
+    with mock.patch("interpreter.core.core.os.path.exists", side_effect=still_exists):
+        with mock.patch("interpreter.core.core.os.unlink", side_effect=failing_unlink):
+            with pytest.raises(OSError, match="temporary file busy"):
+                list(oi._streaming_chat(message="Hello there world", display=False))
+
+    assert oi.conversation_filename is not None
+    assert (tmp_path / oi.conversation_filename).is_file()
+
+
+def test_streaming_chat_writes_under_a_new_name_when_the_file_was_replaced(tmp_path):
+    """A save must not overwrite a file another process replaced while open.
+
+    The session recorded the inode of its conversation. If the path now names a
+    different file, continuing under a sibling name keeps both conversations.
+    """
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+    original = tmp_path / "untitled__January_01_2025_12-00-00.json"
+    original.write_text(json.dumps({"messages": ["ours"]}), encoding="utf-8")
+    oi.conversation_filename = original.name
+
+    replacement = tmp_path / "replacement.tmp"
+    replacement.write_text(json.dumps({"messages": ["theirs"]}), encoding="utf-8")
+    os.replace(replacement, original)
+
+    def respond():
+        yield {"type": "message", "content": "reply"}
+
+    oi._respond_and_store = respond
+    list(oi._streaming_chat(message="hi", display=False))
+
+    assert oi.conversation_filename == "untitled__January_01_2025_12-00-00_2.json"
+    assert json.loads(original.read_text(encoding="utf-8")) == {"messages": ["theirs"]}
+    saved = tmp_path / oi.conversation_filename
+    assert json.loads(saved.read_text(encoding="utf-8")) != {"messages": ["theirs"]}
