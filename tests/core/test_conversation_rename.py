@@ -1,3 +1,4 @@
+import errno
 import json
 import os
 import tempfile
@@ -733,6 +734,75 @@ def test_auto_title_ignores_os_error(interpreter_with_conversation_file):
         ):
             oi._maybe_upgrade_conversation_title(final_path)
     assert oi.conversation_filename == "untitled__January_01_2025_12-00-00.json"
+
+
+def test_manual_rename_reports_an_unusable_destination_name(
+    interpreter_with_conversation_file,
+):
+    """A destination the filesystem cannot name is reported, not raised.
+
+    The reservation sentinel is created beside the destination, so an
+    over-long UTF-8 title (a slug of 80 CJK characters already exceeds the
+    255-byte per-component limit once the date segment is appended) fails
+    while reserving. %rename must say so and keep the old file, rather than
+    letting an OSError escape into the REPL.
+    """
+    oi = interpreter_with_conversation_file
+    old_path = os.path.join(oi.conversation_history_path, oi.conversation_filename)
+    messages = []
+    oi.display_message = messages.append
+    reserve = mock.patch.object(
+        oi,
+        "_reserve_conversation_path",
+        side_effect=OSError(errno.ENAMETOOLONG, "File name too long"),
+    )
+    with reserve as reserve_mock:
+        assert not oi.rename_conversation_file_from_llm_title(
+            manual_title="A title that is too long"
+        )
+
+    assert reserve_mock.call_count == 1
+    assert any("Could not rename conversation file" in m for m in messages)
+    assert oi.conversation_filename == "untitled__January_01_2025_12-00-00.json"
+    assert os.path.isfile(old_path)
+
+
+def test_auto_title_ignores_an_unusable_destination_name(
+    interpreter_with_conversation_file,
+):
+    """Auto-titling drops an unusable name instead of failing the saved turn.
+
+    Automatic titling runs after the turn was already saved, and `None` from
+    the reservation means "another writer holds this name", which the caller
+    answers by moving to the next collision suffix. An OSError is a different
+    condition: retrying cannot help, so the upgrade must return on the first
+    attempt rather than spin through ever-longer suffixed names.
+    """
+    oi = interpreter_with_conversation_file
+    oi.offline = False
+    oi.messages = [
+        {"role": "user", "type": "message", "content": "First"},
+        {"role": "user", "type": "message", "content": "Second"},
+    ]
+    final_path = os.path.join(oi.conversation_history_path, oi.conversation_filename)
+    calls = []
+
+    def unusable_name(_path):
+        calls.append(_path)
+        if len(calls) > 5:
+            raise AssertionError("auto-title retried an unusable filename")
+        raise OSError(errno.ENAMETOOLONG, "File name too long")
+
+    with mock.patch.object(
+        oi, "_run_llm_for_conversation_title_slug", return_value="Auto_title"
+    ):
+        with mock.patch.object(oi, "_reserve_conversation_path", side_effect=unusable_name):
+            oi._maybe_upgrade_conversation_title(final_path)
+
+    assert len(calls) == 1
+    assert oi.conversation_filename == "untitled__January_01_2025_12-00-00.json"
+    assert os.path.isfile(final_path)
+    assert oi._conversation_title_upgraded is True
 
 
 def test_image_user_messages_are_not_title_eligible():
