@@ -315,6 +315,12 @@ class OpenInterpreter:
         The sentinel is created with O_EXCL, so two writers cannot reserve the
         same final JSON path. Returns the reservation path, or None when
         another writer already holds it.
+
+        A sentinel that cannot be created at all (for example a title whose
+        UTF-8 name exceeds the filesystem's per-component limit) raises
+        OSError. Callers decide whether that is fatal: a manual rename reports
+        it, automatic titling drops it, because None means "collision" and
+        would send them down a different path than a genuinely unusable name.
         """
         reservation_path = path + ".reserve"
         try:
@@ -438,7 +444,11 @@ class OpenInterpreter:
             return False
 
         new_path = os.path.join(self.conversation_history_path, new_filename)
-        reservation_path = self._reserve_conversation_path(new_path)
+        try:
+            reservation_path = self._reserve_conversation_path(new_path)
+        except OSError as e:
+            self.display_message(f"> Could not rename conversation file: {e}")
+            return False
         if reservation_path is None:
             self.display_message("> A conversation with that title already exists.")
             return False
@@ -506,7 +516,14 @@ class OpenInterpreter:
             collision_index += 1
 
             new_path = os.path.join(self.conversation_history_path, new_filename)
-            reservation_path = self._reserve_conversation_path(new_path)
+            try:
+                reservation_path = self._reserve_conversation_path(new_path)
+            except OSError:
+                # Best-effort: the turn is already saved under its old name and
+                # a name the filesystem cannot hold will not get better on a
+                # retry. Returning keeps the upgrade attempt single-shot, so
+                # `_conversation_title_upgraded` stays set.
+                return
             if reservation_path is None:
                 continue
             try:
