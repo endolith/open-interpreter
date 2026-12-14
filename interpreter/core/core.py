@@ -3,6 +3,7 @@ This file defines the Interpreter class.
 It's the main file. `from interpreter import interpreter` will import an instance of this class.
 """
 import json
+import logging
 import os
 import tempfile
 import threading
@@ -20,6 +21,8 @@ from .llm.llm import Llm
 from .respond import respond
 from .utils.telemetry import send_telemetry
 from .utils.truncate_output import truncate_output
+
+logger = logging.getLogger(__name__)
 
 # After this many user messages, run one extra completion to rename the JSON once
 # (isolated `llm.run` message list — leaves `interpreter.messages` unchanged).
@@ -678,7 +681,16 @@ class OpenInterpreter:
                     self.conversation_filename = new_filename
                 return
             finally:
-                self._release_conversation_reservation(reservation_path)
+                cleanup_error = self._release_conversation_reservation(reservation_path)
+                if cleanup_error is not None:
+                    # The automatic upgrade runs after a turn whose caller may
+                    # have asked for no display, so a display_message here
+                    # would be swallowed with the rest of the stream. Log the
+                    # failure so the leftover sentinel is still diagnosable.
+                    logger.warning(
+                        "Conversation rename left its reservation in place: %s",
+                        cleanup_error,
+                    )
 
     def chat(self, message=None, display=True, stream=False, blocking=True):
         try:

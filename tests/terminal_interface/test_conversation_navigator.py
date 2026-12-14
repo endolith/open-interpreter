@@ -1,4 +1,5 @@
 import json
+import threading
 from types import SimpleNamespace
 from unittest import mock
 
@@ -36,6 +37,7 @@ def test_conversation_navigator_loads_selected_conversation(tmp_path):
         chat=mock.Mock(),
         conversation_filename=None,
         _conversation_title_upgraded=False,
+        _conversation_lock=threading.RLock(),
     )
     seen = {}
 
@@ -61,6 +63,65 @@ def test_conversation_navigator_loads_selected_conversation(tmp_path):
     interpreter.chat.assert_called_once()
     # A resumed conversation already has a name; auto-titling must not rename it.
     assert seen["upgraded"] is True
+
+
+def test_conversation_navigator_waits_for_the_conversation_lock(tmp_path):
+    """Selecting a conversation must not interleave with an auto-title rename.
+
+    The title upgrade checks `conversation_filename` and moves the file under
+    `_conversation_lock`. A load that replaced the conversation between those
+    steps would hand the old file's new name to the conversation just loaded,
+    so the next save would overwrite the one the user left.
+    """
+    conv_dir = tmp_path / "conversations"
+    conv_dir.mkdir()
+    messages = [{"role": "user", "type": "message", "content": "hi"}]
+    (conv_dir / "test_chat__2024.json").write_text(json.dumps(messages))
+    lock = threading.RLock()
+
+    interpreter = SimpleNamespace(
+        display_message=mock.Mock(),
+        messages=[],
+        chat=mock.Mock(),
+        conversation_filename=None,
+        _conversation_title_upgraded=False,
+        _conversation_lock=lock,
+    )
+
+    holding = threading.Event()
+    release = threading.Event()
+
+    def hold_the_lock():
+        with lock:
+            holding.set()
+            assert release.wait(5)
+
+    holder = threading.Thread(target=hold_the_lock)
+    navigator = threading.Thread(target=conversation_navigator, args=(interpreter,))
+
+    with mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.get_storage_path",
+        return_value=str(conv_dir),
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.inquirer.prompt",
+        return_value={"name": "test chat... (2024)"},
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.render_past_conversation"
+    ):
+        try:
+            holder.start()
+            assert holding.wait(5)
+            navigator.start()
+            navigator.join(timeout=0.3)
+            # The load takes the same lock, so it cannot land before the rename.
+            assert navigator.is_alive()
+        finally:
+            release.set()
+        holder.join(5)
+        navigator.join(5)
+
+    assert interpreter.messages == messages
+    interpreter.chat.assert_called_once()
 
 
 def test_open_folder_linux():

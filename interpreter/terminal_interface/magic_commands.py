@@ -167,15 +167,21 @@ def handle_load_message(self, json_path):
     if not json_path.endswith(".json"):
         json_path += ".json"
     with open(json_path, "r") as f:
-        self.messages = json.load(f)
-    # The loaded messages are a different conversation from the one that was
-    # open, and the autosave name belongs to that one. Drop it with the
-    # messages it named, as `reset()` does, or the next turn writes the loaded
-    # conversation over the one we left.
-    self.conversation_filename = None
-    # The loaded messages are a new conversation for title purposes too, so
-    # the old conversation's one-attempt flag must not suppress its title.
-    self._conversation_title_upgraded = False
+        messages = json.load(f)
+    # An automatic title request may be checking `conversation_filename` in
+    # another thread. Replace the conversation's state under the same lock so
+    # the title request cannot hand the old file's new name to this
+    # conversation.
+    with self._conversation_lock:
+        self.messages = messages
+        # The loaded messages are a different conversation from the one that was
+        # open, and the autosave name belongs to that one. Drop it with the
+        # messages it named, as `reset()` does, or the next turn writes the loaded
+        # conversation over the one we left.
+        self.conversation_filename = None
+        # The loaded messages are a new conversation for title purposes too, so
+        # the old conversation's one-attempt flag must not suppress its title.
+        self._conversation_title_upgraded = False
 
     self.display_message(f"> messages json loaded from {os.path.abspath(json_path)}")
 

@@ -1,5 +1,6 @@
 import errno
 import json
+import logging
 import os
 import tempfile
 from datetime import datetime
@@ -1400,6 +1401,51 @@ def test_rename_reports_a_sentinel_that_cannot_be_removed(
     assert oi.conversation_filename == new_filename
     assert os.path.isfile(os.path.join(oi.conversation_history_path, new_filename))
     assert any("reservation could not be removed" in message for message in shown)
+
+
+def test_auto_title_logs_a_sentinel_that_cannot_be_removed(
+    interpreter_with_conversation_file, caplog
+):
+    """An automatic title rename still reports a stranded reservation.
+
+    The upgrade runs after a turn whose caller may have asked for no display,
+    so a `display_message` here would be swallowed with the rest of the stream.
+    The committed rename must stand, but the leftover sentinel has to stay
+    diagnosable, so the failure goes to the module logger instead.
+    """
+    oi = interpreter_with_conversation_file
+    oi.offline = False
+    oi.display_message = mock.Mock()
+    oi.messages = [
+        {"role": "user", "type": "message", "content": "First"},
+        {"role": "assistant", "type": "message", "content": "One"},
+        {"role": "user", "type": "message", "content": "Second"},
+    ]
+    final_path = os.path.join(oi.conversation_history_path, oi.conversation_filename)
+    real_unlink = os.unlink
+
+    def failing_unlink(path, *args, **kwargs):
+        if str(path).endswith(".reserve"):
+            raise PermissionError("read-only directory")
+        return real_unlink(path, *args, **kwargs)
+
+    with mock.patch("interpreter.core.core.os.unlink", side_effect=failing_unlink):
+        with mock.patch.object(
+            oi, "_run_llm_for_conversation_title_slug", return_value="Fresh_title"
+        ):
+            with caplog.at_level(logging.WARNING, logger="interpreter.core.core"):
+                oi._maybe_upgrade_conversation_title(final_path)
+
+    new_filename = "Fresh_title__January_01_2025_12-00-00.json"
+    assert oi.conversation_filename == new_filename
+    assert os.path.isfile(os.path.join(oi.conversation_history_path, new_filename))
+    # A display message would be lost in the no-display turn this runs after.
+    oi.display_message.assert_not_called()
+    assert any(
+        record.levelno == logging.WARNING
+        and "left its reservation in place" in record.getMessage()
+        for record in caplog.records
+    )
 
 
 def test_auto_title_does_not_rename_a_conversation_that_was_reset(

@@ -1,4 +1,6 @@
 import json
+import os
+import threading
 from types import SimpleNamespace
 from unittest import mock
 
@@ -21,6 +23,9 @@ def _interpreter(**kwargs):
         "llm": SimpleNamespace(model=TEST_LLM_MODEL),
         "display_message": mock.Mock(),
         "reset": mock.Mock(),
+        # Real conversations share this lock with the automatic title upgrade,
+        # which can run in a background thread.
+        "_conversation_lock": threading.RLock(),
     }
     base.update(kwargs)
     return SimpleNamespace(**base)
@@ -109,6 +114,71 @@ def test_handle_load_message_starts_a_new_conversation_file(tmp_path):
     assert interpreter.conversation_filename != first_filename
     with open(tmp_path / first_filename) as f:
         assert json.load(f)[0]["content"] == "first conversation about apples"
+
+
+def test_handle_load_message_waits_for_an_auto_title_rename(tmp_path):
+    """%load_message must not hand the old file's new name to the loaded conversation.
+
+    An automatic title request checks `conversation_filename` and moves the
+    file while holding `_conversation_lock`. If a load could replace the
+    conversation between that check and the move, the loaded messages would
+    inherit the renamed file and the next save would overwrite the conversation
+    the user just left.
+    """
+    interpreter = OpenInterpreter(
+        conversation_history_path=str(tmp_path), conversation_history=False
+    )
+    interpreter.offline = False
+    interpreter.display_message = mock.Mock()
+    filename = "untitled__January_01_2025_12-00-00.json"
+    final_path = tmp_path / filename
+    final_path.write_text("[]", encoding="utf-8")
+    interpreter.conversation_filename = filename
+    interpreter.messages = [
+        {"role": "user", "type": "message", "content": "First"},
+        {"role": "assistant", "type": "message", "content": "One"},
+        {"role": "user", "type": "message", "content": "Second"},
+    ]
+
+    loaded_messages = [{"role": "user", "type": "message", "content": "loaded talk"}]
+    loaded = tmp_path / "loaded.json"
+    loaded.write_text(json.dumps(loaded_messages), encoding="utf-8")
+
+    replace_started = threading.Event()
+    allow_replace = threading.Event()
+    real_replace = os.replace
+
+    def blocking_replace(src, dst, *args, **kwargs):
+        # The title upgrade has already confirmed the file belongs to this
+        # conversation; hold it here so a load can try to interleave.
+        replace_started.set()
+        assert allow_replace.wait(5)
+        return real_replace(src, dst, *args, **kwargs)
+
+    upgrade = threading.Thread(
+        target=interpreter._maybe_upgrade_conversation_title, args=(str(final_path),)
+    )
+    load = threading.Thread(
+        target=magic_commands.handle_load_message, args=(interpreter, str(loaded))
+    )
+
+    with mock.patch.object(
+        interpreter, "_run_llm_for_conversation_title_slug", return_value="Fresh_title"
+    ), mock.patch("interpreter.core.core.os.replace", side_effect=blocking_replace):
+        try:
+            upgrade.start()
+            assert replace_started.wait(5)
+            load.start()
+            load.join(timeout=0.3)
+            # The load takes the same lock, so it cannot land before the rename.
+            assert load.is_alive()
+        finally:
+            allow_replace.set()
+        upgrade.join(5)
+        load.join(5)
+
+    assert interpreter.messages == loaded_messages
+    assert interpreter.conversation_filename is None
 
 
 def test_handle_reset_allows_the_next_conversation_to_be_titled():
