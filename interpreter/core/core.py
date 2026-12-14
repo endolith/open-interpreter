@@ -677,6 +677,7 @@ class OpenInterpreter:
             # Ensure we have a filename/path early so we can persist even if the
             # stream is interrupted before normal completion (Ctrl-C, early break, etc).
             reservation_path = None
+            allocated_filename = False
             if self.conversation_history:
                 if not os.path.exists(self.conversation_history_path):
                     os.makedirs(self.conversation_history_path)
@@ -724,6 +725,7 @@ class OpenInterpreter:
                             reservation_path = None
                             continue
                         self.conversation_filename = candidate
+                        allocated_filename = True
                         break
                     else:
                         # Pathological: 100 conversations with the same opening
@@ -747,6 +749,7 @@ class OpenInterpreter:
                                 reservation_path = None
                                 continue
                             self.conversation_filename = candidate
+                            allocated_filename = True
                             break
 
             completed = False
@@ -760,18 +763,32 @@ class OpenInterpreter:
                     final_path = os.path.join(
                         self.conversation_history_path, self.conversation_filename
                     )
-                    fd, tmp_path = tempfile.mkstemp(
-                        prefix=".tmp-",
-                        suffix=".tmp",
-                        dir=self.conversation_history_path,
-                    )
+                    # A name allocated by this call is only committed once the
+                    # JSON lands on disk. If the save fails, forget it: the
+                    # reservation is released below, so a retry must allocate
+                    # (and reserve) a fresh name instead of replacing whichever
+                    # conversation takes the freed one.
+                    first_save = allocated_filename and not os.path.exists(final_path)
                     try:
-                        with os.fdopen(fd, "w", encoding="utf-8") as f:
-                            json.dump(self.messages, f)
-                        os.replace(tmp_path, final_path)
+                        fd, tmp_path = tempfile.mkstemp(
+                            prefix=".tmp-",
+                            suffix=".tmp",
+                            dir=self.conversation_history_path,
+                        )
+                        try:
+                            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                                json.dump(self.messages, f)
+                            os.replace(tmp_path, final_path)
+                        finally:
+                            if os.path.exists(tmp_path):
+                                os.unlink(tmp_path)
+                    except Exception:
+                        if first_save:
+                            self.conversation_filename = None
+                        raise
                     finally:
-                        if os.path.exists(tmp_path):
-                            os.unlink(tmp_path)
+                        # The sentinel must be released even when temporary-file
+                        # creation itself failed, or the name stays refused.
                         if reservation_path and os.path.exists(reservation_path):
                             os.unlink(reservation_path)
             if completed and self.conversation_history and self.conversation_filename:
