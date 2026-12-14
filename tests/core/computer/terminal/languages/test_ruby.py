@@ -66,7 +66,9 @@ def test_ruby_start_cmd_wraps_a_batch_launcher_on_windows(monkeypatch):
     """Windows cannot run a .bat/.cmd launcher directly; cmd.exe must run it.
 
     Popen(["irb"]) fails with WinError 2 there because CreateProcess only
-    loads .exe images, so the resolved launcher is handed to cmd.exe.
+    loads .exe images, so the resolved launcher is handed to cmd.exe. The
+    command line is one string with the launcher in doubled quotes: cmd strips
+    exactly one pair, so the launcher reaches it fully quoted.
     """
     monkeypatch.setattr(
         "interpreter.core.computer.terminal.languages.ruby.shutil.which",
@@ -76,21 +78,17 @@ def test_ruby_start_cmd_wraps_a_batch_launcher_on_windows(monkeypatch):
         "interpreter.core.computer.terminal.languages.ruby.os.name", "nt"
     )
     monkeypatch.delenv("COMSPEC", raising=False)
-    assert Ruby().start_cmd == [
-        "cmd.exe",
-        "/d",
-        "/c",
-        r"C:\Ruby\bin\irb.BAT",
-    ]
+    assert Ruby().start_cmd == r'"cmd.exe" /d /c ""C:\Ruby\bin\irb.BAT""'
 
 
-def test_ruby_start_cmd_keeps_a_spaced_launcher_as_one_argument(monkeypatch):
-    """A launcher path stays one argv entry so Popen's Windows quoting applies.
+def test_ruby_start_cmd_quotes_a_launcher_with_spaces_and_metacharacters(monkeypatch):
+    """A launcher path with spaces or & stays one quoted argument for cmd.
 
-    Hand-building a quoted cmd string made cmd strip the wrong layer and the
-    launcher exited immediately. Passing the path as its own argument lets
-    subprocess.list2cmdline quote whitespace, and metacharacters inside that
-    quoted path, without a second quoting layer.
+    Passing argv cannot express this: subprocess.list2cmdline leaves a path
+    without spaces unquoted, so & splits the command, and a spaced path gets
+    one quote pair that cmd /c strips, which unquotes it again. Building the
+    line with doubled quotes means cmd strips one layer and runs the launcher
+    as a single path whether or not it contains spaces.
     """
     launcher = r"C:\Users\example (Work)\Ruby&Tools\bin\irb.cmd"
     monkeypatch.setattr(
@@ -101,7 +99,7 @@ def test_ruby_start_cmd_keeps_a_spaced_launcher_as_one_argument(monkeypatch):
         "interpreter.core.computer.terminal.languages.ruby.os.name", "nt"
     )
     monkeypatch.delenv("COMSPEC", raising=False)
-    assert Ruby().start_cmd == ["cmd.exe", "/d", "/c", launcher]
+    assert Ruby().start_cmd == f'"cmd.exe" /d /c ""{launcher}""'
 
 
 def test_ruby_start_cmd_honors_comspec(monkeypatch):
@@ -114,7 +112,9 @@ def test_ruby_start_cmd_honors_comspec(monkeypatch):
         "interpreter.core.computer.terminal.languages.ruby.os.name", "nt"
     )
     monkeypatch.setenv("COMSPEC", r"D:\Windows\system32\cmd.exe")
-    assert Ruby().start_cmd[0] == r"D:\Windows\system32\cmd.exe"
+    assert Ruby().start_cmd == (
+        r'"D:\Windows\system32\cmd.exe" /d /c ""C:\Ruby\bin\irb.cmd""'
+    )
 
 
 def test_ruby_terminate_kills_the_cmd_wrapper_tree_on_windows(monkeypatch):

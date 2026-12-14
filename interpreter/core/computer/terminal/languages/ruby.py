@@ -13,16 +13,21 @@ def _irb_start_cmd():
     Popen(["irb"]) relies on PATH lookup of the launcher script, which POSIX
     does itself. Windows resolves executables through CreateProcess, which
     only accepts .exe images — a Ruby launcher (.bat/.cmd) fails with
-    WinError 2 — so the resolved launcher is passed to cmd.exe as one
-    argument. Popen's Windows quoting adds surrounding quotes when the path
-    contains spaces; wrapping it in another quote pair here makes cmd strip
-    the wrong layer and the launcher exits immediately. When irb cannot be
-    resolved the bare name is kept, so a missing Ruby still fails the same
-    way it did before.
+    WinError 2 — so the resolved launcher is run by cmd.exe.
+
+    The command line is built as one string on purpose. Given argv,
+    subprocess.list2cmdline leaves a path without spaces unquoted, so a
+    directory containing & splits the command; with a space it adds one quote
+    pair, which cmd /c strips, and the now-unquoted path breaks the same way.
+    Writing the doubled quotes here means cmd strips exactly one layer and
+    hands the launcher a single, fully quoted path, with or without spaces.
+    When irb cannot be resolved the bare name is kept, so a missing Ruby still
+    fails the same way it did before.
     """
     launcher = shutil.which("irb")
     if launcher and os.name == "nt" and launcher.lower().endswith((".bat", ".cmd")):
-        return [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/c", launcher]
+        comspec = os.environ.get("COMSPEC", "cmd.exe")
+        return f'"{comspec}" /d /c ""{launcher}""'
     return ["irb"]
 
 
