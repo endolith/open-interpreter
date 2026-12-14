@@ -6,7 +6,10 @@ from ..terminal.base_language import (
     format_execute_language_description,
     format_language_selector_description,
 )
-from .utils.convert_to_openai_messages import image_path_exceeds_shrink_threshold
+from .utils.convert_to_openai_messages import (
+    image_path_exceeds_shrink_threshold,
+    image_path_is_decodable,
+)
 from .utils.merge_deltas import merge_deltas, normalize_delta_to_dict
 from .utils.normalize_double_escaped_arguments import (
     normalize_double_escaped_arguments,
@@ -1314,6 +1317,8 @@ def run_tool_calling_llm(llm, request_params):
                         f"Supported formats: {', '.join(sorted(VIEW_IMAGE_ALLOWED_EXTENSIONS))}. "
                         "PDF and other document formats are not supported."
                     )
+                elif not image_path_is_decodable(path):
+                    content = f"view_image: could not decode image (corrupted or truncated): {path}"
                 else:
                     yield {
                         "type": "view_image_approval",

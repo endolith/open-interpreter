@@ -54,11 +54,22 @@ def interpreter():
     )
 
 
+def _tiny_png_bytes():
+    """Return the bytes of a small, fully decodable PNG image."""
+    import io
+
+    from PIL import Image
+
+    buffer = io.BytesIO()
+    Image.new("RGB", (8, 8), (10, 20, 30)).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
 def test_image_base64_with_vision(interpreter):
     """Base64 PNG images are converted to OpenAI image_url parts when vision is enabled."""
     import base64
 
-    png = base64.b64encode(b"\x89PNG\r\n\x1a\n").decode()
+    png = base64.b64encode(_tiny_png_bytes()).decode()
     messages = [
         {
             "role": "user",
@@ -95,6 +106,9 @@ class _StubImage:
         # payload can be checked against what the stub actually saved rather than
         # only for having a data: prefix.
         self.saved_bytes = b"\x89PNG\r\n\x1a\n" + b"1" * (6 * 1024 * 1024)
+
+    def load(self):
+        return self
 
     def resize(self, size):
         self.resizes += 1
@@ -215,10 +229,11 @@ def test_unknown_extension_labels_bytes_by_detected_format(interpreter):
 
 
 def test_garbage_bytes_with_unknown_extension_fall_back_to_png(interpreter):
-    """Undetectable bytes under an unknown extension stay PNG-labelled.
+    """Undecodable bytes under an unknown extension become a text placeholder.
 
-    When PIL cannot even open the payload, there is no detected format, so
-    the PNG fallback applies as before instead of crashing the conversion.
+    The garbage used to be passed through with its declared type, which made the
+    provider reject the request with a deterministic 400 on every retry and brick
+    the session. Full decoding now catches it and substitutes a placeholder.
     """
     messages = [
         {
@@ -233,7 +248,7 @@ def test_garbage_bytes_with_unknown_extension_fall_back_to_png(interpreter):
         messages, vision=True, shrink_images=False, interpreter=interpreter
     )
 
-    url = _image_url_part(result[0])["url"]
-    # Undecodable payloads are passed through with their declared type rather
-    # than relabeled as PNG (the bytes are not an image either way).
-    assert url.startswith("data:image/bin;base64,")
+    parts = result[0]["content"]
+    assert all(p.get("type") != "image_url" for p in parts)
+    text = " ".join(p["text"] for p in parts if p.get("type") == "text")
+    assert "could not be decoded" in text

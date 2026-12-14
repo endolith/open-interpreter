@@ -167,6 +167,26 @@ def test_view_image_auto_run_resizes_large_images(
     assert llm.interpreter._pending_view_image_shrink is True
 
 
+def test_view_image_rejects_corrupt_image_before_approval(tmp_path):
+    """A truncated/corrupt image file is reported to the model, never injected.
+
+    The extension check alone let a corrupt .png through to approval; the
+    pending path was then converted on the next turn and sent to the provider
+    as corrupt bytes, producing the same 400 on every retry. The full-decode
+    gate must return a tool error and leave no pending image behind.
+    """
+    img = tmp_path / "broken.png"
+    img.write_bytes(_PNG_1PX[:33])
+    llm = _view_image_llm(img, auto_run=True)
+    result = list(run_tool_calling_llm(llm, {"messages": []}))
+    assert not any(c.get("type") == "view_image_approval" for c in result)
+    assert any(
+        c.get("role") == "tool" and "could not decode image" in c.get("content", "")
+        for c in result
+    )
+    assert getattr(llm.interpreter, "_pending_view_image_path", None) is None
+
+
 def test_view_image_schema_steers_away_from_ocr():
     """The view_image tool description prefers vision over OCR when images exist."""
     from interpreter.core.llm.run_tool_calling_llm import view_image_tool_schema

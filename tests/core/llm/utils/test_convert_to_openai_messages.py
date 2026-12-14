@@ -246,7 +246,7 @@ def test_vision_false_skips_base64_image(interpreter):
     """Base64 images are omitted entirely from the payload when vision support is disabled."""
     import base64
 
-    png = base64.b64encode(b"\x89PNG\r\n\x1a\n").decode()
+    png = base64.b64encode(_make_image_bytes("PNG")).decode()
     messages = [
         {
             "role": "user",
@@ -263,7 +263,7 @@ def test_vision_false_skips_base64_image(interpreter):
 def test_image_path_with_vision(tmp_path, interpreter):
     """Image path messages are read from disk and encoded as image_url parts when vision is enabled."""
     img = tmp_path / "shot.png"
-    img.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01")
+    img.write_bytes(_make_image_bytes("PNG"))
     messages = [
         {
             "role": "user",
@@ -284,7 +284,7 @@ def test_computer_image_adds_followup_text(interpreter):
     """Computer-origin images include explanatory text so the model knows the image is tool output."""
     import base64
 
-    png = base64.b64encode(b"\x89PNG\r\n\x1a\n").decode()
+    png = base64.b64encode(_make_image_bytes("PNG")).decode()
     messages = [
         {
             "role": "computer",
@@ -413,7 +413,7 @@ def test_base64_image_without_dot_defaults_to_png(interpreter):
     """A base64 image format without a file extension is encoded as PNG."""
     import base64
 
-    png = base64.b64encode(b"\x89PNG\r\n\x1a\n").decode()
+    png = base64.b64encode(_make_image_bytes("PNG")).decode()
     messages = [
         {"role": "user", "type": "image", "format": "base64", "content": png}
     ]
@@ -461,7 +461,7 @@ def test_large_image_is_shrunk_below_5mb(interpreter):
 def test_computer_path_image_appends_path_to_existing_text(tmp_path, interpreter):
     """A computer image loaded from a path appends the path note to the existing tool-output text."""
     img = tmp_path / "shot.png"
-    img.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01")
+    img.write_bytes(_make_image_bytes("PNG"))
     messages = [
         {"role": "computer", "type": "image", "format": "path", "content": str(img)}
     ]
@@ -493,7 +493,7 @@ def test_merge_flushes_on_non_string_content(interpreter):
     """A non-string message (e.g. an image) interrupts and flushes pending text messages."""
     import base64
 
-    png = base64.b64encode(b"\x89PNG\r\n\x1a\n").decode()
+    png = base64.b64encode(_make_image_bytes("PNG")).decode()
     messages = [
         {"role": "assistant", "type": "message", "content": "text before"},
         {"role": "user", "type": "image", "format": "base64.png", "content": png},
@@ -621,9 +621,9 @@ def test_base64_image_with_dot_extension_uses_that_extension(interpreter):
     'base64.jpeg' -> image/jpeg), not hardcoded to png."""
     import base64
 
-    png = base64.b64encode(b"\x89PNG\r\n\x1a\n").decode()
+    jpeg = base64.b64encode(_make_image_bytes("JPEG")).decode()
     messages = [
-        {"role": "user", "type": "image", "format": "base64.jpeg", "content": png}
+        {"role": "user", "type": "image", "format": "base64.jpeg", "content": jpeg}
     ]
     result = convert_to_openai_messages(
         messages, vision=True, shrink_images=False, interpreter=interpreter
@@ -1317,17 +1317,91 @@ def test_supported_format_paths_pass_through_unchanged():
 
 
 def test_undecodable_bytes_fall_back_to_declared_format():
-    """Corrupt/non-image data is passed through with its declared format, not crashed.
+    """Corrupt/non-image data becomes a text placeholder instead of being sent.
 
-    Pillow cannot inspect garbage bytes; the converter must not raise. The
-    request then fails at the provider with a clear 400 instead of an opaque
-    local error, and the surrounding path handling can surface the filename for
-    diagnosis.
+    Undecodable bytes used to pass through with their declared format, so every
+    retry resent the same payload and the provider returned the same
+    deterministic 400 forever, bricking the session. The converter now fully
+    decodes the image and substitutes a text placeholder naming the path, so
+    the request stays valid and the model can tell the user.
     """
-    out = _convert_image_path(_path_image_message(b"this is not an image at all", "png"))
-    url = _image_url(out)
-    assert url.startswith("data:image/png;base64,")
-    assert url.split("base64,")[1] == base64.b64encode(b"this is not an image at all").decode()
+    path = _path_image_message(b"this is not an image at all", "png")
+    out = _convert_image_path(path)
+    parts = [part for message in out for part in message.get("content", [])]
+    assert all(part.get("type") != "image_url" for part in parts)
+    text = " ".join(part["text"] for part in parts if part.get("type") == "text")
+    assert "could not be decoded" in text
+    assert path in text
+
+
+def test_truncated_png_path_becomes_text_placeholder():
+    """A PNG with a valid header but truncated body is replaced, not sent.
+
+    Pillow's lazy ``Image.open`` reports the format from the header alone, so a
+    truncated PNG previously passed the safe-format check and reached the
+    provider as corrupt bytes — the exact 400 ("invalid image ... corrupted or
+    truncated") that could not be retried away. Full decoding must catch it.
+    """
+    raw = _make_image_bytes("PNG")
+    truncated = raw[:50]
+    path = _path_image_message(truncated, "png")
+    out = _convert_image_path(path)
+    parts = [part for message in out for part in message.get("content", [])]
+    assert all(part.get("type") != "image_url" for part in parts)
+    text = " ".join(part["text"] for part in parts if part.get("type") == "text")
+    assert "could not be decoded" in text
+    assert path in text
+
+
+def test_truncated_base64_image_becomes_text_placeholder():
+    """Inline base64 images with corrupt/truncated bytes also become a placeholder.
+
+    base64 messages have no path to name, but they must be rejected the same
+    way as path-based images so a bad attachment cannot poison every retry.
+    """
+    truncated = _make_image_bytes("PNG")[:50]
+    out = convert_to_openai_messages(
+        [
+            {
+                "role": "user",
+                "type": "image",
+                "format": "base64.png",
+                "content": base64.b64encode(truncated).decode(),
+            }
+        ],
+        function_calling=True,
+        vision=True,
+        shrink_images=False,
+        interpreter=_FakeInterpreter(),
+    )
+    parts = [part for message in out for part in message.get("content", [])]
+    assert all(part.get("type") != "image_url" for part in parts)
+    text = " ".join(part["text"] for part in parts if part.get("type") == "text")
+    assert "could not be decoded" in text
+    assert "re-add" in text
+
+
+def test_image_path_is_decodable_distinguishes_complete_and_corrupt_files():
+    """The decodability probe accepts complete images and rejects corrupt ones.
+
+    view_image uses this gate before prompting for approval or storing the path
+    for injection, and the converter uses the same full-decode check.
+    """
+    from interpreter.core.llm.utils.convert_to_openai_messages import (
+        image_path_is_decodable,
+    )
+
+    raw = _make_image_bytes("PNG")
+    good = _path_image_message(raw, "png")
+    truncated = _path_image_message(raw[:50], "png")
+    garbage = _path_image_message(b"not an image", "png")
+    try:
+        assert image_path_is_decodable(good) is True
+        assert image_path_is_decodable(truncated) is False
+        assert image_path_is_decodable(garbage) is False
+    finally:
+        for path in (good, truncated, garbage):
+            os.remove(path)
 
 
 class _FakeStrictDeepSeekInterpreter(_FakeInterpreter):
@@ -1850,7 +1924,7 @@ def test_merge_does_not_emit_empty_message_after_image(interpreter):
     therefore sent a fabricated empty user turn to the model."""
     import base64
 
-    png = base64.b64encode(b"\x89PNG\r\n\x1a\n").decode()
+    png = base64.b64encode(_make_image_bytes("PNG")).decode()
     messages = [
         {"role": "user", "type": "message", "content": "look"},
         {"role": "computer", "type": "image", "format": "base64.png", "content": png},

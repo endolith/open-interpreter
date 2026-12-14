@@ -66,3 +66,5 @@ code|r|R code that should be executed.|`assistant`|
 code|applescript|AppleScript code that should be executed.|`assistant`|
 code|shell|Shell code that should be executed.|`assistant`|
 audio|wav|audio in wav format for websocket.|`user`|
+
+Image messages are fully decoded before being sent to the model. Formats a vision API cannot accept are re-encoded to PNG, and corrupt or truncated image data is replaced with a text placeholder in the request instead of being sent, so a bad attachment cannot cause a repeating provider error.

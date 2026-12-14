@@ -28,26 +28,50 @@ def image_path_exceeds_shrink_threshold(path: str) -> bool:
 PROVIDER_SAFE_IMAGE_FORMATS = frozenset({"png", "jpeg", "webp", "gif"})
 
 
+def _decode_image(data: bytes):
+    """Fully decode image bytes with Pillow, raising on corrupt or truncated data.
+
+    ``Image.open`` only parses the header lazily, so a truncated file still
+    reports its declared format until pixels are requested via ``load()``.
+    """
+    import io
+
+    from PIL import Image
+
+    image = Image.open(io.BytesIO(data))
+    image.load()
+    return image
+
+
+def image_path_is_decodable(path: str) -> bool:
+    """True when the file at ``path`` is a complete image Pillow can decode."""
+    try:
+        with open(path, "rb") as image_file:
+            _decode_image(image_file.read())
+    except Exception:
+        return False
+    return True
+
+
 def _normalize_image_format(encoded_string: str, declared_extension: str):
     """Sniff the real image format and return (extension, base64) that a vision API can decode.
 
     The declared extension can lie (a BMP misnamed ``.png`` gets sent as
     ``data:image/png`` holding BMP bytes, which providers reject), and some
-    formats are unsupported even when correctly labeled.  The bytes are decoded
-    and inspected with Pillow; when the actual format is one a vision API can
-    decode it is kept as-is (so GIF/WebP pass through untouched), otherwise the
-    image is re-encoded losslessly to PNG.  On undecodable/corrupt data the
-    input is returned unchanged so callers can surface it.
+    formats are unsupported even when correctly labeled.  The bytes are fully
+    decoded and inspected with Pillow; when the actual format is one a vision
+    API can decode it is kept as-is (so GIF/WebP pass through untouched),
+    otherwise the image is re-encoded losslessly to PNG.  Returns ``None`` on
+    corrupt/truncated/non-image data so the caller can substitute a text
+    placeholder instead of sending bytes every provider rejects with the same
+    deterministic 400.
     """
+    import io
+
     try:
-        import io
-
-        from PIL import Image
-
-        image = Image.open(io.BytesIO(base64.b64decode(encoded_string)))
+        image = _decode_image(base64.b64decode(encoded_string))
     except Exception:
-        # Corrupt or non-image data: send it through and let the provider error.
-        return declared_extension, encoded_string
+        return None
 
     actual = (image.format or declared_extension).lower()
     actual = {"jpg": "jpeg"}.get(actual, actual)
@@ -559,9 +583,34 @@ def convert_to_openai_messages(
                 # anything a vision API can't decode (BMP, TIFF, ICO, ...) to PNG,
                 # and use the real format in the data URL so a misnamed file (e.g.
                 # a BMP called ".png") isn't sent as undecodable bytes.
-                extension, encoded_string = _normalize_image_format(
-                    encoded_string, extension
-                )
+                normalized = _normalize_image_format(encoded_string, extension)
+                if normalized is None:
+                    if message.get("format") == "path":
+                        placeholder = (
+                            f"[Image at {image_path} could not be decoded "
+                            "(corrupted or truncated) and was not sent to the "
+                            "model. The user can re-save or re-add the image to "
+                            "view it.]"
+                        )
+                    else:
+                        placeholder = (
+                            "[Image could not be decoded (corrupted or truncated) "
+                            "and was not sent to the model. The user can re-add "
+                            "the image to view it.]"
+                        )
+                    new_message = {
+                        "role": "user",
+                        "content": [{"type": "text", "text": placeholder}],
+                    }
+                    if message.get("role") == "user":
+                        ts = _user_ts(message, messages)
+                        if ts is not None:
+                            new_message["content"].insert(
+                                0, {"type": "text", "text": f"[{ts}] "}
+                            )
+                    new_messages.append(new_message)
+                    continue
+                extension, encoded_string = normalized
 
                 content = f"data:image/{extension};base64,{encoded_string}"
                 image_was_resized = False
