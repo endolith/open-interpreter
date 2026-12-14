@@ -8,6 +8,14 @@ from interpreter.core.async_core import AsyncInterpreter, Server
 
 
 @pytest.fixture(autouse=True)
+def _reset_last_start_time(monkeypatch):
+    """Keep context-mode timing from leaking across tests."""
+    import interpreter.core.async_core as async_core
+
+    monkeypatch.setattr(async_core, "last_start_time", 0)
+
+
+@pytest.fixture(autouse=True)
 def _no_api_key(monkeypatch):
     """Hide INTERPRETER_API_KEY from the auth middleware for every test here.
 
@@ -210,11 +218,16 @@ def test_chat_completion_can_disable_auto_run(client, server_pair):
 
 
 def test_chat_completion_text_message_returns_assistant_reply(client, server_pair):
-    """A plain text user message is appended and answered via chat()."""
+    """A plain text user message is appended and answered via _respond_and_store."""
     _, interpreter = server_pair
-    interpreter.chat = mock.MagicMock(
-        return_value=[{"role": "assistant", "content": "Hello there"}]
-    )
+
+    def _turn():
+        interpreter.messages.append({"role": "assistant", "content": "Hello there"})
+        return iter(
+            [{"role": "assistant", "type": "message", "content": "Hello there"}]
+        )
+
+    interpreter._respond_and_store = mock.MagicMock(side_effect=_turn)
 
     response = client.post(
         "/openai/chat/completions",
@@ -232,9 +245,12 @@ def test_chat_completion_text_message_returns_assistant_reply(client, server_pai
 def test_chat_completion_list_text_content(client, server_pair):
     """A content list with a text part is appended as a user message."""
     _, interpreter = server_pair
-    interpreter.chat = mock.MagicMock(
-        return_value=[{"role": "assistant", "content": "ok"}]
-    )
+
+    def _turn():
+        interpreter.messages.append({"role": "assistant", "content": "ok"})
+        return iter([{"role": "assistant", "type": "message", "content": "ok"}])
+
+    interpreter._respond_and_store = mock.MagicMock(side_effect=_turn)
     response = client.post(
         "/openai/chat/completions",
         json={
@@ -249,12 +265,42 @@ def test_chat_completion_list_text_content(client, server_pair):
     ), "the text part should become a message"
 
 
+def test_chat_completion_non_string_text_part_is_stored_as_string(
+    client_no_raise, interpreter
+):
+    """A numeric text part is stored as a string so the real respond() can inspect it.
+
+    The parts list is typed as Dict[str, Any], so clients can send a non-string
+    `text`. respond() calls .strip() on every message's content, so storing the
+    int unchanged raised AttributeError and turned the request into a 500.
+    This drives the real _respond_and_store()/respond() path, not a mock.
+    """
+    interpreter.llm.run = lambda msgs: iter(
+        [{"role": "assistant", "type": "message", "content": "ok"}]
+    )
+
+    response = client_no_raise.post(
+        "/openai/chat/completions",
+        json={
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": 123}]}
+            ]
+        },
+    )
+
+    assert response.status_code == 200
+    assert interpreter.messages[0]["content"] == "123"
+
+
 def test_chat_completion_list_base64_image(client, server_pair):
     """A content list with a base64 image becomes an image message."""
     _, interpreter = server_pair
-    interpreter.chat = mock.MagicMock(
-        return_value=[{"role": "assistant", "content": "ok"}]
-    )
+
+    def _turn():
+        interpreter.messages.append({"role": "assistant", "content": "ok"})
+        return iter([{"role": "assistant", "type": "message", "content": "ok"}])
+
+    interpreter._respond_and_store = mock.MagicMock(side_effect=_turn)
     url = "data:image/png;base64,iVBORw0KGgo="
     response = client.post(
         "/openai/chat/completions",
@@ -322,8 +368,8 @@ def test_chat_completion_list_content_while_code_is_pending(client_no_raise, int
             "content": "print(1)",
         }
     ]
-    interpreter.chat = mock.MagicMock(
-        return_value=[{"role": "assistant", "content": "ok"}]
+    interpreter._respond_and_store = mock.MagicMock(
+        return_value=iter([{"role": "assistant", "content": "ok"}])
     )
 
     response = client_no_raise.post(
@@ -332,6 +378,94 @@ def test_chat_completion_list_content_while_code_is_pending(client_no_raise, int
     )
 
     assert response.status_code == 200
+
+
+def test_chat_completion_empty_parts_list_is_rejected(client_no_raise, interpreter):
+    """An empty parts list appends nothing, so it is refused before dispatch.
+
+    respond() asserts that the transcript is non-empty. Without this guard the
+    request reached that assertion and returned a 500 on a fresh interpreter,
+    turning a malformed client payload into an apparent server fault.
+    """
+    response = client_no_raise.post(
+        "/openai/chat/completions",
+        json={"messages": [{"role": "user", "content": []}]},
+    )
+
+    assert response.status_code == 400
+    assert "no text or image" in response.json()["error"]
+
+
+def test_chat_completion_parts_without_text_or_image_are_rejected(
+    client_no_raise, interpreter
+):
+    """A parts list with only unsupported entries (e.g. input_audio) is refused.
+
+    Nothing in such a payload becomes a message, so dispatching it would leave
+    the transcript empty and fail respond()'s non-empty-history assertion.
+    """
+    response = client_no_raise.post(
+        "/openai/chat/completions",
+        json={
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_audio",
+                            "input_audio": {"data": "AAAA", "format": "wav"},
+                        }
+                    ],
+                }
+            ]
+        },
+    )
+
+    assert response.status_code == 400
+    assert "no text or image" in response.json()["error"]
+
+
+def test_non_streaming_yes_approves_only_the_pending_code_block(
+    client, server_pair
+):
+    """A non-streaming "yes" must not approve code generated after the pending block.
+
+    respond() runs the pending code without yielding a confirmation, so the first
+    confirmation in this turn guards the next block. It has to stop the turn and
+    report the approval prompt; otherwise run_code stays true and that block
+    executes unreviewed.
+    """
+    _, interpreter = server_pair
+    interpreter.auto_run = False
+    interpreter.messages = [
+        {
+            "role": "assistant",
+            "type": "code",
+            "format": "python",
+            "content": "print(1)",
+        }
+    ]
+    interpreter._respond_and_store = mock.MagicMock(
+        return_value=iter(
+            [
+                {"role": "assistant", "type": "message", "content": "ran"},
+                {
+                    "role": "computer",
+                    "type": "confirmation",
+                    "content": {"format": "python", "content": "print(2)"},
+                },
+            ]
+        )
+    )
+
+    response = client.post(
+        "/openai/chat/completions",
+        json={"messages": [{"role": "user", "content": "yes"}]},
+    )
+
+    assert response.status_code == 200
+    content = response.json()["choices"][0]["message"]["content"]
+    assert "Do you want to run this code?" in content
 
 
 def test_chat_completion_stream_run_code(client, server_pair):
@@ -388,11 +522,45 @@ def test_chat_completion_stream_confirmation_breaks(client, server_pair):
     assert "Do you want to run this code?" in response.text
 
 
+def test_streaming_yes_approves_only_the_pending_code_block(client, server_pair):
+    """A streaming "yes" stops at the next confirmation instead of running it.
+
+    The approved stream used to ignore confirmations entirely, so a block the
+    model generated after the pending one executed without another approval.
+    respond() runs the pending block without yielding a confirmation of its
+    own, so the first confirmation here guards new code and must end the stream
+    with the prompt.
+    """
+    _code_stream_pair(
+        server_pair,
+        [
+            {"role": "assistant", "type": "message", "content": "running"},
+            {
+                "role": "computer",
+                "type": "confirmation",
+                "content": {"format": "python", "content": "print(2)"},
+            },
+            {"role": "assistant", "type": "message", "content": "SHOULD NOT APPEAR"},
+        ],
+    ).auto_run = False
+
+    response = client.post(
+        "/openai/chat/completions",
+        json={"messages": [{"role": "user", "content": "yes"}], "stream": True},
+    )
+
+    assert response.status_code == 200
+    assert "Do you want to run this code?" in response.text
+    assert "SHOULD NOT APPEAR" not in response.text
+
+
 def test_chat_completion_stream_message_via_chat(client, server_pair):
-    """Streaming a normal message streams chunks produced by chat()."""
+    """Streaming a normal message streams chunks produced by _respond_and_store."""
     _, interpreter = server_pair
-    interpreter.chat = mock.MagicMock(
-        return_value=[{"role": "assistant", "type": "message", "content": "hi"}]
+    interpreter._respond_and_store = mock.MagicMock(
+        return_value=iter(
+            [{"role": "assistant", "type": "message", "content": "hi"}]
+        )
     )
 
     response = client.post(
@@ -722,9 +890,14 @@ def test_non_stream_envelope_echoes_the_requested_model(client, server_pair):
     every request look like it came from the same backend.
     """
     _, interpreter = server_pair
-    interpreter.chat = mock.MagicMock(
-        return_value=[{"role": "assistant", "type": "message", "content": "hi"}]
-    )
+
+    def _turn():
+        interpreter.messages.append(
+            {"role": "assistant", "type": "message", "content": "hi"}
+        )
+        return iter([{"role": "assistant", "type": "message", "content": "hi"}])
+
+    interpreter._respond_and_store = mock.MagicMock(side_effect=_turn)
 
     response = client.post(
         "/openai/chat/completions",
@@ -747,9 +920,14 @@ def test_non_stream_model_defaults_to_default_model(client, server_pair):
     placeholder is part of the request contract.
     """
     _, interpreter = server_pair
-    interpreter.chat = mock.MagicMock(
-        return_value=[{"role": "assistant", "type": "message", "content": "hi"}]
-    )
+
+    def _turn():
+        interpreter.messages.append(
+            {"role": "assistant", "type": "message", "content": "hi"}
+        )
+        return iter([{"role": "assistant", "type": "message", "content": "hi"}])
+
+    interpreter._respond_and_store = mock.MagicMock(side_effect=_turn)
 
     response = client.post(
         "/openai/chat/completions",
@@ -786,14 +964,16 @@ def test_confirmation_does_not_ask_when_auto_run_is_on(client, server_pair):
     """
     _, interpreter = server_pair
     interpreter.auto_run = True
-    interpreter.chat = mock.MagicMock(
-        return_value=[
-            {
-                "role": "computer",
-                "type": "confirmation",
-                "content": {"format": "python", "content": "print(1)"},
-            }
-        ]
+    interpreter._respond_and_store = mock.MagicMock(
+        return_value=iter(
+            [
+                {
+                    "role": "computer",
+                    "type": "confirmation",
+                    "content": {"format": "python", "content": "print(1)"},
+                }
+            ]
+        )
     )
 
     response = client.post(
@@ -813,13 +993,13 @@ def test_stream_stops_when_the_stop_flag_is_set_mid_response(client, server_pair
     _, interpreter = server_pair
     interpreter.auto_run = False
 
-    def chat_with_stop(*args, **kwargs):
+    def turn_with_stop():
         """Yield one message chunk, then raise the stop flag before the next."""
         yield {"role": "assistant", "type": "message", "content": "first"}
         interpreter.stop_event.set()
         yield {"role": "assistant", "type": "message", "content": "dropped"}
 
-    interpreter.chat = chat_with_stop
+    interpreter._respond_and_store = mock.MagicMock(side_effect=turn_with_stop)
 
     response = client.post(
         "/openai/chat/completions",
@@ -838,17 +1018,22 @@ def test_silent_model_is_nudged_with_escalating_prompts(client, server_pair):
     """
     _, interpreter = server_pair
     interpreter.auto_run = False
-    interpreter.chat = mock.MagicMock(return_value=[])
+    interpreter._respond_and_store = mock.MagicMock(side_effect=lambda: iter([]))
 
     response = client.post(
         "/openai/chat/completions",
         json={"messages": [{"role": "user", "content": "hello"}], "stream": True},
     )
 
-    attempted = [call.kwargs["message"] for call in interpreter.chat.call_args_list]
-    assert len(attempted) == 6
-    assert len(set(attempted)) == 6
-    assert attempted[0] == "."
+    assert interpreter._respond_and_store.call_count == 6
+    nudges = [
+        m["content"]
+        for m in interpreter.messages
+        if m.get("role") == "user" and m.get("content") != "hello"
+    ]
+    assert len(nudges) == 5
+    assert len(set(nudges)) == 5
+    assert nudges[0] == "Just say something, anything."
 
 
 def test_nudge_loop_stops_as_soon_as_a_reply_arrives(client, server_pair):
@@ -859,8 +1044,10 @@ def test_nudge_loop_stops_as_soon_as_a_reply_arrives(client, server_pair):
     """
     _, interpreter = server_pair
     interpreter.auto_run = False
-    interpreter.chat = mock.MagicMock(
-        return_value=[{"role": "assistant", "type": "message", "content": "hi"}]
+    interpreter._respond_and_store = mock.MagicMock(
+        return_value=iter(
+            [{"role": "assistant", "type": "message", "content": "hi"}]
+        )
     )
 
     response = client.post(
@@ -869,23 +1056,26 @@ def test_nudge_loop_stops_as_soon_as_a_reply_arrives(client, server_pair):
     )
 
     assert "hi" in response.text
-    assert interpreter.chat.call_count == 1
+    assert interpreter._respond_and_store.call_count == 1
 
 
-def test_context_mode_does_not_suppress_a_plain_message(client, server_pair):
-    """With context mode enabled, an ordinary message is still answered.
+def test_context_mode_accumulates_plain_message(client, server_pair):
+    """With context mode enabled, an ordinary message accumulates without replying.
 
-    KNOWN GAP: context mode is documented as accumulating context without
-    replying until a {START} arrives, but the only code that reads
-    `context_mode` sits in a branch entered solely when message content is
-    neither str nor list — which the request schema cannot produce. So the flag is
-    stored and reported as set, yet gates nothing reachable. Pinned as-is; the fix
-    is to move the check into the path a real request actually takes.
+    #324 moved the context_mode check into the path a real request takes,
+    so the flag now gates dispatch: background turns are stored and return
+    without driving the model until {START} arrives.
     """
     _, interpreter = server_pair
-    interpreter.chat = mock.MagicMock(
-        return_value=[{"role": "assistant", "type": "message", "content": "hi"}]
+    interpreter._respond_and_store = mock.MagicMock(
+        side_effect=lambda: iter(
+            [{"role": "assistant", "type": "message", "content": "hi"}]
+        )
     )
+    # Reset the global so the 6-second window check doesn't fall through
+    # due to a prior test having set last_start_time recently.
+    import interpreter.core.async_core as async_core
+    async_core.last_start_time = 0
     client.post(
         "/openai/chat/completions",
         json={"messages": [{"role": "user", "content": "{CONTEXT_MODE_ON}"}]},
@@ -898,7 +1088,11 @@ def test_context_mode_does_not_suppress_a_plain_message(client, server_pair):
     )
 
     assert response.status_code == 200
-    assert interpreter.chat.call_count == 1
+    assert interpreter._respond_and_store.call_count == 0
+    assert any(
+        m.get("role") == "user" and m.get("content") == "hello"
+        for m in interpreter.messages
+    )
 
 
 def test_content_that_is_neither_text_nor_a_list_is_rejected(client, server_pair):
@@ -909,8 +1103,10 @@ def test_content_that_is_neither_text_nor_a_list_is_rejected(client, server_pair
     ever widens, this test is the one that notices the branch became reachable.
     """
     _, interpreter = server_pair
-    interpreter.chat = mock.MagicMock(
-        return_value=[{"role": "assistant", "type": "message", "content": "hi"}]
+    interpreter._respond_and_store = mock.MagicMock(
+        side_effect=lambda: iter(
+            [{"role": "assistant", "type": "message", "content": "hi"}]
+        )
     )
 
     for content in (123, 4.5, True, None, {"text": "hi"}):
@@ -920,7 +1116,7 @@ def test_content_that_is_neither_text_nor_a_list_is_rejected(client, server_pair
         )
         assert response.status_code == 422, content
 
-    assert interpreter.chat.call_count == 0
+    assert interpreter._respond_and_store.call_count == 0
 
 
 def _post(client, content):
@@ -947,7 +1143,7 @@ def _counting_interpreter(interpreter):
         calls.append((args, kwargs))
         return [{"role": "assistant", "content": "ok"}]
 
-    interpreter.chat = mock.MagicMock(side_effect=record)
+    interpreter._respond_and_store = mock.MagicMock(side_effect=record)
     return calls
 
 
@@ -978,22 +1174,13 @@ def test_context_mode_on_is_accepted_and_sets_the_flag(client, server_pair):
         assert interpreter.context_mode is False, f"{off_token} should disable context mode"
 
 
-@pytest.mark.xfail(
-    reason="#324: context_mode is set but never read",
-    strict=True,
-    raises=AssertionError,
-)
 def test_context_mode_does_not_reply_to_ordinary_context():
-    """xfail for #324: with context mode on, a context line must not be answered.
+    """With context mode on, a context line must not be answered (issue #324).
 
     Context mode exists so an always-listening client can stream background
     context in without the assistant replying to every fragment — only `{START}`
-    should produce output. Today the flag is set and then never read, because
-    `ChatMessage.content` is `Union[str, List[Dict]]` and the `if/elif` chain
-    above the context branch consumes both shapes. The `else` that would handle
-    context is unreachable.
-
-    Pinned as xfail: it passes the day #324 is fixed.
+    should produce output (fixed in #436: the flag is now read on the real
+    request path instead of sitting behind an unreachable branch).
     """
     interpreter = AsyncInterpreter()
     client = TestClient(Server(interpreter).app)
@@ -1006,20 +1193,24 @@ def test_context_mode_does_not_reply_to_ordinary_context():
     assert calls == [], "context mode should accumulate silently, not drive a turn"
 
 
-def test_start_token_is_delivered_to_the_model_as_literal_text():
-    """`{START}` is stored as an ordinary user message rather than triggering.
+def test_start_token_is_consumed_and_answers_accumulated_context():
+    """`{START}` is consumed as a trigger, not stored as a message (issue #324).
 
-    `{START}` is a string, so it matches the `elif type(content) == str` branch
-    and is appended as a user message; the branch that strips the marker never
-    runs. Asserted as current behaviour, and it is the mechanism behind the
-    xfail above — see #324 defect 2.
+    In context mode `{START}` answers whatever context has accumulated: the
+    marker never lands in history as a user turn, and the response is driven
+    (fixed in #436 — the marker used to fall into the plain-str branch and
+    sit in history as literal text while the stripping branch never ran).
     """
     interpreter = AsyncInterpreter()
     client = TestClient(Server(interpreter).app)
-    _counting_interpreter(interpreter)
+    calls = _counting_interpreter(interpreter)
 
     _post(client, "{CONTEXT_MODE_ON}")
+    _post(client, "I am reading a file about pandas.")
+    calls.clear()
+
     _post(client, "{START}")
 
     stored = [m.get("content") for m in interpreter.messages]
-    assert "{START}" in stored, "the marker is stored as a user turn, not consumed"
+    assert "{START}" not in stored, "the marker is consumed, not stored"
+    assert len(calls) == 1, "one answer turn is driven for the accumulated context"
