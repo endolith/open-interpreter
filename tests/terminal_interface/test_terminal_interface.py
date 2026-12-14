@@ -771,3 +771,43 @@ def test_terminal_interface_does_not_repeat_a_displayed_provider_error():
         for call in interpreter.display_message.call_args_list
         if call.args
     )
+
+
+def test_terminal_interface_keyboard_interrupt_closes_active_block():
+    """Ctrl-C mid-block closes the open block before leaving the turn.
+
+    A KeyboardInterrupt after a start chunk must not leave a live block behind;
+    the next turn would otherwise render into a half-open block.
+    """
+    interpreter = _make_interpreter()
+
+    def chat(message, display=False, stream=True):
+        yield {"type": "code", "role": "assistant", "start": True, "format": "python"}
+        raise KeyboardInterrupt
+
+    interpreter.chat = mock.Mock(side_effect=chat)
+
+    with mock.patch(
+        "interpreter.terminal_interface.terminal_interface._end_active_block",
+        return_value=None,
+    ) as end_block:
+        list(terminal_interface(interpreter, "hi"))
+
+    end_block.assert_called_once()
+
+
+def test_end_active_block_tolerates_a_failing_live_stop():
+    """Block cleanup stops the live display even when end() fails again.
+
+    CodeBlock.end() can repeat the rendering error; Live.stop() restores
+    redirected streams, so it is called directly and its own failure is
+    swallowed so recovery can report the original error.
+    """
+    from interpreter.terminal_interface.terminal_interface import _end_active_block
+
+    block = mock.Mock()
+    block.end.side_effect = MarkupError("unbalanced markup")
+    block.live.stop.side_effect = RuntimeError("stop failed")
+
+    assert _end_active_block(block) is None
+    block.live.stop.assert_called_once_with()

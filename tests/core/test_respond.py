@@ -844,3 +844,120 @@ def test_error_body_returns_original_when_conversion_fails(monkeypatch):
     error = "litellm.APIError: Problem - <!DOCTYPE html><html><body>x</body></html>"
 
     assert _error_body(error) == error
+
+
+def test_error_body_returns_original_when_conversion_yields_no_text(monkeypatch):
+    """A converter that strips the whole page must not blank out the error.
+
+    _error_body_parts only switches to Markdown when it has text to show; an
+    empty conversion falls back to the original string so the panel still
+    names the failure instead of rendering an empty box.
+    """
+    import interpreter.core.respond as respond_module
+
+    class _EmptyConverter:
+        body_width = 0
+
+        def handle(self, *_args, **_kwargs):
+            return "   "
+
+    monkeypatch.setattr(respond_module.html2text, "HTML2Text", _EmptyConverter)
+    error = "<!DOCTYPE html><html><body></body></html>"
+
+    assert _error_body(error) == error
+
+
+def test_display_provider_error_survives_a_failing_buffer_clear(monkeypatch):
+    """Clearing Rich's poisoned buffer is best-effort, not a new failure path.
+
+    A console without a clearable buffer must not replace the provider's error
+    with a cleanup exception; the escaped fallback still renders on a fresh
+    ASCII console.
+    """
+    import interpreter.core.respond as respond_module
+
+    encoding_error = UnicodeEncodeError(
+        "ascii", "modèle", 0, 1, "ordinal not in range(128)"
+    )
+
+    class _NoBufferConsole:
+        class _buffer:
+            @staticmethod
+            def clear():
+                raise RuntimeError("no buffer")
+
+    printed = []
+
+    class _RecordingConsole:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def print(self, renderable):
+            printed.append(renderable)
+
+    monkeypatch.setattr(
+        respond_module, "rich_print", mock.Mock(side_effect=encoding_error)
+    )
+    monkeypatch.setattr(respond_module, "get_console", lambda: _NoBufferConsole())
+    monkeypatch.setattr(respond_module, "Console", _RecordingConsole)
+
+    display_provider_error(Exception("modèle 不可用"))
+
+    assert len(printed) == 1
+    assert "mod\\xe8le" in printed[0].renderable.plain
+
+
+def test_display_provider_error_falls_back_to_stderr_when_the_console_is_dead(
+    monkeypatch, capsys
+):
+    """If even the fresh ASCII console fails, the message still reaches stderr.
+
+    Losing the panel is acceptable; losing the provider's message is not.
+    """
+    import interpreter.core.respond as respond_module
+
+    encoding_error = UnicodeEncodeError(
+        "ascii", "modèle", 0, 1, "ordinal not in range(128)"
+    )
+
+    class _BrokenConsole:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def print(self, *_args, **_kwargs):
+            raise RuntimeError("console is dead")
+
+    monkeypatch.setattr(
+        respond_module, "rich_print", mock.Mock(side_effect=encoding_error)
+    )
+    monkeypatch.setattr(respond_module, "Console", _BrokenConsole)
+
+    display_provider_error(Exception("modèle 不可用"))
+
+    err = capsys.readouterr().err
+    assert "Provider error:" in err
+    assert "mod\\xe8le" in err
+
+
+def test_display_provider_error_swallows_a_failing_last_resort_print(monkeypatch):
+    """A closed stderr must not let error display mask the original failure."""
+    import interpreter.core.respond as respond_module
+
+    encoding_error = UnicodeEncodeError(
+        "ascii", "modèle", 0, 1, "ordinal not in range(128)"
+    )
+
+    class _BrokenConsole:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def print(self, *_args, **_kwargs):
+            raise RuntimeError("console is dead")
+
+    monkeypatch.setattr(
+        respond_module, "rich_print", mock.Mock(side_effect=encoding_error)
+    )
+    monkeypatch.setattr(respond_module, "Console", _BrokenConsole)
+    monkeypatch.setattr("builtins.print", mock.Mock(side_effect=OSError("closed")))
+
+    display_provider_error(Exception("modèle 不可用"))

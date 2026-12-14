@@ -225,3 +225,21 @@ def test_surrogate_line_degrades_to_escaped_placeholder(capsys):
 def test_real_surrogate_line_does_not_raise(capsys):
     """End to end: a lone surrogate in the message never escapes display (issue #384)."""
     dmm.display_markdown_message("bad \ud800 line")
+
+
+def test_a_failing_console_lookup_does_not_block_the_fallback(capsys):
+    """Clearing the poisoned buffer is best-effort when no console is available.
+
+    get_console() can itself fail (for example on a detached stream). The
+    escaped line must still print so one bad character never aborts the
+    display path.
+    """
+    with mock.patch.object(
+        dmm, "rich_print", side_effect=UnicodeEncodeError("ascii", "x", 0, 1, "boom")
+    ):
+        with mock.patch.object(
+            dmm, "get_console", side_effect=RuntimeError("no console")
+        ):
+            assert dmm.display_markdown_message("unencodable line") is None
+
+    assert "Error displaying line: unencodable line" in capsys.readouterr().out
