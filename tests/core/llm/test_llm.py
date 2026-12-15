@@ -1127,3 +1127,74 @@ def test_auxiliary_title_request_skips_the_profile_user_template():
     assert "timeout" not in captured["params"]
 
 
+
+
+def _capture_auxiliary_title_params(context_window, max_tokens, user_content="hi"):
+    """Run one auxiliary title request with the trim and runner stubbed."""
+    captured = {"params": None, "trim": []}
+
+    def fake_run(llm_obj, params):
+        captured["params"] = params
+        return iter(())
+
+    def record_trim(msgs, **kwargs):
+        captured["trim"].append(kwargs)
+        return msgs
+
+    llm = Llm(_interp())
+    llm._is_loaded = True
+    llm.supports_functions = False
+    llm.supports_vision = False
+    llm.context_window = context_window
+    llm.max_tokens = max_tokens
+
+    with mock.patch(
+        "interpreter.core.llm.llm.run_text_llm", side_effect=fake_run
+    ), mock.patch(
+        "interpreter.core.llm.llm.convert_to_openai_messages",
+        side_effect=lambda msgs, **kwargs: msgs,
+    ), mock.patch("interpreter.core.llm.llm.tt.trim", side_effect=record_trim):
+        list(
+            llm.run(
+                [
+                    {"role": "system", "type": "message", "content": "s"},
+                    {"role": "user", "type": "message", "content": user_content},
+                ],
+                auxiliary_title_request=True,
+            )
+        )
+    return captured
+
+
+def test_auxiliary_title_request_uses_the_capped_output_limit():
+    """The trim budget and the request must reserve the same capped output.
+
+    With max_tokens set, the title request sends only min(max_tokens, 2048)
+    output tokens. Reserving the full max_tokens for trimming would leave a
+    prompt too small to carry the transcript.
+    """
+    captured = _capture_auxiliary_title_params(context_window=10000, max_tokens=3900)
+
+    assert captured["params"]["max_tokens"] == 2048
+    assert captured["trim"][-1]["max_tokens"] == 10000 - 2048 - 25
+
+
+def test_auxiliary_title_request_skips_when_prompt_cannot_fit():
+    """A title request whose minimal prompt exceeds the budget is skipped.
+
+    With max_tokens set, the prompt budget is context_window minus the capped
+    output and the 25-token buffer; a transcript that cannot fit inside it
+    must not be sent. With max_tokens unset, a window smaller than the output
+    cap leaves a zero budget and also skips the request.
+    """
+    oversized = _capture_auxiliary_title_params(
+        context_window=3000,
+        max_tokens=2048,
+        user_content="word " * 1000,
+    )
+    assert oversized["trim"] == []
+    assert oversized["params"] is None
+
+    too_small = _capture_auxiliary_title_params(context_window=1024, max_tokens=None)
+    assert too_small["trim"] == []
+    assert too_small["params"] is None

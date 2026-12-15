@@ -18,6 +18,7 @@ import time
 
 import requests
 import tokentrim as tt
+from tokentrim.tokentrim import num_tokens_from_messages
 
 from .providers import OpenRouterCatalogError, openrouter_model_entry
 
@@ -264,12 +265,60 @@ class Llm:
         system_message = messages[0]["content"]
         messages = messages[1:]
 
+        title_output_tokens = None
+        title_prompt_budget = None
+        if auxiliary_title_request:
+            # One capped output limit drives both the completion request and
+            # the prompt budget, so their sum cannot exceed the context window.
+            title_output_tokens = (
+                min(int(self.max_tokens), AUXILIARY_TITLE_MAX_TOKENS)
+                if self.max_tokens
+                else AUXILIARY_TITLE_MAX_TOKENS
+            )
+            if self.context_window and self.max_tokens:
+                title_prompt_budget = (
+                    self.context_window - title_output_tokens - 25
+                )
+            elif self.context_window:
+                title_prompt_budget = max(
+                    0, self.context_window - title_output_tokens - 25
+                )
+
+        if auxiliary_title_request:
+            user_messages = [m for m in messages if m.get("role") == "user"]
+            if not user_messages:
+                return
+            if title_prompt_budget is not None:
+                shortest_user = min(
+                    user_messages,
+                    key=lambda m: num_tokens_from_messages([m], None),
+                )
+                if (
+                    num_tokens_from_messages(
+                        [
+                            {"role": "system", "content": system_message},
+                            shortest_user,
+                        ],
+                        None,
+                    )
+                    > title_prompt_budget
+                ):
+                    return
+
         # Trim messages
         try:
             if self.context_window and self.max_tokens:
-                trim_to_be_this_many_tokens = (
-                    self.context_window - self.max_tokens - 25
-                )  # arbitrary buffer
+                reserved_output_tokens = (
+                    title_output_tokens
+                    if auxiliary_title_request
+                    else self.max_tokens
+                )
+                if auxiliary_title_request:
+                    trim_to_be_this_many_tokens = title_prompt_budget
+                else:
+                    trim_to_be_this_many_tokens = (
+                        self.context_window - reserved_output_tokens - 25
+                    )  # arbitrary buffer
                 messages = tt.trim(
                     messages,
                     system_message=system_message,
@@ -277,19 +326,14 @@ class Llm:
                 )
             elif self.context_window and not self.max_tokens:
                 # Just trim to the context window if max_tokens not set. A
-                # title request still gets a completion back (capped below), so
+                # title request still gets a completion back (capped above), so
                 # its prompt has to leave room for one or the provider rejects
                 # the prompt-plus-completion total.
-                trim_to_be_this_many_tokens = self.context_window
-                if auxiliary_title_request:
-                    # This branch only runs when max_tokens is unset, so the
-                    # request below gets AUXILIARY_TITLE_MAX_TOKENS.
-                    trim_to_be_this_many_tokens = max(
-                        0,
-                        trim_to_be_this_many_tokens
-                        - AUXILIARY_TITLE_MAX_TOKENS
-                        - 25,
-                    )
+                trim_to_be_this_many_tokens = (
+                    title_prompt_budget
+                    if auxiliary_title_request
+                    else self.context_window
+                )
                 messages = tt.trim(
                     messages,
                     system_message=system_message,
@@ -337,6 +381,11 @@ Continuing...
 
             pass
 
+        if auxiliary_title_request and not any(
+            message.get("role") == "user" for message in messages
+        ):
+            return
+
         # If there should be a system message, there should be a system message!
         # Empty system messages appear to be deleted :(
         if system_message == "":
@@ -372,10 +421,7 @@ Continuing...
 
         if auxiliary_title_request:
             params["timeout"] = 120
-            params["max_tokens"] = min(
-                int(params.get("max_tokens") or AUXILIARY_TITLE_MAX_TOKENS),
-                AUXILIARY_TITLE_MAX_TOKENS,
-            )
+            params["max_tokens"] = title_output_tokens
             # A title is best-effort: Ctrl-C while waiting for it must abort the
             # request, not the whole interpreter session. The flag is not a
             # LiteLLM kwarg; ``fixed_litellm_completions`` pops it.
