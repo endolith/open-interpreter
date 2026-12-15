@@ -696,3 +696,33 @@ def test_handle_rename_conversation_routes_manual_and_generated_titles():
     interpreter.rename_conversation_file_from_llm_title.assert_called_once_with(
         use_full_transcript=True
     )
+
+
+@pytest.mark.parametrize(
+    "arguments, expected_kwargs",
+    [
+        ("", {"use_full_transcript": True}),
+        (" My title ", {"manual_title": "My title"}),
+    ],
+)
+def test_handle_rename_conversation_survives_a_keyboard_interrupt(
+    arguments, expected_kwargs
+):
+    """Ctrl-C during title generation returns to the prompt, not exits.
+
+    %rename may wait on a model request; the magic-command handler catches
+    only Exception, so without this boundary KeyboardInterrupt would tear
+    down the terminal session and terminate the computer.
+    """
+    interpreter = _interpreter(
+        rename_conversation_file_from_llm_title=mock.Mock(
+            side_effect=KeyboardInterrupt
+        )
+    )
+
+    magic_commands.handle_rename_conversation(interpreter, arguments)
+
+    interpreter.rename_conversation_file_from_llm_title.assert_called_once_with(
+        **expected_kwargs
+    )
+    interpreter.display_message.assert_called_once_with("> Rename cancelled.")

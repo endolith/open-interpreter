@@ -179,6 +179,7 @@ def handle_load_message(self, json_path):
         # messages it named, as `reset()` does, or the next turn writes the loaded
         # conversation over the one we left.
         self.conversation_filename = None
+        self._conversation_owner = None
         # The loaded messages are a new conversation for title purposes too, so
         # the old conversation's one-attempt flag must not suppress its title.
         self._conversation_title_upgraded = False
@@ -319,10 +320,15 @@ def jupyter(self, arguments):
 
 def handle_rename_conversation(self, arguments):
     title = arguments.strip()
-    if title:
-        self.rename_conversation_file_from_llm_title(manual_title=title)
-    else:
-        self.rename_conversation_file_from_llm_title(use_full_transcript=True)
+    try:
+        if title:
+            self.rename_conversation_file_from_llm_title(manual_title=title)
+        else:
+            self.rename_conversation_file_from_llm_title(use_full_transcript=True)
+    except KeyboardInterrupt:
+        # A cancel while waiting for the title generation returns to the prompt
+        # instead of tearing down the session.
+        self.display_message("> Rename cancelled.")
     print("")
 
 
