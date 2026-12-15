@@ -9,6 +9,9 @@ from unittest import mock
 import pytest
 
 from interpreter import OpenInterpreter
+from interpreter.terminal_interface.conversation_navigator import (
+    conversation_navigator,
+)
 
 
 @pytest.fixture
@@ -1897,3 +1900,290 @@ def test_maybe_upgrade_does_not_rename_a_file_replaced_during_the_title_request(
     assert not any(
         name.endswith(".reserve") for name in os.listdir(oi.conversation_history_path)
     )
+
+
+def _decoy_replacement_for(should_intercept):
+    """Swap a decoy file over the destination right after a committing replace.
+
+    Simulates another process replacing the destination between the atomic
+    replace and any later stat of the path, so tests can prove the identity
+    recorded is that of the file this operation committed.
+    """
+    real_replace = os.replace
+    captured = {}
+
+    def replace(src, dst):
+        if not should_intercept(dst):
+            return real_replace(src, dst)
+        committed = os.stat(src)
+        real_replace(src, dst)
+        decoy = str(dst) + ".decoy"
+        with open(decoy, "w", encoding="utf-8") as f:
+            json.dump({"messages": ["decoy"]}, f)
+        real_replace(decoy, dst)
+        decoy_stat = os.stat(dst)
+        captured["committed"] = (committed.st_dev, committed.st_ino)
+        captured["decoy"] = (decoy_stat.st_dev, decoy_stat.st_ino)
+
+    return replace, captured
+
+
+def test_replacement_name_measures_only_the_basename(tmp_path):
+    """A replacement name must be bounded by its component, not its full path.
+
+    PC_NAME_MAX limits the basename; counting the history directory would
+    reject a sibling that fits and force the undated mkstemp fallback, which
+    can no longer be auto-titled.
+    """
+    history_dir = tmp_path / ("d" * 100)
+    history_dir.mkdir()
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(history_dir)
+    stem = "Chat__January_01_2025_12-00-00"
+    expected = f"{stem}_2.json"
+    budget = len((expected + ".reserve").encode("utf-8"))
+    assert len((str(history_dir / expected) + ".reserve").encode("utf-8")) > budget
+
+    with mock.patch.object(
+        oi, "_conversation_filename_byte_budget", return_value=budget
+    ):
+        replacement = oi._reserve_replacement_conversation(
+            os.path.join(str(history_dir), f"{stem}.json")
+        )
+
+    assert replacement is not None
+    filename, reservation = replacement
+    try:
+        assert filename == expected
+        assert os.path.basename(reservation) == expected + ".reserve"
+        assert os.path.isfile(reservation)
+    finally:
+        oi._release_conversation_reservation(reservation)
+
+
+def test_streaming_save_records_the_identity_it_committed(tmp_path):
+    """A save must record the inode it placed at the path, not a later stat.
+
+    If another process replaces the destination right after os.replace, a
+    post-write stat records the other file's inode, and the next save then
+    believes it owns that file and can overwrite it.
+    """
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+
+    def respond():
+        yield {"type": "message", "content": "reply"}
+
+    oi._respond_and_store = respond
+    replace, captured = _decoy_replacement_for(lambda dst: dst.endswith(".json"))
+    with mock.patch("interpreter.core.core.os.replace", side_effect=replace):
+        list(oi._streaming_chat(message="Hello there world", display=False))
+
+    saved_name = oi.conversation_filename
+    assert captured["committed"] != captured["decoy"]
+    assert oi._conversation_file_identity == captured["committed"]
+    saved_path = tmp_path / saved_name
+    assert json.loads(saved_path.read_text(encoding="utf-8")) == {
+        "messages": ["decoy"]
+    }
+
+    list(oi._streaming_chat(message="again", display=False))
+
+    assert oi.conversation_filename == saved_name[:-5] + "_2.json"
+    sibling = tmp_path / oi.conversation_filename
+    assert json.loads(sibling.read_text(encoding="utf-8"))[-1]["content"] == "again"
+    assert json.loads(saved_path.read_text(encoding="utf-8")) == {
+        "messages": ["decoy"]
+    }
+    assert list(tmp_path.glob("*.reserve")) == []
+
+
+def test_manual_rename_records_the_identity_of_the_moved_file(
+    interpreter_with_conversation_file,
+):
+    """An explicit rename must record the inode it moved, not re-stat the name.
+
+    A process replacing the destination between os.replace and the state
+    update would otherwise make this conversation adopt the other file's
+    identity and overwrite it on the next save.
+    """
+    oi = interpreter_with_conversation_file
+    old_path = os.path.join(oi.conversation_history_path, oi.conversation_filename)
+    new_name = "Some_title_here__January_01_2025_12-00-00.json"
+    replace, captured = _decoy_replacement_for(
+        lambda dst: os.path.basename(dst) == new_name
+    )
+
+    with mock.patch("interpreter.core.core.os.replace", side_effect=replace):
+        renamed = oi.rename_conversation_file_from_llm_title(
+            manual_title="Some title here!"
+        )
+
+    assert renamed is True
+    assert oi.conversation_filename == new_name
+    assert captured["committed"] != captured["decoy"]
+    assert oi._conversation_file_identity == captured["committed"]
+    assert not os.path.exists(old_path)
+    new_path = os.path.join(oi.conversation_history_path, new_name)
+    with open(new_path, encoding="utf-8") as f:
+        assert json.load(f) == {"messages": ["decoy"]}
+    assert not [
+        name
+        for name in os.listdir(oi.conversation_history_path)
+        if name.endswith(".reserve")
+    ]
+
+
+def test_auto_title_records_the_identity_of_the_moved_file(
+    interpreter_with_conversation_file,
+):
+    """An automatic title move must record the inode it moved, not the name.
+
+    The title prompt runs unlocked; if another process swaps the destination
+    between the move and the state update, re-statting the path would hand
+    this conversation the other file's identity.
+    """
+    oi = interpreter_with_conversation_file
+    oi.offline = False
+    oi.messages = [
+        {"role": "user", "type": "message", "content": "First"},
+        {"role": "assistant", "type": "message", "content": "One"},
+        {"role": "user", "type": "message", "content": "Second"},
+    ]
+    final_path = os.path.join(oi.conversation_history_path, oi.conversation_filename)
+    source_identity = oi._conversation_file_identity_at(final_path)
+    assert source_identity is not None
+    new_name = "Fresh_title__January_01_2025_12-00-00.json"
+    replace, captured = _decoy_replacement_for(
+        lambda dst: os.path.basename(dst) == new_name
+    )
+
+    with mock.patch.object(
+        oi, "_run_llm_for_conversation_title_slug", return_value="Fresh_title"
+    ):
+        with mock.patch("interpreter.core.core.os.replace", side_effect=replace):
+            oi._maybe_upgrade_conversation_title(
+                final_path, source_identity=source_identity
+            )
+
+    assert oi.conversation_filename == new_name
+    assert oi._conversation_title_upgraded is True
+    assert captured["committed"] != captured["decoy"]
+    assert oi._conversation_file_identity == captured["committed"]
+    new_path = os.path.join(oi.conversation_history_path, new_name)
+    with open(new_path, encoding="utf-8") as f:
+        assert json.load(f) == {"messages": ["decoy"]}
+
+
+def test_closing_a_discarded_stream_does_not_save_the_replacement_stream(tmp_path):
+    """Closing a stream after reset() must not persist the next stream's chat.
+
+    reset() clears the current conversation; a new stream can then allocate a
+    name and start before the old stream's generator is closed. The old
+    finally must release only its own reservation.
+    """
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+    oi.computer = mock.Mock()
+
+    def respond():
+        yield {"type": "message", "content": "reply"}
+
+    oi._respond_and_store = respond
+
+    stream_a = oi._streaming_chat(
+        message="First conversation about apples", display=False
+    )
+    next(stream_a)
+    first_name = oi.conversation_filename
+    oi.reset()
+
+    stream_b = oi._streaming_chat(
+        message="Second conversation about pears", display=False
+    )
+    next(stream_b)
+    second_name = oi.conversation_filename
+    assert first_name != second_name
+
+    stream_a.close()
+
+    assert oi.conversation_filename == second_name
+    assert list(tmp_path.glob("*.json")) == []
+    assert list(tmp_path.glob("*.reserve")) == [tmp_path / (second_name + ".reserve")]
+
+    list(stream_b)
+
+    assert oi.conversation_filename == second_name
+    assert list(tmp_path.glob("*.reserve")) == []
+    saved = json.loads((tmp_path / second_name).read_text(encoding="utf-8"))
+    assert saved[-1]["content"] == "Second conversation about pears"
+
+
+def test_closing_a_discarded_stream_does_not_overwrite_a_loaded_conversation(tmp_path):
+    """Closing a stream after loading must leave the loaded conversation alone.
+
+    Loading replaces the current conversation and releases stream ownership;
+    the old stream's finally must not write over the file just loaded.
+    """
+    conv_dir = tmp_path / "conversations"
+    conv_dir.mkdir()
+    loaded_messages = [{"role": "user", "type": "message", "content": "loaded talk"}]
+    loaded_path = conv_dir / "test_chat__2024.json"
+    loaded_path.write_text(json.dumps(loaded_messages, indent=2) + "\n", encoding="utf-8")
+    before_stat = os.stat(loaded_path)
+    before_bytes = loaded_path.read_bytes()
+
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(conv_dir)
+    oi.display_message = lambda _message: None
+    oi.computer = mock.Mock()
+
+    def respond():
+        yield {"type": "message", "content": "reply"}
+
+    oi._respond_and_store = respond
+
+    stream_a = oi._streaming_chat(
+        message="First conversation about apples", display=False
+    )
+    next(stream_a)
+
+    seen = {}
+
+    def capture_chat():
+        seen["owner"] = oi._conversation_owner
+        seen["filename"] = oi.conversation_filename
+        seen["identity"] = oi._conversation_file_identity
+        seen["messages"] = list(oi.messages)
+
+    oi.chat = mock.Mock(side_effect=capture_chat)
+    with mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.get_storage_path",
+        return_value=str(conv_dir),
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.inquirer.prompt",
+        return_value={"name": "test chat... (2024)"},
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.render_past_conversation"
+    ):
+        conversation_navigator(oi)
+
+    assert seen["owner"] is None
+    assert seen["filename"] == "test_chat__2024.json"
+    assert seen["identity"] == (before_stat.st_dev, before_stat.st_ino)
+    assert seen["messages"] == loaded_messages
+
+    stream_a.close()
+
+    after_stat = os.stat(loaded_path)
+    assert (after_stat.st_dev, after_stat.st_ino) == (
+        before_stat.st_dev,
+        before_stat.st_ino,
+    )
+    assert loaded_path.read_bytes() == before_bytes
+    assert oi.conversation_filename == "test_chat__2024.json"
+    assert oi.messages == loaded_messages
+    assert sorted(p.name for p in conv_dir.glob("*.json")) == ["test_chat__2024.json"]
+    assert list(conv_dir.glob("*.reserve")) == []

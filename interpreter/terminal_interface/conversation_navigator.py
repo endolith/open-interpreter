@@ -96,6 +96,7 @@ def conversation_navigator(interpreter):
     with interpreter._conversation_lock:
         interpreter.messages = messages
         interpreter.conversation_filename = selected_filename
+        interpreter._conversation_owner = None
         # Do not run one-shot LLM rename on resumed logs (filename is already chosen on disk).
         interpreter._conversation_title_upgraded = True
         interpreter._conversation_file_identity = (
