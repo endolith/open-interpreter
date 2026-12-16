@@ -639,3 +639,85 @@ def test_identityless_named_siblings_queue_as_separate_calls():
         "print('two')",
         "print('three')",
     ]
+
+
+def test_empty_identity_bearing_sibling_keeps_its_continuation():
+    """An empty indexed sibling placeholder captures its later complete fragment."""
+    first = _tool_entry("call_1", "print('one')", index=0)
+    empty = SimpleNamespace(
+        id="call_2",
+        index=1,
+        function=SimpleNamespace(name=None, arguments=None),
+    )
+    full = json.dumps({"language": "python", "code": "print('two')"})
+    tail = SimpleNamespace(
+        id="call_2",
+        index=1,
+        function=SimpleNamespace(name="execute", arguments=full),
+    )
+    llm = _fake_llm(
+        [
+            {"choices": [{"delta": {"tool_calls": [first, empty]}}]},
+            {"choices": [{"delta": {"tool_calls": [tail]}}]},
+        ]
+    )
+    list(run_tool_calling_llm(llm, {"messages": [{"role": "user", "content": "go"}]}))
+
+    queued = llm.interpreter._pending_tool_calls
+    assert len(queued) == 1
+    assert json.loads(queued[0]["arguments"])["code"] == "print('two')"
+
+
+def test_replacement_history_drops_queue_even_ending_in_computer_output():
+    """A different history with no user tail is not a continuation."""
+    llm = _fake_llm([{"choices": [{"delta": {}, "finish_reason": "stop"}]}])
+    llm.interpreter.messages = [{"role": "computer", "content": "other"}]
+    llm.interpreter._pending_tool_calls = [
+        {
+            "id": "call_2",
+            "name": "execute",
+            "arguments": "{}",
+            "messages": [{"role": "user", "content": "old"}],
+        }
+    ]
+    list(
+        run_tool_calling_llm(
+            llm, {"messages": [{"role": "computer", "content": "other"}]}
+        )
+    )
+    assert llm.interpreter._pending_tool_calls == []
+
+
+def test_reset_during_stream_does_not_repopulate_pending_calls():
+    """A reset owns the new queue; the old response cannot publish into it."""
+    llm = _fake_llm([])
+
+    def stream(**kwargs):
+        yield {"choices": [{"delta": {"tool_calls": [_tool_entry("call_1", "x"), _tool_entry("call_2", "y")]}}]}
+        llm.interpreter.reset()
+
+    llm.interpreter.reset = lambda: setattr(
+        llm.interpreter, "_pending_tool_calls", []
+    )
+    llm.completions = stream
+    list(
+        run_tool_calling_llm(
+            llm, {"messages": [{"role": "user", "content": "go"}]}
+        )
+    )
+    assert llm.interpreter._pending_tool_calls == []
+
+
+def test_length_truncation_publishes_only_complete_queued_siblings():
+    """Incomplete JSON arguments from a truncated stream are not replayed."""
+    complete = _tool_entry("call_2", "print('two')")
+    incomplete = SimpleNamespace(
+        id="call_3",
+        function=SimpleNamespace(name="execute", arguments='{"language": "python"'),
+    )
+    llm = _fake_llm(
+        [{"choices": [{"delta": {"tool_calls": [_tool_entry("call_1", "one"), complete, incomplete]}, "finish_reason": "length"}]}]
+    )
+    list(run_tool_calling_llm(llm, {"messages": [{"role": "user", "content": "go"}]}))
+    queued = llm.interpreter._pending_tool_calls
+    assert [json.loads(call["arguments"])["code"] for call in queued] == ["print('two')"]

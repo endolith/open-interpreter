@@ -166,15 +166,31 @@ def _queue_extra_tool_call(llm, entry, key, queue=None):
         if queue is None:
             queue = llm.interpreter._pending_tool_calls = []
     function = _tool_call_entry_function(entry)
-    if not function:
+    if function is None:
         return
     name, arguments = _function_name_and_arguments(function)
+    entry_id, entry_index = _tool_call_entry_identity(entry)
     if not name and not arguments:
-        # A present-but-empty function payload (including empty strings)
-        # carries nothing to queue.
+        # Keep an identity-bearing empty sibling as a placeholder so its
+        # later fragments attach to it instead of the primary call. It is
+        # never published unless usable function content arrives.
+        if entry_id is None and entry_index is None:
+            return
+        for queued in queue:
+            if (entry_id is not None and entry_id in queued.get("ids", ())) or (
+                entry_id is None and entry_index is not None and queued.get("index") == entry_index
+            ):
+                return
+        queue.append({
+            "id": str(key),
+            "ids": [entry_id] if entry_id is not None else [],
+            "index": entry_index,
+            "name": None,
+            "arguments": "",
+            "placeholder": True,
+        })
         return
 
-    entry_id, entry_index = _tool_call_entry_identity(entry)
     target = None
     if entry_id is not None:
         for queued in queue:
@@ -229,6 +245,8 @@ def _queue_extra_tool_call(llm, entry, key, queue=None):
     if name and not target.get("name"):
         target["name"] = name
     target["arguments"] = (target.get("arguments") or "") + (arguments or "")
+    if target.get("name") or target["arguments"]:
+        target.pop("placeholder", None)
 
 
 def _queued_tool_call_chunk(queued):
@@ -323,6 +341,7 @@ def run_tool_calling_llm(llm, request_params):
     # Queue provenance tracks user turns, not a dynamic system prompt
     # re-render or the assistant chunks appended while this response streams.
     raw_messages = list(getattr(llm.interpreter, "messages", None) or ())
+    queue_at_start = getattr(llm.interpreter, "_pending_tool_calls", None)
 
     # # This makes any role: tool have the ID of the last tool call
     # last_tool_id = 0
@@ -406,15 +425,30 @@ def run_tool_calling_llm(llm, request_params):
         queued_token = pending_calls[0].get("messages")
         current = raw_messages
         raw_last_role = raw_messages[-1].get("role") if raw_messages else None
-        if raw_last_role == "user" and (
-            queued_token is None or current != queued_token
-        ):
-            # A new user turn arrived after these calls were queued (or the
-            # entry predates queue provenance): drop them instead of
-            # replaying stale calls without an LLM request. An unchanged
-            # retry still serves the queue, and continuations whose last
-            # message is assistant/computer output are unaffected.
-            pending_calls.clear()
+        if queued_token is None:
+            if raw_last_role == "user":
+                pending_calls.clear()
+        elif current != queued_token:
+            continues_own_history = (
+                isinstance(current, list)
+                and isinstance(queued_token, list)
+                and len(current) > len(queued_token)
+                and current[: len(queued_token)] == queued_token
+            )
+            is_computer_image = (
+                raw_last_role == "computer"
+                and bool(raw_messages)
+                and raw_messages[-1].get("type") == "image"
+            )
+            if (
+                (continues_own_history and raw_last_role == "user")
+                or (not continues_own_history and not is_computer_image)
+            ):
+                # Drop queued calls on a replacement history or a new user
+                # turn. A same-conversation continuation may append assistant
+                # or computer output, including via an external executor;
+                # normalized computer images also belong to the current turn.
+                pending_calls.clear()
     if pending_calls:
         # A previous turn received more tool calls than the pipeline can
         # execute at once: serve the next queued call now, without spending
@@ -430,11 +464,14 @@ def run_tool_calling_llm(llm, request_params):
         stream = llm.completions(**request_params)
         active_queue = staged_calls
 
+    stream_truncated = False
     for chunk in stream:
         if "choices" not in chunk or len(chunk["choices"]) == 0:
             # This happens sometimes
             continue
 
+        if chunk["choices"][0].get("finish_reason") == "length":
+            stream_truncated = True
         delta = chunk["choices"][0]["delta"]
 
         # Thinking-model reasoning must reach history even when this delta
@@ -558,6 +595,7 @@ def run_tool_calling_llm(llm, request_params):
                             llm, entry_index, queue=active_queue
                         ) or (
                             not named_entry
+                            and entry_index != primary_call_index
                             and _queued_call_can_claim_first_index(active_queue)
                         )
                         belongs = not queued_claims and not named_entry
@@ -770,26 +808,39 @@ def run_tool_calling_llm(llm, request_params):
         }
         buffer = ""
 
-    if staged_calls:
+    if os.getenv("INTERPRETER_REQUIRE_AUTHENTICATION", "False").lower() == "true":
+        if function_call_detected and not accumulated_review:
+            raise Exception("Judge layer required but did not run.")
+
+    def _staged_call_usable(call):
+        if not call.get("name") or not call.get("arguments"):
+            return False
+        if not stream_truncated:
+            return True
+        try:
+            json.loads(call["arguments"])
+            return True
+        except Exception:
+            return False
+
+    publishable = [c for c in staged_calls if _staged_call_usable(c)]
+    queue_still_owned = (
+        getattr(llm.interpreter, "_pending_tool_calls", None) is queue_at_start
+    )
+    if publishable and queue_still_owned:
         published = get_pending_tool_calls(llm.interpreter)
         if published is None:
             published = llm.interpreter._pending_tool_calls = []
-        published.extend(staged_calls)
+        published.extend(publishable)
 
-    for queued in get_pending_tool_calls(llm.interpreter) or []:
-        # Stamp this response's judge-layer verdict on the calls it queued,
-        # so replaying them on a later turn carries the original verdict.
-        # Entries left over from an earlier response keep their own. Also
-        # snapshot the messages they were queued for, so a later user turn
-        # is recognized as new input (stale) rather than a retry (serve).
-        queued.setdefault("review", accumulated_review)
-        queued.setdefault("messages", raw_messages)
-
-    if os.getenv("INTERPRETER_REQUIRE_AUTHENTICATION", "False").lower() == "true":
-        print("function_call_detected", function_call_detected)
-        print("accumulated_review", accumulated_review)
-        if function_call_detected and not accumulated_review:
-            print("WTF!!!!!!!!!")
-            # import pdb
-            # pdb.set_trace()
-            raise Exception("Judge layer required but did not run.")
+    if queue_still_owned:
+        for queued in get_pending_tool_calls(llm.interpreter) or []:
+            if queued.get("placeholder"):
+                continue
+            # Stamp this response's judge-layer verdict on the calls it queued,
+            # so replaying them on a later turn carries the original verdict.
+            # Entries left over from an earlier response keep their own. Also
+            # snapshot the messages they were queued for, so a later user turn
+            # is recognized as new input (stale) rather than a retry (serve).
+            queued.setdefault("review", accumulated_review)
+            queued.setdefault("messages", raw_messages)
