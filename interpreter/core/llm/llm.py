@@ -345,7 +345,7 @@ class Llm:
                         messages, system_message=system_message, model=model
                     )
                 except:
-                    if len(messages) == 1:
+                    if len(messages) == 1 and not auxiliary_title_request:
                         if self.interpreter.in_terminal_interface:
                             self.interpreter.display_message(
                                 """

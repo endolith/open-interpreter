@@ -553,35 +553,49 @@ class OpenInterpreter:
         With no title text, asks the model using the chat transcript. With
         ``manual_title``, uses that string directly after filename sanitization.
         """
-        if not self.conversation_history:
-            self.display_message("> Cannot rename: conversation history is disabled.")
-            return False
-        if not self.conversation_filename or not self.conversation_filename.endswith(
-            ".json"
-        ):
-            self.display_message(
-                "> No conversation file is set yet; keep chatting so a save exists."
-            )
-            return False
-
-        # Check before asking the model: a rename that cannot be applied wastes
-        # a request and makes the user wait for an error that was already
-        # knowable.
-        old_path = os.path.join(
-            self.conversation_history_path, self.conversation_filename
-        )
-        if not os.path.isfile(old_path):
-            self.display_message(
-                "> Conversation has not been saved to disk yet; trigger a save first."
-            )
-            return False
-        source_filename = self.conversation_filename
-        source_identity = (
-            self._conversation_file_identity
-            or self._conversation_file_identity_at(old_path)
-        )
-
         manual = (manual_title or "").strip()
+        with self._conversation_lock:
+            if not self.conversation_history:
+                self.display_message("> Cannot rename: conversation history is disabled.")
+                return False
+            if not self.conversation_filename or not self.conversation_filename.endswith(
+                ".json"
+            ):
+                self.display_message(
+                    "> No conversation file is set yet; keep chatting so a save exists."
+                )
+                return False
+
+            # Capture the source path, file name, identity, messages, and title
+            # input together. A reset or new stream between these reads could
+            # otherwise mix two conversations into one move.
+            source_filename = self.conversation_filename
+            old_path = os.path.join(
+                self.conversation_history_path, source_filename
+            )
+            source_identity = (
+                self._conversation_file_identity
+                or self._conversation_file_identity_at(old_path)
+            )
+            source_messages = self.messages
+            transcript = None
+            if not manual:
+                cap = (
+                    _CONVERSATION_TITLE_TRANSCRIPT_MANUAL_TOTAL_CHARS
+                    if use_full_transcript
+                    else None
+                )
+                transcript = self._conversation_auto_title_transcript(total_char_cap=cap)
+
+            # Check before asking the model: a rename that cannot be applied
+            # wastes a request and makes the user wait for an error that was
+            # already knowable.
+            if not os.path.isfile(old_path):
+                self.display_message(
+                    "> Conversation has not been saved to disk yet; trigger a save first."
+                )
+                return False
+
         if manual:
             slug = self._sanitize_conversation_title_slug(manual)
             if not slug:
@@ -593,12 +607,6 @@ class OpenInterpreter:
             if self.offline:
                 self.display_message("> Cannot rename: offline mode.")
                 return False
-            cap = (
-                _CONVERSATION_TITLE_TRANSCRIPT_MANUAL_TOTAL_CHARS
-                if use_full_transcript
-                else None
-            )
-            transcript = self._conversation_auto_title_transcript(total_char_cap=cap)
             if not transcript.strip():
                 self.display_message("> Nothing in this chat to title yet.")
                 return False
@@ -636,7 +644,10 @@ class OpenInterpreter:
             # conversation or its file while the title was generated; moving a
             # file that is no longer ours would rename someone else's log.
             with self._conversation_lock:
-                if self.conversation_filename != source_filename:
+                if (
+                    self.conversation_filename != source_filename
+                    or self.messages is not source_messages
+                ):
                     self.display_message(
                         "> The conversation changed while its title was "
                         "generated; not renaming."
@@ -836,58 +847,57 @@ class OpenInterpreter:
 
             raise
 
-    def _streaming_chat(self, message=None, display=True):
-        # Sometimes a little more code -> a much better experience!
-        # Display mode actually runs interpreter.chat(display=False, stream=True) from within the terminal_interface.
-        # wraps the vanilla .chat(display=False) generator in a display.
-        # Quite different from the plain generator stuff. So redirect to that
-        if display:
-            yield from terminal_interface(self, message)
-            return
+    def _begin_conversation_stream(self, message, stream_owner):
+        """Claim one response stream and prepare its conversation file.
 
-        # One-off message
-        if message or message == "":
-            ## We support multiple formats for the incoming message:
-            # Dict (these are passed directly in)
-            if isinstance(message, dict):
-                if "role" not in message:
-                    message["role"] = "user"
-                self.messages.append(message)
-            # String (we construct a user message dict)
-            elif isinstance(message, str):
-                self.messages.append(
-                    {"role": "user", "type": "message", "content": message}
+        A second stream on the same interpreter must not take over the
+        active stream's uncommitted filename or overwrite its conversation.
+        Claiming ownership before mutating messages makes rejection leave
+        the conversation untouched; the stream clears the owner when its
+        save finishes.
+        """
+        reservation_path = None
+        allocated_filename = False
+        allocated_candidate = None
+        with self._conversation_lock:
+            if self._conversation_owner is not None:
+                raise RuntimeError(
+                    "A response is already streaming for this interpreter."
                 )
-            # List (this is like the OpenAI API)
-            elif isinstance(message, list):
-                self.messages = message
+            self._conversation_owner = stream_owner
+            try:
+                ## We support multiple formats for the incoming message:
+                # Dict (these are passed directly in)
+                if isinstance(message, dict):
+                    if "role" not in message:
+                        message["role"] = "user"
+                    self.messages.append(message)
+                # String (we construct a user message dict)
+                elif isinstance(message, str):
+                    self.messages.append(
+                        {"role": "user", "type": "message", "content": message}
+                    )
+                # List (this is like the OpenAI API)
+                elif isinstance(message, list):
+                    self.messages = message
 
-            # Now that the user's messages have been added, we set last_messages_count.
-            # This way we will only return the messages after what they added.
-            self.last_messages_count = len(self.messages)
+                # Now that the user's messages have been added, we set last_messages_count.
+                # This way we will only return the messages after what they added.
+                self.last_messages_count = len(self.messages)
 
-            # DISABLED because I think we should just not transmit images to non-multimodal models?
-            # REENABLE this when multimodal becomes more common:
+                # DISABLED because I think we should just not transmit images to non-multimodal models?
+                # REENABLE this when multimodal becomes more common:
 
-            # Make sure we're using a model that can handle this
-            # if not self.llm.supports_vision:
-            #     for message in self.messages:
-            #         if message["type"] == "image":
-            #             raise Exception(
-            #                 "Use a multimodal model and set `interpreter.llm.supports_vision` to True to handle image messages."
-            #             )
+                # Make sure we're using a model that can handle this
+                # if not self.llm.supports_vision:
+                #     for message in self.messages:
+                #         if message["type"] == "image":
+                #             raise Exception(
+                #                 "Use a multimodal model and set `interpreter.llm.supports_vision` to True to handle image messages."
+                #             )
 
-            # Ensure we have a filename/path early so we can persist even if the
-            # stream is interrupted before normal completion (Ctrl-C, early break, etc).
-            reservation_path = None
-            allocated_filename = False
-            allocated_candidate = None
-            stream_owner = object()
-            with self._conversation_lock:
-                self._conversation_owner = stream_owner
                 if self.conversation_history:
-                    if not os.path.exists(self.conversation_history_path):
-                        os.makedirs(self.conversation_history_path)
+                    os.makedirs(self.conversation_history_path, exist_ok=True)
 
                     if not self.conversation_filename:
                         first_few_words_list = self.messages[0]["content"][:25].split(" ")
@@ -964,7 +974,33 @@ class OpenInterpreter:
                                 allocated_filename = True
                                 allocated_candidate = candidate
                                 break
+                return (
+                    reservation_path,
+                    allocated_filename,
+                    allocated_candidate,
+                )
+            except BaseException:
+                if reservation_path is not None:
+                    self._release_conversation_reservation(reservation_path)
+                if self._conversation_owner is stream_owner:
+                    self._conversation_owner = None
+                raise
 
+    def _streaming_chat(self, message=None, display=True):
+        # Sometimes a little more code -> a much better experience!
+        # Display mode actually runs interpreter.chat(display=False, stream=True) from within the terminal_interface.
+        # wraps the vanilla .chat(display=False) generator in a display.
+        # Quite different from the plain generator stuff. So redirect to that
+        if display:
+            yield from terminal_interface(self, message)
+            return
+
+        # One-off message
+        if message or message == "":
+            stream_owner = object()
+            reservation_path, allocated_filename, allocated_candidate = (
+                self._begin_conversation_stream(message, stream_owner)
+            )
             completed = False
             saved_filename = None
             saved_identity = None
@@ -1081,6 +1117,9 @@ class OpenInterpreter:
                     # creation failed or a concurrent reset dropped the name
                     # before the save ran, or the name stays refused.
                     self._release_conversation_reservation(reservation_path)
+                    with self._conversation_lock:
+                        if self._conversation_owner is stream_owner:
+                            self._conversation_owner = None
             if completed and self.conversation_history and saved_filename is not None:
                 self._maybe_upgrade_conversation_title(
                     os.path.join(self.conversation_history_path, saved_filename),

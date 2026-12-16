@@ -1444,6 +1444,73 @@ def test_generated_rename_checks_the_file_before_asking_the_model(
     assert any("has not been saved" in message for message in shown)
 
 
+def test_rename_captures_the_source_before_another_stream_replaces_it(
+    interpreter_with_conversation_file,
+):
+    """A reset and new stream during the source check make a rename stale.
+
+    The source filename, path, identity, messages, and title input must be
+    captured together under the conversation lock. Otherwise a reset can
+    replace the name while the rename still holds the old path, letting the
+    move hand the old file to the new conversation and overwrite it on save.
+    """
+    oi = interpreter_with_conversation_file
+    oi.offline = False
+    oi.messages = [
+        {"role": "user", "type": "message", "content": "First conversation about apples"},
+        {"role": "assistant", "type": "message", "content": "Sure"},
+    ]
+    old_path = os.path.join(oi.conversation_history_path, oi.conversation_filename)
+    with open(old_path, "rb") as f:
+        old_bytes = f.read()
+
+    def respond():
+        yield {"type": "message", "content": "reply"}
+
+    oi._respond_and_store = respond
+    started = {}
+    real_isfile = os.path.isfile
+
+    def isfile_then_replace_source(path):
+        result = real_isfile(path)
+        if (
+            result
+            and "stream" not in started
+            and os.path.abspath(str(path)) == os.path.abspath(old_path)
+        ):
+            oi.reset()
+            stream = oi._streaming_chat(
+                message="Second conversation about pears", display=False
+            )
+            next(stream)
+            started["stream"] = stream
+            started["filename"] = oi.conversation_filename
+        return result
+
+    with mock.patch(
+        "interpreter.core.core.os.path.isfile", side_effect=isfile_then_replace_source
+    ), mock.patch.object(
+        oi, "_run_llm_for_conversation_title_slug", return_value="Trip_planning"
+    ):
+        try:
+            assert not oi.rename_conversation_file_from_llm_title()
+            assert oi.conversation_filename == started["filename"]
+            with open(old_path, "rb") as f:
+                assert f.read() == old_bytes
+            assert not any(
+                name.startswith("Trip_planning__")
+                for name in os.listdir(oi.conversation_history_path)
+            )
+        finally:
+            started["stream"].close()
+
+    assert oi._conversation_owner is None
+    assert not any(
+        name.endswith(".reserve")
+        for name in os.listdir(oi.conversation_history_path)
+    )
+
+
 def test_rename_reports_a_sentinel_that_cannot_be_removed(
     interpreter_with_conversation_file,
 ):
@@ -2074,6 +2141,96 @@ def test_auto_title_records_the_identity_of_the_moved_file(
     new_path = os.path.join(oi.conversation_history_path, new_name)
     with open(new_path, encoding="utf-8") as f:
         assert json.load(f) == {"messages": ["decoy"]}
+
+
+def test_streaming_chat_rejects_an_overlapping_stream(tmp_path):
+    """A second stream cannot take over the active stream's conversation.
+
+    The first stream may have reserved a filename without writing its JSON
+    yet. A second stream must be rejected before it changes messages or file
+    ownership, or closing the first stream could free the name while the
+    second stream later overwrites another conversation under it.
+    """
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+    oi.computer = mock.Mock()
+
+    def respond():
+        yield {"type": "message", "content": "reply"}
+
+    oi._respond_and_store = respond
+
+    stream_a = oi._streaming_chat(
+        message="First conversation about apples", display=False
+    )
+    next(stream_a)
+    first_name = oi.conversation_filename
+    messages_before = list(oi.messages)
+    stream_b = oi._streaming_chat(
+        message="Second conversation about pears", display=False
+    )
+    try:
+        with pytest.raises(RuntimeError, match="already streaming"):
+            next(stream_b)
+        assert oi.conversation_filename == first_name
+        assert oi.messages == messages_before
+        assert oi._conversation_owner is not None
+        assert list(tmp_path.glob("*.reserve")) == [
+            tmp_path / (first_name + ".reserve")
+        ]
+    finally:
+        stream_b.close()
+        stream_a.close()
+
+    assert oi._conversation_owner is None
+    assert list(tmp_path.glob("*.reserve")) == []
+
+
+def test_streaming_chat_handles_concurrent_history_directory_creation(tmp_path):
+    """Another session may create the history directory before this stream.
+
+    First chats from separate sessions can both see the directory missing;
+    makedirs must use exist_ok=True so the loser does not fail before
+    exclusive filename allocation.
+    """
+    conv_dir = tmp_path / "conversations"
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(conv_dir)
+    oi.display_message = lambda _message: None
+    oi.computer = mock.Mock()
+
+    def respond():
+        yield {"type": "message", "content": "reply"}
+
+    oi._respond_and_store = respond
+    real_makedirs = os.makedirs
+
+    def racing_makedirs(path, exist_ok=False):
+        real_makedirs(path, exist_ok=True)
+        return real_makedirs(path, exist_ok=exist_ok)
+
+    with mock.patch(
+        "interpreter.core.core.os.makedirs", side_effect=racing_makedirs
+    ):
+        list(oi._streaming_chat(message="Hello there world", display=False))
+
+    assert conv_dir.is_dir()
+    assert list(conv_dir.glob("*.json"))
+
+
+def test_streaming_chat_rejects_regular_file_history_path(tmp_path):
+    """A regular file at conversation_history_path still fails directory setup."""
+    history_path = tmp_path / "conversations"
+    history_path.write_text("not a directory", encoding="utf-8")
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(history_path)
+    oi.display_message = lambda _message: None
+
+    with pytest.raises(FileExistsError):
+        next(oi._streaming_chat(message="Hello there world", display=False))
+
+    assert oi._conversation_owner is None
 
 
 def test_closing_a_discarded_stream_does_not_save_the_replacement_stream(tmp_path):

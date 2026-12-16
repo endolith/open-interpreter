@@ -797,6 +797,59 @@ def test_run_shows_terminal_hint_when_trim_unknown_model():
     assert "interpreter --context_window" in interp.display_message.call_args[0][0]
 
 
+def test_auxiliary_title_request_trims_unknown_model_without_hint():
+    """An automatic title trims with the 8000-token fallback without chatter.
+
+    The title prompt has one user message, which matches the ordinary
+    single-message branch that prints the unknown-model hint. An automatic
+    title runs after a no-display turn, so that notice would leak into the
+    user's stream; the auxiliary request must skip the notice but keep the
+    fallback trim and capped output budget.
+    """
+    interp = _interp(in_terminal_interface=True)
+    llm = Llm(interp)
+    llm._is_loaded = True
+    llm.supports_functions = False
+    llm.supports_vision = False
+    llm.context_window = None
+    llm.max_tokens = None
+
+    trim_calls = []
+    captured = {}
+
+    def trim_unknown_then_fallback(msgs, **kwargs):
+        trim_calls.append(kwargs)
+        if "model" in kwargs:
+            raise Exception("unknown model")
+        return msgs
+
+    def capture_params(llm_obj, params):
+        captured["params"] = params
+        return iter(())
+
+    with mock.patch(
+        "interpreter.core.llm.llm.run_text_llm", side_effect=capture_params
+    ), mock.patch(
+        "interpreter.core.llm.llm.convert_to_openai_messages",
+        side_effect=lambda msgs, **kwargs: msgs,
+    ), mock.patch(
+        "interpreter.core.llm.llm.tt.trim", side_effect=trim_unknown_then_fallback
+    ):
+        list(
+            llm.run(
+                [
+                    {"role": "system", "type": "message", "content": "s"},
+                    {"role": "user", "type": "message", "content": "hi"},
+                ],
+                auxiliary_title_request=True,
+            )
+        )
+
+    interp.display_message.assert_not_called()
+    assert trim_calls[-1]["max_tokens"] == 8000
+    assert captured["params"]["max_tokens"] == 2048
+
+
 def test_run_shows_python_hint_when_trim_unknown_model_not_terminal():
     """The non-terminal fallback hint mentions self.context_window instead."""
     interp = _interp(in_terminal_interface=False)
