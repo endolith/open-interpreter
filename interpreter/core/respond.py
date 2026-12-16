@@ -308,7 +308,10 @@ def respond(interpreter):
                     if code != last_unsupported_code:
                         last_unsupported_code = code
                         continue
-                    if get_pending_tool_calls(interpreter):
+                    if (
+                        getattr(interpreter.llm, "supports_functions", True)
+                        and get_pending_tool_calls(interpreter)
+                    ):
                         # Do not strand queued sibling calls when the primary
                         # response repeats an unsupported block.
                         continue
@@ -324,7 +327,10 @@ def respond(interpreter):
                     }
                     # Without breaking, the loop re-enters this branch forever because
                     # the code message is still empty.
-                    if get_pending_tool_calls(interpreter):
+                    if (
+                        getattr(interpreter.llm, "supports_functions", True)
+                        and get_pending_tool_calls(interpreter)
+                    ):
                         # Empty primary code must not strand queued siblings;
                         # the warning is stored, so the next iteration can
                         # serve the queue.
@@ -503,7 +509,10 @@ def respond(interpreter):
 
                 continue
 
-            if get_pending_tool_calls(interpreter):
+            if (
+                getattr(interpreter.llm, "supports_functions", True)
+                and get_pending_tool_calls(interpreter)
+            ):
                 # A response can queue complete calls and still yield no code,
                 # for example when the selected primary call arrived with no
                 # arguments. Ending here would leave those calls pending until
