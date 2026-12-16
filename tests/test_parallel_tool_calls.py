@@ -77,6 +77,152 @@ def test_queued_tool_call_runs_without_new_llm_call():
     assert getattr(llm.interpreter, "_pending_tool_calls", []) == []
 
 
+def test_id_only_primary_and_queued_sibling_claim_first_index():
+    """An index-only tail goes to the queued id-only call, not the primary wildcard.
+
+    Both calls open without indexes. The primary has no claimed index yet, so
+    the old wildcard fallback sent the queued call's first index-bearing tail
+    to the primary, leaving the queued call truncated. The queued id-only call
+    must claim that first index before the primary wildcard applies.
+    """
+    full_one = json.dumps({"language": "python", "code": "print(1)"})
+    full_two = json.dumps({"language": "python", "code": "print(2)"})
+    first = SimpleNamespace(
+        id="call_1",
+        function=SimpleNamespace(name="execute", arguments=full_one),
+    )
+    second_open = SimpleNamespace(
+        id="call_2",
+        function=SimpleNamespace(name="execute", arguments=full_two[:20]),
+    )
+    second_tail = SimpleNamespace(
+        index=1,
+        function=SimpleNamespace(name=None, arguments=full_two[20:]),
+    )
+    llm = _fake_llm(
+        [
+            {"choices": [{"delta": {"tool_calls": [first, second_open]}}]},
+            {"choices": [{"delta": {"tool_calls": [second_tail]}}]},
+        ]
+    )
+
+    chunks = list(
+        run_tool_calling_llm(llm, {"messages": [{"role": "user", "content": "go"}]})
+    )
+
+    assert _code_contents(chunks).strip() == "print(1)"
+    queued = llm.interpreter._pending_tool_calls
+    assert len(queued) == 1
+    assert json.loads(queued[0]["arguments"])["code"] == "print(2)"
+
+
+def test_primary_index_tracks_renumbered_id_fragment():
+    """A primary fragment with a new index updates the stored primary index.
+
+    A provider may renumber the primary call between chunks. Keeping the
+    original index makes the next index-only continuation look unclaimed and
+    routes it to the queue, truncating the primary call.
+    """
+    full = json.dumps({"language": "python", "code": "print(1)"})
+    opening = SimpleNamespace(
+        id="call_1",
+        index=1,
+        function=SimpleNamespace(name="execute", arguments=full[:20]),
+    )
+    renumbered = SimpleNamespace(
+        id="call_1",
+        index=0,
+        function=SimpleNamespace(name="execute", arguments=full[20:40]),
+    )
+    tail = SimpleNamespace(
+        index=0,
+        function=SimpleNamespace(name=None, arguments=full[40:]),
+    )
+    llm = _fake_llm(
+        [
+            {"choices": [{"delta": {"tool_calls": [opening]}}]},
+            {"choices": [{"delta": {"tool_calls": [renumbered]}}]},
+            {"choices": [{"delta": {"tool_calls": [tail]}}]},
+        ]
+    )
+
+    chunks = list(
+        run_tool_calling_llm(llm, {"messages": [{"role": "user", "content": "go"}]})
+    )
+
+    assert _code_contents(chunks).strip() == "print(1)"
+    assert getattr(llm.interpreter, "_pending_tool_calls", []) == []
+
+
+def test_unclaimed_index_only_tail_routes_to_primary():
+    """An unclaimed index-only tail continues the primary despite a stale index.
+
+    With no queued call owning the tail's index, a bare continuation belongs
+    to the primary even when the provider changed its index.
+    """
+    full = json.dumps({"language": "python", "code": "print(1)"})
+    opening = SimpleNamespace(
+        id="call_1",
+        index=1,
+        function=SimpleNamespace(name="execute", arguments=full[:20]),
+    )
+    tail = SimpleNamespace(
+        index=0,
+        function=SimpleNamespace(name=None, arguments=full[20:]),
+    )
+    llm = _fake_llm(
+        [
+            {"choices": [{"delta": {"tool_calls": [opening]}}]},
+            {"choices": [{"delta": {"tool_calls": [tail]}}]},
+        ]
+    )
+
+    chunks = list(
+        run_tool_calling_llm(llm, {"messages": [{"role": "user", "content": "go"}]})
+    )
+
+    assert _code_contents(chunks).strip() == "print(1)"
+    assert getattr(llm.interpreter, "_pending_tool_calls", []) == []
+
+
+def test_named_index_only_sibling_stays_queued():
+    """An id-less entry that names its function is a sibling, not a continuation.
+
+    Routing an unclaimed index-only fragment to the primary must not absorb a
+    named sibling call that happens to carry an index.
+    """
+    second = SimpleNamespace(
+        index=1,
+        function=SimpleNamespace(
+            name="execute",
+            arguments=json.dumps({"language": "python", "code": "print(2)"}),
+        ),
+    )
+    llm = _fake_llm(
+        [
+            {
+                "choices": [
+                    {
+                        "delta": {
+                            "tool_calls": [_tool_entry("call_1", "print(1)", index=0)]
+                        }
+                    }
+                ]
+            },
+            {"choices": [{"delta": {"tool_calls": [second]}}]},
+        ]
+    )
+
+    chunks = list(
+        run_tool_calling_llm(llm, {"messages": [{"role": "user", "content": "go"}]})
+    )
+
+    assert _code_contents(chunks).strip() == "print(1)"
+    queued = llm.interpreter._pending_tool_calls
+    assert len(queued) == 1
+    assert json.loads(queued[0]["arguments"])["code"] == "print(2)"
+
+
 def test_single_tool_call_leaves_no_queue():
     """Ordinary single-call responses behave exactly as before."""
     llm = _fake_llm([{"choices": [{"delta": {"tool_calls": [

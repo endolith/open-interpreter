@@ -1,6 +1,8 @@
 import json
 import os
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
 from types import SimpleNamespace
 
 from .utils.merge_deltas import merge_deltas
@@ -8,6 +10,36 @@ from .utils.normalize_double_escaped_arguments import (
     normalize_double_escaped_arguments,
 )
 from .utils.parse_partial_json import parse_partial_json
+
+_pending_tool_calls_context = ContextVar("pending_tool_calls_context", default=None)
+
+
+def get_pending_tool_calls(interpreter):
+    """Return the pending tool-call queue active for this request.
+
+    A normal conversation keeps its queue on the interpreter between turns.
+    Helper requests (``computer.ai.chat``/``fast_llm``) enter an isolated
+    context so they cannot consume or publish the owning conversation's queue.
+    """
+    queue = _pending_tool_calls_context.get()
+    if queue is not None:
+        return queue
+    return getattr(interpreter, "_pending_tool_calls", None)
+
+
+@contextmanager
+def isolated_pending_tool_calls(interpreter):
+    """Run a helper request with a private pending tool-call queue.
+
+    ContextVar state is local to the thread/context, so concurrent fast_llm
+    workers do not overwrite the owning conversation's interpreter queue.
+    """
+    token = _pending_tool_calls_context.set([])
+    try:
+        yield
+    finally:
+        _pending_tool_calls_context.reset(token)
+
 
 tool_schema = {
     "type": "function",
@@ -85,7 +117,7 @@ def _queued_call_owns_index(llm, entry_index, queue=None):
     the queued call truncated and corrupt the primary's arguments.
     """
     if queue is None:
-        queue = getattr(llm.interpreter, "_pending_tool_calls", None)
+        queue = get_pending_tool_calls(llm.interpreter)
     return any(queued.get("index") == entry_index for queued in queue or ())
 
 
@@ -97,8 +129,24 @@ def _queued_call_owns_id(llm, entry_id, queue=None):
     queued call's continuation, not the primary's.
     """
     if queue is None:
-        queue = getattr(llm.interpreter, "_pending_tool_calls", None)
+        queue = get_pending_tool_calls(llm.interpreter)
     return any(entry_id in (queued.get("ids") or ()) for queued in queue or ())
+
+
+def _queued_call_can_claim_first_index(queue):
+    """Whether a queued call opened with an id but has not claimed an index."""
+    return any(
+        queued.get("ids") and queued.get("index") is None for queued in queue or ()
+    )
+
+
+def _entry_has_function_name(entry):
+    """Whether an entry carries a function name rather than a bare continuation."""
+    function = _tool_call_entry_function(entry)
+    if function is None:
+        return False
+    name, _arguments = _function_name_and_arguments(function)
+    return bool(name)
 
 
 def _queue_extra_tool_call(llm, entry, key, queue=None):
@@ -114,7 +162,7 @@ def _queue_extra_tool_call(llm, entry, key, queue=None):
     attaches to the most recent id-only queued call.
     """
     if queue is None:
-        queue = getattr(llm.interpreter, "_pending_tool_calls", None)
+        queue = get_pending_tool_calls(llm.interpreter)
         if queue is None:
             queue = llm.interpreter._pending_tool_calls = []
     function = _tool_call_entry_function(entry)
@@ -142,9 +190,10 @@ def _queue_extra_tool_call(llm, entry, key, queue=None):
                 entry_id is None or not queued.get("ids")
             ):
                 target = queued
-    if target is None and entry_index is not None and entry_id is None:
+    if target is None and entry_index is not None and entry_id is None and not name:
         # The call opened with an id but no index; this is its first
-        # index-bearing fragment.
+        # index-bearing fragment. A fragment that names a function is a
+        # separate sibling call, not a continuation of an unindexed one.
         for queued in reversed(queue):
             if queued.get("ids") and queued.get("index") is None:
                 target = queued
@@ -352,7 +401,7 @@ def run_tool_calling_llm(llm, request_params):
     # tool calls to a later turn.
     staged_calls = []
 
-    pending_calls = getattr(llm.interpreter, "_pending_tool_calls", None)
+    pending_calls = get_pending_tool_calls(llm.interpreter)
     if pending_calls:
         queued_token = pending_calls[0].get("messages")
         current = raw_messages
@@ -500,15 +549,18 @@ def run_tool_calling_llm(llm, request_params):
                         # An index-only fragment continues whichever call
                         # claimed that index. Providers restamp indexes per
                         # chunk, so the primary call and a queued call can
-                        # share one; a queued call that claimed it keeps its
-                        # fragments, and only an unclaimed index falls back
-                        # to the primary call.
-                        belongs = not _queued_call_owns_index(
+                        # share one. An unclaimed index continues the primary
+                        # call when this is a bare continuation, including
+                        # after the provider renumbers it; a named entry with
+                        # no id is a sibling call and must queue separately.
+                        named_entry = _entry_has_function_name(entry)
+                        queued_claims = _queued_call_owns_index(
                             llm, entry_index, queue=active_queue
-                        ) and (
-                            primary_call_index is None
-                            or entry_index == primary_call_index
+                        ) or (
+                            not named_entry
+                            and _queued_call_can_claim_first_index(active_queue)
                         )
+                        belongs = not queued_claims and not named_entry
                     else:
                         # An identity-less entry continues the active call.
                         # When a parallel call is queued, queue regardless of
@@ -521,7 +573,7 @@ def run_tool_calling_llm(llm, request_params):
                         primary_entries.append((key, entry))
                         if entry_id is not None:
                             primary_call_ids.add(entry_id)
-                        if entry_index is not None and primary_call_index is None:
+                        if entry_index is not None:
                             primary_call_index = entry_index
                     else:
                         extras.append((key, entry))
@@ -719,12 +771,12 @@ def run_tool_calling_llm(llm, request_params):
         buffer = ""
 
     if staged_calls:
-        published = getattr(llm.interpreter, "_pending_tool_calls", None)
+        published = get_pending_tool_calls(llm.interpreter)
         if published is None:
             published = llm.interpreter._pending_tool_calls = []
         published.extend(staged_calls)
 
-    for queued in getattr(llm.interpreter, "_pending_tool_calls", []) or []:
+    for queued in get_pending_tool_calls(llm.interpreter) or []:
         # Stamp this response's judge-layer verdict on the calls it queued,
         # so replaying them on a later turn carries the original verdict.
         # Entries left over from an earlier response keep their own. Also

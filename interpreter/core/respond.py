@@ -8,6 +8,7 @@ os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
 import litellm
 
 from ..terminal_interface.utils.display_markdown_message import display_markdown_message
+from .llm.run_tool_calling_llm import get_pending_tool_calls
 from .render_message import render_message
 
 
@@ -307,7 +308,7 @@ def respond(interpreter):
                     if code != last_unsupported_code:
                         last_unsupported_code = code
                         continue
-                    if getattr(interpreter, "_pending_tool_calls", None):
+                    if get_pending_tool_calls(interpreter):
                         # Do not strand queued sibling calls when the primary
                         # response repeats an unsupported block.
                         continue
@@ -323,7 +324,7 @@ def respond(interpreter):
                     }
                     # Without breaking, the loop re-enters this branch forever because
                     # the code message is still empty.
-                    if getattr(interpreter, "_pending_tool_calls", None):
+                    if get_pending_tool_calls(interpreter):
                         # Empty primary code must not strand queued siblings;
                         # the warning is stored, so the next iteration can
                         # serve the queue.
@@ -502,7 +503,7 @@ def respond(interpreter):
 
                 continue
 
-            if getattr(interpreter, "_pending_tool_calls", None):
+            if get_pending_tool_calls(interpreter):
                 # A response can queue complete calls and still yield no code,
                 # for example when the selected primary call arrived with no
                 # arguments. Ending here would leave those calls pending until
