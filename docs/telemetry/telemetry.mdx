@@ -50,4 +50,4 @@ Each install was identified by a random UUID stored at `~/.cache/open-interprete
 
 ## Remaining network use
 
-Open Interpreter still contacts the network for the language model you configure, and for a PyPI version check on startup. `--offline` disables the version check and the update prompts.
+Open Interpreter still contacts the network for the language model you configure, and for a PyPI version check on startup. Starting without `--os`, `--offline` disables the version check and the update prompts. In OS mode (`--os`), a PyPI update check runs during package import before CLI arguments are parsed, so `--offline` cannot prevent that startup request.

@@ -597,7 +597,7 @@ system_message: "You are Open Interpreter..."
 
 ### Offline
 
-When `True`, disables PyPI update checks. It does not block every network request (a remote language model is unaffected, and a remote `--profile` may still be fetched). Local-model setups typically enable this so OI does not check for updates while the LLM runs on localhost.
+When `True`, disables PyPI update checks for normal terminal startup without `--os`. In OS mode (`--os`), a PyPI update check runs during package import before CLI arguments are parsed, so `--offline` cannot prevent that startup request. It does not block every network request (a remote language model is unaffected, and a remote `--profile` may still be fetched). Local-model setups typically enable this so OI does not check for updates while the LLM runs on localhost.
 
 <CodeGroup>
 

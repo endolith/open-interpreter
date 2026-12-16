@@ -53,7 +53,7 @@ interpreter.messages = messages # A list that resembles the one above
 
 <Info>This replaced `interpreter.local` in the New Computer Update (`0.2.0`). The `--local` flag loads the `local.py` profile, which sets `offline = True`.</Info>
 
-In the terminal interface, `offline` disables the PyPI update check when `True` (your remote language model is unaffected); Python scripts do not run that check. It does not set `computer.offline`: computer features that use `computer.api_base` can still contact the internet. For example, `computer.browser.search()` sends its query to `computer.api_base`, which is the hosted API by default, and setting both `interpreter.offline` and `computer.offline` does not block it. Local-model setups that need fully offline computer features must avoid these calls as well as enabling both settings.
+In the terminal interface without `--os`, `offline` disables the PyPI update check when `True` (your remote language model is unaffected). In OS mode (`--os`), a PyPI update check runs during package import before CLI arguments are parsed, so `--offline` cannot prevent that startup request. Python scripts do not run the update check. `offline` does not set `computer.offline`: computer features that use `computer.api_base` can still contact the internet. For example, `computer.browser.search()` sends its query to `computer.api_base`, which is the hosted API by default, and setting both `interpreter.offline` and `computer.offline` does not block it. Local-model setups that need fully offline computer features must avoid these calls as well as enabling both settings.
 
 ```python
 interpreter.offline = True  # The CLI update check is separate; browser search can still use the network
