@@ -44,7 +44,7 @@ disable_telemetry: true
 
 ## What was collected, for the record
 
-The removed feature recorded: the Open Interpreter version; whether a session was running in the terminal interface or in Python; whether OS mode was active; the *type* of a message passed to `interpreter.chat` (e.g. `str` or `list`, never its content); and exception messages raised inside Open Interpreter. Exception messages can include file names and usernames, such as in file-path errors. The feature did not collect message content or environment variables.
+The removed feature recorded: the Open Interpreter version; whether a session was running in the terminal interface or in Python; whether OS mode was active; the *type* of a message passed to `interpreter.chat` (e.g. `str` or `list`, never its content); and exception messages raised inside Open Interpreter. Exception messages can include file names and usernames, such as in file-path errors. Message content was not a dedicated telemetry field, but unfiltered exception messages could contain it (for example, a conversion error including a malformed message dict). Removing the collector prevents that path now. The feature did not collect environment variables.
 
 Each install was identified by a random UUID stored at `~/.cache/open-interpreter/telemetry_user_id`. That file is no longer written and can be deleted.
 
