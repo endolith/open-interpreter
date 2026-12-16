@@ -368,6 +368,8 @@ print("__TOOLBOX_API_IMPORTED__")
                     "format": "output",
                     "content": content,
                 }
+                if display and content:
+                    print(content, end="")
 
         except GeneratorExit:
             self.stop()

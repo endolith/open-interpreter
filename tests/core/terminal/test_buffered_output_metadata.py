@@ -75,3 +75,21 @@ def test_buffered_output_without_state_line_has_one_elapsed_bracket():
 
     assert "\nhello world\n[Elapsed: " in content
     assert "[Exit code" not in content
+
+
+def test_buffered_output_is_printed_when_display_enabled(capsys):
+    """display=True must print buffered shell output once the command completes.
+
+    Buffered languages bypass the per-chunk display branch, so without an
+    explicit print the output is only returned to the caller. Magic commands
+    such as `%% ls` discard the return value and rely on display=True.
+    """
+    interpreter = SimpleNamespace(highlight_active_line=True)
+    terminal = Terminal(interpreter)
+    terminal._active_languages["bash"] = _FakeBash()
+
+    list(terminal._streaming_run("bash", "echo hello", display=True))
+
+    out = capsys.readouterr().out
+    assert "hello world" in out
+    assert "[Exit code: 0 | Shell state: CWD: /tmp | Elapsed: " in out
