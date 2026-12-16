@@ -18,10 +18,10 @@ from interpreter.terminal_interface.conversation_navigator import (
 def interpreter_with_conversation_file(tmp_path):
     oi = OpenInterpreter(conversation_history=True, offline=True)
     oi.conversation_history_path = str(tmp_path)
-    oi.conversation_filename = "untitled__January_01_2025_12-00-00.json"
-    oi.display_message = lambda _message: None
-    path = tmp_path / oi.conversation_filename
+    path = tmp_path / "untitled__January_01_2025_12-00-00.json"
     path.write_text(json.dumps({"messages": []}), encoding="utf-8")
+    oi.conversation_filename = path.name
+    oi.display_message = lambda _message: None
     return oi
 
 
@@ -438,10 +438,10 @@ def test_rename_legacy_filename_gets_a_timestamp(
 ):
     """A filename without a timestamp segment gains one during rename."""
     oi = interpreter_with_conversation_file
-    oi.conversation_filename = "untitled.json"
-    old_path = os.path.join(oi.conversation_history_path, oi.conversation_filename)
+    old_path = os.path.join(oi.conversation_history_path, "untitled.json")
     with open(old_path, "w", encoding="utf-8") as f:
         f.write("{}")
+    oi.conversation_filename = "untitled.json"
 
     with mock.patch.object(
         oi, "_sanitize_conversation_title_slug", return_value="Title"
@@ -1342,11 +1342,10 @@ def test_rename_fits_an_over_long_utf8_title(tmp_path):
     """
     oi = OpenInterpreter(conversation_history=True, offline=True)
     oi.conversation_history_path = str(tmp_path)
-    oi.conversation_filename = "untitled__September_30_2026_23-59-59.json"
+    path = tmp_path / "untitled__September_30_2026_23-59-59.json"
+    path.write_text(json.dumps({"messages": []}), encoding="utf-8")
+    oi.conversation_filename = path.name
     oi.display_message = lambda _message: None
-    (tmp_path / oi.conversation_filename).write_text(
-        json.dumps({"messages": []}), encoding="utf-8"
-    )
 
     assert oi.rename_conversation_file_from_llm_title(manual_title="中" * 80)
 
@@ -2460,3 +2459,84 @@ def test_streaming_chat_saves_resumed_missing_file_as_sibling(tmp_path):
     assert (tmp_path / oi.conversation_filename).is_file()
     assert reservation.is_file()
     assert not original_path.exists()
+
+
+def test_streaming_filename_strips_nul(tmp_path):
+    """A NUL in the first message cannot reach the reservation filename."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.conversation_filename = None
+    oi.display_message = lambda _message: None
+    oi._respond_and_store = lambda: iter([{"type": "message", "content": "ok"}])
+    list(oi._streaming_chat(message="a\x00b", display=False))
+    assert "\x00" not in oi.conversation_filename
+    assert (tmp_path / oi.conversation_filename).is_file()
+
+
+def test_streaming_chat_cancelled_turn_skips_title(tmp_path):
+    """A title is not requested after respond reports a Ctrl-C cancellation."""
+    oi = OpenInterpreter(conversation_history=True, offline=False)
+    oi.conversation_history_path = str(tmp_path)
+    oi.conversation_filename = "untitled__January_01_2025_12-00-00.json"
+    oi.display_message = lambda _message: None
+    oi._maybe_upgrade_conversation_title = mock.Mock()
+
+    def respond():
+        oi._response_cancelled = True
+        yield {"type": "message", "content": "partial"}
+
+    oi._respond_and_store = respond
+    list(oi._streaming_chat(message="hi", display=False))
+    assert (tmp_path / oi.conversation_filename).is_file()
+    oi._maybe_upgrade_conversation_title.assert_not_called()
+
+
+def test_streaming_chat_rejected_list_keeps_saved_snapshot(tmp_path):
+    """A list that fails validation before output must not overwrite history."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.conversation_filename = "untitled__January_01_2025_12-00-00.json"
+    path = tmp_path / oi.conversation_filename
+    original = [{"role": "user", "type": "message", "content": "saved"}]
+    path.write_text(json.dumps(original), encoding="utf-8")
+    oi.messages = original
+
+    def fail():
+        raise ValueError("unsupported message")
+        yield
+
+    oi._respond_and_store = fail
+    with pytest.raises(ValueError, match="unsupported"):
+        list(oi._streaming_chat(message=[{"role": "bad"}], display=False))
+    assert json.loads(path.read_text(encoding="utf-8")) == original
+    assert oi.messages == original
+
+
+def test_rename_rejects_unknown_file_identity(
+    interpreter_with_conversation_file,
+):
+    """A configured name with no recorded file identity cannot be renamed."""
+    oi = interpreter_with_conversation_file
+    oi._conversation_file_identity = None
+    with mock.patch.object(oi, "_run_llm_for_conversation_title_slug") as generate:
+        assert not oi.rename_conversation_file_from_llm_title(
+            manual_title="Some title"
+        )
+    generate.assert_not_called()
+
+
+def test_configured_filename_conflict_saves_sibling(tmp_path):
+    """An unrecorded configured name now occupied is not overwritten."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    name = "configured__January_01_2025_12-00-00.json"
+    oi.conversation_filename = name
+    assert oi._conversation_file_identity is None
+    occupied = tmp_path / name
+    occupied.write_text('{"other": true}', encoding="utf-8")
+    oi.display_message = lambda _message: None
+    oi._respond_and_store = lambda: iter([{"type": "message", "content": "ok"}])
+    list(oi._streaming_chat(message="hi", display=False))
+    assert oi.conversation_filename != name
+    assert json.loads(occupied.read_text(encoding="utf-8")) == {"other": True}
+    assert (tmp_path / oi.conversation_filename).is_file()

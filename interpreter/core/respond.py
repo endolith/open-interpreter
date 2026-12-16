@@ -449,6 +449,7 @@ def respond(interpreter):
                 }
 
             except KeyboardInterrupt:
+                interpreter._response_cancelled = True
                 break  # It's fine.
             except:
                 yield {

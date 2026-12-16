@@ -401,7 +401,7 @@ class OpenInterpreter:
                 first_few_words = "_".join(first_few_words_list[:-1])
             else:
                 first_few_words = content[:15]
-            for char in '<>:"/\\|?*!\n':
+            for char in '<>:"/\\|?*!\n\x00':
                 first_few_words = first_few_words.replace(char, "")
             if first_few_words:
                 return first_few_words
@@ -563,6 +563,11 @@ class OpenInterpreter:
                     continue
                 if "content" in chunk:
                     content += chunk.get("content") or ""
+        except KeyboardInterrupt:
+            raise
+        except SystemExit:
+            self.llm._is_loaded = False
+            return ""
         except Exception:
             return ""
         if not content:
@@ -597,10 +602,7 @@ class OpenInterpreter:
             old_path = os.path.join(
                 self.conversation_history_path, source_filename
             )
-            source_identity = (
-                self._conversation_file_identity
-                or self._conversation_file_identity_at(old_path)
-            )
+            source_identity = self._conversation_file_identity
             source_messages = self.messages
             transcript = None
             if not manual:
@@ -617,6 +619,11 @@ class OpenInterpreter:
             if not os.path.isfile(old_path):
                 self.display_message(
                     "> Conversation has not been saved to disk yet; trigger a save first."
+                )
+                return False
+            if source_identity is None:
+                self.display_message(
+                    "> Conversation file identity is unknown; save or resume the conversation before renaming."
                 )
                 return False
 
@@ -1022,16 +1029,43 @@ class OpenInterpreter:
         # One-off message
         if message or message == "":
             stream_owner = object()
+            previous_messages = self.messages
             reservation_path, allocated_filename, allocated_candidate = (
                 self._begin_conversation_stream(message, stream_owner)
             )
+            if (
+                reservation_path is None
+                and self.conversation_history
+                and self.conversation_filename
+                and self._conversation_file_identity is None
+            ):
+                protected_path = os.path.join(
+                    self.conversation_history_path, self.conversation_filename
+                )
+                if not os.path.lexists(protected_path):
+                    try:
+                        reservation_path = self._reserve_conversation_path(
+                            protected_path
+                        )
+                    except OSError:
+                        reservation_path = None
             completed = False
+            save_allowed = True
+            response_started = False
             saved_filename = None
             saved_identity = None
+            self._response_cancelled = False
             try:
                 # This is where it all happens!
-                yield from self._respond_and_store()
-                completed = True
+                for chunk in self._respond_and_store():
+                    response_started = True
+                    yield chunk
+                completed = not self._response_cancelled
+            except BaseException:
+                if isinstance(message, list) and not response_started:
+                    save_allowed = False
+                    self.messages = previous_messages
+                raise
             finally:
                 # Persist conversation even if the consumer stops reading the stream early.
                 # The lock covers the check-and-write so a concurrent reset()
@@ -1042,6 +1076,7 @@ class OpenInterpreter:
                         owns_conversation = self._conversation_owner is stream_owner
                         if (
                             owns_conversation
+                            and save_allowed
                             and self.conversation_history
                             and self.conversation_filename
                         ):
@@ -1059,7 +1094,6 @@ class OpenInterpreter:
                             replacement_filename = None
                             if (
                                 not first_save
-                                and self._conversation_file_identity is not None
                                 and on_disk != self._conversation_file_identity
                             ):
                                 # Another process replaced this conversation's
@@ -1134,6 +1168,13 @@ class OpenInterpreter:
                             # way a failed first save does; the reservation is
                             # released below. Comparing the name first keeps a
                             # concurrent reset or load from being undone.
+                            self.conversation_filename = None
+                        elif (
+                            owns_conversation
+                            and not save_allowed
+                            and allocated_filename
+                            and self.conversation_filename == allocated_candidate
+                        ):
                             self.conversation_filename = None
                 finally:
                     # The sentinel must be released even when temporary-file

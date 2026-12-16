@@ -289,20 +289,10 @@ class Llm:
             if not user_messages:
                 return
             if title_prompt_budget is not None:
-                shortest_user = min(
-                    user_messages,
-                    key=lambda m: num_tokens_from_messages([m], None),
+                system_tokens = num_tokens_from_messages(
+                    [{"role": "system", "content": system_message}], None
                 )
-                if (
-                    num_tokens_from_messages(
-                        [
-                            {"role": "system", "content": system_message},
-                            shortest_user,
-                        ],
-                        None,
-                    )
-                    > title_prompt_budget
-                ):
+                if system_tokens >= title_prompt_budget:
                     return
 
         # Trim messages
@@ -344,7 +334,11 @@ class Llm:
                     messages = tt.trim(
                         messages, system_message=system_message, model=model
                     )
-                except:
+                except BaseException as trim_error:
+                    if auxiliary_title_request and isinstance(
+                        trim_error, KeyboardInterrupt
+                    ):
+                        raise
                     if len(messages) == 1 and not auxiliary_title_request:
                         if self.interpreter.in_terminal_interface:
                             self.interpreter.display_message(
@@ -371,7 +365,9 @@ Continuing...
                     messages = tt.trim(
                         messages, system_message=system_message, max_tokens=8000
                     )
-        except:
+        except BaseException as trim_error:
+            if auxiliary_title_request and isinstance(trim_error, KeyboardInterrupt):
+                raise
             # If we're trimming messages, this won't work.
             # If we're trimming from a model we don't know, this won't work.
             # Better not to fail until `messages` is too big, just for frustrations sake, I suppose.
@@ -380,6 +376,16 @@ Continuing...
             messages = [{"role": "system", "content": system_message}] + messages
 
             pass
+
+        if (
+            auxiliary_title_request
+            and title_prompt_budget is not None
+            and num_tokens_from_messages(
+                [{"role": "system", "content": system_message}] + messages, None
+            )
+            > title_prompt_budget
+        ):
+            return
 
         if auxiliary_title_request and not any(
             message.get("role") == "user" for message in messages
@@ -499,6 +505,7 @@ Continuing...
 
             except Exception as e:
                 print(str(e))
+                self._is_loaded = False
                 self.interpreter.display_message(
                     f"> Ollama not found\n\nPlease download Ollama from [ollama.com](https://ollama.com/) to use `{model_name}`.\n"
                 )

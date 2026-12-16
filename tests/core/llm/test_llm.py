@@ -1246,7 +1246,7 @@ def test_auxiliary_title_request_skips_when_prompt_cannot_fit():
         max_tokens=2048,
         user_content="word " * 1000,
     )
-    assert oversized["trim"] == []
+    assert len(oversized["trim"]) == 1
     assert oversized["params"] is None
 
     too_small = _capture_auxiliary_title_params(context_window=1024, max_tokens=None)
