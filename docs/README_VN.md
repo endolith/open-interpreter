@@ -230,7 +230,7 @@ Gói Python của chúng tôi cho bạn kiểm soát chi tiết hơn từng cài
 ```python
 from interpreter import interpreter
 
-interpreter.offline = True # Tắt tính năng trực tuyến (ví dụ: kiểm tra cập nhật)
+interpreter.offline = True # Kiểm tra cập nhật CLI là riêng biệt; tìm kiếm bằng trình duyệt vẫn có thể dùng mạng
 interpreter.llm.model = "openai/x" # Báo cho OI gửi tin nhắn theo định dạng OpenAI
 interpreter.llm.api_key = "fake_key" # LiteLLM, dùng để nói chuyện với LM Studio, yêu cầu giá trị này
 interpreter.llm.api_base = "http://localhost:1234/v1" # Trỏ tới bất kỳ máy chủ tương thích OpenAI nào

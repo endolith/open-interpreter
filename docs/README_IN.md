@@ -230,7 +230,7 @@ interpreter --local
 ```python
 from interpreter import interpreter
 
-interpreter.offline = True # ऑनलाइन सुविधाएँ अक्षम करता है (जैसे अपडेट जाँच, टेलीमेट्री)
+interpreter.offline = True # CLI की अपडेट जाँच अलग है; ब्राउज़र खोज अभी भी नेटवर्क का उपयोग कर सकती है
 interpreter.llm.model = "openai/x" # OI को OpenAI प्रारूप में संदेश भेजने के लिए कहता है
 interpreter.llm.api_key = "fake_key" # LiteLLM, जिसका उपयोग हम LM Studio से बात करने के लिए करते हैं, इसकी आवश्यकता है
 interpreter.llm.api_base = "http://localhost:1234/v1" # किसी भी OpenAI-संगत सर्वर की ओर इशारा करें
