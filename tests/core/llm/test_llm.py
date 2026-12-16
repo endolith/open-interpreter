@@ -848,6 +848,7 @@ def test_auxiliary_title_request_trims_unknown_model_without_hint():
     interp.display_message.assert_not_called()
     assert trim_calls[-1]["max_tokens"] == 8000
     assert captured["params"]["max_tokens"] == 2048
+    assert captured["params"]["suppress_dummy_key_notice"] is True
 
 
 def test_run_shows_python_hint_when_trim_unknown_model_not_terminal():
@@ -1251,3 +1252,38 @@ def test_auxiliary_title_request_skips_when_prompt_cannot_fit():
     too_small = _capture_auxiliary_title_params(context_window=1024, max_tokens=None)
     assert too_small["trim"] == []
     assert too_small["params"] is None
+
+
+def test_fixed_litellm_completions_suppresses_dummy_key_notice(capsys):
+    """A quiet auxiliary request logs the dummy-key retry instead of printing."""
+    import interpreter.core.llm.llm as llm_mod
+    from interpreter.core.llm.llm import fixed_litellm_completions
+
+    auth_error = type("AuthenticationError", (Exception,), {})
+    calls = []
+
+    def fake_completion(**params):
+        calls.append(params)
+        if len(calls) == 1:
+            raise auth_error("no key")
+        return iter(())
+
+    with mock.patch.object(llm_mod.litellm, "completion", side_effect=fake_completion):
+        with mock.patch.object(
+            llm_mod.litellm.exceptions,
+            "AuthenticationError",
+            auth_error,
+        ):
+            with mock.patch.object(llm_mod.logger, "warning") as warning:
+                list(
+                    fixed_litellm_completions(
+                        model="gpt-4o",
+                        messages=[],
+                        suppress_dummy_key_notice=True,
+                    )
+                )
+
+    assert calls[1]["api_key"] == "x"
+    assert "suppress_dummy_key_notice" not in calls[0]
+    assert capsys.readouterr().out == ""
+    warning.assert_called_once()

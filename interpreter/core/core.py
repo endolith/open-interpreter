@@ -383,6 +383,30 @@ class OpenInterpreter:
             return None
         return (st.st_dev, st.st_ino)
 
+    def _conversation_filename_opening_words(self):
+        """Return the sanitized opening words for a new history filename.
+
+        The first history item can be console output without a content key.
+        Scan for the first usable text message and fall back to a generic
+        prefix when the history has no text yet, without altering messages.
+        """
+        for message in self.messages:
+            if not isinstance(message, dict):
+                continue
+            content = message.get("content")
+            if not isinstance(content, str) or not content.strip():
+                continue
+            first_few_words_list = content[:25].split(" ")
+            if len(first_few_words_list) >= 2:
+                first_few_words = "_".join(first_few_words_list[:-1])
+            else:
+                first_few_words = content[:15]
+            for char in '<>:"/\\|?*!\n':
+                first_few_words = first_few_words.replace(char, "")
+            if first_few_words:
+                return first_few_words
+        return "untitled"
+
     def _conversation_filename_byte_budget(self):
         """Return the conversation directory's per-component filename limit.
 
@@ -727,6 +751,7 @@ class OpenInterpreter:
             transcript = self._conversation_auto_title_transcript()
             if not transcript:
                 return
+            source_messages = self.messages
 
             # One attempt per conversation, whether or not it succeeds.
             # Retrying a provider failure on every save can block chat for
@@ -773,6 +798,8 @@ class OpenInterpreter:
                         continue
                     if self.conversation_filename != os.path.basename(final_path):
                         return
+                    if self.messages is not source_messages:
+                        return
                     current_identity = self._conversation_file_identity_at(final_path)
                     if source_identity is not None and current_identity != source_identity:
                         return
@@ -795,8 +822,11 @@ class OpenInterpreter:
                     )
 
     def chat(self, message=None, display=True, stream=False, blocking=True):
+        existing_owner = self._conversation_owner
+        claimed_responding = existing_owner is None
         try:
-            self.responding = True
+            if claimed_responding:
+                self.responding = True
             if self.anonymous_telemetry:
                 message_type = type(
                     message
@@ -825,14 +855,17 @@ class OpenInterpreter:
                 pass
 
             # Return new messages
-            self.responding = False
+            if claimed_responding and self._conversation_owner is None:
+                self.responding = False
             return self.messages[self.last_messages_count :]
 
         except GeneratorExit:
-            self.responding = False
+            if claimed_responding and self._conversation_owner is None:
+                self.responding = False
             # It's fine
         except Exception as e:
-            self.responding = False
+            if claimed_responding and self._conversation_owner is None:
+                self.responding = False
             if self.anonymous_telemetry:
                 message_type = type(message).__name__
                 send_telemetry(
@@ -900,16 +933,7 @@ class OpenInterpreter:
                     os.makedirs(self.conversation_history_path, exist_ok=True)
 
                     if not self.conversation_filename:
-                        first_few_words_list = self.messages[0]["content"][:25].split(" ")
-                        if (
-                            len(first_few_words_list) >= 2
-                        ):  # for languages like English with blank between words
-                            first_few_words = "_".join(first_few_words_list[:-1])
-                        else:  # for languages like Chinese without blank between words
-                            first_few_words = self.messages[0]["content"][:15]
-                        for char in '<>:"/\\|?*!\n':  # Invalid characters for filenames
-                            first_few_words = first_few_words.replace(char, "")
-
+                        first_few_words = self._conversation_filename_opening_words()
                         date = datetime.now().strftime("%B_%d_%Y_%H-%M-%S")
                         # Reserve the name before streaming. Two conversations
                         # started in the same second with the same opening words
@@ -1036,7 +1060,6 @@ class OpenInterpreter:
                             if (
                                 not first_save
                                 and self._conversation_file_identity is not None
-                                and on_disk is not None
                                 and on_disk != self._conversation_file_identity
                             ):
                                 # Another process replaced this conversation's

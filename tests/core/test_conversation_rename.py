@@ -2344,3 +2344,119 @@ def test_closing_a_discarded_stream_does_not_overwrite_a_loaded_conversation(tmp
     assert oi.messages == loaded_messages
     assert sorted(p.name for p in conv_dir.glob("*.json")) == ["test_chat__2024.json"]
     assert list(conv_dir.glob("*.reserve")) == []
+
+
+def test_maybe_upgrade_rejects_title_when_same_file_is_resumed(
+    interpreter_with_conversation_file,
+):
+    """Resuming the saved file opts out even if its name and inode still match."""
+    oi = interpreter_with_conversation_file
+    oi.offline = False
+    oi.messages = [
+        {"role": "user", "type": "message", "content": "One"},
+        {"role": "user", "type": "message", "content": "Two"},
+        {"role": "user", "type": "message", "content": "Three"},
+        {"role": "user", "type": "message", "content": "Four"},
+    ]
+    final_path = os.path.join(oi.conversation_history_path, oi.conversation_filename)
+
+    def resume_then_title(transcript, announce=False):
+        oi.messages = [{"role": "user", "type": "message", "content": "Resumed"}]
+        oi._conversation_title_upgraded = True
+        return "New_title"
+
+    with mock.patch.object(
+        oi, "_run_llm_for_conversation_title_slug", side_effect=resume_then_title
+    ):
+        oi._maybe_upgrade_conversation_title(final_path)
+
+    assert oi.conversation_filename == "untitled__January_01_2025_12-00-00.json"
+    assert os.path.isfile(final_path)
+
+
+def test_rejected_overlapping_chat_leaves_responding_for_owner(
+    interpreter_with_conversation_file,
+):
+    """A rejected second chat must not clear the active owner's responding flag."""
+    oi = interpreter_with_conversation_file
+    owner = object()
+    oi._conversation_owner = owner
+    oi.responding = True
+
+    with pytest.raises(RuntimeError, match="already streaming"):
+        oi.chat(message="second", display=False)
+
+    assert oi.responding is True
+    assert oi._conversation_owner is owner
+
+
+def test_streaming_filename_skips_non_text_opener(tmp_path):
+    """A console item without content does not break filename allocation."""
+    oi = OpenInterpreter(conversation_history=True, offline=False)
+    oi.conversation_history_path = str(tmp_path)
+    oi.conversation_filename = None
+    oi.display_message = lambda _message: None
+
+    def respond():
+        yield {"type": "message", "content": "reply"}
+
+    oi._respond_and_store = respond
+    messages = [
+        {"role": "computer", "type": "console", "format": "output"},
+        {"role": "user", "type": "message", "content": "Plan trip"},
+    ]
+    list(oi._streaming_chat(message=messages, display=False))
+
+    assert oi.conversation_filename.startswith("Plan__")
+    assert oi.messages[0] == {
+        "role": "computer",
+        "type": "console",
+        "format": "output",
+    }
+
+
+def test_streaming_filename_uses_generic_prefix_without_text(tmp_path):
+    """A history with no usable text gets a generic dated filename."""
+    oi = OpenInterpreter(conversation_history=True, offline=False)
+    oi.conversation_history_path = str(tmp_path)
+    oi.conversation_filename = None
+    oi.display_message = lambda _message: None
+
+    def respond():
+        yield {"type": "message", "content": "reply"}
+
+    oi._respond_and_store = respond
+    messages = [{"role": "computer", "type": "console", "format": "output"}]
+    list(oi._streaming_chat(message=messages, display=False))
+
+    assert oi.conversation_filename.startswith("untitled__")
+    assert oi.messages[0] == {
+        "role": "computer",
+        "type": "console",
+        "format": "output",
+    }
+
+
+def test_streaming_chat_saves_resumed_missing_file_as_sibling(tmp_path):
+    """A missing file with a recorded identity must not overwrite a new reservation."""
+    oi = OpenInterpreter(conversation_history=True, offline=False)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+    original_name = "same__January_01_2025_12-00-00.json"
+    original_path = tmp_path / original_name
+    original_path.write_text("{}", encoding="utf-8")
+    oi.conversation_filename = original_name
+    original_path.unlink()
+    reservation = tmp_path / (original_name + ".reserve")
+    reservation.write_text("", encoding="utf-8")
+
+    def respond():
+        yield {"type": "message", "content": "reply"}
+
+    oi._respond_and_store = respond
+    list(oi._streaming_chat(message="same", display=False))
+
+    assert oi.conversation_filename == "same__January_01_2025_12-00-00_2.json"
+    assert (tmp_path / oi.conversation_filename).is_file()
+    assert reservation.is_file()
+    assert not original_path.exists()

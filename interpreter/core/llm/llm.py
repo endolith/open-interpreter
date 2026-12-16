@@ -426,6 +426,7 @@ Continuing...
             # request, not the whole interpreter session. The flag is not a
             # LiteLLM kwarg; ``fixed_litellm_completions`` pops it.
             params["preserve_keyboard_interrupt"] = True
+            params["suppress_dummy_key_notice"] = True
             params["skip_execution_instructions"] = True
             # ``run_text_llm`` treats ```...``` as executable code blocks and can yield zero
             # chunks when the model returns a one-line fenced title (no newline after the
@@ -633,6 +634,7 @@ def fixed_litellm_completions(**params):
     # Not a LiteLLM kwarg: an auxiliary request sets it so that Ctrl-C aborts
     # only that request instead of ending the whole session.
     preserve_keyboard_interrupt = params.pop("preserve_keyboard_interrupt", False)
+    suppress_dummy_key_notice = params.pop("suppress_dummy_key_notice", False)
 
     if "local" in params.get("model"):
         # Kinda hacky, but this helps sometimes
@@ -679,9 +681,11 @@ def fixed_litellm_completions(**params):
                 isinstance(e, litellm.exceptions.AuthenticationError)
                 and "api_key" not in params
             ):
-                print(
-                    "LiteLLM requires an API key. Trying again with a dummy API key. In the future, if this fixes it, please set a dummy API key to prevent this message. (e.g `interpreter --api_key x` or `self.api_key = 'x'`)"
-                )
+                notice = "LiteLLM requires an API key. Trying again with a dummy API key. In the future, if this fixes it, please set a dummy API key to prevent this message. (e.g `interpreter --api_key x` or `self.api_key = 'x'`)"
+                if suppress_dummy_key_notice:
+                    logger.warning(notice)
+                else:
+                    print(notice)
                 # So, let's try one more time with a dummy API key:
                 params["api_key"] = "x"
             if attempt == 1:
