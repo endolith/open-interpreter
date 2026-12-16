@@ -74,7 +74,7 @@ def _tool_call_entry_key(entry, position):
     return getattr(entry, "id", None) or ("pos", position)
 
 
-def _queued_call_owns_index(llm, entry_index):
+def _queued_call_owns_index(llm, entry_index, queue=None):
     """Whether a call waiting in the queue already claimed this index.
 
     Providers restamp tool-call indexes per chunk, so an index alone
@@ -84,22 +84,24 @@ def _queued_call_owns_index(llm, entry_index):
     rather than the primary one; assigning it to the primary would leave
     the queued call truncated and corrupt the primary's arguments.
     """
-    queue = getattr(llm.interpreter, "_pending_tool_calls", None) or ()
-    return any(queued.get("index") == entry_index for queued in queue)
+    if queue is None:
+        queue = getattr(llm.interpreter, "_pending_tool_calls", None)
+    return any(queued.get("index") == entry_index for queued in queue or ())
 
 
-def _queued_call_owns_id(llm, entry_id):
+def _queued_call_owns_id(llm, entry_id, queue=None):
     """Whether a call waiting in the queue already claimed this id.
 
     Explicit ids are authoritative, so a late id on the primary call must
     not be adopted when a queued call already owns it: the fragment is that
     queued call's continuation, not the primary's.
     """
-    queue = getattr(llm.interpreter, "_pending_tool_calls", None) or ()
-    return any(entry_id in (queued.get("ids") or ()) for queued in queue)
+    if queue is None:
+        queue = getattr(llm.interpreter, "_pending_tool_calls", None)
+    return any(entry_id in (queued.get("ids") or ()) for queued in queue or ())
 
 
-def _queue_extra_tool_call(llm, entry, key):
+def _queue_extra_tool_call(llm, entry, key, queue=None):
     """Stash one extra parallel tool call for a later turn.
 
     The pipeline below executes a single call per turn, so entries beyond
@@ -111,9 +113,10 @@ def _queue_extra_tool_call(llm, entry, key):
     fallback, and an index-only fragment whose call opened without an index
     attaches to the most recent id-only queued call.
     """
-    queue = getattr(llm.interpreter, "_pending_tool_calls", None)
     if queue is None:
-        queue = llm.interpreter._pending_tool_calls = []
+        queue = getattr(llm.interpreter, "_pending_tool_calls", None)
+        if queue is None:
+            queue = llm.interpreter._pending_tool_calls = []
     function = _tool_call_entry_function(entry)
     if not function:
         return
@@ -146,7 +149,17 @@ def _queue_extra_tool_call(llm, entry, key):
             if queued.get("ids") and queued.get("index") is None:
                 target = queued
                 break
-    if target is None and entry_id is None and entry_index is None and queue:
+    if (
+        target is None
+        and entry_id is None
+        and entry_index is None
+        and not name
+        and queue
+    ):
+        # Only a nameless continuation fragment attaches to the call in
+        # progress. An identity-less entry that names its function is a
+        # sibling call of its own: appending its arguments to the previous
+        # call would merge two complete sibling calls into one.
         target = queue[-1]
 
     if target is None:
@@ -257,6 +270,11 @@ def run_tool_calling_llm(llm, request_params):
 
     request_params["messages"] = process_messages(request_params["messages"])
 
+    # Snapshot the raw conversation before rendering/streaming changes it.
+    # Queue provenance tracks user turns, not a dynamic system prompt
+    # re-render or the assistant chunks appended while this response streams.
+    raw_messages = list(getattr(llm.interpreter, "messages", None) or ())
+
     # # This makes any role: tool have the ID of the last tool call
     # last_tool_id = 0
     # for i, message in enumerate(request_params["messages"]):
@@ -329,12 +347,15 @@ def run_tool_calling_llm(llm, request_params):
     accumulated_review = ""
     review_category = None
     buffer = ""
+    # Extra calls found in this response stay response-local until the
+    # stream completes: a failed or closed stream must not publish partial
+    # tool calls to a later turn.
+    staged_calls = []
 
     pending_calls = getattr(llm.interpreter, "_pending_tool_calls", None)
     if pending_calls:
         queued_token = pending_calls[0].get("messages")
-        current = list(request_params["messages"] or [{}])
-        raw_messages = getattr(llm.interpreter, "messages", None) or []
+        current = raw_messages
         raw_last_role = raw_messages[-1].get("role") if raw_messages else None
         if raw_last_role == "user" and (
             queued_token is None or current != queued_token
@@ -355,8 +376,10 @@ def run_tool_calling_llm(llm, request_params):
             # verdict so the replayed call passes the check below too.
             accumulated_review = queued["review"]
         stream = [_queued_tool_call_chunk(queued)]
+        active_queue = pending_calls
     else:
         stream = llm.completions(**request_params)
+        active_queue = staged_calls
 
     for chunk in stream:
         if "choices" not in chunk or len(chunk["choices"]) == 0:
@@ -460,7 +483,9 @@ def run_tool_calling_llm(llm, request_params):
                             belongs = True
                         elif (
                             not primary_call_ids
-                            and not _queued_call_owns_id(llm, entry_id)
+                            and not _queued_call_owns_id(
+                                llm, entry_id, queue=active_queue
+                            )
                             and (
                                 entry_index is None
                                 or primary_call_index is None
@@ -479,7 +504,7 @@ def run_tool_calling_llm(llm, request_params):
                         # fragments, and only an unclaimed index falls back
                         # to the primary call.
                         belongs = not _queued_call_owns_index(
-                            llm, entry_index
+                            llm, entry_index, queue=active_queue
                         ) and (
                             primary_call_index is None
                             or entry_index == primary_call_index
@@ -491,10 +516,7 @@ def run_tool_calling_llm(llm, request_params):
                         # through _queue_extra_tool_call, which attaches it to
                         # the latest queued call). Only with nothing queued
                         # does a lone entry fall back to the primary call.
-                        belongs = len(entries) == 1 and not (
-                            getattr(llm.interpreter, "_pending_tool_calls", None)
-                            or ()
-                        )
+                        belongs = len(entries) == 1 and not active_queue
                     if belongs:
                         primary_entries.append((key, entry))
                         if entry_id is not None:
@@ -547,7 +569,7 @@ def run_tool_calling_llm(llm, request_params):
             # other calls so they run on later turns instead of being
             # silently dropped.
             for key, extra_entry in extras:
-                _queue_extra_tool_call(llm, extra_entry, key)
+                _queue_extra_tool_call(llm, extra_entry, key, queue=active_queue)
 
         # Accumulate deltas
         accumulated_deltas = merge_deltas(accumulated_deltas, delta)
@@ -696,6 +718,12 @@ def run_tool_calling_llm(llm, request_params):
         }
         buffer = ""
 
+    if staged_calls:
+        published = getattr(llm.interpreter, "_pending_tool_calls", None)
+        if published is None:
+            published = llm.interpreter._pending_tool_calls = []
+        published.extend(staged_calls)
+
     for queued in getattr(llm.interpreter, "_pending_tool_calls", []) or []:
         # Stamp this response's judge-layer verdict on the calls it queued,
         # so replaying them on a later turn carries the original verdict.
@@ -703,7 +731,7 @@ def run_tool_calling_llm(llm, request_params):
         # snapshot the messages they were queued for, so a later user turn
         # is recognized as new input (stale) rather than a retry (serve).
         queued.setdefault("review", accumulated_review)
-        queued.setdefault("messages", list(request_params["messages"]))
+        queued.setdefault("messages", raw_messages)
 
     if os.getenv("INTERPRETER_REQUIRE_AUTHENTICATION", "False").lower() == "true":
         print("function_call_detected", function_call_detected)

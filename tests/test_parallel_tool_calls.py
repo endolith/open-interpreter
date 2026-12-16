@@ -445,3 +445,51 @@ def test_singleton_identityless_tail_completes_the_queued_call():
     queued = llm.interpreter._pending_tool_calls
     assert len(queued) == 1
     assert json.loads(queued[0]["arguments"])["code"] == "print(2)"
+
+
+def test_identityless_named_siblings_queue_as_separate_calls():
+    """Identity-less entries that name their function are separate calls.
+
+    With neither an id nor an index, positional keys still distinguish
+    sibling calls in one chunk. Only a nameless fragment may continue the
+    most recently queued call; a named sibling must start its own queued
+    call instead of having its arguments appended to the previous one.
+    """
+    entries = [
+        SimpleNamespace(
+            function=SimpleNamespace(
+                name="execute",
+                arguments=json.dumps(
+                    {"language": "python", "code": "print('one')"}
+                ),
+            )
+        ),
+        SimpleNamespace(
+            function=SimpleNamespace(
+                name="execute",
+                arguments=json.dumps(
+                    {"language": "python", "code": "print('two')"}
+                ),
+            )
+        ),
+        SimpleNamespace(
+            function=SimpleNamespace(
+                name="execute",
+                arguments=json.dumps(
+                    {"language": "python", "code": "print('three')"}
+                ),
+            )
+        ),
+    ]
+    llm = _fake_llm([{"choices": [{"delta": {"tool_calls": entries}}]}])
+
+    chunks = list(
+        run_tool_calling_llm(llm, {"messages": [{"role": "user", "content": "go"}]})
+    )
+
+    assert _code_contents(chunks).strip() == "print('one')"
+    queued = llm.interpreter._pending_tool_calls
+    assert [json.loads(call["arguments"])["code"] for call in queued] == [
+        "print('two')",
+        "print('three')",
+    ]

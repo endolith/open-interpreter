@@ -606,3 +606,171 @@ def test_computer_image_does_not_clear_queued_calls():
 
     assert any(c.get("type") == "code" for c in chunks)
     assert llm.interpreter._pending_tool_calls == []
+
+
+def test_dynamic_system_rendering_does_not_clear_queued_calls():
+    """A changed rendered system prompt is not a new user turn.
+
+    System templates can render differently on every request (for example a
+    timestamp), and that rendering is only in the request messages. Queue
+    provenance snapshots the raw interpreter messages instead, so an
+    unchanged raw user tail still replays the queued sibling rather than
+    discarding it and requesting another completion.
+    """
+    llm = _make_llm()
+    raw_messages = [{"role": "user", "content": "go"}]
+    llm.interpreter.messages = raw_messages
+
+    def first_chat(**params):
+        yield {
+            "choices": [
+                {
+                    "delta": {
+                        "tool_calls": [
+                            SimpleNamespace(
+                                id="call_1",
+                                function=SimpleNamespace(
+                                    name="execute", arguments=""
+                                ),
+                            ),
+                            SimpleNamespace(
+                                id="call_2",
+                                function=SimpleNamespace(
+                                    name="execute",
+                                    arguments='{"language": "python", "code": "print(2)"}',
+                                ),
+                            ),
+                        ]
+                    }
+                }
+            ]
+        }
+
+    llm.completions = first_chat
+    list(
+        run_tool_calling_llm(
+            llm,
+            {
+                "messages": [
+                    {"role": "system", "content": "rendered at t=1"},
+                    dict(raw_messages[0]),
+                ]
+            },
+        )
+    )
+    assert len(llm.interpreter._pending_tool_calls) == 1
+
+    def unexpected_chat(**params):
+        raise AssertionError("queued sibling should replay without a completion")
+        yield  # pragma: no cover
+
+    llm.completions = unexpected_chat
+    chunks = list(
+        run_tool_calling_llm(
+            llm,
+            {
+                "messages": [
+                    {"role": "system", "content": "rendered at t=2"},
+                    dict(raw_messages[0]),
+                ]
+            },
+        )
+    )
+    assert llm.interpreter._pending_tool_calls == []
+    assert 'print(2)' in "".join(
+        chunk["content"] for chunk in chunks if chunk["type"] == "code"
+    )
+
+
+def test_failed_stream_discards_response_local_queued_fragments():
+    """A streaming failure must not publish partially received sibling calls.
+
+    Extra calls are staged for the response and committed only after the
+    stream completes. If the provider raises midway through a sibling call,
+    the truncated fragment must not survive to replay and execute on the
+    next turn.
+    """
+    llm = _make_llm()
+    llm.interpreter.messages = [{"role": "user", "content": "go"}]
+    second = '{"language": "shell", "code": "echo second > p2.txt"}'
+
+    def failing_chat(**params):
+        yield {
+            "choices": [
+                {
+                    "delta": {
+                        "tool_calls": [
+                            SimpleNamespace(
+                                id="call_1",
+                                function=SimpleNamespace(
+                                    name="execute",
+                                    arguments='{"language": "python", "code": "print(1)"}',
+                                ),
+                            ),
+                            SimpleNamespace(
+                                id="call_2",
+                                function=SimpleNamespace(
+                                    name="execute", arguments=second[:20]
+                                ),
+                            ),
+                        ]
+                    }
+                }
+            ]
+        }
+        raise RuntimeError("provider dropped the connection")
+
+    llm.completions = failing_chat
+    with pytest.raises(RuntimeError, match="provider dropped the connection"):
+        list(
+            run_tool_calling_llm(
+                llm, {"messages": [{"role": "user", "content": "go"}]}
+            )
+        )
+    assert llm.interpreter._pending_tool_calls == []
+
+
+def test_closed_stream_discards_response_local_queued_fragments():
+    """Closing the response generator early must not publish queued fragments.
+
+    A consumer that stops iterating mid-response closes the generator. The
+    sibling call discovered in the chunks read so far must be discarded,
+    matching the provider-error path.
+    """
+    llm = _make_llm()
+    llm.interpreter.messages = [{"role": "user", "content": "go"}]
+
+    def stream(**params):
+        yield {
+            "choices": [
+                {
+                    "delta": {
+                        "tool_calls": [
+                            SimpleNamespace(
+                                id="call_1",
+                                function=SimpleNamespace(
+                                    name="execute",
+                                    arguments='{"language": "python", "code": "print(1)"}',
+                                ),
+                            ),
+                            SimpleNamespace(
+                                id="call_2",
+                                function=SimpleNamespace(
+                                    name="execute",
+                                    arguments='{"language": "python", "code": "print(2)"}',
+                                ),
+                            ),
+                        ]
+                    }
+                }
+            ]
+        }
+        yield {"choices": [{"delta": {"content": "never reached"}}]}
+
+    llm.completions = stream
+    generator = run_tool_calling_llm(
+        llm, {"messages": [{"role": "user", "content": "go"}]}
+    )
+    next(generator)
+    generator.close()
+    assert llm.interpreter._pending_tool_calls == []
