@@ -4,6 +4,8 @@ Open Interpreter — Python CLI (3.11+) that lets LLMs execute code locally. Use
 
 This repo (`endolith/open-interpreter`) is the community-maintained home of OI Classic (Python). Contributions belong here (branches `main` and `classic/develop`). The original home [openinterpreter/openinterpreter](https://github.com/openinterpreter/openinterpreter) is now an unrelated Rust coding agent (Codex fork). Do not treat it as upstream or copy its architecture. OpenInterpreter.com is now dedicated to an unrelated desktop tool.
 
+These rules apply to anyone — human or agent — changing the code.
+
 ## Quick commands
 
 - `pytest -m "not integration"` – fast local unit tests (skip LLM calls)
@@ -29,13 +31,14 @@ Before writing your own bug fixes and features:
 - **Read any provider/API documentation before implementing.** Streaming and LLM-shape code must match the real contract: check litellm's types/source (e.g. `litellm/types/utils.py` `Delta`), OpenAI's `chat.completion.chunk` schema (`tool_calls[].index`/`id`/`function.arguments`), and the provider's own streaming docs (e.g. OpenRouter's `reasoning_details`).
 - **Search the web for existing implementations.**  When you encounter a problem, check whether someone else has already encountered and resolved it.  Get inspiration and precedent from similar open source projects like [OpenCode](https://github.com/anomalyco/opencode), [gptme](https://github.com/gptme/gptme), [Aider](https://github.com/Aider-AI/aider), [Nanobot](https://github.com/HKUDS/nanobot), [CowAgent](https://github.com/zhayujie/CowAgent), [Cherry Studio](https://github.com/cherryhq/cherry-studio), etc.
 - If there's an existing library that implements something you need, don't be afraid to suggest it instead of rolling your own solution.
+- **Ask first** before adding a dependency; propose it rather than silently adding one.
 - Always remember to give attribution and links for anything borrowed, and verify license compatibility.
 
 ### Keep diffs minimal and readable
 
 Reviewers should see only the changes the task requires; unrelated churn hides bugs and makes review slower.
 
-- **Do not move, rename, reorder, or reformat existing code, tests, documentation, or comments for tidiness.** Change them only when the task requires it. If a move or rename is genuinely necessary, put it in its own commit and explain why.
+- **Do not move, rename, reorder, or reformat existing code, tests, documentation, or comments for tidiness.** Change them only when the task requires it. If a move or rename is genuinely necessary, put it in its own commit and explain why. Don't mix behavior changes with refactoring or renaming: combining them makes the diff unreadable.
 - **Do not rewrite or replace test files wholesale.** Preserve existing test names and docstrings; when behavior changes, update expectations minimally and append new regression tests. Delete a test only when its behavior is demonstrably obsolete, and explain the deletion in the commit message.
 - **Do not delete or paraphrase existing comments or documentation.** Keep the author's wording while it remains accurate; edit only what the change makes wrong. Wording-only changes are churn.
 - **Inspect the staged diff before committing.** Check `git diff --cached --stat` and the actual diff for deleted tests, comments, moved blocks, and formatting-only changes. Every deletion or move must be intentional and called out in the commit message; formatting-only changes should not be mixed with behavior changes.
@@ -43,6 +46,7 @@ Reviewers should see only the changes the task requires; unrelated churn hides b
 ### Testing
 
 - **Always write or update unit tests** when changing code. New functions/methods need tests; bug fixes need regression tests.
+- **Verify behavior by running it**, not by reading the diff. When a change is hard to test, say so and give a manual command or example.
 - **Preserve existing tests.** Only delete a test when its behavior is demonstrably obsolete; otherwise keep it and append new cases. Do not rename or drop tests while reorganizing a file.
 - **Every test function must have a docstring** explaining what behavior it verifies and why. Someone who breaks the test must be able to understand what they broke and what the intended behavior is.
 - **Autonomous agents must monitor CI** after pushing: keep checking the workflow status until it passes, fixing any failures before considering the work complete.
@@ -71,6 +75,8 @@ When changing code, update **all** relevant documentation:
 - **Never commit agent-generated scratch files.** AI assistants sometimes write summary/status notes into the repo (e.g. `*_summary.md`, session notes, chat dumps); these are not part of the codebase and must not be committed. If one is accidentally committed in an unmerged branch, remove it from history with `git rebase -i` rather than adding a "delete file" commit that leaves an add-then-delete pair.
 - **Write comprehensive commit messages.** The subject line is a concise summary; the body must explain the problem being solved, the chosen approach, and any trade-offs. Provide the *context* that makes the diff understandable—why each change exists and what it achieves. Avoid meta-commentary about the commit itself (e.g., "fixing my commit according to instructions"). Keep process discussion in chat. What that context must contain is spelled out in *Writing commit messages and PR descriptions* below.
 - **Use Conventional Commits** (e.g., `feat:`, `fix:`, `docs:`, `test:`, `chore:`) to categorize changes and enable automated changelog generation.
+- Reference related issues (`Fixes #N`, `Partially addresses #N`).
+- **Authorship:** In this repo, the human is author and AI is coauthor. Use `Co-authored-by:` trailer in commit message.
 
 ### Writing commit messages and PR descriptions
 
@@ -101,18 +107,21 @@ If you had to ask questions to understand your own change, those questions and t
 
 - **Code comments** explain *why*: the intent, non-obvious reasoning, edge cases, and business logic. If a comment is needed to restate what the code does, rewrite the code to be clearer instead. Historical context that explains current behavior is acceptable. Remove meta-commentary about the development process (e.g., "fixing my commit according to instructions" or "now following the directions"). Keep process discussions in chat, not in comments or commit messages.
 - Don't delete, omit, or paraphrase comments while changing things. Comments are just as important as code.
+- **Don't hand-edit generated artifacts.** Edit the sources they are built from instead.
+- **Never commit credentials or secrets.**
 
 ### PRs and Issues
 
 - **Always open a PR for your work.** All changes must be submitted as PRs so they can be revised independently. This applies to every agent, including cloud agents working in ephemeral sandboxed sessions: never finish a task without opening a PR, since the sandbox filesystem is lost when the session ends.
 - **Rework an existing PR in place.** When asked to rebase or fix a PR, modify the PR's actual head branch and force-push with `--force-with-lease`—don't create a new parallel branch and point people at it. First push a backup of the head branch to the remote (e.g. `git push origin <head-branch>:backup/<head-branch>`) and confirm the backup ref exists, so the original is recoverable even if the local environment is lost; only then rewrite the branch. If anything goes wrong, restore from the backup.
 - **Rebase on main.** When editing an existing remote branch you should typically rebase on `main`, so it runs against the latest test suite and the merge history is less messy.
-- **Prefer small, reviewable PRs.** Split large efforts into stacked PRs with a clear merge order. Each PR should have one scope that is easy to review and merge.
+- **Prefer small, reviewable PRs.** Split large efforts into stacked PRs with a clear merge order. Each PR should have one scope that is easy to review and merge; the description should list commits and what each one does so reviewers can read commit-by-commit.
 - **Don't expand a PR's scope because a reviewer pointed something out.** Reviewer comments may flag pre-existing or out-of-scope issues; if a comment isn't about code this PR changed, fix it in its own PR and rebase on top of that, rather than scope-creeping the PR under review.
+- **Docstring wording and architecture changes are their own repo-wide PR.** Changing existing docstring text, docstring conventions, or the repository's structure/pipeline is not a follow-up to tack onto an unrelated PR; open a separate PR that applies the change consistently across the whole repository, not just the files the current PR touches.
 - Check if there are any Issues related to the change you are making, and if so, mention it in the PR and write `Fixes #…` in the relevant commit message, so that the Issue will be auto-closed on merge.
-- **PR descriptions** should stand alone for a reviewer who has not read the issue or agent chat. Use short sections: **Background** (what should work), **Problem** (what is wrong), **Visible symptoms** (what users or CI observe), **What this PR changes** (scope and non-goals), **Why you might not want to merge this**, **Tests** (what was added or updated). Add **Related work** only when stacked PRs or merge order matter. Split unrelated fixes into separate PRs; cross-link siblings when you do.
+- **PR descriptions** should stand alone for a reviewer who has not read the issue or agent chat. Use short sections: **Background** (what should work), **Problem** (what is wrong), **Visible symptoms** (what users or CI observe), **What this changes** (scope and non-goals), **Why you might not want to merge this**, **Tests** (what was added or updated). Add **Related work** only when stacked PRs or merge order matter. Split unrelated fixes into separate PRs; cross-link siblings when you do.
 - **Say why the user might not want to merge it.** Every PR description must include a plain-English **Why you might not want to merge this** section, written for the person deciding whether to merge rather than for someone auditing the diff. State the tradeoffs the change accepts (a new dependency, a behavior or public-API change, extra latency, migration cost, new failure modes), what it deliberately does not handle, and any simpler or alternative ways to get the same result that were considered and why they were not chosen. If there is genuinely no meaningful downside, say so in one line rather than leaving the section out. This is the case against taking the change, not a restatement of it.
-- **Agents never merge or delete or close PRs, or delete branches that would close PRs.** Leave a comment with your recommended action and let a maintainer handle it.
+- **Do not merge or close PRs or issues, and do not delete branches that would close PRs.** Leave a comment with your recommended action and let the maintainer handle it.
 
 #### CodeRabbit review workflow
 
@@ -127,6 +136,10 @@ CodeRabbit auto-reviews on every push and posts a new review each round. It re-r
 
 - [ ] Local tests pass (`pytest -m "not integration"`)
 - [ ] CI is green (monitor until it passes)
+- [ ] Behavior verified (command run, tests, or a clear reason it can't be)
 - [ ] New logic has a test with a docstring
 - [ ] All affected docs updated (READMEs, `docs/`, docstrings, AGENTS.md)
+- [ ] No credentials, secrets, or scratch files in the diff
+- [ ] Commits are atomic and their messages explain why
+- [ ] PR description includes "Why you might not want to merge this"
 - [ ] PR references related Issue with `Fixes #`
