@@ -484,7 +484,7 @@ def test_loop_mode_terminates_on_empty_completions():
     provider returns empty completions, chat() in loop mode must return instead
     of re-sending the same paid request at an unchanging transcript."""
     interpreter = OpenInterpreter(
-        disable_telemetry=True, conversation_history=False, loop=True
+        conversation_history=False, loop=True
     )
     interpreter.llm.model = "gpt-4o"
     interpreter.llm._is_loaded = True

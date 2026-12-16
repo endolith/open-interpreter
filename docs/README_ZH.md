@@ -230,7 +230,7 @@ interpreter --local
 ```python
 from interpreter import interpreter
 
-interpreter.offline = True # 禁用在线功能（例如更新检查、遥测）
+interpreter.offline = True # CLI 更新检查是独立的；浏览器搜索仍可使用网络
 interpreter.llm.model = "openai/x" # 告诉 OI 以 OpenAI 格式发送消息
 interpreter.llm.api_key = "fake_key" # LiteLLM（我们用于与 LM Studio 通信）需要此参数
 interpreter.llm.api_base = "http://localhost:1234/v1" # 指向任何 OpenAI 兼容服务器

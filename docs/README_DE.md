@@ -230,7 +230,7 @@ Unser Python-Paket gibt Ihnen mehr Kontrolle über jede Einstellung. Um LM Studi
 ```python
 from interpreter import interpreter
 
-interpreter.offline = True # Deaktiviert Online-Funktionen (z. B. Update-Prüfungen, Telemetrie)
+interpreter.offline = True # Die CLI-Update-Prüfung ist separat; die Browsersuche kann weiterhin das Netzwerk nutzen
 interpreter.llm.model = "openai/x" # Teilt OI mit, Nachrichten im OpenAI-Format zu senden
 interpreter.llm.api_key = "fake_key" # LiteLLM, das wir für LM Studio verwenden, benötigt dies
 interpreter.llm.api_base = "http://localhost:1234/v1" # Zeigt auf einen beliebigen OpenAI-kompatiblen Server

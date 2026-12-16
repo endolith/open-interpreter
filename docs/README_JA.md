@@ -230,7 +230,7 @@ Python パッケージでは、各設定をより細かく制御できます。L
 ```python
 from interpreter import interpreter
 
-interpreter.offline = True # オンライン機能を無効化（例: 更新チェック、テレメトリ）
+interpreter.offline = True # CLI の更新チェックは別です。ブラウザ検索は引き続きネットワークを使用できます
 interpreter.llm.model = "openai/x" # OI に OpenAI 形式でメッセージを送信させる
 interpreter.llm.api_key = "fake_key" # LM Studio との通信に使用する LiteLLM で必要
 interpreter.llm.api_base = "http://localhost:1234/v1" # OpenAI 互換サーバーの URL を指定
