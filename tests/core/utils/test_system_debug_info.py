@@ -260,6 +260,9 @@ def _debug_interpreter(llm_overrides=None, **overrides):
         auto_run=True,
         verbose=False,
         debug=False,
+        conversation_history=True,
+        conversation_filename=None,
+        conversation_history_path=None,
         terminal=SimpleNamespace(languages=[]),
         toolbox=SimpleNamespace(
             import_toolbox_api=False, system_message="", save_skills=True
@@ -267,6 +270,133 @@ def _debug_interpreter(llm_overrides=None, **overrides):
     )
     base.update(overrides)
     return SimpleNamespace(**base)
+
+
+def test_status_info_shows_conversation_metadata_and_model(tmp_path):
+    """status_info shows title, date, file, message count, model, and context."""
+    filename = "Readline_history_fix__December_17_2026_12-34-56.json"
+    interpreter = _debug_interpreter(
+        conversation_filename=filename,
+        conversation_history_path=str(tmp_path),
+        messages=[{"role": "user"}, {"role": "assistant"}],
+    )
+
+    with mock.patch.object(
+        system_debug_info, "_llm_prompt_sections_for_info"
+    ) as prompt_sections, mock.patch.object(
+        system_debug_info.subprocess, "check_output"
+    ) as check_output:
+        out = system_debug_info.status_info(interpreter)
+
+    prompt_sections.assert_not_called()
+    check_output.assert_not_called()
+    assert "## Status" in out
+    assert "- Title: Readline history fix" in out
+    assert "- Date: December 17 2026 12:34:56" in out
+    assert f"- File: {tmp_path / filename}" in out
+    assert "- Messages: 2" in out
+    assert f"- Model: {TEST_LLM_MODEL}" in out
+    assert "- Context window: 8000" in out
+
+
+def test_status_info_handles_unsaved_conversation():
+    """status_info explains when no conversation file exists yet."""
+    interpreter = _debug_interpreter(conversation_filename=None)
+    out = system_debug_info.status_info(interpreter)
+    assert "- Title: Not saved yet" in out
+    assert "- Date: —" in out
+    assert "- File: Not saved yet" in out
+
+
+def test_status_info_handles_disabled_history():
+    """status_info reports disabled history instead of a nonexistent file."""
+    interpreter = _debug_interpreter(conversation_history=False)
+    out = system_debug_info.status_info(interpreter)
+    assert "- Title: Conversation history disabled" in out
+    assert "- File: Conversation history disabled" in out
+
+
+def test_status_info_handles_custom_filename_without_date():
+    """A filename without a __date segment still yields a readable title."""
+    interpreter = _debug_interpreter(conversation_filename="my_conversation.json")
+    out = system_debug_info.status_info(interpreter)
+    assert "- Title: my conversation" in out
+    assert "- Date: —" in out
+    assert "- File: my_conversation.json" in out
+
+
+def test_model_info_includes_model_and_runtime_settings():
+    """model_info reports provider, limits, and feature flags."""
+    interpreter = _debug_interpreter(
+        offline=True, llm_overrides={"api_base": "http://localhost:11434"}
+    )
+    out = system_debug_info.model_info(interpreter)
+    assert "## Model" in out
+    assert f"- Model: {TEST_LLM_MODEL}" in out
+    assert "- API base: http://localhost:11434" in out
+    assert "- Offline: True" in out
+    assert "- Vision: False" in out
+    assert "- Function calling: True" in out
+    assert "- Context window: 8000" in out
+    assert "- Max tokens: 1000" in out
+    assert "- Toolbox API: False" in out
+    assert "- Auto run: True" in out
+
+
+def test_system_details_info_is_system_only():
+    """system_details_info reports platform details without interpreter info."""
+    with mock.patch.object(
+        system_debug_info, "get_oi_version", return_value=("CMD_VERSION", "PKG_VERSION")
+    ), mock.patch.object(
+        system_debug_info, "get_python_version", return_value="3.12.1"
+    ), mock.patch.object(
+        system_debug_info, "get_pip_version", return_value="24.0"
+    ), mock.patch.object(
+        system_debug_info, "get_os_version", return_value="TestOS"
+    ), mock.patch.object(
+        system_debug_info, "get_cpu_info", return_value="TestCPU"
+    ), mock.patch.object(
+        system_debug_info, "get_ram_info", return_value="8.00 GB"
+    ):
+        out = system_debug_info.system_details_info()
+
+    assert out.startswith("## System")
+    assert "Python Version: 3.12.1" in out
+    assert "cmd: CMD_VERSION" in out
+    assert "OS Version and Architecture: TestOS" in out
+    assert "CPU Info: TestCPU" in out
+    assert "RAM Info: 8.00 GB" in out
+    assert "Interpreter Info" not in out
+
+
+def test_prompt_info_formats_system_and_tools_sections():
+    """prompt_info renders the LLM prompt sections under one heading."""
+    interpreter = _debug_interpreter()
+    with mock.patch.object(
+        system_debug_info,
+        "_llm_prompt_sections_for_info",
+        return_value=[("System", "PROMPT_BODY")],
+    ):
+        out = system_debug_info.prompt_info(interpreter)
+
+    assert out.startswith("## LLM prompt (system + tools)")
+    assert "### System" in out
+    assert "PROMPT_BODY" in out
+
+
+def test_messages_info_formats_conversation_transcript():
+    """messages_info renders all messages under the transcript heading."""
+    interpreter = _debug_interpreter(
+        messages=[
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": "world"},
+        ]
+    )
+    out = system_debug_info.messages_info(interpreter)
+    assert out.startswith("## Conversation Messages")
+    assert "hello" in out
+    assert "world" in out
+    assert "\n\n" in out
 
 
 def test_interpreter_info_skips_curl_when_not_offline():

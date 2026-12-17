@@ -278,7 +278,13 @@ Trong chế độ tương tác, bạn có thể dùng các lệnh sau để cả
 - `%tokens [prompt]`: (_Thử nghiệm_) Tính số token sẽ được gửi cùng prompt tiếp theo làm ngữ cảnh và ước tính chi phí. Tùy chọn tính token và chi phí ước tính của `prompt` nếu được cung cấp. Dựa vào [phương thức `cost_per_token()` của LiteLLM](https://docs.litellm.ai/docs/completion/token_usage#2-cost_per_token) để ước tính chi phí.
 - `%jupyter`: Xuất cuộc trò chuyện ra tệp Jupyter notebook.
 - `%markdown [path]`: Xuất cuộc trò chuyện ra đường dẫn Markdown chỉ định. Nếu không có đường dẫn, sẽ lưu vào thư mục Downloads với tên cuộc trò chuyện được tạo tự động.
-- `%info`: Hiển thị thông tin hệ thống và interpreter.
+- `%info`: Hiển thị trạng thái cuộc trò chuyện hiện tại (giống `%info status`).
+- `%info status`: Hiển thị tiêu đề cuộc trò chuyện, ngày, đường dẫn đã lưu, số tin nhắn, mô hình và cửa sổ ngữ cảnh.
+- `%info model`: Hiển thị mô hình, API base, trạng thái offline, token ngữ cảnh/tối đa, thị giác và gọi hàm.
+- `%info system`: Hiển thị thông tin Python, pip, Open Interpreter, hệ điều hành, CPU và RAM.
+- `%info prompt`: Hiển thị thông báo hệ thống đầy đủ và JSON công cụ được gửi cho mô hình.
+- `%info messages`: Hiển thị bản ghi cuộc trò chuyện.
+- `%info full`: Hiển thị báo cáo gỡ lỗi đầy đủ về hệ thống và trình thông dịch (bí danh: `%info all`).
 - `%help`: Hiển thị thông báo trợ giúp.
 
 ### Cấu hình / Hồ sơ

@@ -278,7 +278,13 @@ $ interpreter
 - `%tokens [prompt]`: （_実験的_）次のプロンプトのコンテキストとして送信されるトークンを計算し、コストを見積もります。`prompt` が指定された場合は、そのトークン数と見積もりコストも計算します。見積もりコストは [LiteLLM の `cost_per_token()` メソッド](https://docs.litellm.ai/docs/completion/token_usage#2-cost_per_token)に依存します。
 - `%jupyter`: 会話を Jupyter ノートブックファイルにエクスポートします。
 - `%markdown [path]`: 会話を指定した Markdown パスにエクスポートします。パスが指定されていない場合、生成された会話名で Downloads フォルダに保存されます。
-- `%info`: システムとインタープリタの情報を表示します。
+- `%info`: 現在の会話ステータスを表示します（`%info status` と同じ）。
+- `%info status`: 会話タイトル、日付、保存先パス、メッセージ数、モデル、コンテキストウィンドウを表示します。
+- `%info model`: モデル、API ベース、オフライン、コンテキスト/最大トークン、ビジョン、関数呼び出しを表示します。
+- `%info system`: Python、pip、Open Interpreter、OS、CPU、RAM の情報を表示します。
+- `%info prompt`: モデルに送信されるシステムメッセージとツール JSON を表示します。
+- `%info messages`: 会話のトランスクリプトを表示します。
+- `%info full`: システムとインタープリタの完全なデバッグレポートを表示します（エイリアス: `%info all`）。
 - `%help`: ヘルプメッセージを表示します。
 
 ### 設定 / プロファイル

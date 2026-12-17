@@ -262,12 +262,79 @@ def test_default_handle_shows_help():
     assert any("Available Commands" in c for c in calls)
 
 
-def test_handle_info_delegates_to_system_info():
-    """%info delegates to system_info with the interpreter instance."""
+def test_handle_help_lists_info_sections_one_per_line():
+    """%help lists each %info section as its own command line."""
+    interpreter = _interpreter()
+    magic_commands.handle_help(interpreter, "")
+    text = interpreter.display_message.call_args[0][0]
+    for line in [
+        "- `%info`:",
+        "- `%info status`:",
+        "- `%info model`:",
+        "- `%info system`:",
+        "- `%info prompt`:",
+        "- `%info messages`:",
+        "- `%info full`:",
+    ]:
+        assert line in text
+
+
+@pytest.mark.parametrize("arguments", ["", "status", " status "])
+def test_handle_info_defaults_to_status_summary(arguments):
+    """%info with no section or the status section shows the short summary."""
+    interpreter = _interpreter()
+    with mock.patch(
+        "interpreter.core.utils.system_debug_info.status_info",
+        return_value="STATUS_TEXT",
+    ) as status:
+        magic_commands.handle_info(interpreter, arguments)
+    status.assert_called_once_with(interpreter)
+    interpreter.display_message.assert_called_once_with("STATUS_TEXT")
+
+
+@pytest.mark.parametrize(
+    "section, method",
+    [
+        ("model", "model_info"),
+        ("system", "system_details_info"),
+        ("prompt", "prompt_info"),
+        ("messages", "messages_info"),
+    ],
+)
+def test_handle_info_dispatches_detail_sections(section, method):
+    """%info <section> calls the matching renderer and displays its output."""
+    interpreter = _interpreter()
+    with mock.patch(
+        f"interpreter.core.utils.system_debug_info.{method}",
+        return_value=f"SECTION_{section.upper()}",
+    ) as renderer:
+        magic_commands.handle_info(interpreter, section)
+
+    if method == "system_details_info":
+        renderer.assert_called_once_with()
+    else:
+        renderer.assert_called_once_with(interpreter)
+    interpreter.display_message.assert_called_once_with(f"SECTION_{section.upper()}")
+
+
+@pytest.mark.parametrize("arguments", ["full", "all"])
+def test_handle_info_full_delegates_to_system_info(arguments):
+    """%info full/all preserves the old verbose system report."""
     interpreter = _interpreter()
     with mock.patch("interpreter.core.utils.system_debug_info.system_info") as info:
-        magic_commands.handle_info(interpreter, "")
+        magic_commands.handle_info(interpreter, arguments)
     info.assert_called_once_with(interpreter)
+    interpreter.display_message.assert_not_called()
+
+
+def test_handle_info_unknown_section_shows_valid_sections():
+    """An unknown %info section reports the name and usable options."""
+    interpreter = _interpreter()
+    magic_commands.handle_info(interpreter, "bogus")
+    text = interpreter.display_message.call_args[0][0]
+    assert "Unknown `%info` section: `bogus`" in text
+    for section in ("status", "model", "system", "prompt", "messages", "full"):
+        assert section in text
 
 
 def test_handle_save_message_adds_json_extension(tmp_path):

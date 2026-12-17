@@ -106,7 +106,13 @@ def handle_help(self, arguments):
         "%tokens [prompt]": "EXPERIMENTAL: Calculate the tokens used by the next request based on the current conversation's messages and estimate the cost of that request; optionally provide a prompt to also calculate the tokens used by that prompt and the total amount of tokens that will be sent with the next request",
         "%usage": "Show token usage for the last model response (same as one API call in plain chat; if tools ran, shows only the final model call of that reply)",
         "%help": "Show this help message.",
-        "%info": "Show system and interpreter information",
+        "%info": "Show current conversation status (same as `%info status`).",
+        "%info status": "Show conversation title, date, saved path, message count, model, and context window.",
+        "%info model": "Show model, API base, offline, context/max tokens, vision, function calling.",
+        "%info system": "Show Python, pip, Open Interpreter, OS, CPU, and RAM information.",
+        "%info prompt": "Show the full system message and tools JSON sent to the model.",
+        "%info messages": "Show the conversation transcript.",
+        "%info full": "Show the full system and interpreter debug report (alias: `%info all`).",
         "%jupyter": "Export the conversation to a Jupyter notebook file",
         "%markdown [path]": "Export the conversation to a specified Markdown path. If no path is provided, it will be saved to the Downloads folder with a generated conversation name.",
         "%markdown_final [path]": "Export the conversation to Markdown without the model's reasoning blocks, leaving only the final answers and code. Path behavior is the same as %markdown.",
@@ -191,9 +197,26 @@ def handle_auto_run(self, arguments=None):
 
 
 def handle_info(self, arguments):
-    from ..core.utils.system_debug_info import system_info
+    from ..core.utils import system_debug_info
 
-    system_info(self)
+    section = (arguments or "").strip().lower()
+    if section in ("", "status"):
+        self.display_message(system_debug_info.status_info(self))
+    elif section == "model":
+        self.display_message(system_debug_info.model_info(self))
+    elif section == "system":
+        self.display_message(system_debug_info.system_details_info())
+    elif section == "prompt":
+        self.display_message(system_debug_info.prompt_info(self))
+    elif section == "messages":
+        self.display_message(system_debug_info.messages_info(self))
+    elif section in ("full", "all"):
+        system_debug_info.system_info(self)
+    else:
+        self.display_message(
+            f"> Unknown `%info` section: `{section}`. "
+            "Use `status`, `model`, `system`, `prompt`, `messages`, or `full`."
+        )
 
 
 def handle_reset(self, arguments):

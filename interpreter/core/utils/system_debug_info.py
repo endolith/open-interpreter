@@ -1,4 +1,5 @@
 import json
+import os
 import platform
 import subprocess
 from importlib.metadata import PackageNotFoundError, version
@@ -95,6 +96,110 @@ def _llm_prompt_sections_for_info(interpreter):
     return sections
 
 
+def _messages_for_info(interpreter):
+    messages_to_display = []
+    for message in interpreter.messages:
+        message = str(message.copy())
+        if len(message) > 2000:
+            message = message[:1000]
+        messages_to_display.append(message)
+    return messages_to_display
+
+
+def _system_details_markdown():
+    oi_version = get_oi_version()
+    return f"""- Python Version: {get_python_version()}
+- Pip Version: {get_pip_version()}
+- Open-interpreter Version:
+  - cmd: {oi_version[0]}
+  - pkg: {oi_version[1]}
+- OS Version and Architecture: {get_os_version()}
+- CPU Info: {get_cpu_info()}
+- RAM Info: {get_ram_info()}"""
+
+
+def _conversation_status_fields(interpreter):
+    if not getattr(interpreter, "conversation_history", True):
+        return (
+            "Conversation history disabled",
+            "—",
+            "Conversation history disabled",
+        )
+
+    filename = getattr(interpreter, "conversation_filename", None)
+    if not isinstance(filename, str) or not filename:
+        return "Not saved yet", "—", "Not saved yet"
+
+    base = filename[:-5] if filename.lower().endswith(".json") else filename
+    title, sep, date_segment = base.partition("__")
+    title = title.replace("_", " ").strip() or "(untitled)"
+    date_display = date_segment.replace("_", " ").replace("-", ":") if sep else "—"
+
+    history_path = getattr(interpreter, "conversation_history_path", None)
+    if isinstance(history_path, str) and history_path:
+        file_path = os.path.join(history_path, filename)
+    else:
+        file_path = filename
+
+    return title, date_display, file_path
+
+
+def status_info(interpreter):
+    """Short current-conversation summary for `%info`."""
+    title, date_display, file_path = _conversation_status_fields(interpreter)
+    llm = getattr(interpreter, "llm", None)
+    messages = getattr(interpreter, "messages", []) or []
+    return "\n".join(
+        [
+            "## Status",
+            "",
+            f"- Title: {title}",
+            f"- Date: {date_display}",
+            f"- File: {file_path}",
+            f"- Messages: {len(messages)}",
+            f"- Model: {getattr(llm, 'model', 'unknown')}",
+            f"- Context window: {getattr(llm, 'context_window', 'unknown')}",
+        ]
+    )
+
+
+def model_info(interpreter):
+    """Model/provider details for `%info model`."""
+    llm = getattr(interpreter, "llm", None)
+    toolbox = getattr(interpreter, "toolbox", None)
+    return "\n".join(
+        [
+            "## Model",
+            "",
+            f"- Model: {getattr(llm, 'model', 'unknown')}",
+            f"- API base: {getattr(llm, 'api_base', None)}",
+            f"- Offline: {getattr(interpreter, 'offline', False)}",
+            f"- Vision: {getattr(llm, 'supports_vision', None)}",
+            f"- Function calling: {getattr(llm, 'supports_functions', None)}",
+            f"- Context window: {getattr(llm, 'context_window', None)}",
+            f"- Max tokens: {getattr(llm, 'max_tokens', None)}",
+            f"- Toolbox API: {getattr(toolbox, 'import_toolbox_api', None)}",
+            f"- Auto run: {getattr(interpreter, 'auto_run', None)}",
+        ]
+    )
+
+
+def system_details_info():
+    """System-only details for `%info system`."""
+    return f"## System\n\n{_system_details_markdown()}"
+
+
+def prompt_info(interpreter):
+    """System prompt and tools payload for `%info prompt`."""
+    prompt_sections = _format_info_sections(_llm_prompt_sections_for_info(interpreter))
+    return f"## LLM prompt (system + tools)\n\n{prompt_sections}"
+
+
+def messages_info(interpreter):
+    """Conversation transcript for `%info messages`."""
+    return "## Conversation Messages\n\n" + "\n\n".join(_messages_for_info(interpreter))
+
+
 def interpreter_info(interpreter):
     try:
         if interpreter.offline and interpreter.llm.api_base:
@@ -106,13 +211,7 @@ def interpreter_info(interpreter):
         else:
             curl = "Not local"
 
-        messages_to_display = []
-        for message in interpreter.messages:
-            message = str(message.copy())
-            if len(message) > 2000:
-                message = message[:1000]
-            messages_to_display.append(message)
-
+        messages_to_display = _messages_for_info(interpreter)
         prompt_sections = _format_info_sections(_llm_prompt_sections_for_info(interpreter))
 
         return f"""
@@ -145,18 +244,10 @@ def interpreter_info(interpreter):
 
 
 def system_info(interpreter):
-    oi_version = get_oi_version()
     markdown_content = f"""
 ## System Debug Info
 
-- Python Version: {get_python_version()}
-- Pip Version: {get_pip_version()}
-- Open-interpreter Version:
-  - cmd: {oi_version[0]}
-  - pkg: {oi_version[1]}
-- OS Version and Architecture: {get_os_version()}
-- CPU Info: {get_cpu_info()}
-- RAM Info: {get_ram_info()}
+{_system_details_markdown()}
 {interpreter_info(interpreter)}
 """
     rich_print(Markdown(markdown_content))

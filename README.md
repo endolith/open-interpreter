@@ -352,7 +352,13 @@ In the interactive mode, you can use the below commands to enhance your experien
 - `%tokens [prompt]`: (_Experimental_) Calculate the tokens that will be sent with the next prompt as context and estimate their cost. Optionally calculate the tokens and estimated cost of a `prompt` if one is provided. Relies on [LiteLLM's `cost_per_token()` method](https://docs.litellm.ai/docs/completion/token_usage#2-cost_per_token) for estimated costs.
 - `%jupyter`: Export the conversation to a Jupyter notebook file.
 - `%markdown [path]`: Export the conversation to a specified Markdown path. If no path is provided, it will be saved to the Downloads folder with a generated conversation name.
-- `%info`: Show system and interpreter information.
+- `%info`: Show current conversation status (same as `%info status`).
+- `%info status`: Show conversation title, date, saved path, message count, model, and context window.
+- `%info model`: Show model, API base, offline, context/max tokens, vision, and function calling.
+- `%info system`: Show Python, pip, Open Interpreter, OS, CPU, and RAM information.
+- `%info prompt`: Show the full system message and tools JSON sent to the model.
+- `%info messages`: Show the conversation transcript.
+- `%info full`: Show the full system and interpreter debug report (alias: `%info all`).
 - `%help`: Show the help message.
 
 ### Configuration / Profiles

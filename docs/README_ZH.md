@@ -278,7 +278,13 @@ $ interpreter
 - `%tokens [prompt]`：（_实验性_）计算将作为上下文随下一条提示发送的 token 数并估算其成本。如果提供了 `prompt`，还可选计算该提示的 token 数和估算成本。估算成本依赖 [LiteLLM 的 `cost_per_token()` 方法](https://docs.litellm.ai/docs/completion/token_usage#2-cost_per_token)。
 - `%jupyter`：将对话导出为 Jupyter 笔记本文件。
 - `%markdown [path]`：将对话导出到指定的 Markdown 路径。如果未提供路径，将保存到 Downloads 文件夹并使用生成的对话名称。
-- `%info`：显示系统和解释器信息。
+- `%info`：显示当前对话状态（等同于 `%info status`）。
+- `%info status`：显示对话标题、日期、保存路径、消息数量、模型和上下文窗口。
+- `%info model`：显示模型、API 基础地址、离线状态、上下文/最大 token、视觉和函数调用。
+- `%info system`：显示 Python、pip、Open Interpreter、操作系统、CPU 和 RAM 信息。
+- `%info prompt`：显示发送给模型的完整系统消息和工具 JSON。
+- `%info messages`：显示对话记录。
+- `%info full`：显示完整的系统和解释器调试报告（别名：`%info all`）。
 - `%help`：显示帮助消息。
 
 ### 配置 / 配置文件
