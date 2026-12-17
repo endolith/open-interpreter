@@ -265,9 +265,8 @@ def test_terminal_interface_declined_code_is_recorded_as_a_tool_result():
     assert message["source"] == "terminal"
 
 
-def test_view_image_approval_is_automatic_in_auto_run(monkeypatch):
-    """YOLO shows a requested image without prompting (small images stay full).
-    """
+def test_view_image_approval_is_automatic_in_auto_run(monkeypatch, capsys):
+    """YOLO shows a requested image without prompting and notifies the user."""
     import interpreter.terminal_interface.terminal_interface as ti
 
     interpreter = _make_interpreter()
@@ -281,6 +280,9 @@ def test_view_image_approval_is_automatic_in_auto_run(monkeypatch):
 
     choose.assert_not_called()
     assert interpreter._view_image_approval == "y"
+    output = capsys.readouterr().out
+    assert "Viewing Image" in output
+    assert "/tmp/a.png" in output
 
 
 def test_view_image_approval_resizes_large_images_in_auto_run(monkeypatch):

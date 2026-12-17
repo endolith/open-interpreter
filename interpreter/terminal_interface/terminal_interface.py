@@ -386,10 +386,16 @@ def terminal_interface(interpreter, message):
                 # view_image_approval: AI wants to show image(s); prompt and store result for run_tool_calling_llm
                 if chunk.get("type") == "view_image_approval":
                     paths = chunk.get("paths") or []
+                    max_len = 72
+
+                    def _truncate(p):
+                        return p if len(p) <= max_len else p[: (max_len // 2) - 2] + "..." + p[-(max_len // 2) + 1 :]
+
                     if not paths:
                         interpreter._view_image_approval = "n"
                     elif interpreter.auto_run:
-                        # YOLO: show it without a prompt. Resize large images
+                        # YOLO: show it without a prompt, but still tell the user
+                        # which image the model is looking at. Resize large images
                         # instead of uploading full resolution.
                         interpreter._view_image_approval = (
                             "r"
@@ -398,10 +404,18 @@ def terminal_interface(interpreter, message):
                             )
                             else "y"
                         )
+                        _console = RichConsole(emoji=False)
+                        _content = RichText()
+                        for p in paths:
+                            _content.append(_truncate(p) + "\n")
+                        _panel = Panel(
+                            _content,
+                            title="Viewing Image",
+                            box=ROUNDED,
+                            padding=(0, 1),
+                        )
+                        _console.print(RichPadding(_panel, PADDING_PANEL))
                     else:
-                        max_len = 72
-                        def _truncate(p):
-                            return p if len(p) <= max_len else p[: (max_len // 2) - 2] + "..." + p[-(max_len // 2) + 1 :]
                         _console = RichConsole(emoji=False)
                         _content = RichText()
                         for p in paths:
