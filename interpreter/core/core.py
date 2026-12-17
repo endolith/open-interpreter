@@ -1047,8 +1047,11 @@ class OpenInterpreter:
                         reservation_path = self._reserve_conversation_path(
                             protected_path
                         )
-                    except OSError:
-                        reservation_path = None
+                    except BaseException:
+                        with self._conversation_lock:
+                            if self._conversation_owner is stream_owner:
+                                self._conversation_owner = None
+                        raise
             completed = False
             save_allowed = True
             response_started = False
@@ -1062,9 +1065,18 @@ class OpenInterpreter:
                     yield chunk
                 completed = not self._response_cancelled
             except BaseException:
-                if isinstance(message, list) and not response_started:
+                if not response_started and isinstance(message, (list, dict)):
                     save_allowed = False
-                    self.messages = previous_messages
+                    with self._conversation_lock:
+                        if self._conversation_owner is stream_owner:
+                            if isinstance(message, list):
+                                self.messages = previous_messages
+                            elif (
+                                self.messages is previous_messages
+                                and self.messages
+                                and self.messages[-1] is message
+                            ):
+                                self.messages.pop()
                 raise
             finally:
                 # Persist conversation even if the consumer stops reading the stream early.

@@ -152,6 +152,7 @@ def respond(interpreter):
                     and ("exceeded" in str(e).lower() or
                          "insufficient_quota" in str(e).lower())
                 ):
+                    interpreter._response_cancelled = True
                     display_markdown_message(
                         f""" > You ran out of current quota for OpenAI's API, please check your plan and billing details. You can either wait for the quota to reset or upgrade your plan.
 
