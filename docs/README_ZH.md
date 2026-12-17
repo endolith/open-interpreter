@@ -279,7 +279,7 @@ $ interpreter
 - `%jupyter`：将对话导出为 Jupyter 笔记本文件。
 - `%markdown [path]`：将对话导出到指定的 Markdown 路径。如果未提供路径，将保存到 Downloads 文件夹并使用生成的对话名称。
 - `%info`：显示当前对话状态（等同于 `%info status`）。
-- `%info status`：显示对话标题、日期、保存路径、消息数量、模型和上下文窗口。
+- `%info status`：显示对话标题、日期范围、保存路径和消息数量。
 - `%info model`：显示模型、API 基础地址、离线状态、上下文/最大 token、视觉和函数调用。
 - `%info system`：显示 Python、pip、Open Interpreter、操作系统、CPU 和 RAM 信息。
 - `%info prompt`：显示发送给模型的完整系统消息和工具 JSON。

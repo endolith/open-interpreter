@@ -279,7 +279,7 @@ Im interaktiven Modus können Sie die folgenden Befehle nutzen, um Ihre Erfahrun
 - `%jupyter`: Exportiert die Konversation in eine Jupyter-Notebook-Datei.
 - `%markdown [Pfad]`: Exportiert die Konversation in einen angegebenen Markdown-Pfad. Wenn kein Pfad angegeben ist, wird sie im Downloads-Ordner mit einem generierten Konversationsnamen gespeichert.
 - `%info`: Zeigt den aktuellen Konversationsstatus an (wie `%info status`).
-- `%info status`: Zeigt Konversationstitel, Datum, gespeicherten Pfad, Nachrichtenanzahl, Modell und Kontextfenster an.
+- `%info status`: Zeigt Konversationstitel, Datumsbereich, gespeicherten Pfad und Nachrichtenanzahl an.
 - `%info model`: Zeigt Modell, API-Basis, Offline-Status, Kontext-/maximale Tokens, Vision und Funktionsaufrufe an.
 - `%info system`: Zeigt Informationen zu Python, pip, Open Interpreter, Betriebssystem, CPU und RAM an.
 - `%info prompt`: Zeigt die vollständige Systemnachricht und das an das Modell gesendete Tools-JSON an.

@@ -279,7 +279,7 @@ Trong chế độ tương tác, bạn có thể dùng các lệnh sau để cả
 - `%jupyter`: Xuất cuộc trò chuyện ra tệp Jupyter notebook.
 - `%markdown [path]`: Xuất cuộc trò chuyện ra đường dẫn Markdown chỉ định. Nếu không có đường dẫn, sẽ lưu vào thư mục Downloads với tên cuộc trò chuyện được tạo tự động.
 - `%info`: Hiển thị trạng thái cuộc trò chuyện hiện tại (giống `%info status`).
-- `%info status`: Hiển thị tiêu đề cuộc trò chuyện, ngày, đường dẫn đã lưu, số tin nhắn, mô hình và cửa sổ ngữ cảnh.
+- `%info status`: Hiển thị tiêu đề cuộc trò chuyện, khoảng thời gian, đường dẫn đã lưu và số tin nhắn.
 - `%info model`: Hiển thị mô hình, API base, trạng thái offline, token ngữ cảnh/tối đa, thị giác và gọi hàm.
 - `%info system`: Hiển thị thông tin Python, pip, Open Interpreter, hệ điều hành, CPU và RAM.
 - `%info prompt`: Hiển thị thông báo hệ thống đầy đủ và JSON công cụ được gửi cho mô hình.

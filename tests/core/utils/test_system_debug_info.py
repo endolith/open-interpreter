@@ -272,13 +272,17 @@ def _debug_interpreter(llm_overrides=None, **overrides):
     return SimpleNamespace(**base)
 
 
-def test_status_info_shows_conversation_metadata_and_model(tmp_path):
-    """status_info shows title, date, file, message count, model, and context."""
+def test_status_info_shows_conversation_metadata(tmp_path):
+    """status_info shows title, date range, file, and message count."""
     filename = "Readline_history_fix__December_17_2026_12-34-56.json"
     interpreter = _debug_interpreter(
         conversation_filename=filename,
         conversation_history_path=str(tmp_path),
-        messages=[{"role": "user"}, {"role": "assistant"}],
+        messages=[
+            {"role": "user", "sent_at": "2026-12-08T16:26:36"},
+            {"role": "assistant"},
+            {"role": "user", "sent_at": "2026-12-08T17:45:12"},
+        ],
     )
 
     with mock.patch.object(
@@ -292,11 +296,24 @@ def test_status_info_shows_conversation_metadata_and_model(tmp_path):
     check_output.assert_not_called()
     assert "## Status" in out
     assert "- Title: Readline history fix" in out
-    assert "- Date: December 17 2026 12:34:56" in out
+    assert (
+        "- Date range: December 08 2026 16:26:36 – December 08 2026 17:45:12"
+        in out
+    )
     assert f"- File: {tmp_path / filename}" in out
-    assert "- Messages: 2" in out
-    assert f"- Model: {TEST_LLM_MODEL}" in out
-    assert "- Context window: 8000" in out
+    assert "- Messages: 3" in out
+    assert "- Model:" not in out
+    assert "- Context window:" not in out
+
+
+def test_status_info_falls_back_to_filename_date_without_timestamps():
+    """Old messages without sent_at fall back to the filename's date segment."""
+    interpreter = _debug_interpreter(
+        conversation_filename="Readline_history_fix__December_17_2026_12-34-56.json",
+        messages=[{"role": "user"}, {"role": "assistant"}],
+    )
+    out = system_debug_info.status_info(interpreter)
+    assert "- Date range: December 17 2026 12:34:56" in out
 
 
 def test_status_info_handles_unsaved_conversation():
@@ -304,7 +321,7 @@ def test_status_info_handles_unsaved_conversation():
     interpreter = _debug_interpreter(conversation_filename=None)
     out = system_debug_info.status_info(interpreter)
     assert "- Title: Not saved yet" in out
-    assert "- Date: —" in out
+    assert "- Date range: —" in out
     assert "- File: Not saved yet" in out
 
 
@@ -321,7 +338,7 @@ def test_status_info_handles_custom_filename_without_date():
     interpreter = _debug_interpreter(conversation_filename="my_conversation.json")
     out = system_debug_info.status_info(interpreter)
     assert "- Title: my conversation" in out
-    assert "- Date: —" in out
+    assert "- Date range: —" in out
     assert "- File: my_conversation.json" in out
 
 

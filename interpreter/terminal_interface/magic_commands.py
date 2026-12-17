@@ -107,7 +107,7 @@ def handle_help(self, arguments):
         "%usage": "Show token usage for the last model response (same as one API call in plain chat; if tools ran, shows only the final model call of that reply)",
         "%help": "Show this help message.",
         "%info": "Show current conversation status (same as `%info status`).",
-        "%info status": "Show conversation title, date, saved path, message count, model, and context window.",
+        "%info status": "Show conversation title, date range, saved path, and message count.",
         "%info model": "Show model, API base, offline, context/max tokens, vision, function calling.",
         "%info system": "Show Python, pip, Open Interpreter, OS, CPU, and RAM information.",
         "%info prompt": "Show the full system message and tools JSON sent to the model.",

@@ -279,7 +279,7 @@ En el modo interactivo, puede utilizar los siguientes comandos para mejorar su e
 - `%jupyter`: Exporta la conversación a un archivo de cuaderno Jupyter.
 - `%markdown [ruta]`: Exporta la conversación a una ruta Markdown especificada. Si no se proporciona ruta, se guardará en la carpeta Descargas con un nombre de conversación generado.
 - `%info`: Muestra el estado actual de la conversación (igual que `%info status`).
-- `%info status`: Muestra el título de la conversación, la fecha, la ruta guardada, el número de mensajes, el modelo y la ventana de contexto.
+- `%info status`: Muestra el título de la conversación, el rango de fechas, la ruta guardada y el número de mensajes.
 - `%info model`: Muestra el modelo, la base de API, el modo offline, los tokens de contexto/máximo, la visión y el uso de funciones.
 - `%info system`: Muestra información de Python, pip, Open Interpreter, SO, CPU y RAM.
 - `%info prompt`: Muestra el mensaje del sistema y el JSON de herramientas enviados al modelo.

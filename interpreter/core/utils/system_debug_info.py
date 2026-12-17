@@ -2,6 +2,7 @@ import json
 import os
 import platform
 import subprocess
+from datetime import datetime
 from importlib.metadata import PackageNotFoundError, version
 
 import psutil
@@ -118,47 +119,72 @@ def _system_details_markdown():
 - RAM Info: {get_ram_info()}"""
 
 
+def _sent_at_epoch(value):
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def _conversation_date_range(interpreter, fallback):
+    timestamps = []
+    for message in getattr(interpreter, "messages", []) or []:
+        if not isinstance(message, dict):
+            continue
+        timestamp = _sent_at_epoch(message.get("sent_at"))
+        if timestamp is not None:
+            timestamps.append(timestamp)
+    if not timestamps:
+        return fallback
+
+    start = datetime.fromtimestamp(min(timestamps)).strftime("%B %d %Y %H:%M:%S")
+    end = datetime.fromtimestamp(max(timestamps)).strftime("%B %d %Y %H:%M:%S")
+    return start if start == end else f"{start} – {end}"
+
+
 def _conversation_status_fields(interpreter):
-    if not getattr(interpreter, "conversation_history", True):
-        return (
-            "Conversation history disabled",
-            "—",
-            "Conversation history disabled",
-        )
-
     filename = getattr(interpreter, "conversation_filename", None)
-    if not isinstance(filename, str) or not filename:
-        return "Not saved yet", "—", "Not saved yet"
+    fallback_date = "—"
 
-    base = filename[:-5] if filename.lower().endswith(".json") else filename
-    title, sep, date_segment = base.partition("__")
-    title = title.replace("_", " ").strip() or "(untitled)"
-    date_display = date_segment.replace("_", " ").replace("-", ":") if sep else "—"
-
-    history_path = getattr(interpreter, "conversation_history_path", None)
-    if isinstance(history_path, str) and history_path:
-        file_path = os.path.join(history_path, filename)
+    if not getattr(interpreter, "conversation_history", True):
+        title = "Conversation history disabled"
+        file_path = "Conversation history disabled"
+    elif not isinstance(filename, str) or not filename:
+        title = "Not saved yet"
+        file_path = "Not saved yet"
     else:
-        file_path = filename
+        base = filename[:-5] if filename.lower().endswith(".json") else filename
+        title, sep, date_segment = base.partition("__")
+        title = title.replace("_", " ").strip() or "(untitled)"
+        if sep:
+            fallback_date = date_segment.replace("_", " ").replace("-", ":")
 
+        history_path = getattr(interpreter, "conversation_history_path", None)
+        if isinstance(history_path, str) and history_path:
+            file_path = os.path.join(history_path, filename)
+        else:
+            file_path = filename
+
+    date_display = _conversation_date_range(interpreter, fallback_date)
     return title, date_display, file_path
 
 
 def status_info(interpreter):
     """Short current-conversation summary for `%info`."""
     title, date_display, file_path = _conversation_status_fields(interpreter)
-    llm = getattr(interpreter, "llm", None)
     messages = getattr(interpreter, "messages", []) or []
     return "\n".join(
         [
             "## Status",
             "",
             f"- Title: {title}",
-            f"- Date: {date_display}",
+            f"- Date range: {date_display}",
             f"- File: {file_path}",
             f"- Messages: {len(messages)}",
-            f"- Model: {getattr(llm, 'model', 'unknown')}",
-            f"- Context window: {getattr(llm, 'context_window', 'unknown')}",
         ]
     )
 

@@ -279,7 +279,7 @@ $ interpreter
 - `%jupyter`: 会話を Jupyter ノートブックファイルにエクスポートします。
 - `%markdown [path]`: 会話を指定した Markdown パスにエクスポートします。パスが指定されていない場合、生成された会話名で Downloads フォルダに保存されます。
 - `%info`: 現在の会話ステータスを表示します（`%info status` と同じ）。
-- `%info status`: 会話タイトル、日付、保存先パス、メッセージ数、モデル、コンテキストウィンドウを表示します。
+- `%info status`: 会話タイトル、日付範囲、保存先パス、メッセージ数を表示します。
 - `%info model`: モデル、API ベース、オフライン、コンテキスト/最大トークン、ビジョン、関数呼び出しを表示します。
 - `%info system`: Python、pip、Open Interpreter、OS、CPU、RAM の情報を表示します。
 - `%info prompt`: モデルに送信されるシステムメッセージとツール JSON を表示します。

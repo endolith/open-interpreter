@@ -353,7 +353,7 @@ In the interactive mode, you can use the below commands to enhance your experien
 - `%jupyter`: Export the conversation to a Jupyter notebook file.
 - `%markdown [path]`: Export the conversation to a specified Markdown path. If no path is provided, it will be saved to the Downloads folder with a generated conversation name.
 - `%info`: Show current conversation status (same as `%info status`).
-- `%info status`: Show conversation title, date, saved path, message count, model, and context window.
+- `%info status`: Show conversation title, date range, saved path, and message count.
 - `%info model`: Show model, API base, offline, context/max tokens, vision, and function calling.
 - `%info system`: Show Python, pip, Open Interpreter, OS, CPU, and RAM information.
 - `%info prompt`: Show the full system message and tools JSON sent to the model.
