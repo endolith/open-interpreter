@@ -31,12 +31,20 @@ def conversation_navigator(interpreter):
         return None
 
     while True:
-        # Get list of all JSON files in the directory and sort them by modification time, newest first
-        json_files = sorted(
-            [f for f in os.listdir(conversations_dir) if f.endswith(".json")],
-            key=lambda x: os.path.getmtime(os.path.join(conversations_dir, x)),
-            reverse=True,
-        )
+        # Get list of all JSON files in the directory and sort them by modification time, newest first.
+        # A rename can remove an entry between listdir() and getmtime(); skip it so the
+        # navigator refreshes instead of exiting.
+        json_file_mtimes = []
+        for filename in os.listdir(conversations_dir):
+            if not filename.endswith(".json"):
+                continue
+            try:
+                mtime = os.path.getmtime(os.path.join(conversations_dir, filename))
+            except FileNotFoundError:
+                continue
+            json_file_mtimes.append((mtime, filename))
+        json_file_mtimes.sort(key=lambda item: item[0], reverse=True)
+        json_files = [filename for _, filename in json_file_mtimes]
 
         # Make a dict that maps reformatted "First few words... (September 23rd)" -> "First_few_words__September_23rd.json" (original file name)
         readable_names_and_filenames = {}

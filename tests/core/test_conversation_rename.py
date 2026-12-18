@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 import psutil
+from concurrent.futures import Future
 import pytest
 
 from interpreter import OpenInterpreter
@@ -605,7 +606,7 @@ def test_streaming_chat_saves_but_does_not_title_an_interrupted_stream(tmp_path)
 
 
 def test_streaming_chat_cleans_up_temp_file_when_save_fails(tmp_path):
-    """A failed atomic replace still removes the temporary file."""
+    """Serialization failure before os.replace still removes the temporary file."""
     oi = OpenInterpreter(conversation_history=True, offline=False)
     oi.conversation_history_path = str(tmp_path)
     oi.conversation_filename = "untitled__January_01_2025_12-00-00.json"
@@ -1139,10 +1140,10 @@ def test_a_stale_reservation_sentinel_moves_to_the_next_name(tmp_path):
 
 
 def test_a_file_appearing_after_the_reservation_is_raced_to_the_next_name(tmp_path):
-    """A candidate that appears between the reservation and its check is abandoned.
+    """A candidate that appears between reservation and check is preserved.
 
-    The reservation is released before the loop continues, so the winner of
-    the race keeps both the file and a live sentinel.
+    The stream releases only its own sentinel before continuing to a sibling;
+    the competing JSON that appeared at the original candidate must survive.
     """
     import os as _os
     from pathlib import Path
@@ -1171,6 +1172,9 @@ def test_a_file_appearing_after_the_reservation_is_raced_to_the_next_name(tmp_pa
         oi.conversation_filename
         == "Hello_there_2__January_01_2025_12-00-00.json"
     )
+    assert (
+        tmp_path / "Hello_there__January_01_2025_12-00-00.json"
+    ).read_text(encoding="utf-8") == "raced"
     assert list(tmp_path.glob("*.reserve")) == []
 
 
@@ -3313,7 +3317,7 @@ def test_reservation_replaces_a_dead_process_sentinel(tmp_path):
 
 
 def test_stale_reservation_reaper_defers_to_an_existing_takeover_lock(tmp_path):
-    """A takeover lock stops a second reaper from unlinking a newly created sentinel."""
+    """A held process-lifetime reaper lock keeps a second reaper from unlinking."""
     oi = OpenInterpreter(conversation_history=True, offline=True)
     path = tmp_path / "chat.json"
     sentinel = Path(oi._conversation_reservation_path(str(path)))
@@ -3328,11 +3332,15 @@ def test_stale_reservation_reaper_defers_to_an_existing_takeover_lock(tmp_path):
         encoding="utf-8",
     )
     reap_path = Path(oi._stale_reservation_reap_path(str(sentinel)))
-    reap_path.write_text("another reaper", encoding="utf-8")
 
-    assert oi._reserve_conversation_path(str(path)) is None
+    with mock.patch.object(
+        oi,
+        "_acquire_stale_reservation_lock",
+        side_effect=PermissionError(errno.EACCES, "lock held"),
+    ):
+        assert oi._reserve_conversation_path(str(path)) is None
     assert sentinel.is_file()
-    assert reap_path.is_file()
+    assert not reap_path.exists()
 
 
 def test_reservation_owner_metadata_handles_missing_unreadable_and_invalid(tmp_path):
@@ -3402,7 +3410,7 @@ def test_stale_reservation_reaper_handles_recheck_and_unlink_errors(tmp_path):
     ):
         assert oi._clear_stale_reservation(str(sentinel)) is False
     assert sentinel.is_file()
-    assert not Path(oi._stale_reservation_reap_path(str(sentinel))).exists()
+    assert Path(oi._stale_reservation_reap_path(str(sentinel))).is_file()
 
     real_unlink = os.unlink
 
@@ -3531,7 +3539,7 @@ def test_mkstemp_fallback_reservations_record_owner_metadata(tmp_path):
 
 
 def test_stale_reservation_reaper_recovers_abandoned_takeover_lock(tmp_path):
-    """A takeover lock left by a dead reaper is reclaimed by the next reaper."""
+    """An abandoned lock file does not block reaping because no process holds it."""
     oi = OpenInterpreter(conversation_history=True, offline=True)
     oi.conversation_history_path = str(tmp_path)
     path = tmp_path / "chat.json"
@@ -3545,7 +3553,7 @@ def test_stale_reservation_reaper_recovers_abandoned_takeover_lock(tmp_path):
 
     assert oi._clear_stale_reservation(str(sentinel)) is True
     assert not sentinel.exists()
-    assert not reap_path.exists()
+    assert reap_path.is_file()
 
 
 def test_rename_generated_title_rejects_unknown_file_identity(
@@ -3646,12 +3654,21 @@ def test_rename_reconciles_interrupt_after_file_move(
         real_replace(source, destination)
         raise KeyboardInterrupt
 
-    with mock.patch(
-        "interpreter.core.core.os.replace", side_effect=replace_then_interrupt
-    ):
-        with pytest.raises(KeyboardInterrupt):
-            oi.rename_conversation_file_from_llm_title(manual_title="New title")
+    from interpreter.terminal_interface import magic_commands
 
+    state = {"committed": False}
+    token = magic_commands._conversation_rename_state.set(state)
+    try:
+        with mock.patch(
+            "interpreter.core.core.os.replace", side_effect=replace_then_interrupt
+        ):
+            with pytest.raises(KeyboardInterrupt):
+                oi.rename_conversation_file_from_llm_title(manual_title="New title")
+    finally:
+        magic_commands._conversation_rename_state.reset(token)
+
+    assert state["committed"] is True
+    assert oi._conversation_title_upgraded is True
     assert oi.conversation_filename.startswith("New_title__")
     assert not old_path.exists()
     assert (Path(oi.conversation_history_path) / oi.conversation_filename).is_file()
@@ -3695,19 +3712,15 @@ def test_blocking_chat_returns_captured_turn_after_replacement_starts(tmp_path):
     assert result == [{"role": "assistant", "type": "message", "content": "from A"}]
 
 
-def test_established_save_falls_back_to_in_place_when_reservation_unwritable(
-    tmp_path,
-):
-    """A writable existing file can still be updated when directory entries are refused."""
+def test_established_save_failure_leaves_previous_snapshot_intact(tmp_path):
+    """A refused reservation fails the save without truncating the existing snapshot."""
     oi = OpenInterpreter(conversation_history=True, offline=True)
     oi.conversation_history_path = str(tmp_path)
     name = "untitled__January_01_2025_12-00-00.json"
     path = tmp_path / name
     original = [{"role": "user", "type": "message", "content": "old"}]
     path.write_text(json.dumps(original), encoding="utf-8")
-    inode = path.stat().st_ino
     oi.conversation_filename = name
-    assert oi._conversation_file_identity is not None
     oi.display_message = lambda _message: None
 
     def fake_respond(_interpreter, stream_owner=None):
@@ -3720,11 +3733,10 @@ def test_established_save_falls_back_to_in_place_when_reservation_unwritable(
         "_reserve_conversation_path",
         side_effect=PermissionError(errno.EACCES, "no directory writes"),
     ):
-        list(oi._streaming_chat(message="hi", display=False))
+        with pytest.raises(PermissionError):
+            list(oi._streaming_chat(message="hi", display=False))
 
-    saved = json.loads(path.read_text(encoding="utf-8"))
-    assert any(m.get("content") == "new" for m in saved)
-    assert path.stat().st_ino == inode
+    assert json.loads(path.read_text(encoding="utf-8")) == original
     assert oi.conversation_filename == name
 
 
@@ -3774,11 +3786,17 @@ def test_respond_and_store_serializes_ownership_check_with_reset():
     started = threading.Event()
     finished = threading.Event()
     result = []
+    future = Future()
 
     def consume():
         started.set()
-        result.extend(oi._respond_and_store(stream_owner=owner_a))
-        finished.set()
+        try:
+            result.extend(oi._respond_and_store(stream_owner=owner_a))
+            future.set_result(None)
+        except BaseException as exc:
+            future.set_exception(exc)
+        finally:
+            finished.set()
 
     with mock.patch("interpreter.core.core.respond", fake_respond):
         oi._conversation_lock.acquire()
@@ -3792,6 +3810,7 @@ def test_respond_and_store_serializes_ownership_check_with_reset():
         finally:
             oi._conversation_lock.release()
         worker.join(1)
+        future.result(timeout=1)
 
     assert not worker.is_alive()
     assert result == []
@@ -3827,3 +3846,177 @@ def test_stale_respond_and_store_close_does_not_stop_current_terminal_run():
         language.stop.assert_not_called()
         stream_b.close()
         language.stop.assert_called_once_with()
+
+
+def test_streaming_chat_preserves_existing_file_mode(tmp_path):
+    """Atomic replacement carries the established conversation file's mode to the new inode."""
+    if os.name == "nt":
+        pytest.skip("POSIX mode bits are not meaningful on Windows")
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    name = "untitled__January_01_2025_12-00-00.json"
+    path = tmp_path / name
+    path.write_text(
+        json.dumps([{"role": "user", "type": "message", "content": "old"}]),
+        encoding="utf-8",
+    )
+    os.chmod(path, 0o660)
+    oi.conversation_filename = name
+    oi.display_message = lambda _message: None
+
+    def fake_respond(_interpreter, stream_owner=None):
+        yield {"role": "assistant", "type": "message", "content": "new"}
+
+    with mock.patch("interpreter.core.core.respond", fake_respond):
+        list(oi._streaming_chat(message="hi", display=False))
+
+    assert (path.stat().st_mode & 0o7777) == 0o660
+
+
+def test_streaming_chat_rereads_destination_identity_under_reservation(tmp_path):
+    """A destination replaced before reservation is detected and saved to a sibling."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    name = "untitled__January_01_2025_12-00-00.json"
+    path = tmp_path / name
+    path.write_text(
+        json.dumps([{"role": "user", "type": "message", "content": "old"}]),
+        encoding="utf-8",
+    )
+    oi.conversation_filename = name
+    oi.display_message = lambda _message: None
+    real_reserve = oi._reserve_conversation_path
+    raced = {"done": False}
+    occupant = [{"role": "user", "type": "message", "content": "other"}]
+
+    def race_before_reservation(target):
+        if not raced["done"] and os.path.abspath(target) == os.path.abspath(
+            str(path)
+        ):
+            raced["done"] = True
+            replacement = tmp_path / "other.json"
+            replacement.write_text(json.dumps(occupant), encoding="utf-8")
+            os.replace(replacement, path)
+        return real_reserve(target)
+
+    def fake_respond(_interpreter, stream_owner=None):
+        yield {"role": "assistant", "type": "message", "content": "new"}
+
+    with mock.patch("interpreter.core.core.respond", fake_respond), mock.patch.object(
+        oi, "_reserve_conversation_path", side_effect=race_before_reservation
+    ):
+        list(oi._streaming_chat(message="hi", display=False))
+
+    assert json.loads(path.read_text(encoding="utf-8")) == occupant
+    assert oi.conversation_filename != name
+    sibling = tmp_path / oi.conversation_filename
+    assert sibling.is_file()
+    saved = json.loads(sibling.read_text(encoding="utf-8"))
+    assert any(m.get("content") == "new" for m in saved)
+
+
+def test_streaming_chat_reconciles_interrupt_after_atomic_replace(tmp_path):
+    """Ctrl-C after os.replace records the committed file identity before propagating."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    name = "untitled__January_01_2025_12-00-00.json"
+    path = tmp_path / name
+    path.write_text(
+        json.dumps([{"role": "user", "type": "message", "content": "old"}]),
+        encoding="utf-8",
+    )
+    oi.conversation_filename = name
+    oi.display_message = lambda _message: None
+    real_replace = os.replace
+
+    def replace_then_interrupt(source, destination):
+        real_replace(source, destination)
+        raise KeyboardInterrupt
+
+    def fake_respond(_interpreter, stream_owner=None):
+        yield {"role": "assistant", "type": "message", "content": "new"}
+
+    with mock.patch("interpreter.core.core.respond", fake_respond), mock.patch(
+        "interpreter.core.core.os.replace", side_effect=replace_then_interrupt
+    ):
+        with pytest.raises(KeyboardInterrupt):
+            list(oi._streaming_chat(message="hi", display=False))
+
+    assert oi.conversation_filename == name
+    assert oi._conversation_file_identity == (path.stat().st_dev, path.stat().st_ino)
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert any(m.get("content") == "new" for m in saved)
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_auto_title_reconciles_interrupt_after_move(
+    interpreter_with_conversation_file,
+):
+    """Ctrl-C after automatic os.replace adopts the generated filename and identity."""
+    oi = interpreter_with_conversation_file
+    oi.offline = False
+    oi.messages = [
+        {"role": "user", "type": "message", "content": "First"},
+        {"role": "assistant", "type": "message", "content": "One"},
+        {"role": "user", "type": "message", "content": "Second"},
+    ]
+    old_path = Path(oi.conversation_history_path) / oi.conversation_filename
+    real_replace = os.replace
+
+    def replace_then_interrupt(source, destination):
+        real_replace(source, destination)
+        raise KeyboardInterrupt
+
+    with mock.patch.object(
+        oi, "_run_llm_for_conversation_title_slug", return_value="Auto_title"
+    ), mock.patch(
+        "interpreter.core.core.os.replace", side_effect=replace_then_interrupt
+    ):
+        with pytest.raises(KeyboardInterrupt):
+            oi._maybe_upgrade_conversation_title(str(old_path))
+
+    new_path = Path(oi.conversation_history_path) / oi.conversation_filename
+    assert oi.conversation_filename.startswith("Auto_title__")
+    assert not old_path.exists()
+    assert new_path.is_file()
+    assert oi._conversation_file_identity == (
+        new_path.stat().st_dev,
+        new_path.stat().st_ino,
+    )
+    assert list(Path(oi.conversation_history_path).glob("*.reserve")) == []
+
+
+def test_stale_reservation_reaper_lock_serializes_concurrent_reapers(tmp_path):
+    """A live process-lifetime lock makes a second reaper wait, even after a dead owner."""
+    if os.name == "nt":
+        pytest.skip("POSIX flock serialization test")
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    path = tmp_path / "chat.json"
+    sentinel = Path(oi._conversation_reservation_path(str(path)))
+    sentinel.write_text(
+        json.dumps(
+            {"pid": 999_999_999, "host": socket.gethostname(), "created": 0}
+        ),
+        encoding="utf-8",
+    )
+    lock_path = oi._stale_reservation_reap_path(str(sentinel))
+    holder_fd = oi._acquire_stale_reservation_lock(lock_path)
+    finished = threading.Event()
+    outcome = []
+
+    def reap():
+        outcome.append(oi._clear_stale_reservation(str(sentinel)))
+        finished.set()
+
+    worker = threading.Thread(target=reap)
+    worker.start()
+    try:
+        assert not finished.wait(0.2)
+        assert sentinel.is_file()
+    finally:
+        oi._release_stale_reservation_lock(holder_fd)
+    worker.join(2)
+    assert finished.is_set()
+    assert outcome == [True]
+    assert not sentinel.exists()

@@ -323,3 +323,44 @@ def test_conversation_navigator_handles_exit_folder_and_unknown_choice(tmp_path)
         "conversation list changed" in call.args[0]
         for call in interpreter.display_message.call_args_list
     )
+
+
+def test_conversation_navigator_skips_entries_renamed_during_sort(tmp_path):
+    """A file disappearing between listdir and getmtime is skipped instead of exiting."""
+    conv_dir = tmp_path / "conversations"
+    conv_dir.mkdir()
+    gone = conv_dir / "gone__2024.json"
+    kept = conv_dir / "kept__2024.json"
+    gone.write_text("[]", encoding="utf-8")
+    messages = [{"role": "user", "type": "message", "content": "kept"}]
+    kept.write_text(json.dumps(messages), encoding="utf-8")
+    interpreter = SimpleNamespace(
+        display_message=mock.Mock(),
+        messages=[],
+        chat=mock.Mock(),
+        conversation_filename=None,
+        _conversation_title_upgraded=False,
+        _conversation_lock=threading.RLock(),
+    )
+    real_getmtime = os.path.getmtime
+
+    def getmtime_with_race(path):
+        if path == str(gone):
+            raise FileNotFoundError(path)
+        return real_getmtime(path)
+
+    with mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.get_storage_path",
+        return_value=str(conv_dir),
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.inquirer.prompt",
+        return_value={"name": "kept... (2024)"},
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.render_past_conversation"
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.os.path.getmtime",
+        side_effect=getmtime_with_race,
+    ):
+        conversation_navigator(interpreter)
+
+    assert interpreter.messages == messages

@@ -317,6 +317,46 @@ def test_stale_streaming_run_close_does_not_stop_replacement_run():
     language.stop.assert_called_once_with()
 
 
+def test_stream_close_after_terminate_tolerates_removed_runtime():
+    """A stream closed after terminate() neither KeyErrors nor stops a removed language."""
+    terminal = Terminal(computer=_bare_computer())
+
+    def hanging_run(code):
+        yield {"type": "console", "format": "output", "content": "x"}
+        yield {"type": "console", "format": "output", "content": "y"}
+
+    language = SimpleNamespace(
+        run=hanging_run, stop=mock.Mock(), terminate=mock.Mock()
+    )
+    terminal._active_languages["fake"] = language
+    stream = terminal._streaming_run("fake", "x", display=False)
+    assert next(stream)["content"] == "x"
+
+    terminal.terminate()
+    assert "fake" not in terminal._active_run_tokens
+    stream.close()
+    language.stop.assert_not_called()
+    language.terminate.assert_called_once_with()
+
+
+def test_stream_close_tolerates_runtime_removed_without_token_cleanup():
+    """Even a stale token is harmless if the runtime disappeared from the mapping."""
+    terminal = Terminal(computer=_bare_computer())
+
+    def hanging_run(code):
+        yield {"type": "console", "format": "output", "content": "x"}
+        yield {"type": "console", "format": "output", "content": "y"}
+
+    language = SimpleNamespace(run=hanging_run, stop=mock.Mock())
+    terminal._active_languages["fake"] = language
+    stream = terminal._streaming_run("fake", "x", display=False)
+    assert next(stream)["content"] == "x"
+
+    terminal._active_languages.pop("fake")
+    stream.close()
+    language.stop.assert_not_called()
+
+
 def test_terminate_skips_none_languages_and_clears():
     """terminate() tolerates None entries and drops every active language."""
     terminal = Terminal(computer=_bare_computer())

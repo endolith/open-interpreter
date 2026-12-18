@@ -4,6 +4,7 @@ import re
 import time
 import subprocess
 import getpass
+import threading
 import weakref
 
 from ..utils.recipient_utils import parse_for_recipient
@@ -70,6 +71,7 @@ class Terminal:
         ]
         self._active_languages = {}
         self._active_run_tokens = {}
+        self._run_lock = threading.RLock()
 
     def sudo_install(self, package):
         try:
@@ -175,18 +177,20 @@ class Terminal:
             return self._streaming_run(language, code, display=display)
 
     def _streaming_run(self, language, code, display=False):
-        if language not in self._active_languages:
-            # Get the language. Pass in self.computer *if it takes a single argument*
-            # but pass in nothing if not. This makes custom languages easier to add / understand.
-            lang_class = self.get_language(language)
-            if lang_class.__init__.__code__.co_argcount > 1:
-                self._active_languages[language] = lang_class(self.computer)
-            else:
-                self._active_languages[language] = lang_class()
-        run_token = object()
-        self._active_run_tokens[language] = run_token
+        with self._run_lock:
+            if language not in self._active_languages:
+                # Get the language. Pass in self.computer *if it takes a single argument*
+                # but pass in nothing if not. This makes custom languages easier to add / understand.
+                lang_class = self.get_language(language)
+                if lang_class.__init__.__code__.co_argcount > 1:
+                    self._active_languages[language] = lang_class(self.computer)
+                else:
+                    self._active_languages[language] = lang_class()
+            runtime = self._active_languages[language]
+            run_token = object()
+            self._active_run_tokens[language] = run_token
         try:
-            for chunk in self._active_languages[language].run(code):
+            for chunk in runtime.run(code):
                 # self.format_to_recipient can format some messages as having a certain recipient.
                 # Here we add that to the LMC messages:
                 if chunk["type"] == "console" and chunk.get("format") == "output":
@@ -215,22 +219,32 @@ class Terminal:
 
         except GeneratorExit:
             # Only stop the runtime this run owns. A stale response stream
-            # closing after a replacement started must not interrupt it.
-            if self._active_run_tokens.get(language) is run_token:
-                self._active_languages[language].stop()
+            # closing after a replacement started must not interrupt it, and a
+            # reset may already have terminated and removed the runtime.
+            with self._run_lock:
+                if self._active_run_tokens.get(language) is run_token:
+                    runtime = self._active_languages.get(language)
+                    if runtime is not None:
+                        runtime.stop()
         finally:
-            if self._active_run_tokens.get(language) is run_token:
-                self._active_run_tokens.pop(language, None)
+            with self._run_lock:
+                if self._active_run_tokens.get(language) is run_token:
+                    self._active_run_tokens.pop(language, None)
 
     def stop(self):
-        for language in self._active_languages.values():
+        with self._run_lock:
+            languages = list(self._active_languages.values())
+        for language in languages:
             language.stop()
 
     def terminate(self):
-        for language_name in list(self._active_languages.keys()):
-            language = self._active_languages[language_name]
-            if (
-                language
-            ):  # Not sure why this is None sometimes. We should look into this
-                language.terminate()
-            del self._active_languages[language_name]
+        with self._run_lock:
+            for language_name in list(self._active_languages.keys()):
+                # No run can keep ownership of a runtime that terminate removes.
+                self._active_run_tokens.pop(language_name, None)
+                language = self._active_languages[language_name]
+                if (
+                    language
+                ):  # Not sure why this is None sometimes. We should look into this
+                    language.terminate()
+                del self._active_languages[language_name]

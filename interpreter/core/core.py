@@ -553,58 +553,74 @@ class OpenInterpreter:
             return False
 
     def _stale_reservation_reap_path(self, reservation_path):
-        """Bounded takeover-lock path used while removing one stale sentinel."""
-        digest = hashlib.sha256(
-            os.path.normcase(os.path.basename(reservation_path)).encode("utf-8")
-        ).hexdigest()
+        """Persistent directory lock used to serialize stale-sentinel reaping.
+
+        The file is intentionally left in place: unlinking a lock file lets a
+        later reaper create and lock a new inode while another still holds the
+        old one, which would break mutual exclusion.
+        """
         return os.path.join(
-            os.path.dirname(reservation_path), f".oi-reap-{digest[:32]}.lock"
+            os.path.dirname(reservation_path), ".oi-conversation-reaper.lock"
         )
+
+    @staticmethod
+    def _acquire_stale_reservation_lock(lock_path):
+        """Hold a process-lifetime exclusive lock until the returned fd closes.
+
+        ``flock`` (POSIX) and ``msvcrt.locking`` (Windows) release on process
+        exit, so a dead reaper cannot leave a lock that another process needs
+        to steal by name. That closes the check-then-unlink race between two
+        reapers recovering the same abandoned reservation.
+        """
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                if os.fstat(fd).st_size == 0:
+                    os.write(fd, b"\0")
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX)
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
+    @staticmethod
+    def _release_stale_reservation_lock(fd):
+        """Release the process-lifetime reaper lock and close its descriptor."""
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
     def _clear_stale_reservation(self, reservation_path):
         """Remove a sentinel owned by a dead process, serialized among reapers.
 
-        Reapers coordinate through a separate O_EXCL takeover lock so two
-        simultaneous writers cannot both unlink: without it, the second could
-        delete the fresh live sentinel the first just created. Normal writers
-        only create the reservation after the old one is unlinked, so they do
-        not need to observe this short-lived lock.
+        Reapers hold an OS process-lifetime lock while checking and removing
+        the stale sentinel. Normal writers only create the reservation after
+        the old one is unlinked, so they do not need to observe this lock.
         """
         if not self._reservation_owner_is_dead(reservation_path):
             return False
-        reap_path = self._stale_reservation_reap_path(reservation_path)
-        while True:
-            try:
-                reap_fd = os.open(reap_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            except FileExistsError:
-                # Recover a takeover lock abandoned by a dead reaper. Empty or
-                # legacy locks without owner metadata are left alone.
-                if not self._reservation_owner_is_dead(reap_path):
-                    return False
-                try:
-                    os.unlink(reap_path)
-                except FileNotFoundError:
-                    continue
-                except OSError:
-                    return False
-                continue
-            except OSError:
-                return False
-            break
+        lock_path = self._stale_reservation_reap_path(reservation_path)
         try:
-            try:
-                self._write_reservation_metadata(reap_fd)
-            except BaseException:
-                try:
-                    os.close(reap_fd)
-                except OSError:
-                    pass
-                try:
-                    os.unlink(reap_path)
-                except OSError:
-                    pass
-                return False
-            os.close(reap_fd)
+            lock_fd = self._acquire_stale_reservation_lock(lock_path)
+        except OSError:
+            return False
+        try:
             # Re-check after taking the takeover lock: another reaper may have
             # died/left a fresh sentinel or removed it already. A missing
             # sentinel is not ours to unlink; the caller retries exclusive
@@ -620,7 +636,7 @@ class OpenInterpreter:
             return True
         finally:
             try:
-                os.unlink(reap_path)
+                self._release_stale_reservation_lock(lock_fd)
             except OSError:
                 pass
 
@@ -965,8 +981,10 @@ class OpenInterpreter:
                         self._conversation_title_upgraded = True
                     except BaseException as exc:
                         # Ctrl-C can land after os.replace moved the file but
-                        # before the in-memory name was updated. Reconcile the
-                        # move while both reservations are still held.
+                        # before the in-memory name and flags were updated.
+                        # Reconcile the move while both reservations are held,
+                        # then finish bookkeeping whether or not the move was
+                        # already known to have committed.
                         if not committed and not os.path.lexists(old_path):
                             moved_identity = self._conversation_file_identity_at(
                                 new_path
@@ -976,9 +994,10 @@ class OpenInterpreter:
                                     new_filename, moved_identity
                                 )
                                 committed = True
-                                if rename_state is not None:
-                                    rename_state["committed"] = True
-                                self._conversation_title_upgraded = True
+                        if committed:
+                            if rename_state is not None:
+                                rename_state["committed"] = True
+                            self._conversation_title_upgraded = True
                         if isinstance(exc, KeyboardInterrupt):
                             exc.rename_committed = committed
                         raise
@@ -1130,11 +1149,34 @@ class OpenInterpreter:
                             and current_identity != source_identity
                         ):
                             return
+                        committed = False
                         try:
-                            os.replace(final_path, new_path)
-                        except OSError:
-                            return
-                        self._set_conversation_filename(new_filename, current_identity)
+                            try:
+                                os.replace(final_path, new_path)
+                            except OSError:
+                                return
+                            self._set_conversation_filename(
+                                new_filename, current_identity
+                            )
+                            committed = True
+                        except BaseException as exc:
+                            # Ctrl-C can land after os.replace moved the file
+                            # but before the in-memory name was adopted. Verify
+                            # the destination identity while both reservations
+                            # are held and adopt the committed name before
+                            # propagating the interrupt.
+                            if not committed and not os.path.lexists(final_path):
+                                moved_identity = self._conversation_file_identity_at(
+                                    new_path
+                                )
+                                if moved_identity == current_identity:
+                                    self._set_conversation_filename(
+                                        new_filename, moved_identity
+                                    )
+                                    committed = True
+                            if isinstance(exc, KeyboardInterrupt):
+                                exc.rename_committed = committed
+                            raise
                     return
                 finally:
                     cleanup_error = self._release_conversation_reservation(
@@ -1522,30 +1564,30 @@ class OpenInterpreter:
                             # sibling instead of overwriting it.
                             path_reserved_elsewhere = False
                             on_disk = self._conversation_file_identity_at(final_path)
-                            in_place_save = False
                             if reservation_path is None:
                                 try:
                                     reservation_path = self._reserve_conversation_path(
                                         final_path
                                     )
                                 except OSError:
-                                    # A directory that refuses new entries must
-                                    # not prevent updating an already saved file
-                                    # the caller can still open for writing (the
-                                    # behavior of a plain in-place save).
-                                    if (
-                                        not allocated_filename
-                                        and on_disk is not None
-                                        and on_disk == self._conversation_file_identity
-                                    ):
-                                        in_place_save = True
-                                    else:
-                                        raise
+                                    # Atomic publication is unavailable; raise
+                                    # and leave any existing snapshot untouched
+                                    # rather than truncating its inode in place.
+                                    raise
                                 else:
                                     if reservation_path is None:
                                         path_reserved_elsewhere = True
                                     else:
                                         reserved_path = final_path
+                            # Re-read the destination while holding its
+                            # reservation: another protocol-aware writer may
+                            # have moved our original away and placed a
+                            # different conversation at this path before the
+                            # reservation was acquired.
+                            if not path_reserved_elsewhere:
+                                on_disk = self._conversation_file_identity_at(
+                                    final_path
+                                )
                             # A name allocated by this call is only committed once
                             # the JSON lands on disk. If the save fails, forget it:
                             # the reservation is released below, so a retry must
@@ -1553,12 +1595,9 @@ class OpenInterpreter:
                             # replacing whichever conversation takes the freed one.
                             first_save = allocated_filename and on_disk is None
                             replacement_filename = None
-                            if not in_place_save and (
-                                path_reserved_elsewhere
-                                or (
-                                    not first_save
-                                    and on_disk != self._conversation_file_identity
-                                )
+                            if path_reserved_elsewhere or (
+                                not first_save
+                                and on_disk != self._conversation_file_identity
                             ):
                                 # Another process replaced this conversation's
                                 # file while it was open (or a retargeted stream
@@ -1590,66 +1629,80 @@ class OpenInterpreter:
                                     on_disk = None
                             committed = False
                             try:
-                                if in_place_save:
-                                    fd = os.open(final_path, os.O_WRONLY)
-                                    try:
-                                        file_stat = os.fstat(fd)
-                                        file_identity = (
-                                            file_stat.st_dev,
-                                            file_stat.st_ino,
-                                        )
-                                        if file_identity != on_disk:
-                                            raise OSError(
-                                                "Conversation file was replaced while saving."
-                                            )
-                                        os.ftruncate(fd, 0)
-                                        handle = os.fdopen(fd, "w", encoding="utf-8")
-                                        fd = None
-                                        with handle as f:
-                                            json.dump(self.messages, f)
-                                    finally:
-                                        if fd is not None:
-                                            os.close(fd)
-                                    committed = True
-                                    self._set_conversation_filename(
-                                        self.conversation_filename, file_identity
+                                fd, tmp_path = tempfile.mkstemp(
+                                    prefix=".tmp-",
+                                    suffix=".tmp",
+                                    dir=self.conversation_history_path,
+                                )
+                                try:
+                                    with os.fdopen(
+                                        fd, "w", encoding="utf-8"
+                                    ) as f:
+                                        json.dump(self.messages, f)
+                                        file_stat = os.fstat(f.fileno())
+                                    file_identity = (
+                                        file_stat.st_dev,
+                                        file_stat.st_ino,
                                     )
-                                else:
-                                    fd, tmp_path = tempfile.mkstemp(
-                                        prefix=".tmp-",
-                                        suffix=".tmp",
-                                        dir=self.conversation_history_path,
+                                    target_filename = (
+                                        replacement_filename
+                                        if replacement_filename is not None
+                                        else self.conversation_filename
                                     )
-                                    try:
-                                        with os.fdopen(
-                                            fd, "w", encoding="utf-8"
-                                        ) as f:
-                                            json.dump(self.messages, f)
-                                            file_stat = os.fstat(f.fileno())
-                                        file_identity = (
-                                            file_stat.st_dev,
-                                            file_stat.st_ino,
+                                    if os.path.lexists(final_path):
+                                        # Match the plain open(..., "w")
+                                        # contract: replacing a directory
+                                        # entry must not bypass write access
+                                        # to the existing conversation file,
+                                        # and preserve its mode on the new
+                                        # inode.
+                                        permission_fd = os.open(
+                                            final_path, os.O_WRONLY
                                         )
-                                        if os.path.lexists(final_path):
-                                            # Match the plain open(..., "w")
-                                            # contract: replacing a directory
-                                            # entry must not bypass write access
-                                            # to the existing conversation file.
-                                            permission_fd = os.open(
-                                                final_path, os.O_WRONLY
-                                            )
+                                        try:
+                                            existing_stat = os.fstat(permission_fd)
+                                        finally:
                                             os.close(permission_fd)
+                                        try:
+                                            os.chmod(
+                                                tmp_path,
+                                                existing_stat.st_mode & 0o7777,
+                                            )
+                                        except OSError:
+                                            # Some filesystems (notably some
+                                            # Windows mounts) cannot represent
+                                            # POSIX mode bits; keep the save
+                                            # working after the write probe.
+                                            pass
+                                    try:
                                         os.replace(tmp_path, final_path)
-                                        committed = True
                                         self._set_conversation_filename(
-                                            replacement_filename
-                                            if replacement_filename is not None
-                                            else self.conversation_filename,
-                                            file_identity,
+                                            target_filename, file_identity
                                         )
-                                    finally:
-                                        if os.path.exists(tmp_path):
-                                            os.unlink(tmp_path)
+                                        committed = True
+                                    except BaseException as exc:
+                                        # Ctrl-C can land after os.replace
+                                        # published the snapshot but before
+                                        # in-memory state was updated. Reconcile
+                                        # while the reservation is still held.
+                                        if (
+                                            not committed
+                                            and not os.path.lexists(tmp_path)
+                                            and self._conversation_file_identity_at(
+                                                final_path
+                                            )
+                                            == file_identity
+                                        ):
+                                            self._set_conversation_filename(
+                                                target_filename, file_identity
+                                            )
+                                            committed = True
+                                        if isinstance(exc, KeyboardInterrupt):
+                                            exc.rename_committed = committed
+                                        raise
+                                finally:
+                                    if os.path.exists(tmp_path):
+                                        os.unlink(tmp_path)
                                 saved_filename = self.conversation_filename
                                 saved_path = final_path
                                 saved_identity = file_identity

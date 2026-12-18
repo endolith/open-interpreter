@@ -757,3 +757,21 @@ def test_handle_rename_conversation_does_not_cancel_after_commit():
     magic_commands.handle_rename_conversation(interpreter, "My title")
 
     interpreter.display_message.assert_not_called()
+
+
+def test_handle_rename_conversation_honors_exception_rename_committed():
+    """An interrupt carrying rename_committed=True is not reported as cancelled."""
+
+    def committed_then_interrupt(**_kwargs):
+        exc = KeyboardInterrupt()
+        exc.rename_committed = True
+        raise exc
+
+    interpreter = _interpreter()
+    interpreter.rename_conversation_file_from_llm_title = mock.Mock(
+        side_effect=committed_then_interrupt
+    )
+
+    magic_commands.handle_rename_conversation(interpreter, "My title")
+
+    interpreter.display_message.assert_not_called()

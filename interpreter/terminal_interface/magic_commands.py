@@ -67,7 +67,7 @@ def handle_help(self, arguments):
         "%info": "Show system and interpreter information",
         "%jupyter": "Export the conversation to a Jupyter notebook file",
         "%markdown [path]": "Export the conversation to a specified Markdown path. If no path is provided, it will be saved to the Downloads folder with a generated conversation name.",
-        "%rename [title]": "Rename the saved conversation JSON on disk. With no title, the model generates one from the available transcript (filtered and capped like the automatic title). With text, that title is sanitized into a filename and may be shortened to fit the filesystem limit.",
+        "%rename [title]": "Rename the saved conversation JSON on disk. With no title, the model generates one from the available transcript (using the same filtering as automatic titling, but it can include more of the conversation: up to 250,000 characters versus 12,000 for automatic titling). With text, that title is sanitized into a filename and may be shortened to fit the filesystem limit.",
     }
 
     base_message = ["> **Available Commands:**\n\n"]
@@ -335,12 +335,15 @@ def handle_rename_conversation(self, arguments):
             self.rename_conversation_file_from_llm_title(manual_title=title)
         else:
             self.rename_conversation_file_from_llm_title(use_full_transcript=True)
-    except KeyboardInterrupt:
+    except KeyboardInterrupt as exc:
         # A cancel while waiting for title generation returns to the prompt
         # instead of tearing down the session. Once this invocation reports that
         # the move committed, an interrupt during the final message is not a
         # cancel.
-        if not rename_state["committed"]:
+        committed = rename_state["committed"] or getattr(
+            exc, "rename_committed", False
+        )
+        if not committed:
             self.display_message("> Rename cancelled.")
     finally:
         _conversation_rename_state.reset(token)
