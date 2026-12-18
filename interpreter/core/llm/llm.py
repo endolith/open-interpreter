@@ -395,8 +395,16 @@ Also please set `self.max_tokens = {max tokens per response}`.
 Continuing...
                             """
                             )
+                    fallback_budget = 8000
+                    if auxiliary_title_request and title_output_tokens is not None:
+                        # The provider counts the capped title completion
+                        # against the same total, so the prompt must leave room
+                        # for it even when the model's context is unknown.
+                        fallback_budget = max(0, fallback_budget - title_output_tokens)
                     messages = tt.trim(
-                        messages, system_message=system_message, max_tokens=8000
+                        messages,
+                        system_message=system_message,
+                        max_tokens=fallback_budget,
                     )
         except BaseException as trim_error:
             if auxiliary_title_request and isinstance(trim_error, KeyboardInterrupt):
@@ -569,8 +577,13 @@ Continuing...
 
             old_max_tokens = self.max_tokens
             self.max_tokens = 1
-            self.interpreter.computer.ai.chat("ping")
-            self.max_tokens = old_max_tokens
+            try:
+                self.interpreter.computer.ai.chat("ping")
+            except BaseException:
+                self._is_loaded = False
+                raise
+            finally:
+                self.max_tokens = old_max_tokens
 
             self.interpreter.display_message("*Model loaded.*\n")
 
