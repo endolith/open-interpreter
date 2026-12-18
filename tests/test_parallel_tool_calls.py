@@ -669,19 +669,27 @@ def test_empty_identity_bearing_sibling_keeps_its_continuation():
         function=SimpleNamespace(name=None, arguments=None),
     )
     full = json.dumps({"language": "python", "code": "print('two')"})
-    tail = SimpleNamespace(
+    nameless_args = SimpleNamespace(
+        index=1,
+        function=SimpleNamespace(name=None, arguments=full[:20]),
+    )
+    named_tail = SimpleNamespace(
         id="call_2",
         index=1,
-        function=SimpleNamespace(name="execute", arguments=full),
+        function=SimpleNamespace(name="execute", arguments=full[20:]),
     )
     llm = _fake_llm(
         [
             {"choices": [{"delta": {"tool_calls": [first, empty]}}]},
-            {"choices": [{"delta": {"tool_calls": [tail]}}]},
+            {"choices": [{"delta": {"tool_calls": [nameless_args]}}]},
+            {"choices": [{"delta": {"tool_calls": [named_tail]}}]},
         ]
     )
-    list(run_tool_calling_llm(llm, {"messages": [{"role": "user", "content": "go"}]}))
+    chunks = list(
+        run_tool_calling_llm(llm, {"messages": [{"role": "user", "content": "go"}]})
+    )
 
+    assert _code_contents(chunks).strip() == "print('one')"
     queued = llm.interpreter._pending_tool_calls
     assert len(queued) == 1
     assert json.loads(queued[0]["arguments"])["code"] == "print('two')"
@@ -981,3 +989,191 @@ def test_replayed_queue_skips_placeholder_entries_when_stamping():
 
     assert "print('two')" in _code_contents(chunks)
     assert llm.interpreter._pending_tool_calls == [placeholder]
+
+
+def test_primary_fragments_in_same_opening_delta_are_merged():
+    """All fragments of the primary call in its opening delta run together.
+
+    Only the first primary fragment used to be merged; a same-call continuation
+    in the same delta was queued as an extra sibling, truncating the run and
+    leaving a duplicate call behind.
+    """
+    full = json.dumps({"language": "python", "code": "print('merged')"})
+    opening = SimpleNamespace(
+        id="call_1",
+        index=0,
+        function=SimpleNamespace(name="execute", arguments=full[:20]),
+    )
+    continuation = SimpleNamespace(
+        index=0,
+        function=SimpleNamespace(name=None, arguments=full[20:]),
+    )
+    llm = _fake_llm(
+        [{"choices": [{"delta": {"tool_calls": [opening, continuation]}}]}]
+    )
+
+    chunks = list(
+        run_tool_calling_llm(llm, {"messages": [{"role": "user", "content": "go"}]})
+    )
+
+    assert _code_contents(chunks).strip() == "print('merged')"
+    assert getattr(llm.interpreter, "_pending_tool_calls", []) == []
+
+
+def test_mixed_stale_and_fresh_queued_batches_filter_individually():
+    """An obsolete first entry must not discard a newer valid queued sibling."""
+    stale_messages = [{"role": "user", "content": "old"}]
+    fresh_messages = [{"role": "user", "content": "new"}]
+    llm = _fake_llm([{"choices": [{"delta": {"content": "fresh reply"}}]}])
+    llm.interpreter.messages = fresh_messages
+    llm.interpreter._pending_tool_calls = [
+        {
+            "id": "stale",
+            "name": "execute",
+            "arguments": json.dumps(
+                {"language": "python", "code": "print('old')"}
+            ),
+            "messages": stale_messages,
+        },
+        {
+            "id": "fresh",
+            "name": "execute",
+            "arguments": json.dumps(
+                {"language": "python", "code": "print('fresh')"}
+            ),
+            "messages": fresh_messages,
+        },
+    ]
+
+    chunks = list(
+        run_tool_calling_llm(llm, {"messages": fresh_messages})
+    )
+
+    assert _code_contents(chunks).strip() == "print('fresh')"
+    assert llm.interpreter._pending_tool_calls == []
+
+
+def test_length_truncated_raw_code_json_like_sibling_is_not_queued():
+    """A truncated raw-code call is invalid even when its text parses as JSON."""
+    first = _tool_entry("call_1", "print('one')")
+    raw = SimpleNamespace(
+        id="call_2",
+        function=SimpleNamespace(name="python", arguments="[]"),
+    )
+    llm = _fake_llm(
+        [
+            {
+                "choices": [
+                    {
+                        "delta": {"tool_calls": [first, raw]},
+                        "finish_reason": "length",
+                    }
+                ]
+            }
+        ]
+    )
+
+    list(
+        run_tool_calling_llm(llm, {"messages": [{"role": "user", "content": "go"}]})
+    )
+
+    assert getattr(llm.interpreter, "_pending_tool_calls", []) == []
+
+
+def test_scalar_sibling_is_dropped_and_double_escaped_sibling_replays():
+    """Queued execute arguments need the expected shape, not merely valid JSON."""
+    first = _tool_entry("call_1", "print('one')")
+    scalar = SimpleNamespace(
+        id="call_2",
+        function=SimpleNamespace(name="execute", arguments="1"),
+    )
+    doubled = SimpleNamespace(
+        id="call_3",
+        function=SimpleNamespace(
+            name="execute",
+            arguments='{"code": "print(\'two\')", "\\"language\\"": "\\"python\\""}',
+        ),
+    )
+    llm = _fake_llm(
+        [
+            {
+                "choices": [
+                    {
+                        "delta": {"tool_calls": [first, scalar, doubled]},
+                        "finish_reason": "stop",
+                    }
+                ]
+            }
+        ]
+    )
+
+    first_chunks = list(
+        run_tool_calling_llm(llm, {"messages": [{"role": "user", "content": "go"}]})
+    )
+
+    assert _code_contents(first_chunks).strip() == "print('one')"
+    queued = llm.interpreter._pending_tool_calls
+    assert len(queued) == 1
+    assert queued[0]["id"] == "call_3"
+
+    replay_chunks = list(
+        run_tool_calling_llm(llm, {"messages": [{"role": "user", "content": "go"}]})
+    )
+
+    assert _code_contents(replay_chunks).strip() == "print('two')"
+    assert llm.interpreter._pending_tool_calls == []
+
+
+def test_in_place_history_mutation_invalidates_queued_call_snapshot():
+    """Mutating a message dict after queueing must not make stale calls match."""
+    llm = _fake_llm(
+        [
+            {
+                "choices": [
+                    {
+                        "delta": {
+                            "tool_calls": [
+                                _tool_entry("call_1", "print('one')"),
+                                _tool_entry("call_2", "print('two')"),
+                            ]
+                        }
+                    }
+                ]
+            }
+        ]
+    )
+    snapshot = [{"role": "user", "content": "go"}]
+    llm.interpreter.messages = snapshot
+    list(
+        run_tool_calling_llm(llm, {"messages": [{"role": "user", "content": "go"}]})
+    )
+
+    queued = llm.interpreter._pending_tool_calls
+    assert queued[0]["messages"] == snapshot
+
+    snapshot[0]["content"] = "different"
+    snapshot.extend(
+        [
+            {
+                "role": "assistant",
+                "type": "code",
+                "format": "python",
+                "content": "print('one')",
+            },
+            {
+                "role": "computer",
+                "type": "console",
+                "format": "output",
+                "content": "one",
+            },
+        ]
+    )
+    llm.completions = lambda **kwargs: iter(
+        [{"choices": [{"delta": {"content": "fresh reply"}}]}]
+    )
+
+    chunks = list(run_tool_calling_llm(llm, {"messages": snapshot}))
+
+    assert _code_contents(chunks) == ""
+    assert {"type": "message", "content": "fresh reply"} in chunks
+    assert llm.interpreter._pending_tool_calls == []

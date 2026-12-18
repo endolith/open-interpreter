@@ -243,14 +243,18 @@ class OpenInterpreter:
             # List (this is like the OpenAI API)
             elif isinstance(message, list):
                 pending = getattr(self, "_pending_tool_calls", None)
-                if pending:
-                    queued_messages = pending[0].get("messages")
+                if pending is not None:
+                    queued_messages = pending[0].get("messages") if pending else None
                     # An external executor passes the same conversation back
                     # after running the primary call, so its queued siblings
                     # must survive. A replacement history starts a different
-                    # conversation and must clear them.
-                    if queued_messages is None or not history_continues_snapshot(
-                        message, queued_messages
+                    # conversation and must clear them, including when the old
+                    # queue was already empty: a paused publisher holding that
+                    # list must not be able to publish into this replacement.
+                    if (
+                        not pending
+                        or queued_messages is None
+                        or not history_continues_snapshot(message, queued_messages)
                     ):
                         self._pending_tool_calls = []
                 self.messages = message

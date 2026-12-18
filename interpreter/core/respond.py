@@ -354,10 +354,13 @@ def respond(interpreter):
                     # We need to tell python what we (the generator) should do if they exit
                     break
 
-                # They may have edited the code! Grab it again
-                code = [m for m in interpreter.messages if m["type"] == "code"][-1][
-                    "content"
-                ]
+                # They may have edited the code! Grab it again from the
+                # approved message itself. The transcript tail may now belong
+                # to an independent response that appended code while this
+                # confirmation was waiting; executing that block under this
+                # approval would run code the user never confirmed.
+                code = code_message["content"]
+                language = code_message["format"].lower().strip()
 
                 # don't let it import computer — we handle that!
                 if interpreter.computer.import_computer_api and language == "python":

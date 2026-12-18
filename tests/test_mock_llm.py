@@ -705,10 +705,7 @@ def test_mock_llm_parallel_tool_calls_execute_both(
     assert (tmp_path / "p1.txt").read_text() == "first"
     # The shell step writes via echo, so it carries a trailing newline.
     assert (tmp_path / "p2.txt").read_text().strip() == "second"
-    # The mock's script only models the single-result shape: with two tool
-    # results the turn counter misses, so the closing line is the fallback,
-    # not "Parallel calls complete.". The fix is proven by the files above.
-    assert messages[-1]["content"] == "Hello, World!"
+    assert messages[-1]["content"] == "Parallel calls complete."
 
 
 @pytest.mark.linux_ci

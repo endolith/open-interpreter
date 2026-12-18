@@ -255,3 +255,54 @@ def test_loop_mode_drains_queued_calls_before_rewriting_history():
     assert "go" in observed[1]
     assert interpreter._pending_tool_calls == []
     assert any(chunk.get("type") == "code" for chunk in chunks)
+
+
+def test_confirmation_runs_approved_block_not_appended_response_code():
+    """An independent response's later code block cannot run under this approval.
+
+    While a confirmation is paused, another response can append its own code
+    block to the shared transcript. Resuming must execute the approved block,
+    not whichever code message happens to be last.
+    """
+    interpreter = _interpreter_with_code("print('approved')", "python")
+    interpreter.auto_run = False
+    executed = _record_computer_runs(interpreter)
+    stream = respond(interpreter)
+
+    confirmation = next(stream)
+    assert confirmation["type"] == "confirmation"
+    assert confirmation["content"]["content"] == "print('approved')"
+
+    interpreter.messages.append(
+        {
+            "role": "assistant",
+            "type": "code",
+            "format": "shell",
+            "content": "echo other",
+        }
+    )
+    next(stream)
+
+    assert executed == [("python", "print('approved')")]
+    interpreter.messages.append(
+        {"role": "assistant", "type": "message", "content": "done"}
+    )
+    list(stream)
+
+
+def test_confirmation_preserves_edits_to_approved_block():
+    """Editing the approved code message still updates code and language."""
+    interpreter = _interpreter_with_code("print('old')", "python")
+    executed = _record_computer_runs(interpreter)
+    stream = respond(interpreter)
+
+    next(stream)
+    interpreter.messages[0]["content"] = "echo edited"
+    interpreter.messages[0]["format"] = "shell"
+    next(stream)
+
+    assert executed == [("shell", "echo edited")]
+    interpreter.messages.append(
+        {"role": "assistant", "type": "message", "content": "done"}
+    )
+    list(stream)

@@ -440,28 +440,72 @@ def test_new_user_turn_clears_stale_queued_calls():
 
 
 def test_replayed_call_carries_original_review_verdict(monkeypatch):
-    """A queued call replays its response's judge verdict under auth mode.
+    """A real sibling call replays its response's judge verdict under auth mode.
 
     With INTERPRETER_REQUIRE_AUTHENTICATION=true the runner raises unless a
-    function call is accompanied by review content. The replayed chunk has
-    none, so the verdict stamped at queue time is restored — but only when
-    the original response actually passed review.
+    function call is accompanied by review content. Stream a reviewed two-call
+    response, then replay the actual queued sibling with completions failing
+    loudly: the verdict stamped at publication must survive the replay.
     """
     monkeypatch.setenv("INTERPRETER_REQUIRE_AUTHENTICATION", "true")
 
     llm = _make_llm()
-    llm.interpreter._pending_tool_calls = [
-        {"id": "q", "name": "execute", "arguments": '{"language": "python", "code": "print(1)"}', "review": "looks safe"}
-    ]
-    chunks = list(
-        run_tool_calling_llm(llm, {"messages": [{"role": "assistant", "content": ""}]})
-    )
+    messages = [{"role": "user", "content": "go"}]
+    llm.interpreter.messages = messages
+
+    def chat(*args, **kwargs):
+        yield {
+            "choices": [
+                {
+                    "delta": {
+                        "tool_calls": [
+                            SimpleNamespace(
+                                id="call_1",
+                                function=SimpleNamespace(
+                                    name="execute",
+                                    arguments='{"language": "python", "code": "print(1)"}',
+                                ),
+                            ),
+                            SimpleNamespace(
+                                id="call_2",
+                                function=SimpleNamespace(
+                                    name="execute",
+                                    arguments='{"language": "python", "code": "print(2)"}',
+                                ),
+                            ),
+                        ]
+                    }
+                }
+            ]
+        }
+        yield {"choices": [{"delta": {"content": "<safe>Looks fine</safe>"}}]}
+
+    llm.completions = chat
+    list(run_tool_calling_llm(llm, {"messages": messages}))
+
+    queued = llm.interpreter._pending_tool_calls
+    assert len(queued) == 1
+    assert queued[0]["review"]
+
+    def unreachable(**kwargs):
+        raise AssertionError("queued replay must not call completions")
+
+    llm.completions = unreachable
+    chunks = list(run_tool_calling_llm(llm, {"messages": messages}))
     assert llm.interpreter._pending_tool_calls == []
     assert any(c.get("type") == "code" for c in chunks)
 
+
+def test_replayed_call_without_review_fails_auth_guard(monkeypatch):
+    """A queued call without a stamped verdict still trips the auth guard."""
+    monkeypatch.setenv("INTERPRETER_REQUIRE_AUTHENTICATION", "true")
     llm = _make_llm()
     llm.interpreter._pending_tool_calls = [
-        {"id": "q", "name": "execute", "arguments": '{\"language\": \"python\", \"code\": \"print(1)\"}'}
+        {
+            "id": "q",
+            "name": "execute",
+            "arguments": '{"language": "python", "code": "print(1)"}',
+        }
     ]
     with pytest.raises(Exception, match="Judge layer required"):
         list(
@@ -551,6 +595,32 @@ def test_continued_history_preserves_pending_tool_calls():
 
     assert interpreter.messages is continued
     assert interpreter._pending_tool_calls is pending
+
+
+def test_replaced_history_replaces_empty_pending_queue():
+    """Replacing history swaps even an empty queue so paused publishers lose ownership.
+
+    A stream paused while holding the old empty list must not publish into a
+    replacement conversation just because the old queue happened to be empty.
+    """
+    from interpreter.core.core import OpenInterpreter
+
+    interpreter = OpenInterpreter.__new__(OpenInterpreter)
+    old_queue = []
+    interpreter._pending_tool_calls = old_queue
+    interpreter.messages = [{"role": "user", "content": "old"}]
+    interpreter.last_messages_count = 1
+    interpreter.conversation_history = False
+    replacement = [{"role": "user", "content": "new"}]
+
+    with mock.patch.object(
+        OpenInterpreter, "_respond_and_store", lambda self: iter(())
+    ):
+        list(interpreter._streaming_chat(message=replacement, display=False))
+
+    assert interpreter.messages is replacement
+    assert interpreter._pending_tool_calls == []
+    assert interpreter._pending_tool_calls is not old_queue
 
 
 def test_changed_user_messages_clear_stale_queued_calls():

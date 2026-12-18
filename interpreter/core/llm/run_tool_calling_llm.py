@@ -1,3 +1,4 @@
+import copy
 import json
 import os
 import re
@@ -365,7 +366,9 @@ def run_tool_calling_llm(llm, request_params):
     # Snapshot the raw conversation before rendering/streaming changes it.
     # Queue provenance tracks user turns, not a dynamic system prompt
     # re-render or the assistant chunks appended while this response streams.
-    raw_messages = list(getattr(llm.interpreter, "messages", None) or ())
+    raw_messages = copy.deepcopy(
+        list(getattr(llm.interpreter, "messages", None) or ())
+    )
     queue_at_start = getattr(llm.interpreter, "_pending_tool_calls", None)
 
     # # This makes any role: tool have the ID of the last tool call
@@ -447,26 +450,32 @@ def run_tool_calling_llm(llm, request_params):
 
     pending_calls = get_pending_tool_calls(llm.interpreter)
     if pending_calls:
-        queued_token = pending_calls[0].get("messages")
         current = raw_messages
         raw_last_role = raw_messages[-1].get("role") if raw_messages else None
-        if queued_token is None:
-            if raw_last_role == "user":
-                pending_calls.clear()
-        elif current != queued_token:
+
+        def _queued_call_still_continues(queued):
+            if queued.get("placeholder"):
+                return True
+            queued_token = queued.get("messages")
+            if queued_token is None:
+                return raw_last_role != "user"
+            if current == queued_token:
+                return True
             continues_own_history = history_continues_snapshot(current, queued_token)
-            new_user_turn = continues_own_history and _appended_turn_has_user_message(
+            return continues_own_history and not _appended_turn_has_user_message(
                 current, queued_token
             )
-            if not continues_own_history or new_user_turn:
-                # Drop queued calls on a replacement history or a new user
-                # turn. A same-conversation continuation may append assistant
-                # or computer output, including via an external executor, but
-                # an appended user message (even hidden behind a
-                # computer-output tail) starts a new turn. A computer image
-                # only continues the queued history when the raw history still
-                # extends its snapshot.
-                pending_calls.clear()
+
+        # Drop each stale entry separately: an obsolete batch must not take a
+        # newer turn's valid sibling down with it just because it sits first.
+        # A same-conversation continuation may append assistant or computer
+        # output, including via an external executor, but an appended user
+        # message (even hidden behind a computer-output tail) starts a new turn.
+        pending_calls[:] = [
+            queued
+            for queued in pending_calls
+            if _queued_call_still_continues(queued)
+        ]
     if pending_calls:
         # A previous turn received more tool calls than the pipeline can
         # execute at once: serve the next queued call now, without spending
@@ -481,6 +490,91 @@ def run_tool_calling_llm(llm, request_params):
     else:
         stream = llm.completions(**request_params)
         active_queue = staged_calls
+
+    def _route_tool_call_entry(
+        entry, position, entries, primary_entries, opening=False
+    ):
+        nonlocal primary_call_index
+        key = _tool_call_entry_key(entry, position)
+        entry_id, entry_index = _tool_call_entry_identity(entry)
+        belongs = False
+        if opening:
+            # The primary was selected from this same delta. Only entries that
+            # repeat its identity continue it; a different id, index, or an
+            # identity-less sibling is a separate call and must be queued with
+            # its claims recorded before the next entry is routed.
+            if entry_id is not None:
+                belongs = entry_id in primary_call_ids
+            elif entry_index is not None:
+                belongs = (
+                    not _entry_has_function_name(entry)
+                    and entry_index == primary_call_index
+                )
+            else:
+                belongs = False
+            if belongs:
+                primary_entries.append((key, entry))
+                if entry_id is not None:
+                    primary_call_ids.add(entry_id)
+                if entry_index is not None:
+                    primary_call_index = entry_index
+            else:
+                _queue_extra_tool_call(llm, entry, key, queue=active_queue)
+            return
+        if entry_id is not None:
+            if entry_id in primary_call_ids:
+                belongs = True
+            elif (
+                not primary_call_ids
+                and not _queued_call_owns_id(llm, entry_id, queue=active_queue)
+                and (
+                    entry_index is None
+                    or primary_call_index is None
+                    or entry_index == primary_call_index
+                )
+            ):
+                # The call opened without an id; it may still receive one with
+                # a later fragment unless that id already names a queued call.
+                belongs = True
+        elif entry_index is not None:
+            # An index-only fragment continues whichever call claimed that
+            # index. Providers restamp indexes per chunk, so the primary call
+            # and a queued call can share one. An unclaimed index continues
+            # the primary call when this is a bare continuation, including
+            # after the provider renumbers it; a named entry with no id is a
+            # sibling call and must queue separately.
+            named_entry = _entry_has_function_name(entry)
+            queued_claims = _queued_call_owns_index(
+                llm, entry_index, queue=active_queue
+            ) or (
+                not named_entry
+                and entry_index != primary_call_index
+                and _queued_call_can_claim_first_index(active_queue)
+            )
+            belongs = not queued_claims and not named_entry
+        else:
+            # An identity-less entry continues the active call. When a
+            # parallel call is queued, queue regardless of chunk shape (the
+            # multi-entry case already routes it through _queue_extra_tool_call,
+            # which attaches it to the latest queued call). Only with nothing
+            # queued does a lone nameless entry fall back to the primary call.
+            # A named entry is a sibling and must queue.
+            belongs = (
+                len(entries) == 1
+                and not active_queue
+                and not _entry_has_function_name(entry)
+            )
+        if belongs:
+            primary_entries.append((key, entry))
+            if entry_id is not None:
+                primary_call_ids.add(entry_id)
+            if entry_index is not None:
+                primary_call_index = entry_index
+        else:
+            # Record the sibling's id/index claims before routing the next
+            # entry in this same delta, so its tail attaches to it instead of
+            # the primary call.
+            _queue_extra_tool_call(llm, entry, key, queue=active_queue)
 
     stream_truncated = False
     for chunk in stream:
@@ -553,22 +647,24 @@ def run_tool_calling_llm(llm, request_params):
                     # second, parallel call and queue it instead of running
                     # it (the #254 symptom, one chunk later).
                     primary_entries = []
-                    extras = []
                 else:
-                    primary_call_key = _tool_call_entry_key(entries[chosen], chosen)
-                    entry_id, entry_index = _tool_call_entry_identity(
-                        entries[chosen]
-                    )
+                    chosen_entry = entries[chosen]
+                    primary_call_key = _tool_call_entry_key(chosen_entry, chosen)
+                    entry_id, entry_index = _tool_call_entry_identity(chosen_entry)
                     if entry_id is not None:
                         primary_call_ids.add(entry_id)
                     if entry_index is not None:
                         primary_call_index = entry_index
-                    primary_entries = [(primary_call_key, entries[chosen])]
-                    extras = [
-                        (_tool_call_entry_key(entry, i), entry)
-                        for i, entry in enumerate(entries)
-                        if i != chosen
-                    ]
+                    primary_entries = [(primary_call_key, chosen_entry)]
+                    # Route every other entry in the opening chunk with the
+                    # same identity rules later chunks use. Treating them all
+                    # as unexamined extras both queued primary fragments and
+                    # let sibling claims attach to the wrong call.
+                    for i, entry in enumerate(entries):
+                        if i != chosen:
+                            _route_tool_call_entry(
+                                entry, i, entries, primary_entries, opening=True
+                            )
             else:
                 # Match fragments the way merge_deltas does: the id is the
                 # identity that holds, the index is a fallback, and it may
@@ -577,93 +673,31 @@ def run_tool_calling_llm(llm, request_params):
                 # continuation a different index key, queuing the rest of the
                 # call as a second call with malformed arguments.
                 primary_entries = []
-                extras = []
                 for i, entry in enumerate(entries):
-                    key = _tool_call_entry_key(entry, i)
-                    entry_id, entry_index = _tool_call_entry_identity(entry)
-                    belongs = False
-                    if entry_id is not None:
-                        if entry_id in primary_call_ids:
-                            belongs = True
-                        elif (
-                            not primary_call_ids
-                            and not _queued_call_owns_id(
-                                llm, entry_id, queue=active_queue
-                            )
-                            and (
-                                entry_index is None
-                                or primary_call_index is None
-                                or entry_index == primary_call_index
-                            )
-                        ):
-                            # The call opened without an id; it may still
-                            # receive one with a later fragment unless that
-                            # id already names a queued call.
-                            belongs = True
-                    elif entry_index is not None:
-                        # An index-only fragment continues whichever call
-                        # claimed that index. Providers restamp indexes per
-                        # chunk, so the primary call and a queued call can
-                        # share one. An unclaimed index continues the primary
-                        # call when this is a bare continuation, including
-                        # after the provider renumbers it; a named entry with
-                        # no id is a sibling call and must queue separately.
-                        named_entry = _entry_has_function_name(entry)
-                        queued_claims = _queued_call_owns_index(
-                            llm, entry_index, queue=active_queue
-                        ) or (
-                            not named_entry
-                            and entry_index != primary_call_index
-                            and _queued_call_can_claim_first_index(active_queue)
-                        )
-                        belongs = not queued_claims and not named_entry
-                    else:
-                        # An identity-less entry continues the active call.
-                        # When a parallel call is queued, queue regardless of
-                        # chunk shape (the multi-entry case already routes it
-                        # through _queue_extra_tool_call, which attaches it to
-                        # the latest queued call). Only with nothing queued
-                        # does a lone nameless entry fall back to the primary
-                        # call. A named entry is a sibling and must queue.
-                        belongs = (
-                            len(entries) == 1
-                            and not active_queue
-                            and not _entry_has_function_name(entry)
-                        )
-                    if belongs:
-                        primary_entries.append((key, entry))
-                        if entry_id is not None:
-                            primary_call_ids.add(entry_id)
-                        if entry_index is not None:
-                            primary_call_index = entry_index
-                    else:
-                        # Record the sibling's id/index claims before routing
-                        # the next entry in this same delta, so its tail
-                        # attaches to it instead of the primary call.
-                        _queue_extra_tool_call(llm, entry, key, queue=active_queue)
-            first_function = None
+                    _route_tool_call_entry(entry, i, entries, primary_entries)
+            function_name = None
+            function_arguments = ""
+            has_usable_function = False
             for _key, entry in primary_entries:
                 function = _tool_call_entry_function(entry)
                 if function is None:
                     continue
                 name, arguments = _function_name_and_arguments(function)
                 # A nameless continuation still belongs to a call in
-                # progress: merge_deltas skips its None name and appends
-                # the arguments to the accumulated call. An entry with
-                # neither a name nor arguments (including empty strings)
-                # carries nothing to merge; keep scanning the list for a
-                # usable entry rather than selecting this one.
+                # progress: merge_deltas skips its None name and appends the
+                # arguments to the accumulated call. An entry with neither a
+                # name nor arguments (including empty strings) carries
+                # nothing to merge; keep scanning for usable fragments.
                 if not name and not arguments:
                     continue
-                first_function = function
-                break
-            if first_function is not None:
+                has_usable_function = True
+                if name and not function_name:
+                    function_name = name
+                if arguments:
+                    function_arguments += arguments
+            if has_usable_function:
                 function_call_detected = True
-                function_name, function_arguments = _function_name_and_arguments(
-                    first_function
-                )
                 delta = {
-                    # "id": primary_entries[0],
                     # Carry the content across: rebuilding the delta out of the
                     # tool call alone threw away text sent in the same message.
                     "content": content,
@@ -682,11 +716,6 @@ def run_tool_calling_llm(llm, request_params):
                 # reasoning from the same delta together in history.
                 delta = dict(delta)
                 delta.pop("tool_calls", None)
-            # The pipeline executes one call per turn: queue any entries for
-            # other calls so they run on later turns instead of being
-            # silently dropped.
-            for key, extra_entry in extras:
-                _queue_extra_tool_call(llm, extra_entry, key, queue=active_queue)
 
         # Accumulate deltas
         accumulated_deltas = merge_deltas(accumulated_deltas, delta)
@@ -842,18 +871,27 @@ def run_tool_calling_llm(llm, request_params):
     def _staged_call_usable(call):
         if not call.get("name") or not call.get("arguments"):
             return False
-        # Raw-code calls carry source text, not JSON; an unmarked stream is
-        # all the completeness signal available for them.
-        if call["name"] in _RAW_CODE_TOOL_NAMES and not stream_truncated:
-            return True
-        # Structured calls must be complete JSON regardless of whether the
-        # provider sent a length marker: parse_partial_json would otherwise
-        # close a truncated execute prefix and replay it as executable code.
+        # Raw-code calls carry source text, not JSON. JSON validity cannot
+        # prove the provider finished writing source text, so a length marker
+        # always invalidates them; the stream's finish state is the only
+        # completeness signal for raw code.
+        if call["name"] in _RAW_CODE_TOOL_NAMES:
+            return not stream_truncated
+        # Structured calls must be complete JSON with the execute fields the
+        # replay path expects, regardless of whether the provider sent a
+        # length marker: parse_partial_json would otherwise close a truncated
+        # execute prefix and replay it as executable code, and a scalar JSON
+        # value would crash replay before the next valid sibling can run.
         try:
-            json.loads(call["arguments"])
-            return True
+            arguments = json.loads(call["arguments"])
         except Exception:
             return False
+        if not isinstance(arguments, dict):
+            return False
+        arguments = normalize_double_escaped_arguments(arguments)
+        return isinstance(arguments.get("language"), str) and isinstance(
+            arguments.get("code"), str
+        )
 
     publishable = [c for c in staged_calls if _staged_call_usable(c)]
     queue_still_owned = (
