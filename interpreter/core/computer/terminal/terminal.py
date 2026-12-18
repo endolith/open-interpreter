@@ -299,8 +299,16 @@ class Terminal:
         for language in languages:
             language.stop()
 
+    def invalidate_pending_runs(self):
+        """Revoke prepared launches that belong to a replaced conversation."""
+        with self._run_lock:
+            self._pending_run_tokens.clear()
+
     def terminate(self):
         with self._run_lock:
+            # Revoke prepared launches before shutdown: if a runtime's
+            # terminate() raises, a later consume must not launch it.
+            self._pending_run_tokens.clear()
             for language_name in list(self._active_languages.keys()):
                 language = self._active_languages[language_name]
                 if language is not None:

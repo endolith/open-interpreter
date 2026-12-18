@@ -13,26 +13,29 @@ from interpreter.core.computer.ai import ai as ai_mod
 from interpreter.core.computer.ai.ai import Ai, fast_llm
 
 
-def test_fast_llm_restores_interpreter_state():
-    """fast_llm() swaps the interpreter's messages/system message for the call
-    and restores them even on success."""
+def test_fast_llm_uses_an_independent_transcript_without_swapping_state():
+    """fast_llm() sends a local transcript to llm.run() and leaves chat state alone."""
     seen = {}
 
-    def chat(message):
-        seen["message"] = message
-        seen["messages"] = interpreter.messages
-        seen["system_message"] = interpreter.system_message
-        return [{"content": "answer"}]
+    def run(messages):
+        seen["messages"] = messages
+        return iter(
+            [
+                {"type": "message", "content": "ans"},
+                {"type": "message", "content": "wer"},
+            ]
+        )
 
-    interpreter = SimpleNamespace(messages=["old"], system_message="old_sys", chat=chat)
-    llm = SimpleNamespace(interpreter=interpreter)
+    interpreter = SimpleNamespace(messages=["old"], system_message="old_sys")
+    llm = SimpleNamespace(interpreter=interpreter, run=run)
 
     result = fast_llm(llm, "sys", "user")
 
     assert result == "answer"
-    assert seen["message"] == "user"
-    assert seen["messages"] == []
-    assert seen["system_message"] == "sys"
+    assert seen["messages"] == [
+        {"role": "system", "type": "message", "content": "sys"},
+        {"role": "user", "type": "message", "content": "user"},
+    ]
     assert interpreter.messages == ["old"]
     assert interpreter.system_message == "old_sys"
 

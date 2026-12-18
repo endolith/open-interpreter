@@ -1,3 +1,4 @@
+import copy
 import json
 import contextlib
 import os
@@ -79,10 +80,14 @@ def respond(interpreter, stream_owner=None):
         with conversation_lock or contextlib.nullcontext():
             return still_current()
 
-    def discard_incomplete_response(start_index):
+    def discard_incomplete_response(start_index, previous_last_message=None):
         with conversation_lock or contextlib.nullcontext():
             if not still_current():
                 return
+            if previous_last_message is not None:
+                index, message = previous_last_message
+                if index < len(interpreter.messages):
+                    interpreter.messages[index] = message
             if len(interpreter.messages) > start_index:
                 del interpreter.messages[start_index:]
 
@@ -165,6 +170,15 @@ def respond(interpreter, stream_owner=None):
                     interpreter.messages[-1].get("content"),
                 )
                 llm_response_start = len(interpreter.messages)
+                previous_last_message = (
+                    (
+                        llm_response_start - 1,
+                        copy.deepcopy(interpreter.messages[-1]),
+                    )
+                    if interpreter.messages
+                    and isinstance(interpreter.messages[-1], dict)
+                    else None
+                )
             try:
                 for chunk in interpreter.llm.run(messages_for_llm):
                     yield {"role": "assistant", **chunk}
@@ -182,7 +196,7 @@ def respond(interpreter, stream_owner=None):
             except litellm.exceptions.BudgetExceededError:
                 mark_failed()
                 mark_incomplete()
-                discard_incomplete_response(llm_response_start)
+                discard_incomplete_response(llm_response_start, previous_last_message)
                 interpreter.display_message(
                     f"""> Max budget exceeded
 
@@ -215,7 +229,7 @@ def respond(interpreter, stream_owner=None):
                 ):
                     mark_cancelled()
                     mark_incomplete()
-                    discard_incomplete_response(llm_response_start)
+                    discard_incomplete_response(llm_response_start, previous_last_message)
                     display_markdown_message(
                         f""" > You ran out of current quota for OpenAI's API, please check your plan and billing details. You can either wait for the quota to reset or upgrade your plan.
 

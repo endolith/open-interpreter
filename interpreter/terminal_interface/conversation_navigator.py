@@ -31,19 +31,32 @@ def conversation_navigator(interpreter):
         print(f"No conversations found in {conversations_dir}")
         return None
 
+    listing_retry = False
     while True:
         # Get list of all JSON files in the directory and sort them by modification time, newest first.
         # A rename can remove an entry between listdir() and getmtime(); skip it so the
         # navigator refreshes instead of exiting.
         json_file_mtimes = []
+        listing_changed = False
         for filename in os.listdir(conversations_dir):
             if not filename.endswith(".json"):
                 continue
             try:
                 mtime = os.path.getmtime(os.path.join(conversations_dir, filename))
             except FileNotFoundError:
+                # A concurrent rename can remove the old name before the new
+                # name is visible in this snapshot. Rebuild instead of showing
+                # an empty or stale menu.
+                listing_changed = True
                 continue
             json_file_mtimes.append((mtime, filename))
+        if listing_changed and not listing_retry:
+            # Rebuild once so a rename that is visible under its new name can
+            # be selected; if entries keep disappearing, fall through with the
+            # remaining snapshot instead of looping forever.
+            listing_retry = True
+            continue
+        listing_retry = False
         json_file_mtimes.sort(key=lambda item: item[0], reverse=True)
         json_files = [filename for _, filename in json_file_mtimes]
 
@@ -122,6 +135,13 @@ def conversation_navigator(interpreter):
     if not hasattr(type(terminal_lock), "__enter__"):
         terminal_lock = None
     with terminal_lock or contextlib.nullcontext():
+        invalidate = getattr(
+            getattr(getattr(interpreter, "computer", None), "terminal", None),
+            "invalidate_pending_runs",
+            None,
+        )
+        if callable(invalidate):
+            invalidate()
         with interpreter._conversation_lock:
             interpreter.messages = messages
             interpreter.conversation_filename = selected_filename

@@ -91,16 +91,22 @@ def chunk_responses(responses, tokens, llm):
 
 
 def fast_llm(llm, system_message, user_message):
-    old_messages = llm.interpreter.messages
-    old_system_message = llm.interpreter.system_message
-    try:
-        llm.interpreter.system_message = system_message
-        llm.interpreter.messages = []
-        response = llm.interpreter.chat(user_message)
-    finally:
-        llm.interpreter.messages = old_messages
-        llm.interpreter.system_message = old_system_message
-    return response[-1].get("content")
+    """Summarize one chunk without mutating the interpreter's chat state.
+
+    Summary workers run in parallel, so swapping ``interpreter.messages`` and
+    calling the shared chat stream would make concurrent workers reject one
+    another. Pass an independent transcript straight to the LLM layer instead.
+    """
+    messages = [
+        {"role": "system", "type": "message", "content": system_message},
+        {"role": "user", "type": "message", "content": user_message},
+    ]
+    response = list(llm.run(messages))
+    return "".join(
+        chunk.get("content") or ""
+        for chunk in response
+        if chunk.get("type") == "message"
+    )
 
 
 def query_map_chunks(chunks, llm, query):

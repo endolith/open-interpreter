@@ -164,16 +164,22 @@ class Llm:
             )
 
         if max_tokens is None:
-            if (
-                self.max_tokens is not None
-                and self.context_window is not None
-                and self.max_tokens > self.context_window
-            ):
-                print(
-                    "Warning: max_tokens is larger than context_window. Setting max_tokens to be 0.2 times the context_window."
-                )
-                self.max_tokens = int(0.2 * self.context_window)
             effective_max_tokens = self.max_tokens
+            if (
+                effective_max_tokens is not None
+                and self.context_window is not None
+                and effective_max_tokens > self.context_window
+            ):
+                if auxiliary_title_request:
+                    # A title request is an internal, best-effort call. Do not
+                    # warn or rewrite the caller's configured limit from it.
+                    effective_max_tokens = int(0.2 * self.context_window)
+                else:
+                    print(
+                        "Warning: max_tokens is larger than context_window. Setting max_tokens to be 0.2 times the context_window."
+                    )
+                    self.max_tokens = int(0.2 * self.context_window)
+                    effective_max_tokens = self.max_tokens
         else:
             effective_max_tokens = max_tokens
             if (

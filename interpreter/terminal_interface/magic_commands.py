@@ -188,6 +188,13 @@ def handle_load_message(self, json_path):
     if not hasattr(type(terminal_lock), "__enter__"):
         terminal_lock = None
     with terminal_lock or contextlib.nullcontext():
+        invalidate = getattr(
+            getattr(getattr(self, "computer", None), "terminal", None),
+            "invalidate_pending_runs",
+            None,
+        )
+        if callable(invalidate):
+            invalidate()
         with self._conversation_lock:
             self.messages = messages
             # The loaded messages are a different conversation from the one that was
@@ -356,7 +363,12 @@ def handle_rename_conversation(self, arguments):
             self.display_message("> Rename cancelled.")
     finally:
         _conversation_rename_state.reset(token)
-    print("")
+    try:
+        print("")
+    except KeyboardInterrupt:
+        # The rename has already been reported; do not let an interrupt in the
+        # trailing cosmetic write escape the command boundary.
+        pass
 
 
 def markdown(self, export_path: str):

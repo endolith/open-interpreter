@@ -4347,7 +4347,10 @@ def test_manual_rename_rejects_symlink_source_before_model_call(
     target = tmp_path / "target.json"
     target.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
     path.unlink()
-    path.symlink_to(target)
+    try:
+        path.symlink_to(target)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unavailable on this platform")
     oi.llm.run = mock.Mock(side_effect=AssertionError("model must not be called"))
 
     assert oi.rename_conversation_file_from_llm_title() is False
@@ -4717,3 +4720,21 @@ def test_respond_and_store_reraises_unrelated_type_error_from_respond():
     ):
         with pytest.raises(TypeError, match="unrelated failure"):
             list(oi._respond_and_store())
+
+
+def test_streaming_chat_does_not_publish_reply_after_provider_exception(tmp_path):
+    """A provider that streams then raises must not replace history with its partial reply."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+
+    def reply():
+        yield {"type": "message", "content": "partial"}
+        raise RuntimeError("provider connection lost")
+
+    oi._respond_and_store = reply
+    stream = oi._streaming_chat(message="hello", display=False)
+    with pytest.raises(RuntimeError, match="provider connection lost"):
+        list(stream)
+
+    assert list(tmp_path.glob("*.json")) == []

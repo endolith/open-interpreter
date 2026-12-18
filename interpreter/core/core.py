@@ -1510,11 +1510,13 @@ class OpenInterpreter:
                 self._set_conversation_filename(previous_filename, previous_identity)
                 if dict_role_added and isinstance(message, dict):
                     message.pop("role", None)
-                if reservation_path is not None:
-                    self._release_conversation_reservation(reservation_path)
-                if self._conversation_owner is stream_owner:
-                    self._conversation_owner = None
-                    self.responding = False
+                try:
+                    if reservation_path is not None:
+                        self._release_conversation_reservation(reservation_path)
+                finally:
+                    if self._conversation_owner is stream_owner:
+                        self._conversation_owner = None
+                        self.responding = False
                 raise
 
     def _streaming_chat(self, message=None, display=True, stream_owner=None):
@@ -1558,9 +1560,19 @@ class OpenInterpreter:
                         if "stream_owner" not in str(exc):
                             raise
                         respond_iter = self._respond_and_store()
-                    for chunk in respond_iter:
-                        response_started = True
-                        yield chunk
+                    try:
+                        for chunk in respond_iter:
+                            response_started = True
+                            yield chunk
+                    except (GeneratorExit, KeyboardInterrupt):
+                        raise
+                    except BaseException:
+                        # A provider can stream text and then raise. Do not
+                        # publish that failed reply; an explicit close or user
+                        # interrupt is still allowed to keep partial history.
+                        if stream_owner is not None:
+                            stream_owner.response_failed = True
+                        raise
                     completed = (
                         not stream_owner.response_cancelled
                         and not stream_owner.response_failed
@@ -1570,7 +1582,7 @@ class OpenInterpreter:
                         close_responder = getattr(respond_iter, "close", None)
                         if callable(close_responder):
                             close_responder()
-            except BaseException:
+            except BaseException as exc:
                 if not response_started:
                     save_allowed = False
                     with self._conversation_lock:
@@ -1626,9 +1638,10 @@ class OpenInterpreter:
                             and self.conversation_history
                             and self.conversation_filename
                         ):
+                            selected_filename = self.conversation_filename
                             final_path = os.path.join(
                                 self.conversation_history_path,
-                                self.conversation_filename,
+                                selected_filename,
                             )
                             if os.path.islink(final_path):
                                 raise OSError(
@@ -1740,7 +1753,7 @@ class OpenInterpreter:
                                     target_filename = (
                                         replacement_filename
                                         if replacement_filename is not None
-                                        else self.conversation_filename
+                                        else selected_filename
                                     )
                                     if os.path.lexists(final_path):
                                         # Match the plain open(..., "w")

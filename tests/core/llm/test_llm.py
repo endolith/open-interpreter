@@ -1805,3 +1805,24 @@ def test_internal_auxiliary_context_and_no_user_message_short_circuit():
         assert _AUXILIARY_REQUEST.get() == {"announce": False}
         assert list(llm.run(messages)) == []
     assert _AUXILIARY_REQUEST.get() is None
+
+
+def test_auxiliary_title_request_clamps_invalid_configured_cap_locally(capsys):
+    """Automatic titling neither warns about nor rewrites an invalid configured cap."""
+    llm = Llm(_interp())
+    llm._is_loaded = True
+    llm.supports_functions = False
+    llm.supports_vision = False
+    llm.context_window = 4000
+    llm.max_tokens = 5000
+    messages = [
+        {"role": "system", "type": "message", "content": "s"},
+        {"role": "user", "type": "message", "content": "ping"},
+    ]
+
+    with _auxiliary_title_request_context():
+        captured = _run_capture(llm, messages, function_calling=False)
+
+    assert "Warning" not in capsys.readouterr().out
+    assert llm.max_tokens == 5000
+    assert captured["params"]["max_tokens"] <= 800
