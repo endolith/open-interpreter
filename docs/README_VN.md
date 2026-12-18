@@ -278,6 +278,7 @@ Trong chế độ tương tác, bạn có thể dùng các lệnh sau để cả
 - `%tokens [prompt]`: (_Thử nghiệm_) Tính số token sẽ được gửi cùng prompt tiếp theo làm ngữ cảnh và ước tính chi phí. Tùy chọn tính token và chi phí ước tính của `prompt` nếu được cung cấp. Dựa vào [phương thức `cost_per_token()` của LiteLLM](https://docs.litellm.ai/docs/completion/token_usage#2-cost_per_token) để ước tính chi phí.
 - `%jupyter`: Xuất cuộc trò chuyện ra tệp Jupyter notebook.
 - `%markdown [path]`: Xuất cuộc trò chuyện ra đường dẫn Markdown chỉ định. Nếu không có đường dẫn, sẽ lưu vào thư mục Downloads với tên cuộc trò chuyện được tạo tự động.
+- `%rename [tiêu đề]`: Đổi tên tệp JSON cuộc trò chuyện đã lưu trên đĩa. Nếu không có tiêu đề, mô hình tạo tiêu đề từ bản ghi có sẵn (được lọc và giới hạn như tiêu đề tự động). Khi có văn bản, tiêu đề được làm sạch thành tên tệp và có thể bị rút ngắn cho vừa giới hạn hệ thống tệp.
 - `%info`: Hiển thị thông tin hệ thống và interpreter.
 - `%help`: Hiển thị thông báo trợ giúp.
 
