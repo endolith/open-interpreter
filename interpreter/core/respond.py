@@ -64,11 +64,27 @@ def respond(interpreter, stream_owner=None):
         elif stream_owner is None:
             interpreter._response_failed = True
 
+    def mark_incomplete():
+        if stream_owner is not None:
+            try:
+                stream_owner.response_incomplete = True
+            except AttributeError:
+                pass
+        else:
+            interpreter._response_incomplete = True
+
     conversation_lock = getattr(interpreter, "_conversation_lock", None)
 
     def current_under_lock():
         with conversation_lock or contextlib.nullcontext():
             return still_current()
+
+    def discard_incomplete_response(start_index):
+        with conversation_lock or contextlib.nullcontext():
+            if not still_current():
+                return
+            if len(interpreter.messages) > start_index:
+                del interpreter.messages[start_index:]
 
     while True:
         if not still_current():
@@ -148,6 +164,7 @@ def respond(interpreter, stream_owner=None):
                     len(interpreter.messages),
                     interpreter.messages[-1].get("content"),
                 )
+                llm_response_start = len(interpreter.messages)
             try:
                 for chunk in interpreter.llm.run(messages_for_llm):
                     yield {"role": "assistant", **chunk}
@@ -164,6 +181,8 @@ def respond(interpreter, stream_owner=None):
 
             except litellm.exceptions.BudgetExceededError:
                 mark_failed()
+                mark_incomplete()
+                discard_incomplete_response(llm_response_start)
                 interpreter.display_message(
                     f"""> Max budget exceeded
 
@@ -195,6 +214,8 @@ def respond(interpreter, stream_owner=None):
                          "insufficient_quota" in str(e).lower())
                 ):
                     mark_cancelled()
+                    mark_incomplete()
+                    discard_incomplete_response(llm_response_start)
                     display_markdown_message(
                         f""" > You ran out of current quota for OpenAI's API, please check your plan and billing details. You can either wait for the quota to reset or upgrade your plan.
 
@@ -439,14 +460,20 @@ def respond(interpreter, stream_owner=None):
                 # sync up the interpreter's computer with your computer
                 try:
                     if interpreter.sync_computer and language == "python":
+                        if not current_under_lock():
+                            return
                         computer_dict = interpreter.computer.to_dict()
                         if "_hashes" in computer_dict:
                             computer_dict.pop("_hashes")
                         if "system_message" in computer_dict:
                             computer_dict.pop("system_message")
                         computer_json = json.dumps(computer_dict)
+                        if not current_under_lock():
+                            return
                         sync_code = f"""import json\ncomputer.load_dict(json.loads('''{computer_json}'''))"""
                         interpreter.computer.run("python", sync_code)
+                        if not current_under_lock():
+                            return
                 except Exception as e:
                     if interpreter.debug:
                         raise
@@ -485,6 +512,8 @@ def respond(interpreter, stream_owner=None):
                 # sync up your computer with the interpreter's computer
                 try:
                     if interpreter.sync_computer and language == "python":
+                        if not current_under_lock():
+                            return
                         # sync up the interpreter's computer with your computer
                         result = interpreter.computer.run(
                             "python",
@@ -499,6 +528,8 @@ def respond(interpreter, stream_owner=None):
                             """,
                         )
                         result = result[-1]["content"]
+                        if not current_under_lock():
+                            return
                         interpreter.computer.load_dict(
                             json.loads(result.strip('"').strip("'"))
                         )

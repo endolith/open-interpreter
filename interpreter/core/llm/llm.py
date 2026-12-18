@@ -1,3 +1,5 @@
+import contextlib
+import contextvars
 import os
 
 os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
@@ -38,6 +40,20 @@ AUXILIARY_TITLE_MAX_TOKENS = 2048
 # get a short bound; a model pull gets a separate download allowance.
 OLLAMA_TITLE_METADATA_TIMEOUT = 10
 OLLAMA_TITLE_PULL_TIMEOUT = 300
+
+# Title generation is an internal request policy, never a public run() option:
+# an embedding that forwards caller keyword arguments must not be able to
+# switch ordinary conversation messages onto the auxiliary converter path.
+_AUXILIARY_REQUEST = contextvars.ContextVar("oi_auxiliary_title_request", default=None)
+
+
+@contextlib.contextmanager
+def _auxiliary_title_request_context(announce=True):
+    token = _AUXILIARY_REQUEST.set({"announce": announce})
+    try:
+        yield
+    finally:
+        _AUXILIARY_REQUEST.reset(token)
 
 
 class SuppressDebugFilter(logging.Filter):
@@ -120,7 +136,11 @@ class Llm:
         # Budget manager powered by LiteLLM
         self.max_budget = None
 
-    def run(self, messages, *, auxiliary_title_request=False, max_tokens=None):
+    def _auxiliary_title_request(self, announce=True):
+        """Internal context for an authorized title completion, never public API."""
+        return _auxiliary_title_request_context(announce=announce)
+
+    def run(self, messages, *, max_tokens=None):
         """
         We're responsible for formatting the call into the llm.completions object,
         starting with LMC messages in interpreter.messages, going to OpenAI compatible messages into the llm,
@@ -128,24 +148,42 @@ class Llm:
 
         And then processing its output, whether it's a function or non function calling model, into LMC format.
 
-        auxiliary_title_request: one-off naming completion — text path only, tight max_tokens,
-        and no code-execution system suffix on the prompt.
         max_tokens: optional per-call output cap without mutating the shared setting.
         """
+        auxiliary_context = _AUXILIARY_REQUEST.get()
+        auxiliary_title_request = auxiliary_context is not None
+        announce = (
+            auxiliary_context.get("announce", True)
+            if auxiliary_context is not None
+            else True
+        )
 
         if not self._is_loaded:
-            self.load(auxiliary_title_request=auxiliary_title_request)
-
-        if (
-            self.max_tokens is not None
-            and self.context_window is not None
-            and self.max_tokens > self.context_window
-        ):
-            print(
-                "Warning: max_tokens is larger than context_window. Setting max_tokens to be 0.2 times the context_window."
+            self.load(
+                auxiliary_title_request=auxiliary_title_request, announce=announce
             )
-            self.max_tokens = int(0.2 * self.context_window)
-        effective_max_tokens = self.max_tokens if max_tokens is None else max_tokens
+
+        if max_tokens is None:
+            if (
+                self.max_tokens is not None
+                and self.context_window is not None
+                and self.max_tokens > self.context_window
+            ):
+                print(
+                    "Warning: max_tokens is larger than context_window. Setting max_tokens to be 0.2 times the context_window."
+                )
+                self.max_tokens = int(0.2 * self.context_window)
+            effective_max_tokens = self.max_tokens
+        else:
+            effective_max_tokens = max_tokens
+            if (
+                effective_max_tokens is not None
+                and self.context_window is not None
+                and effective_max_tokens > self.context_window
+            ):
+                # A per-call override is validated locally and must not warn
+                # about or mutate the configured setting used by later calls.
+                effective_max_tokens = int(0.2 * self.context_window)
 
         # Assertions
         assert (
@@ -304,7 +342,7 @@ class Llm:
         if auxiliary_title_request:
             user_messages = [m for m in messages if m.get("role") == "user"]
             if not user_messages:
-                return
+                return False
             if title_prompt_budget is not None:
                 # tokentrim 0.1.13 subtracts a passed system_message twice
                 # from max_tokens and prepends it to the result. Trim the
@@ -317,7 +355,7 @@ class Llm:
                     [{"role": "system", "content": system_message}], None
                 ) - num_tokens_from_messages([], None)
                 if system_tokens >= title_prompt_budget:
-                    return
+                    return False
                 auxiliary_transcript_budget = title_prompt_budget - system_tokens
 
         # Trim messages
@@ -433,12 +471,12 @@ Continuing...
             and title_prompt_budget is not None
             and num_tokens_from_messages(messages, None) > title_prompt_budget
         ):
-            return
+            return False
 
         if auxiliary_title_request and not any(
             message.get("role") == "user" for message in messages
         ):
-            return
+            return False
 
         # If there should be a system message, there should be a system message!
         # Empty system messages appear to be deleted :(
@@ -498,6 +536,7 @@ Continuing...
             yield from run_tool_calling_llm(self, params)
         else:
             yield from run_text_llm(self, params)
+        return True
 
     # If you change model, set _is_loaded to false
     @property
@@ -525,7 +564,7 @@ Continuing...
         if changed and not getattr(self, "_supports_vision_is_manual", False):
             self._supports_vision = None
 
-    def load(self, auxiliary_title_request=False):
+    def load(self, auxiliary_title_request=False, announce=True):
         if self._is_loaded:
             return
 
@@ -578,7 +617,10 @@ Continuing...
 
                 # Download model if not already installed
                 if model_name not in names:
-                    self.interpreter.display_message(f"\nDownloading {model_name}...\n")
+                    if announce:
+                        self.interpreter.display_message(
+                            f"\nDownloading {model_name}...\n"
+                        )
                     requests.post(
                         f"{api_base}/api/pull",
                         json={"name": model_name},
@@ -606,17 +648,26 @@ Continuing...
 
                 # Send a ping, which will actually load the model
                 model_name = model_name.replace(":latest", "")
-                print(f"Loading {model_name}...\n")
+                if announce:
+                    print(f"Loading {model_name}...\n")
 
                 try:
-                    self.interpreter.computer.ai._warm_up_ollama(
+                    dispatched = self.interpreter.computer.ai._warm_up_ollama(
                         auxiliary_title_request=auxiliary_title_request
                     )
                 except BaseException:
                     self._is_loaded = False
                     raise
+                if dispatched is False:
+                    # The warm-up request was skipped (for example, the
+                    # one-token prompt budget was zero). The model is not
+                    # loaded yet, so a later call can retry after the context
+                    # window is corrected.
+                    self._is_loaded = False
+                    return
 
-                self.interpreter.display_message("*Model loaded.*\n")
+                if announce:
+                    self.interpreter.display_message("*Model loaded.*\n")
 
             # Validate LLM should be moved here!!
 

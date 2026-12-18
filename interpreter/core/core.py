@@ -24,7 +24,7 @@ from ..terminal_interface.utils.local_storage_path import get_storage_path
 from ..terminal_interface.utils.oi_dir import oi_dir
 from .computer.computer import Computer
 from .default_system_message import default_system_message
-from .llm.llm import Llm
+from .llm.llm import Llm, _auxiliary_title_request_context
 from .respond import respond
 from .utils.telemetry import send_telemetry
 from .utils.truncate_output import truncate_output
@@ -34,6 +34,25 @@ logger = logging.getLogger(__name__)
 # After this many user messages, run one extra completion to rename the JSON once
 # (isolated `llm.run` message list — leaves `interpreter.messages` unchanged).
 _CONVERSATION_AUTO_TITLE_MIN_USER_MESSAGES = 2
+
+
+def _conversation_replacement_mode(existing_stat, replacement_stat):
+    """Preserve an existing transcript's permissions without widening ownership.
+
+    A replacement temp file can belong to a different user or group (for
+    example across filesystems or directory setgid settings). In that case,
+    apply only the owner bits so the new inode cannot inherit group/other
+    access the old file had.
+    """
+    mode = existing_stat.st_mode & 0o7777
+    if (
+        getattr(existing_stat, "st_uid", None)
+        != getattr(replacement_stat, "st_uid", None)
+        or getattr(existing_stat, "st_gid", None)
+        != getattr(replacement_stat, "st_gid", None)
+    ):
+        mode &= 0o700
+    return mode
 # Slug segment before `__` + date (sanitized in code; navigator stays readable).
 _CONVERSATION_TITLE_SLUG_MAX_LEN = 80
 # Per-component filename limit: ext4, APFS, and tmpfs use 255 bytes, NTFS 255
@@ -62,11 +81,17 @@ class _StreamOwner:
     cancelling the stream that replaced it.
     """
 
-    __slots__ = ("response_cancelled", "response_failed", "result_messages")
+    __slots__ = (
+        "response_cancelled",
+        "response_failed",
+        "response_incomplete",
+        "result_messages",
+    )
 
     def __init__(self):
         self.response_cancelled = False
         self.response_failed = False
+        self.response_incomplete = False
         self.result_messages = []
 
 
@@ -270,10 +295,10 @@ class OpenInterpreter:
                 if self._pending_chat_thread is pending_thread:
                     self._pending_chat_thread = None
                     self._pending_chat_record = None
-        while self.responding:
-            time.sleep(0.2)
         if has_pending_result:
             return pending_result
+        while self.responding:
+            time.sleep(0.2)
         return self.messages[self.last_messages_count :]
 
     @staticmethod
@@ -724,11 +749,13 @@ class OpenInterpreter:
     def _reserve_replacement_conversation(self, final_path):
         """Reserve a sibling name for a conversation whose file was replaced.
 
-        Returns ``(filename, reservation_path)``, or None when no name could be
-        reserved. The caller saves under the returned name instead of the one
-        it had, leaving the conversation that took over the old file intact.
+        Returns ``(reserved_destination, reservation_path)``, or None when no
+        name could be reserved. The caller saves to that captured destination
+        instead of the one it had, leaving the conversation that took over the
+        old file intact.
         """
         stem = final_path[: -len(".json")]
+        reservation_directory = os.path.dirname(final_path)
         name_max = self._conversation_filename_byte_budget()
         for index in range(2, 102):
             candidate = f"{stem}_{index}.json"
@@ -756,14 +783,14 @@ class OpenInterpreter:
             if os.path.lexists(candidate):
                 self._release_conversation_reservation(reserved)
                 continue
-            return os.path.basename(candidate), reserved
+            return candidate, reserved
         # Pathological: every numbered sibling is taken. A short mkstemp prefix
         # cannot push the name past the filesystem's per-component limit.
         while True:
             fd, reserved = tempfile.mkstemp(
                 prefix=".conversation_",
                 suffix=".json.reserve",
-                dir=self.conversation_history_path,
+                dir=reservation_directory,
             )
             try:
                 self._write_reservation_metadata(fd)
@@ -772,11 +799,11 @@ class OpenInterpreter:
                 self._release_conversation_reservation(reserved)
                 raise
             os.close(fd)
-            candidate = os.path.basename(reserved)[: -len(".reserve")]
-            if os.path.lexists(os.path.join(self.conversation_history_path, candidate)):
+            candidate_path = reserved[: -len(".reserve")]
+            if os.path.lexists(candidate_path):
                 self._release_conversation_reservation(reserved)
                 continue
-            return candidate, reserved
+            return candidate_path, reserved
 
     @staticmethod
     def _release_conversation_reservation(reservation_path):
@@ -822,11 +849,12 @@ class OpenInterpreter:
             )
         content = ""
         try:
-            for chunk in self.llm.run(title_messages, auxiliary_title_request=True):
-                if chunk.get("format") == "reasoning":
-                    continue
-                if "content" in chunk:
-                    content += chunk.get("content") or ""
+            with _auxiliary_title_request_context(announce=announce):
+                for chunk in self.llm.run(title_messages):
+                    if chunk.get("format") == "reasoning":
+                        continue
+                    if "content" in chunk:
+                        content += chunk.get("content") or ""
         except KeyboardInterrupt:
             raise
         except SystemExit:
@@ -880,6 +908,11 @@ class OpenInterpreter:
             # Check before asking the model: a rename that cannot be applied
             # wastes a request and makes the user wait for an error that was
             # already knowable.
+            if os.path.islink(old_path):
+                self.display_message(
+                    "> Cannot rename a symlinked conversation file; saving follows no links, so select the target path directly."
+                )
+                return False
             if not os.path.isfile(old_path):
                 self.display_message(
                     "> Conversation has not been saved to disk yet; trigger a save first."
@@ -1350,8 +1383,8 @@ class OpenInterpreter:
                 self._release_conversation_reservation(reservation_path)
                 raise
             os.close(fd)
-            candidate = os.path.basename(reservation_path)[: -len(".reserve")]
-            candidate_path = os.path.join(self.conversation_history_path, candidate)
+            candidate_path = reservation_path[: -len(".reserve")]
+            candidate = os.path.basename(candidate_path)
             if os.path.lexists(candidate_path):
                 self._release_conversation_reservation(reservation_path)
                 continue
@@ -1513,21 +1546,30 @@ class OpenInterpreter:
             saved_path = None
             saved_identity = None
             saved_messages = None
+            respond_iter = None
             try:
                 # This is where it all happens!
                 try:
-                    respond_iter = self._respond_and_store(stream_owner=stream_owner)
-                except TypeError as exc:
-                    if "stream_owner" not in str(exc):
-                        raise
-                    respond_iter = self._respond_and_store()
-                for chunk in respond_iter:
-                    response_started = True
-                    yield chunk
-                completed = (
-                    not stream_owner.response_cancelled
-                    and not stream_owner.response_failed
-                )
+                    try:
+                        respond_iter = self._respond_and_store(
+                            stream_owner=stream_owner
+                        )
+                    except TypeError as exc:
+                        if "stream_owner" not in str(exc):
+                            raise
+                        respond_iter = self._respond_and_store()
+                    for chunk in respond_iter:
+                        response_started = True
+                        yield chunk
+                    completed = (
+                        not stream_owner.response_cancelled
+                        and not stream_owner.response_failed
+                    )
+                finally:
+                    if respond_iter is not None:
+                        close_responder = getattr(respond_iter, "close", None)
+                        if callable(close_responder):
+                            close_responder()
             except BaseException:
                 if not response_started:
                     save_allowed = False
@@ -1554,7 +1596,7 @@ class OpenInterpreter:
                     with self._conversation_lock:
                         owns_conversation = self._conversation_owner is stream_owner
                         persist_turn = save_allowed and not (
-                            stream_owner.response_cancelled
+                            getattr(stream_owner, "response_incomplete", False)
                             or stream_owner.response_failed
                         )
                         if (
@@ -1658,8 +1700,12 @@ class OpenInterpreter:
                                     final_path
                                 )
                                 if replacement is not None:
-                                    replacement_filename, replacement_reservation = (
-                                        replacement
+                                    (
+                                        reserved_destination,
+                                        replacement_reservation,
+                                    ) = replacement
+                                    replacement_filename = os.path.basename(
+                                        reserved_destination
                                     )
                                     self._release_conversation_reservation(
                                         reservation_path
@@ -1671,10 +1717,7 @@ class OpenInterpreter:
                                     # the takeover instead of writing a new
                                     # file under the sibling name.
                                     reservation_path = replacement_reservation
-                                    final_path = os.path.join(
-                                        self.conversation_history_path,
-                                        replacement_filename,
-                                    )
+                                    final_path = reserved_destination
                                     reserved_path = final_path
                                     on_disk = None
                             committed = False
@@ -1682,7 +1725,7 @@ class OpenInterpreter:
                                 fd, tmp_path = tempfile.mkstemp(
                                     prefix=".tmp-",
                                     suffix=".tmp",
-                                    dir=self.conversation_history_path,
+                                    dir=os.path.dirname(final_path),
                                 )
                                 try:
                                     with os.fdopen(
@@ -1713,11 +1756,13 @@ class OpenInterpreter:
                                             existing_stat = os.fstat(permission_fd)
                                         finally:
                                             os.close(permission_fd)
-                                        try:
-                                            os.chmod(
-                                                tmp_path,
-                                                existing_stat.st_mode & 0o7777,
+                                        permission_mode = (
+                                            _conversation_replacement_mode(
+                                                existing_stat, file_stat
                                             )
+                                        )
+                                        try:
+                                            os.chmod(tmp_path, permission_mode)
                                         except OSError:
                                             # Some filesystems (notably some
                                             # Windows mounts) cannot represent

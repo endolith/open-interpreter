@@ -1,3 +1,4 @@
+import contextlib
 from concurrent.futures import ThreadPoolExecutor
 
 import tiktoken
@@ -146,14 +147,24 @@ class Ai:
 
     def _warm_up_ollama(self, auxiliary_title_request=False):
         """Send the fixed warm-up ping without exposing title conversion to callers."""
-        return self._chat(
+        response, dispatched = self._chat(
             "ping",
             auxiliary_title_request=auxiliary_title_request,
             max_tokens=1,
+            report_dispatched=True,
         )
+        if not dispatched:
+            return False
+        return response if response else True
 
     def _chat(
-        self, text, base64=None, *, auxiliary_title_request=False, max_tokens=None
+        self,
+        text,
+        base64=None,
+        *,
+        auxiliary_title_request=False,
+        max_tokens=None,
+        report_dispatched=False,
     ):
         messages = [
             {
@@ -169,13 +180,30 @@ class Ai:
             )
         response = ""
         run_kwargs = {}
-        if auxiliary_title_request:
-            run_kwargs["auxiliary_title_request"] = True
         if max_tokens is not None:
             run_kwargs["max_tokens"] = max_tokens
-        for chunk in self.computer.interpreter.llm.run(messages, **run_kwargs):
-            if "content" in chunk:
-                response += chunk.get("content")
+        if auxiliary_title_request:
+            from ...llm.llm import _auxiliary_title_request_context
+
+            context = _auxiliary_title_request_context(announce=False)
+        else:
+            context = contextlib.nullcontext()
+        dispatched = None
+        with context:
+            iterator = iter(self.computer.interpreter.llm.run(messages, **run_kwargs))
+            try:
+                while True:
+                    chunk = next(iterator)
+                    if "content" in chunk:
+                        response += chunk.get("content")
+            except StopIteration as stop:
+                dispatched = stop.value
+        if dispatched is None:
+            # A mock or plain list iterator does not carry a generator return
+            # value, but it did dispatch a request.
+            dispatched = True
+        if report_dispatched:
+            return response, dispatched
         return response
 
         # Old way

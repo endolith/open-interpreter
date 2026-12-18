@@ -460,7 +460,8 @@ def test_auxiliary_title_request_does_not_require_vision_detection(monkeypatch):
         {"role": "user", "type": "message", "content": "hello"},
     ]
 
-    list(llm.run(messages, auxiliary_title_request=True))
+    with llm_module._auxiliary_title_request_context():
+        list(llm.run(messages))
 
     assert len(calls) == 1
     assert calls[0]["max_tokens"] == 1000

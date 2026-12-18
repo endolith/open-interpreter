@@ -4,7 +4,11 @@ from unittest import mock
 import pytest
 
 from interpreter import OpenInterpreter
-from interpreter.core.llm.llm import Llm, SuppressDebugFilter
+from interpreter.core.llm.llm import (
+    Llm,
+    SuppressDebugFilter,
+    _auxiliary_title_request_context,
+)
 from tests.helpers import TEST_LLM_MODEL
 from tokentrim.tokentrim import num_tokens_from_messages
 
@@ -23,6 +27,17 @@ _MESSAGES = [
     {"role": "system", "type": "message", "content": "system"},
     {"role": "user", "type": "message", "content": "hello"},
 ]
+
+
+def _run_title(llm, messages, **kwargs):
+    with _auxiliary_title_request_context():
+        return list(llm.run(messages, **kwargs))
+
+
+def _run_maybe_auxiliary(llm, messages, auxiliary):
+    if auxiliary:
+        return _run_title(llm, messages)
+    return list(llm.run(messages))
 
 
 def _capture_llm_params(interpreter, temperature):
@@ -233,16 +248,16 @@ def test_run_max_tokens_override_is_per_call():
     llm.supports_vision = False
     llm.max_tokens = 100
 
-    captured = _run_capture(
-        llm,
-        [
-            {"role": "system", "type": "message", "content": "s"},
-            {"role": "user", "type": "message", "content": "ping"},
-        ],
-        function_calling=False,
-        auxiliary_title_request=True,
-        max_tokens=1,
-    )
+    with _auxiliary_title_request_context():
+        captured = _run_capture(
+            llm,
+            [
+                {"role": "system", "type": "message", "content": "s"},
+                {"role": "user", "type": "message", "content": "ping"},
+            ],
+            function_calling=False,
+            max_tokens=1,
+        )
 
     assert captured["params"]["max_tokens"] == 1
     assert llm.max_tokens == 100
@@ -891,14 +906,13 @@ def test_run_reserves_completion_budget_when_trimming_an_auxiliary_title_request
                     "interpreter.core.llm.llm.convert_to_openai_messages",
                     side_effect=lambda msgs, **kwargs: msgs,
                 ):
-                    list(
-                        llm.run(
-                            [
-                                {"role": "system", "type": "message", "content": "s"},
-                                {"role": "user", "type": "message", "content": "hi"},
-                            ],
-                            auxiliary_title_request=auxiliary,
-                        )
+                    _run_maybe_auxiliary(
+                        llm,
+                        [
+                            {"role": "system", "type": "message", "content": "s"},
+                            {"role": "user", "type": "message", "content": "hi"},
+                        ],
+                        auxiliary,
                     )
         return trim_kwargs["max_tokens"]
 
@@ -993,14 +1007,12 @@ def test_auxiliary_title_request_trims_unknown_model_without_hint():
     ), mock.patch(
         "interpreter.core.llm.llm.tt.trim", side_effect=trim_unknown_then_fallback
     ):
-        list(
-            llm.run(
-                [
-                    {"role": "system", "type": "message", "content": "s"},
-                    {"role": "user", "type": "message", "content": "hi"},
-                ],
-                auxiliary_title_request=True,
-            )
+        _run_title(
+            llm,
+            [
+                {"role": "system", "type": "message", "content": "s"},
+                {"role": "user", "type": "message", "content": "hi"},
+            ],
         )
 
     interp.display_message.assert_not_called()
@@ -1313,7 +1325,7 @@ def test_auxiliary_title_request_skips_the_profile_user_template():
         {"role": "user", "type": "message", "content": "Give a title"},
     ]
 
-    list(llm.run(messages, auxiliary_title_request=True))
+    _run_title(llm, messages)
 
     user_contents = [
         message["content"]
@@ -1366,14 +1378,12 @@ def _capture_auxiliary_title_params(context_window, max_tokens, user_content="hi
         "interpreter.core.llm.llm.convert_to_openai_messages",
         side_effect=lambda msgs, **kwargs: msgs,
     ), mock.patch("interpreter.core.llm.llm.tt.trim", side_effect=record_trim):
-        list(
-            llm.run(
-                [
-                    {"role": "system", "type": "message", "content": "s"},
-                    {"role": "user", "type": "message", "content": user_content},
-                ],
-                auxiliary_title_request=True,
-            )
+        _run_title(
+            llm,
+            [
+                {"role": "system", "type": "message", "content": "s"},
+                {"role": "user", "type": "message", "content": user_content},
+            ],
         )
     return captured
 
@@ -1455,7 +1465,7 @@ def test_auxiliary_title_request_keeps_a_short_transcript_near_budget():
         "interpreter.core.llm.llm.convert_to_openai_messages",
         return_value=converted,
     ):
-        list(llm.run(messages_in, auxiliary_title_request=True))
+        _run_title(llm, messages_in)
 
     assert captured["params"]["messages"] == converted
 
@@ -1528,7 +1538,7 @@ def test_auxiliary_title_request_skips_function_support_detection():
     ), mock.patch(
         "interpreter.core.llm.llm.run_text_llm", side_effect=capture_text
     ):
-        list(llm.run(_MESSAGES, auxiliary_title_request=True))
+        _run_title(llm, _MESSAGES)
 
     assert llm.supports_functions is None
     assert "conversation_title_plain_stream" in captured["params"]
@@ -1595,3 +1605,185 @@ def test_load_model_info_keyboard_interrupt_clears_readiness():
         with pytest.raises(KeyboardInterrupt):
             llm.load()
     assert llm._is_loaded is False
+
+
+def test_run_validates_max_tokens_override_without_mutating_configured_cap(capsys):
+    """An invalid configured cap must not distort or be changed by a per-call override."""
+    llm = Llm(_interp())
+    llm._is_loaded = True
+    llm.supports_functions = False
+    llm.supports_vision = False
+    llm.context_window = 1000
+    llm.max_tokens = 5000
+    messages = [
+        {"role": "system", "type": "message", "content": "s"},
+        {"role": "user", "type": "message", "content": "ping"},
+    ]
+
+    with _auxiliary_title_request_context():
+        captured = _run_capture(
+            llm, messages, function_calling=False, max_tokens=1
+        )
+
+    assert captured["params"]["max_tokens"] == 1
+    assert llm.max_tokens == 5000
+    assert "Warning" not in capsys.readouterr().out
+
+    with _auxiliary_title_request_context():
+        captured = _run_capture(
+            llm, messages, function_calling=False, max_tokens=2000
+        )
+    assert captured["params"]["max_tokens"] == 200
+    assert llm.max_tokens == 5000
+    assert "Warning" not in capsys.readouterr().out
+
+
+def test_run_rejects_public_auxiliary_title_policy_kwarg():
+    """A forwarding caller cannot opt into auxiliary conversion through run()."""
+    llm = Llm(_interp())
+    with pytest.raises(TypeError):
+        llm.run(_MESSAGES, auxiliary_title_request=True)
+
+
+def test_ollama_auto_title_load_suppresses_and_explicit_load_announces(capsys):
+    """Automatic title startup is silent; explicit startup announcements still show."""
+    interp = _interp()
+    llm = Llm(interp)
+    llm.model = "ollama/llama3"
+    llm.api_base = "http://ollama:11434"
+    interp.computer.ai = SimpleNamespace(
+        _warm_up_ollama=mock.Mock(return_value="ok")
+    )
+    tags_response = mock.Mock()
+    tags_response.ok = True
+    tags_response.json.return_value = {"models": [{"name": "llama3:latest"}]}
+    show_response = mock.Mock()
+    show_response.json.return_value = {
+        "model_info": {"llama3.context_length": 8192}
+    }
+
+    with mock.patch(
+        "interpreter.core.llm.llm.requests.get", return_value=tags_response
+    ), mock.patch(
+        "interpreter.core.llm.llm.requests.post", return_value=show_response
+    ):
+        llm.load(auxiliary_title_request=True, announce=False)
+
+    out = capsys.readouterr().out
+    assert llm._is_loaded is True
+    assert "Loading" not in out
+    interp.display_message.assert_not_called()
+    interp.computer.ai._warm_up_ollama.assert_called_once_with(
+        auxiliary_title_request=True
+    )
+
+    llm._is_loaded = False
+    llm.context_window = None
+    llm.max_tokens = None
+    with mock.patch(
+        "interpreter.core.llm.llm.requests.get", return_value=tags_response
+    ), mock.patch(
+        "interpreter.core.llm.llm.requests.post", return_value=show_response
+    ):
+        llm.load(auxiliary_title_request=True)
+
+    assert "Loading llama3" in capsys.readouterr().out
+    interp.display_message.assert_called_once_with("*Model loaded.*\n")
+
+
+def test_ollama_auto_title_download_announcement_suppressed(capsys):
+    """A missing Ollama title model downloads silently when announcement is off."""
+    interp = _interp()
+    llm = Llm(interp)
+    llm.model = "ollama/llama3"
+    llm.api_base = "http://ollama:11434"
+    interp.computer.ai = SimpleNamespace(
+        _warm_up_ollama=mock.Mock(return_value="ok")
+    )
+    tags_response = mock.Mock()
+    tags_response.ok = True
+    tags_response.json.return_value = {"models": []}
+    show_response = mock.Mock()
+    show_response.json.return_value = {
+        "model_info": {"llama3.context_length": 8192}
+    }
+
+    with mock.patch(
+        "interpreter.core.llm.llm.requests.get", return_value=tags_response
+    ), mock.patch(
+        "interpreter.core.llm.llm.requests.post",
+        side_effect=[mock.Mock(), show_response],
+    ) as post:
+        llm.load(auxiliary_title_request=True, announce=False)
+
+    out = capsys.readouterr().out
+    assert "Downloading" not in out
+    assert "Loading" not in out
+    interp.display_message.assert_not_called()
+    assert post.call_args_list[0] == mock.call(
+        "http://ollama:11434/api/pull",
+        json={"name": "llama3:latest"},
+        timeout=300,
+    )
+
+
+def test_ollama_title_warmup_skip_is_not_reported_loaded_and_can_retry():
+    """A zero-budget title ping stays unloaded until the context window is corrected."""
+    from interpreter.core.computer.ai.ai import Ai
+
+    interp = _interp()
+    llm = Llm(interp)
+    llm.model = "ollama/llama3"
+    llm.api_base = "http://ollama:11434"
+    llm.supports_functions = False
+    llm.supports_vision = False
+    computer = SimpleNamespace(interpreter=interp)
+    computer.ai = Ai(computer)
+    interp.llm = llm
+    interp.computer.ai = computer.ai
+    tags_response = mock.Mock()
+    tags_response.ok = True
+    tags_response.json.return_value = {"models": [{"name": "llama3:latest"}]}
+    show_response = mock.Mock()
+    show_response.json.return_value = {
+        "model_info": {"llama3.context_length": 26}
+    }
+
+    with mock.patch(
+        "interpreter.core.llm.llm.requests.get", return_value=tags_response
+    ), mock.patch(
+        "interpreter.core.llm.llm.requests.post", return_value=show_response
+    ), mock.patch(
+        "interpreter.core.llm.llm.run_text_llm",
+        side_effect=AssertionError("skipped warm-up must not dispatch"),
+    ):
+        llm.load(auxiliary_title_request=True, announce=False)
+
+    assert llm._is_loaded is False
+    assert llm.context_window == 26
+    assert llm.max_tokens == 5
+    interp.display_message.assert_not_called()
+
+    llm.context_window = 8192
+    llm.max_tokens = 1638
+    dispatched = []
+
+    def fake_run_text(llm_obj, params):
+        dispatched.append(params)
+        return iter(())
+
+    with mock.patch(
+        "interpreter.core.llm.llm.requests.get", return_value=tags_response
+    ), mock.patch(
+        "interpreter.core.llm.llm.requests.post", return_value=show_response
+    ), mock.patch(
+        "interpreter.core.llm.llm.convert_to_openai_messages",
+        side_effect=lambda msgs, **kwargs: msgs,
+    ), mock.patch(
+        "interpreter.core.llm.llm.run_text_llm", side_effect=fake_run_text
+    ):
+        llm.load(auxiliary_title_request=True, announce=False)
+
+    assert llm._is_loaded is True
+    assert len(dispatched) == 1
+    assert dispatched[0]["max_tokens"] == 1

@@ -883,3 +883,110 @@ def test_respond_stops_after_computer_iterator_ends_when_ownership_lost():
     assert next(generator)["type"] == "confirmation"
     assert list(generator) == []
     assert calls == [False, True]
+
+
+def test_pre_execution_sync_rechecks_ownership_after_computer_dict_export():
+    """A reset during the pre-execution sync snapshot aborts before starting a sync run."""
+    interpreter = _code_interpreter(code="1+1")
+    interpreter.sync_computer = True
+    owner_a = SimpleNamespace(
+        response_cancelled=False, response_failed=False, response_incomplete=False
+    )
+    owner_b = SimpleNamespace(
+        response_cancelled=False, response_failed=False, response_incomplete=False
+    )
+    interpreter._conversation_owner = owner_a
+    calls = []
+
+    def to_dict():
+        interpreter._conversation_owner = owner_b
+        return {}
+
+    def run(lang, code_to_run, **run_kwargs):
+        calls.append((lang, code_to_run, run_kwargs))
+        return iter(())
+
+    interpreter.computer.to_dict = to_dict
+    interpreter.computer.run = run
+    generator = respond(interpreter)
+    assert next(generator)["type"] == "confirmation"
+    assert list(generator) == []
+    assert calls == []
+
+
+def test_pre_execution_sync_does_not_hold_conversation_lock_during_computer_run():
+    """The sync snapshot and its computer.run request execute outside the conversation lock."""
+    interpreter = _code_interpreter(code="1+1")
+    interpreter.sync_computer = True
+    interpreter._conversation_lock = threading.RLock()
+    owner = SimpleNamespace(
+        response_cancelled=False, response_failed=False, response_incomplete=False
+    )
+    interpreter._conversation_owner = owner
+    lock_states = []
+
+    def check_lock():
+        acquired = interpreter._conversation_lock.acquire(blocking=False)
+        if acquired:
+            interpreter._conversation_lock.release()
+        return acquired
+
+    def to_dict():
+        lock_states.append(("to_dict", check_lock()))
+        return {}
+
+    def run(lang, code_to_run, **run_kwargs):
+        if not run_kwargs.get("stream"):
+            lock_states.append(("sync_run", check_lock()))
+            return iter(())
+        return iter([{"type": "console", "format": "output", "content": "42"}])
+
+    interpreter.computer.to_dict = to_dict
+    interpreter.computer.run = run
+    generator = respond(interpreter)
+    for chunk in generator:
+        if chunk.get("format") == "active_line":
+            break
+
+    assert lock_states[:2] == [("to_dict", True), ("sync_run", True)]
+    assert all(state for _, state in lock_states)
+
+
+def test_post_execution_sync_rechecks_ownership_before_loading_snapshot():
+    """If ownership changes during the post-run sync request, its result is not loaded."""
+    import json
+
+    interpreter = _code_interpreter(code="1+1")
+    interpreter.sync_computer = True
+    owner_a = SimpleNamespace(
+        response_cancelled=False, response_failed=False, response_incomplete=False
+    )
+    owner_b = SimpleNamespace(
+        response_cancelled=False, response_failed=False, response_incomplete=False
+    )
+    interpreter._conversation_owner = owner_a
+    interpreter.computer.to_dict = lambda: {}
+    loaded = []
+    interpreter.computer.load_dict = lambda data: loaded.append(data)
+
+    def run(lang, code_to_run, **run_kwargs):
+        if run_kwargs.get("stream"):
+            return iter([{"type": "console", "format": "output", "content": "42"}])
+        if "computer.load_dict" in code_to_run:
+            return iter(())
+        interpreter._conversation_owner = owner_b
+        return [
+            {
+                "type": "console",
+                "format": "output",
+                "content": json.dumps({"loaded": True}),
+            }
+        ]
+
+    interpreter.computer.run = run
+    generator = respond(interpreter)
+    assert next(generator)["type"] == "confirmation"
+    chunks = list(generator)
+
+    assert loaded == []
+    assert not any(chunk.get("format") == "active_line" for chunk in chunks)

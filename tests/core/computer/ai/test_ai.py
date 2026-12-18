@@ -95,16 +95,8 @@ def test_ai_chat_does_not_expose_auxiliary_conversion():
         ai.chat("ping", auxiliary_title_request=True)
 
 
-@pytest.mark.parametrize(
-    "auxiliary_title_request, expected_kwargs",
-    [
-        (False, {"max_tokens": 1}),
-        (True, {"auxiliary_title_request": True, "max_tokens": 1}),
-    ],
-)
-def test_ai_warm_up_ollama_sends_fixed_ping_with_cap(
-    auxiliary_title_request, expected_kwargs
-):
+@pytest.mark.parametrize("auxiliary_title_request", [False, True])
+def test_ai_warm_up_ollama_sends_fixed_ping_with_cap(auxiliary_title_request):
     """The internal warm-up shifts fixed ping text and caps output without public options."""
     computer = SimpleNamespace(
         interpreter=SimpleNamespace(
@@ -124,7 +116,7 @@ def test_ai_warm_up_ollama_sends_fixed_ping_with_cap(
         },
         {"role": "user", "type": "message", "content": "ping"},
     ]
-    assert computer.interpreter.llm.run.call_args.kwargs == expected_kwargs
+    assert computer.interpreter.llm.run.call_args.kwargs == {"max_tokens": 1}
 
 
 def test_ai_chat_appends_image_message_for_base64():
@@ -502,3 +494,31 @@ def test_query_reduce_chunks_stops_when_a_pass_makes_no_progress():
     # First-pass order is not fixed (worker threads); the merge runs last.
     assert sorted(calls[:-1]) == ["big1", "big2"]
     assert calls[-1] == "same-size-summary\n\nsame-size-summary"
+
+
+def test_ai_warm_up_ollama_reports_dispatch_status_without_content():
+    """An empty dispatched ping is success, while a skipped generator is not."""
+    from interpreter.core.llm.llm import _AUXILIARY_REQUEST
+
+    seen = []
+
+    def skipped_run(messages, **kwargs):
+        seen.append(_AUXILIARY_REQUEST.get())
+        if False:
+            yield
+        return False
+
+    computer = SimpleNamespace(
+        interpreter=SimpleNamespace(llm=SimpleNamespace(run=skipped_run))
+    )
+    ai = Ai(computer)
+    assert ai._warm_up_ollama(auxiliary_title_request=True) is False
+    assert seen == [{"announce": False}]
+
+    def empty_run(messages, **kwargs):
+        if False:
+            yield
+        return True
+
+    computer.interpreter.llm.run = empty_run
+    assert ai._warm_up_ollama(auxiliary_title_request=True) is True
