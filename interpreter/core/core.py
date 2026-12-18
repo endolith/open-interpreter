@@ -1300,8 +1300,10 @@ class OpenInterpreter:
         """Allocate and reserve a new conversation filename.
 
         The caller holds ``_conversation_lock`` and has created the history
-        directory. Returns ``(reservation_path, allocated_filename,
-        allocated_candidate)`` and records the chosen name on the interpreter.
+        directory. Returns ``(reservation_path, reserved_path,
+        allocated_filename, allocated_candidate)`` and records the chosen name
+        on the interpreter. ``reserved_path`` is the exact destination held by
+        the sentinel, independent of later selector changes.
         """
         first_few_words = self._conversation_filename_opening_words()
         date = datetime.now().strftime("%B_%d_%Y_%H-%M-%S")
@@ -1330,7 +1332,7 @@ class OpenInterpreter:
                 self._release_conversation_reservation(reservation_path)
                 continue
             self.conversation_filename = candidate
-            return reservation_path, True, candidate
+            return reservation_path, candidate_path, True, candidate
         # Pathological: 100 conversations with the same opening words in one
         # second. Fall back to a guaranteed-unique temp name rather than
         # reusing a reserved path. Keep a date segment so the name stays
@@ -1354,7 +1356,7 @@ class OpenInterpreter:
                 self._release_conversation_reservation(reservation_path)
                 continue
             self.conversation_filename = candidate
-            return reservation_path, True, candidate
+            return reservation_path, candidate_path, True, candidate
 
     def _begin_conversation_stream(self, message, stream_owner):
         """Claim one response stream and prepare its conversation file.
@@ -1425,14 +1427,13 @@ class OpenInterpreter:
                     if not self.conversation_filename:
                         (
                             reservation_path,
+                            allocated_path,
                             allocated_filename,
                             allocated_candidate,
                         ) = self._allocate_conversation_filename()
-                        if reservation_path is not None and self.conversation_filename:
-                            reserved_path = os.path.join(
-                                self.conversation_history_path,
-                                self.conversation_filename,
-                            )
+                        reserved_path = (
+                            allocated_path if reservation_path is not None else None
+                        )
 
                     if (
                         reservation_path is None
@@ -1568,14 +1569,15 @@ class OpenInterpreter:
                             os.makedirs(self.conversation_history_path, exist_ok=True)
                             (
                                 reservation_path,
+                                allocated_path,
                                 allocated_filename,
                                 allocated_candidate,
                             ) = self._allocate_conversation_filename()
-                            if reservation_path is not None and self.conversation_filename:
-                                reserved_path = os.path.join(
-                                    self.conversation_history_path,
-                                    self.conversation_filename,
-                                )
+                            reserved_path = (
+                                allocated_path
+                                if reservation_path is not None
+                                else None
+                            )
                         if (
                             owns_conversation
                             and persist_turn

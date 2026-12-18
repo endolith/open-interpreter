@@ -3530,9 +3530,10 @@ def test_mkstemp_fallback_reservations_record_owner_metadata(tmp_path):
         oi._release_conversation_reservation(reserved)
 
     with mock.patch.object(oi, "_reserve_conversation_path", return_value=None):
-        reserved, allocated, candidate = oi._allocate_conversation_filename()
+        reserved, reserved_path, allocated, candidate = oi._allocate_conversation_filename()
     try:
         assert allocated is True and candidate.endswith(".json")
+        assert reserved_path == str(tmp_path / candidate)
         metadata = json.loads(Path(reserved).read_text(encoding="utf-8"))
         assert metadata["pid"] == os.getpid()
     finally:
@@ -4085,6 +4086,50 @@ def test_retarget_between_begin_and_save_releases_original_reservation(tmp_path)
     assert not (tmp_path / initial_name).exists()
     assert (tmp_path / target_name).is_file()
     assert not list(tmp_path.glob("*.reserve"))
+
+
+def test_retarget_during_allocation_respects_other_writers_reservation(tmp_path):
+    """A selector change during allocation does not make another writer's path look reserved."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+    target_name = "target__January_01_2025_12-00-00.json"
+    target_path = tmp_path / target_name
+    old_snapshot = [{"role": "user", "type": "message", "content": "old"}]
+    target_path.write_text(json.dumps({"messages": old_snapshot}), encoding="utf-8")
+    other_reservation = oi._reserve_conversation_path(str(target_path))
+    assert other_reservation is not None
+    real_allocate = oi._allocate_conversation_filename
+
+    def raced_allocate():
+        result = real_allocate()
+        oi.conversation_filename = target_name
+        return result
+
+    try:
+        with mock.patch.object(
+            oi, "_allocate_conversation_filename", side_effect=raced_allocate
+        ), mock.patch(
+            "interpreter.core.core.respond",
+            lambda *args, **kwargs: iter(
+                [{"role": "assistant", "type": "message", "content": "new"}]
+            ),
+        ):
+            list(oi._streaming_chat(message="hello", display=False))
+
+        assert json.loads(target_path.read_text(encoding="utf-8")) == {
+            "messages": old_snapshot
+        }
+        saved = sorted(tmp_path.glob("*.json"))
+        assert saved == sorted([target_path, tmp_path / oi.conversation_filename])
+        assert oi.conversation_filename.endswith("_2.json")
+        replacement = json.loads(
+            (tmp_path / oi.conversation_filename).read_text(encoding="utf-8")
+        )
+        assert replacement[-1]["content"] == "new"
+        assert Path(other_reservation).exists()
+    finally:
+        oi._release_conversation_reservation(other_reservation)
 
 
 def test_streaming_chat_refuses_to_replace_symlinked_history(tmp_path):
