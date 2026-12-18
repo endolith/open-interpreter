@@ -873,12 +873,13 @@ def test_respond_stops_after_computer_iterator_ends_when_ownership_lost():
     calls = []
 
     def run(lang, code_to_run, **run_kwargs):
-        calls.append((lang, code_to_run))
-        interpreter._conversation_owner = owner_b
+        calls.append(bool(run_kwargs.get("stream")))
+        if run_kwargs.get("stream"):
+            interpreter._conversation_owner = owner_b
         return iter(())
 
     interpreter.computer.run = run
     generator = respond(interpreter)
     assert next(generator)["type"] == "confirmation"
     assert list(generator) == []
-    assert len(calls) == 1
+    assert calls == [False, True]
