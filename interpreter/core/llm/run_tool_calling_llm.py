@@ -63,6 +63,9 @@ def isolated_pending_tool_calls(interpreter):
         _pending_tool_calls_context.reset(token)
 
 
+# Legacy raw-code tool names carry source text rather than JSON arguments.
+_RAW_CODE_TOOL_NAMES = ("python", "functions")
+
 tool_schema = {
     "type": "function",
     "function": {
@@ -620,8 +623,13 @@ def run_tool_calling_llm(llm, request_params):
                         # chunk shape (the multi-entry case already routes it
                         # through _queue_extra_tool_call, which attaches it to
                         # the latest queued call). Only with nothing queued
-                        # does a lone entry fall back to the primary call.
-                        belongs = len(entries) == 1 and not active_queue
+                        # does a lone nameless entry fall back to the primary
+                        # call. A named entry is a sibling and must queue.
+                        belongs = (
+                            len(entries) == 1
+                            and not active_queue
+                            and not _entry_has_function_name(entry)
+                        )
                     if belongs:
                         primary_entries.append((key, entry))
                         if entry_id is not None:
@@ -629,7 +637,10 @@ def run_tool_calling_llm(llm, request_params):
                         if entry_index is not None:
                             primary_call_index = entry_index
                     else:
-                        extras.append((key, entry))
+                        # Record the sibling's id/index claims before routing
+                        # the next entry in this same delta, so its tail
+                        # attaches to it instead of the primary call.
+                        _queue_extra_tool_call(llm, entry, key, queue=active_queue)
             first_function = None
             for _key, entry in primary_entries:
                 function = _tool_call_entry_function(entry)
@@ -830,8 +841,13 @@ def run_tool_calling_llm(llm, request_params):
     def _staged_call_usable(call):
         if not call.get("name") or not call.get("arguments"):
             return False
-        if not stream_truncated:
+        # Raw-code calls carry source text, not JSON; an unmarked stream is
+        # all the completeness signal available for them.
+        if call["name"] in _RAW_CODE_TOOL_NAMES and not stream_truncated:
             return True
+        # Structured calls must be complete JSON regardless of whether the
+        # provider sent a length marker: parse_partial_json would otherwise
+        # close a truncated execute prefix and replay it as executable code.
         try:
             json.loads(call["arguments"])
             return True

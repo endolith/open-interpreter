@@ -735,3 +735,136 @@ def test_length_truncation_publishes_only_complete_queued_siblings():
     list(run_tool_calling_llm(llm, {"messages": [{"role": "user", "content": "go"}]}))
     queued = llm.interpreter._pending_tool_calls
     assert [json.loads(call["arguments"])["code"] for call in queued] == ["print('two')"]
+
+
+def test_lone_identityless_named_sibling_queues_separately():
+    """A lone identity-less entry that names its function is a sibling call.
+
+    With nothing queued it used to fall back to the primary call, appending
+    its name and arguments onto the primary's function call.
+    """
+    first = _tool_entry("call_1", "print('one')", index=0)
+    sibling = SimpleNamespace(
+        function=SimpleNamespace(
+            name="execute",
+            arguments=json.dumps(
+                {"language": "python", "code": "print('two')"}
+            ),
+        )
+    )
+    llm = _fake_llm(
+        [
+            {"choices": [{"delta": {"tool_calls": [first]}}]},
+            {"choices": [{"delta": {"tool_calls": [sibling]}}]},
+        ]
+    )
+
+    chunks = list(
+        run_tool_calling_llm(llm, {"messages": [{"role": "user", "content": "go"}]})
+    )
+
+    assert _code_contents(chunks).strip() == "print('one')"
+    queued = llm.interpreter._pending_tool_calls
+    assert len(queued) == 1
+    assert json.loads(queued[0]["arguments"])["code"] == "print('two')"
+
+
+def test_sibling_tail_in_same_delta_stays_with_sibling():
+    """A sibling's opening records its index before its tail in the same delta.
+
+    Otherwise the nameless index-only tail looks unclaimed and merges into the
+    primary call's arguments.
+    """
+    full_two = json.dumps({"language": "python", "code": "print(2)"})
+    first = _tool_entry("call_1", "print(1)", index=0)
+    sibling_open = SimpleNamespace(
+        id="call_2",
+        index=1,
+        function=SimpleNamespace(name="execute", arguments=full_two[:20]),
+    )
+    sibling_tail = SimpleNamespace(
+        index=1,
+        function=SimpleNamespace(name=None, arguments=full_two[20:]),
+    )
+    llm = _fake_llm(
+        [
+            {"choices": [{"delta": {"tool_calls": [first]}}]},
+            {
+                "choices": [
+                    {"delta": {"tool_calls": [sibling_open, sibling_tail]}}
+                ]
+            },
+        ]
+    )
+
+    chunks = list(
+        run_tool_calling_llm(llm, {"messages": [{"role": "user", "content": "go"}]})
+    )
+
+    assert _code_contents(chunks).strip() == "print(1)"
+    queued = llm.interpreter._pending_tool_calls
+    assert len(queued) == 1
+    assert json.loads(queued[0]["arguments"])["code"] == "print(2)"
+
+
+def test_unmarked_incomplete_execute_sibling_is_not_queued():
+    """Complete JSON is required even when the provider sends no length marker.
+
+    A normal stop after an incomplete execute prefix used to publish the
+    sibling, and parse_partial_json then closed it into executable code.
+    """
+    first = _tool_entry("call_1", "print('one')")
+    incomplete = SimpleNamespace(
+        id="call_2",
+        function=SimpleNamespace(
+            name="execute", arguments='{"language": "python", "code": "print(2)'
+        ),
+    )
+    llm = _fake_llm(
+        [
+            {
+                "choices": [
+                    {
+                        "delta": {"tool_calls": [first, incomplete]},
+                        "finish_reason": "stop",
+                    }
+                ]
+            }
+        ]
+    )
+
+    list(
+        run_tool_calling_llm(llm, {"messages": [{"role": "user", "content": "go"}]})
+    )
+
+    assert getattr(llm.interpreter, "_pending_tool_calls", []) == []
+
+
+def test_unmarked_raw_code_sibling_still_queues():
+    """A raw-code tool name carries source text, not JSON, and still queues."""
+    first = _tool_entry("call_1", "print('one')")
+    raw = SimpleNamespace(
+        id="call_2",
+        function=SimpleNamespace(name="python", arguments="print('two')"),
+    )
+    llm = _fake_llm(
+        [
+            {
+                "choices": [
+                    {
+                        "delta": {"tool_calls": [first, raw]},
+                        "finish_reason": "stop",
+                    }
+                ]
+            }
+        ]
+    )
+
+    list(
+        run_tool_calling_llm(llm, {"messages": [{"role": "user", "content": "go"}]})
+    )
+
+    queued = llm.interpreter._pending_tool_calls
+    assert len(queued) == 1
+    assert queued[0]["name"] == "python"
+    assert queued[0]["arguments"] == "print('two')"
