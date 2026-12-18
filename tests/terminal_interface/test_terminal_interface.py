@@ -283,6 +283,11 @@ def test_view_image_approval_is_automatic_in_auto_run(monkeypatch, capsys):
     output = capsys.readouterr().out
     assert "Viewing Image" in output
     assert "/tmp/a.png" in output
+    lines = output.splitlines()
+    path_line = next(
+        i for i, line in enumerate(lines) if "/tmp/a.png" in line
+    )
+    assert "╰" in lines[path_line + 1], "panel should not have a blank row after the path"
 
 
 def test_view_image_approval_resizes_large_images_in_auto_run(monkeypatch):

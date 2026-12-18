@@ -405,9 +405,7 @@ def terminal_interface(interpreter, message):
                             else "y"
                         )
                         _console = RichConsole(emoji=False)
-                        _content = RichText()
-                        for p in paths:
-                            _content.append(_truncate(p) + "\n")
+                        _content = RichText("\n".join(_truncate(p) for p in paths))
                         _panel = Panel(
                             _content,
                             title="Viewing Image",
