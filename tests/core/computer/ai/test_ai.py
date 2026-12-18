@@ -79,8 +79,8 @@ def test_ai_chat_concatenates_llm_output():
     ]
 
 
-def test_ai_chat_forwards_auxiliary_title_policy():
-    """Ai.chat(auxiliary_title_request=True) forwards the flag to llm.run."""
+def test_ai_chat_does_not_expose_auxiliary_conversion():
+    """Ai.chat() always uses ordinary conversion and does not accept caller policy flags."""
     computer = SimpleNamespace(
         interpreter=SimpleNamespace(
             llm=SimpleNamespace(run=mock.Mock(return_value=[]))
@@ -88,11 +88,43 @@ def test_ai_chat_forwards_auxiliary_title_policy():
     )
     ai = Ai(computer)
 
-    ai.chat("ping", auxiliary_title_request=True)
+    ai.chat("ping")
 
-    assert computer.interpreter.llm.run.call_args.kwargs == {
-        "auxiliary_title_request": True
-    }
+    assert computer.interpreter.llm.run.call_args.kwargs == {}
+    with pytest.raises(TypeError):
+        ai.chat("ping", auxiliary_title_request=True)
+
+
+@pytest.mark.parametrize(
+    "auxiliary_title_request, expected_kwargs",
+    [
+        (False, {"max_tokens": 1}),
+        (True, {"auxiliary_title_request": True, "max_tokens": 1}),
+    ],
+)
+def test_ai_warm_up_ollama_sends_fixed_ping_with_cap(
+    auxiliary_title_request, expected_kwargs
+):
+    """The internal warm-up shifts fixed ping text and caps output without public options."""
+    computer = SimpleNamespace(
+        interpreter=SimpleNamespace(
+            llm=SimpleNamespace(run=mock.Mock(return_value=[{"content": "ok"}]))
+        )
+    )
+    ai = Ai(computer)
+
+    assert ai._warm_up_ollama(auxiliary_title_request=auxiliary_title_request) == "ok"
+
+    messages = computer.interpreter.llm.run.call_args[0][0]
+    assert messages == [
+        {
+            "role": "system",
+            "type": "message",
+            "content": "You are a helpful AI assistant.",
+        },
+        {"role": "user", "type": "message", "content": "ping"},
+    ]
+    assert computer.interpreter.llm.run.call_args.kwargs == expected_kwargs
 
 
 def test_ai_chat_appends_image_message_for_base64():

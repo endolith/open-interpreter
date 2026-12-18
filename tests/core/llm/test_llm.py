@@ -133,7 +133,7 @@ def _interp(**attrs):
     return interp
 
 
-def _run_capture(llm, messages, function_calling=True):
+def _run_capture(llm, messages, function_calling=True, **run_kwargs):
     """Run llm.run() with the LLM plumbing stubbed out and return a dict whose
     "params" key holds the params that would be sent to the underlying runner."""
     target = "run_tool_calling_llm" if function_calling else "run_text_llm"
@@ -151,7 +151,7 @@ def _run_capture(llm, messages, function_calling=True):
             with mock.patch(
                 "interpreter.core.llm.llm.tt.trim", side_effect=lambda msgs, **kwargs: msgs
             ):
-                list(llm.run(messages))
+                list(llm.run(messages, **run_kwargs))
     return captured
 
 
@@ -222,6 +222,30 @@ def test_run_includes_optional_llm_params():
     assert params["api_version"] == "2024"
     assert params["max_tokens"] == 100
     assert params["temperature"] == 0.5
+
+
+def test_run_max_tokens_override_is_per_call():
+    """A per-call max_tokens override is sent without mutating the shared limit."""
+    interp = _interp()
+    llm = Llm(interp)
+    llm._is_loaded = True
+    llm.supports_functions = False
+    llm.supports_vision = False
+    llm.max_tokens = 100
+
+    captured = _run_capture(
+        llm,
+        [
+            {"role": "system", "type": "message", "content": "s"},
+            {"role": "user", "type": "message", "content": "ping"},
+        ],
+        function_calling=False,
+        auxiliary_title_request=True,
+        max_tokens=1,
+    )
+
+    assert captured["params"]["max_tokens"] == 1
+    assert llm.max_tokens == 100
 
 
 def test_run_sends_reasoning_effort_to_openrouter():
@@ -439,7 +463,7 @@ def test_load_ollama_downloads_and_pings_model():
     """llm.load for an ollama model pulls it if missing, reads its context
     window, and pings it to force a load."""
     interp = _interp()
-    interp.computer.ai = SimpleNamespace(chat=mock.Mock())
+    interp.computer.ai = SimpleNamespace(_warm_up_ollama=mock.Mock())
     llm = Llm(interp)
     llm.model = "ollama/llama3"
     llm.api_base = "http://ollama:11434"
@@ -462,14 +486,16 @@ def test_load_ollama_downloads_and_pings_model():
     )
     assert llm.context_window == 8192
     assert llm.max_tokens == 1638
-    interp.computer.ai.chat.assert_called_once_with("ping")
+    interp.computer.ai._warm_up_ollama.assert_called_once_with(
+        auxiliary_title_request=False
+    )
     interp.display_message.assert_any_call("*Model loaded.*\n")
 
 
 def test_load_ollama_title_warmup_propagates_interrupt_policy():
-    """Title warm-up passes the auxiliary request policy through the Ollama ping."""
+    """Title warm-up passes the auxiliary request policy to the internal Ollama ping."""
     interp = _interp()
-    interp.computer.ai = SimpleNamespace(chat=mock.Mock())
+    interp.computer.ai = SimpleNamespace(_warm_up_ollama=mock.Mock())
     llm = Llm(interp)
     llm.model = "ollama/llama3"
     llm.api_base = "http://ollama:11434"
@@ -482,15 +508,15 @@ def test_load_ollama_title_warmup_propagates_interrupt_policy():
     with mock.patch("interpreter.core.llm.llm.requests.get", return_value=tags_response):
         llm.load(auxiliary_title_request=True)
 
-    interp.computer.ai.chat.assert_called_once_with(
-        "ping", auxiliary_title_request=True
+    interp.computer.ai._warm_up_ollama.assert_called_once_with(
+        auxiliary_title_request=True
     )
 
 
 def test_load_ollama_title_startup_requests_are_bounded():
     """Title warm-up bounds tags, pull, and show requests with explicit timeouts."""
     interp = _interp()
-    interp.computer.ai = SimpleNamespace(chat=mock.Mock())
+    interp.computer.ai = SimpleNamespace(_warm_up_ollama=mock.Mock())
     llm = Llm(interp)
     llm.model = "ollama/llama3"
     llm.api_base = "http://ollama:11434"
@@ -531,7 +557,7 @@ def test_load_ollama_title_startup_timeout_is_retryable():
     import requests
 
     interp = _interp()
-    interp.computer.ai = SimpleNamespace(chat=mock.Mock())
+    interp.computer.ai = SimpleNamespace(_warm_up_ollama=mock.Mock())
     llm = Llm(interp)
     llm.model = "ollama/llama3"
     llm.api_base = "http://ollama:11434"
@@ -544,14 +570,14 @@ def test_load_ollama_title_startup_timeout_is_retryable():
 
     assert llm._is_loaded is False
     interp.display_message.assert_not_called()
-    interp.computer.ai.chat.assert_not_called()
+    interp.computer.ai._warm_up_ollama.assert_not_called()
 
 
 def test_load_ollama_title_warmup_keyboard_interrupt_propagates():
     """Ctrl-C during title warm-up propagates and restores retryable readiness."""
     interp = _interp()
     interp.computer.ai = SimpleNamespace(
-        chat=mock.Mock(side_effect=KeyboardInterrupt)
+        _warm_up_ollama=mock.Mock(side_effect=KeyboardInterrupt)
     )
     llm = Llm(interp)
     llm.model = "ollama/llama3"
@@ -571,10 +597,10 @@ def test_load_ollama_title_warmup_keyboard_interrupt_propagates():
 
 
 def test_load_ollama_ping_failure_restores_max_tokens_and_readiness():
-    """A failed Ollama warm-up ping restores max_tokens and allows a retry load."""
+    """A failed Ollama warm-up ping preserves max_tokens and allows a retry load."""
     interp = _interp()
     interp.computer.ai = SimpleNamespace(
-        chat=mock.Mock(side_effect=RuntimeError("ping failed"))
+        _warm_up_ollama=mock.Mock(side_effect=RuntimeError("ping failed"))
     )
     llm = Llm(interp)
     llm.model = "ollama/llama3"
@@ -1524,28 +1550,35 @@ def test_function_support_probe_propagates_keyboard_interrupt():
     assert llm.supports_functions is None
 
 
+@pytest.mark.parametrize("failure", [RuntimeError("download failed"), KeyboardInterrupt()])
 @pytest.mark.parametrize(
-    "failure_method, failure",
-    [("post", RuntimeError("pull failed")), ("post", KeyboardInterrupt())],
+    "failing_endpoint, installed_models",
+    [
+        ("pull", []),
+        ("show", [{"name": "llama3:latest"}]),
+    ],
 )
-def test_load_ollama_startup_failure_clears_readiness(failure_method, failure):
+def test_load_ollama_startup_failure_clears_readiness(
+    failing_endpoint, installed_models, failure
+):
     """Pull/show failures during Ollama startup clear readiness so the next call retries."""
     interp = _interp()
-    interp.computer.ai = SimpleNamespace(chat=mock.Mock())
+    interp.computer.ai = SimpleNamespace(_warm_up_ollama=mock.Mock())
     llm = Llm(interp)
     llm.model = "ollama/llama3"
     llm.api_base = "http://ollama:11434"
     tags_response = mock.Mock()
     tags_response.ok = True
-    tags_response.json.return_value = {"models": []}
+    tags_response.json.return_value = {"models": installed_models}
 
     with mock.patch(
         "interpreter.core.llm.llm.requests.get", return_value=tags_response
     ), mock.patch(
         "interpreter.core.llm.llm.requests.post", side_effect=failure
-    ):
+    ) as post:
         with pytest.raises(type(failure)):
             llm.load()
+    assert post.call_args[0][0].endswith(f"/api/{failing_endpoint}")
     assert llm._is_loaded is False
 
 

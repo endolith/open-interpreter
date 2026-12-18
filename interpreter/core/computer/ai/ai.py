@@ -141,7 +141,20 @@ class Ai:
     def __init__(self, computer):
         self.computer = computer
 
-    def chat(self, text, base64=None, auxiliary_title_request=False):
+    def chat(self, text, base64=None):
+        return self._chat(text, base64=base64)
+
+    def _warm_up_ollama(self, auxiliary_title_request=False):
+        """Send the fixed warm-up ping without exposing title conversion to callers."""
+        return self._chat(
+            "ping",
+            auxiliary_title_request=auxiliary_title_request,
+            max_tokens=1,
+        )
+
+    def _chat(
+        self, text, base64=None, *, auxiliary_title_request=False, max_tokens=None
+    ):
         messages = [
             {
                 "role": "system",
@@ -155,9 +168,11 @@ class Ai:
                 {"role": "user", "type": "image", "format": "base64", "content": base64}
             )
         response = ""
-        run_kwargs = (
-            {"auxiliary_title_request": True} if auxiliary_title_request else {}
-        )
+        run_kwargs = {}
+        if auxiliary_title_request:
+            run_kwargs["auxiliary_title_request"] = True
+        if max_tokens is not None:
+            run_kwargs["max_tokens"] = max_tokens
         for chunk in self.computer.interpreter.llm.run(messages, **run_kwargs):
             if "content" in chunk:
                 response += chunk.get("content")

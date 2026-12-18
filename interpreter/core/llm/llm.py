@@ -120,7 +120,7 @@ class Llm:
         # Budget manager powered by LiteLLM
         self.max_budget = None
 
-    def run(self, messages, *, auxiliary_title_request=False):
+    def run(self, messages, *, auxiliary_title_request=False, max_tokens=None):
         """
         We're responsible for formatting the call into the llm.completions object,
         starting with LMC messages in interpreter.messages, going to OpenAI compatible messages into the llm,
@@ -130,6 +130,7 @@ class Llm:
 
         auxiliary_title_request: one-off naming completion — text path only, tight max_tokens,
         and no code-execution system suffix on the prompt.
+        max_tokens: optional per-call output cap without mutating the shared setting.
         """
 
         if not self._is_loaded:
@@ -144,6 +145,7 @@ class Llm:
                 "Warning: max_tokens is larger than context_window. Setting max_tokens to be 0.2 times the context_window."
             )
             self.max_tokens = int(0.2 * self.context_window)
+        effective_max_tokens = self.max_tokens if max_tokens is None else max_tokens
 
         # Assertions
         assert (
@@ -285,11 +287,11 @@ class Llm:
             # One capped output limit drives both the completion request and
             # the prompt budget, so their sum cannot exceed the context window.
             title_output_tokens = (
-                min(int(self.max_tokens), AUXILIARY_TITLE_MAX_TOKENS)
-                if self.max_tokens
+                min(int(effective_max_tokens), AUXILIARY_TITLE_MAX_TOKENS)
+                if effective_max_tokens
                 else AUXILIARY_TITLE_MAX_TOKENS
             )
-            if self.context_window and self.max_tokens:
+            if self.context_window and effective_max_tokens:
                 title_prompt_budget = (
                     self.context_window - title_output_tokens - 25
                 )
@@ -320,11 +322,11 @@ class Llm:
 
         # Trim messages
         try:
-            if self.context_window and self.max_tokens:
+            if self.context_window and effective_max_tokens:
                 reserved_output_tokens = (
                     title_output_tokens
                     if auxiliary_title_request
-                    else self.max_tokens
+                    else effective_max_tokens
                 )
                 if auxiliary_title_request:
                     trim_to_be_this_many_tokens = title_prompt_budget
@@ -346,7 +348,7 @@ class Llm:
                         system_message=system_message,
                         max_tokens=trim_to_be_this_many_tokens,
                     )
-            elif self.context_window and not self.max_tokens:
+            elif self.context_window and not effective_max_tokens:
                 # Just trim to the context window if max_tokens not set. A
                 # title request still gets a completion back (capped above), so
                 # its prompt has to leave room for one or the provider rejects
@@ -459,8 +461,8 @@ Continuing...
             params["api_base"] = self.api_base
         if self.api_version:
             params["api_version"] = self.api_version
-        if self.max_tokens:
-            params["max_tokens"] = self.max_tokens
+        if effective_max_tokens:
+            params["max_tokens"] = effective_max_tokens
         if self.temperature is not None:
             params["temperature"] = self.temperature
         if self.reasoning_effort:
@@ -606,20 +608,13 @@ Continuing...
                 model_name = model_name.replace(":latest", "")
                 print(f"Loading {model_name}...\n")
 
-                old_max_tokens = self.max_tokens
-                self.max_tokens = 1
                 try:
-                    ping_kwargs = (
-                        {"auxiliary_title_request": True}
-                        if auxiliary_title_request
-                        else {}
+                    self.interpreter.computer.ai._warm_up_ollama(
+                        auxiliary_title_request=auxiliary_title_request
                     )
-                    self.interpreter.computer.ai.chat("ping", **ping_kwargs)
                 except BaseException:
                     self._is_loaded = False
                     raise
-                finally:
-                    self.max_tokens = old_max_tokens
 
                 self.interpreter.display_message("*Model loaded.*\n")
 
