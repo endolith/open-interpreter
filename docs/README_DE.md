@@ -278,7 +278,7 @@ Im interaktiven Modus können Sie die folgenden Befehle nutzen, um Ihre Erfahrun
 - `%tokens [Prompt]`: (_Experimentell_) Berechnet die Tokens, die mit dem nächsten Prompt als Kontext gesendet werden, und schätzt deren Kosten. Optional werden Tokens und geschätzte Kosten eines `Prompt` berechnet, wenn einer angegeben ist. Stützt sich auf [LiteLLMs `cost_per_token()`-Methode](https://docs.litellm.ai/docs/completion/token_usage#2-cost_per_token) für geschätzte Kosten.
 - `%jupyter`: Exportiert die Konversation in eine Jupyter-Notebook-Datei.
 - `%markdown [Pfad]`: Exportiert die Konversation in einen angegebenen Markdown-Pfad. Wenn kein Pfad angegeben ist, wird sie im Downloads-Ordner mit einem generierten Konversationsnamen gespeichert.
-- `%rename [Titel]`: Benennt die gespeicherte Konversations-JSON-Datei auf der Festplatte um. Ohne Titel erzeugt das Modell einen Titel aus dem verfügbaren Transkript (gefiltert und begrenzt wie beim automatischen Titel). Mit Text wird dieser Titel für einen Dateinamen bereinigt und kann gekürzt werden, um das Dateisystemlimit einzuhalten.
+- `%rename [Titel]`: Benennt die gespeicherte Konversations-JSON-Datei auf der Festplatte um. Ohne Titel erzeugt das Modell einen Titel aus dem verfügbaren Transkript (mit derselben Filterung wie beim automatischen Titel, kann aber mehr der Konversation einbeziehen: bis zu 250.000 Zeichen statt 12.000 beim automatischen Titel). Mit Text wird dieser Titel für einen Dateinamen bereinigt und kann gekürzt werden, um das Dateisystemlimit einzuhalten.
 - `%info`: Zeigt System- und Interpreter-Informationen an.
 - `%help`: Zeigt die Hilfemeldung an.
 
