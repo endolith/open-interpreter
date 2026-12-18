@@ -1,3 +1,4 @@
+import contextvars
 import json
 import os
 import subprocess
@@ -8,6 +9,12 @@ from datetime import datetime
 from ..core.utils.system_debug_info import system_info
 from .utils.count_tokens import count_messages_tokens
 from .utils.export_to_markdown import export_to_markdown
+
+# Per-invocation rename outcome for KeyboardInterrupt handling without a shared
+# interpreter-wide flag that a concurrent rename could overwrite.
+_conversation_rename_state = contextvars.ContextVar(
+    "conversation_rename_state", default=None
+)
 
 
 def handle_undo(self, arguments):
@@ -321,6 +328,8 @@ def jupyter(self, arguments):
 
 def handle_rename_conversation(self, arguments):
     title = arguments.strip()
+    rename_state = {"committed": False}
+    token = _conversation_rename_state.set(rename_state)
     try:
         if title:
             self.rename_conversation_file_from_llm_title(manual_title=title)
@@ -328,10 +337,13 @@ def handle_rename_conversation(self, arguments):
             self.rename_conversation_file_from_llm_title(use_full_transcript=True)
     except KeyboardInterrupt:
         # A cancel while waiting for title generation returns to the prompt
-        # instead of tearing down the session. Once the core reports that the
-        # move committed, an interrupt during the final message is not a cancel.
-        if not getattr(self, "_conversation_rename_committed", False):
+        # instead of tearing down the session. Once this invocation reports that
+        # the move committed, an interrupt during the final message is not a
+        # cancel.
+        if not rename_state["committed"]:
             self.display_message("> Rename cancelled.")
+    finally:
+        _conversation_rename_state.reset(token)
     print("")
 
 

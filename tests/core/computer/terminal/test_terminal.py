@@ -287,12 +287,34 @@ def test_streaming_run_close_stops_languages():
         yield {"type": "console", "format": "output", "content": "x"}
         yield {"type": "console", "format": "output", "content": "y"}
 
-    terminal._active_languages["fake"] = SimpleNamespace(run=hanging_run)
+    language = SimpleNamespace(run=hanging_run, stop=mock.Mock())
+    terminal._active_languages["fake"] = language
     stream = terminal._streaming_run("fake", "x", display=False)
     assert next(stream)["content"] == "x"
-    with mock.patch.object(terminal, "stop") as stop:
-        stream.close()
-    stop.assert_called_once_with()
+    stream.close()
+    language.stop.assert_called_once_with()
+
+
+def test_stale_streaming_run_close_does_not_stop_replacement_run():
+    """A superseded run closing must not interrupt the newer run of the language."""
+    terminal = Terminal(computer=_bare_computer())
+
+    def hanging_run(code):
+        yield {"type": "console", "format": "output", "content": "x"}
+        yield {"type": "console", "format": "output", "content": "y"}
+
+    language = SimpleNamespace(run=hanging_run, stop=mock.Mock())
+    terminal._active_languages["fake"] = language
+    stream_a = terminal._streaming_run("fake", "a", display=False)
+    assert next(stream_a)["content"] == "x"
+    stream_b = terminal._streaming_run("fake", "b", display=False)
+    assert next(stream_b)["content"] == "x"
+
+    stream_a.close()
+    language.stop.assert_not_called()
+
+    stream_b.close()
+    language.stop.assert_called_once_with()
 
 
 def test_terminate_skips_none_languages_and_clears():

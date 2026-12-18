@@ -742,10 +742,16 @@ def test_handle_rename_conversation_survives_a_keyboard_interrupt(
 
 
 def test_handle_rename_conversation_does_not_cancel_after_commit():
-    """An interrupt after the core committed the rename is not reported as cancelled."""
-    interpreter = _interpreter(_conversation_rename_committed=True)
+    """An interrupt after this invocation committed the rename is not a cancel."""
+
+    def commit_then_interrupt(**_kwargs):
+        state = magic_commands._conversation_rename_state.get()
+        state["committed"] = True
+        raise KeyboardInterrupt
+
+    interpreter = _interpreter()
     interpreter.rename_conversation_file_from_llm_title = mock.Mock(
-        side_effect=KeyboardInterrupt
+        side_effect=commit_then_interrupt
     )
 
     magic_commands.handle_rename_conversation(interpreter, "My title")

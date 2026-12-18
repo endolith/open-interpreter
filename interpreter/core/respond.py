@@ -1,4 +1,5 @@
 import json
+import contextlib
 import os
 import re
 import time
@@ -32,7 +33,7 @@ def _pending_code_message(messages):
     return None
 
 
-def respond(interpreter):
+def respond(interpreter, stream_owner=None):
     """
     Yields chunks.
     Responds until it decides not to run any more code or say anything else.
@@ -40,7 +41,8 @@ def respond(interpreter):
 
     last_unsupported_code = ""
     insert_loop_message = False
-    stream_owner = getattr(interpreter, "_conversation_owner", None)
+    if stream_owner is None:
+        stream_owner = getattr(interpreter, "_conversation_owner", None)
 
     def still_current():
         # A response stream that was reset/replaced must not run code or mutate
@@ -506,39 +508,44 @@ def respond(interpreter):
                 )
             loop_breakers = interpreter.loop_breakers
 
-            if (
-                interpreter.loop
-                and llm_made_progress
-                and interpreter.messages
-                and interpreter.messages[-1].get("role", "") == "assistant"
-                and not any(
-                    task_status in interpreter.messages[-1].get("content", "")
-                    for task_status in loop_breakers
-                )
-            ):
+            conversation_lock = getattr(interpreter, "_conversation_lock", None)
+            with conversation_lock or contextlib.nullcontext():
                 if not still_current():
                     return
-                # Remove past loop_message messages
-                interpreter.messages = [
-                    message
-                    for message in interpreter.messages
-                    if message.get("content", "") != loop_message
-                ]
-                # Combine adjacent assistant messages, so hopefully it learns to just keep going!
-                combined_messages = []
-                for message in interpreter.messages:
-                    if (
-                        combined_messages
-                        and message["role"] == "assistant"
-                        and combined_messages[-1]["role"] == "assistant"
-                        and message["type"] == "message"
-                        and combined_messages[-1]["type"] == "message"
-                    ):
-                        combined_messages[-1]["content"] += "\n" + message["content"]
-                    else:
-                        combined_messages.append(message)
-                interpreter.messages = combined_messages
-
+                loop_ready = bool(
+                    interpreter.loop
+                    and llm_made_progress
+                    and interpreter.messages
+                    and interpreter.messages[-1].get("role", "") == "assistant"
+                    and not any(
+                        task_status in interpreter.messages[-1].get("content", "")
+                        for task_status in loop_breakers
+                    )
+                )
+                if loop_ready:
+                    # Remove past loop_message messages
+                    interpreter.messages = [
+                        message
+                        for message in interpreter.messages
+                        if message.get("content", "") != loop_message
+                    ]
+                    # Combine adjacent assistant messages, so hopefully it learns to just keep going!
+                    combined_messages = []
+                    for message in interpreter.messages:
+                        if (
+                            combined_messages
+                            and message["role"] == "assistant"
+                            and combined_messages[-1]["role"] == "assistant"
+                            and message["type"] == "message"
+                            and combined_messages[-1]["type"] == "message"
+                        ):
+                            combined_messages[-1]["content"] += (
+                                "\n" + message["content"]
+                            )
+                        else:
+                            combined_messages.append(message)
+                    interpreter.messages = combined_messages
+            if loop_ready:
                 # Send model the loop_message:
                 insert_loop_message = True
 

@@ -2,6 +2,7 @@
 This file defines the Interpreter class.
 It's the main file. `from interpreter import interpreter` will import an instance of this class.
 """
+import contextvars
 import hashlib
 import json
 import logging
@@ -14,6 +15,7 @@ from datetime import datetime
 
 import psutil
 
+from ..terminal_interface.magic_commands import _conversation_rename_state
 from ..terminal_interface.local_setup import local_setup
 from ..terminal_interface.terminal_interface import terminal_interface
 from ..terminal_interface.utils.display_markdown_message import display_markdown_message
@@ -59,11 +61,12 @@ class _StreamOwner:
     cancelling the stream that replaced it.
     """
 
-    __slots__ = ("response_cancelled", "response_failed")
+    __slots__ = ("response_cancelled", "response_failed", "result_messages")
 
     def __init__(self):
         self.response_cancelled = False
         self.response_failed = False
+        self.result_messages = []
 
 
 def _conversation_title_transcript_trim_to_cap(body, cap):
@@ -208,7 +211,9 @@ class OpenInterpreter:
         # down cannot save over the conversation that replaced it.
         self._conversation_owner = None
         self._conversation_lock = threading.RLock()
-        self._conversation_rename_committed = False
+        self._pending_chat_thread = None
+        self._pending_chat_lock = threading.Lock()
+        self._stream_result = threading.local()
         self.conversation_history_path = conversation_history_path
         self.conversation_filename = conversation_filename
         self._conversation_title_upgraded = False
@@ -249,15 +254,23 @@ class OpenInterpreter:
     def wait(self):
         # A non-blocking chat returns before its thread claims ownership, so
         # wait must join that thread instead of observing responding only.
-        pending_thread = getattr(self, "_pending_chat_thread", None)
+        with self._pending_chat_lock:
+            pending_thread = self._pending_chat_thread
         if pending_thread is not None and pending_thread is not threading.current_thread():
             pending_thread.join()
-            if getattr(self, "_pending_chat_thread", None) is pending_thread:
-                self._pending_chat_thread = None
+            with self._pending_chat_lock:
+                if self._pending_chat_thread is pending_thread:
+                    self._pending_chat_thread = None
         while self.responding:
             time.sleep(0.2)
         # Return new messages
         return self.messages[self.last_messages_count :]
+
+    @staticmethod
+    def _same_directory(first, second):
+        return os.path.normcase(os.path.abspath(first)) == os.path.normcase(
+            os.path.abspath(second)
+        )
 
     @property
     def max_output(self):
@@ -513,7 +526,7 @@ class OpenInterpreter:
             with open(reservation_path, "rb") as f:
                 raw = f.read(1024)
         except FileNotFoundError:
-            return True
+            return False
         except OSError:
             return False
         if not raw:
@@ -560,14 +573,42 @@ class OpenInterpreter:
         if not self._reservation_owner_is_dead(reservation_path):
             return False
         reap_path = self._stale_reservation_reap_path(reservation_path)
+        while True:
+            try:
+                reap_fd = os.open(reap_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            except FileExistsError:
+                # Recover a takeover lock abandoned by a dead reaper. Empty or
+                # legacy locks without owner metadata are left alone.
+                if not self._reservation_owner_is_dead(reap_path):
+                    return False
+                try:
+                    os.unlink(reap_path)
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    return False
+                continue
+            except OSError:
+                return False
+            break
         try:
-            reap_fd = os.open(reap_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except OSError:
-            return False
-        try:
+            try:
+                self._write_reservation_metadata(reap_fd)
+            except BaseException:
+                try:
+                    os.close(reap_fd)
+                except OSError:
+                    pass
+                try:
+                    os.unlink(reap_path)
+                except OSError:
+                    pass
+                return False
             os.close(reap_fd)
             # Re-check after taking the takeover lock: another reaper may have
-            # died/left a fresh sentinel or removed it already.
+            # died/left a fresh sentinel or removed it already. A missing
+            # sentinel is not ours to unlink; the caller retries exclusive
+            # creation instead.
             if not self._reservation_owner_is_dead(reservation_path):
                 return False
             try:
@@ -600,18 +641,17 @@ class OpenInterpreter:
             try:
                 fd = os.open(reservation_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             except FileExistsError:
+                if not os.path.lexists(reservation_path):
+                    continue
                 if self._clear_stale_reservation(reservation_path):
+                    continue
+                if not os.path.lexists(reservation_path):
                     continue
                 return None
             break
         try:
             try:
-                metadata = {
-                    "pid": os.getpid(),
-                    "host": socket.gethostname(),
-                    "created": psutil.Process(os.getpid()).create_time(),
-                }
-                os.write(fd, json.dumps(metadata).encode("utf-8"))
+                self._write_reservation_metadata(fd)
             finally:
                 os.close(fd)
         except BaseException:
@@ -621,6 +661,22 @@ class OpenInterpreter:
                 pass
             raise
         return reservation_path
+
+    @staticmethod
+    def _write_reservation_metadata(fd):
+        """Write complete owner metadata; short writes must not leave invalid JSON."""
+        metadata = {
+            "pid": os.getpid(),
+            "host": socket.gethostname(),
+            "created": psutil.Process(os.getpid()).create_time(),
+        }
+        data = json.dumps(metadata).encode("utf-8")
+        offset = 0
+        while offset < len(data):
+            written = os.write(fd, data[offset:])
+            if written <= 0:
+                raise OSError("Incomplete reservation metadata write")
+            offset += written
 
     def _reserve_replacement_conversation(self, final_path):
         """Reserve a sibling name for a conversation whose file was replaced.
@@ -666,6 +722,12 @@ class OpenInterpreter:
                 suffix=".json.reserve",
                 dir=self.conversation_history_path,
             )
+            try:
+                self._write_reservation_metadata(fd)
+            except BaseException:
+                os.close(fd)
+                self._release_conversation_reservation(reserved)
+                raise
             os.close(fd)
             candidate = os.path.basename(reserved)[: -len(".reserve")]
             if os.path.lexists(os.path.join(self.conversation_history_path, candidate)):
@@ -742,8 +804,8 @@ class OpenInterpreter:
         ``manual_title``, uses that string directly after filename sanitization.
         """
         manual = (manual_title or "").strip()
+        rename_state = _conversation_rename_state.get()
         with self._conversation_lock:
-            self._conversation_rename_committed = False
             if not self.conversation_history:
                 self.display_message("> Cannot rename: conversation history is disabled.")
                 return False
@@ -759,9 +821,8 @@ class OpenInterpreter:
             # input together. A reset or new stream between these reads could
             # otherwise mix two conversations into one move.
             source_filename = self.conversation_filename
-            old_path = os.path.join(
-                self.conversation_history_path, source_filename
-            )
+            source_directory = self.conversation_history_path
+            old_path = os.path.join(source_directory, source_filename)
             source_identity = self._conversation_file_identity
             source_messages = self.messages
             transcript = None
@@ -820,7 +881,7 @@ class OpenInterpreter:
             self.display_message("> Filename unchanged after sanitization.")
             return False
 
-        new_path = os.path.join(self.conversation_history_path, new_filename)
+        new_path = os.path.join(source_directory, new_filename)
         try:
             reservation_path = self._reserve_conversation_path(new_path)
         except OSError as e:
@@ -863,6 +924,14 @@ class OpenInterpreter:
                             "generated; not renaming."
                         )
                         return False
+                    if not self._same_directory(
+                        self.conversation_history_path, source_directory
+                    ):
+                        self.display_message(
+                            "> The conversation history directory changed while "
+                            "its title was generated; not renaming."
+                        )
+                        return False
                     current_identity = self._conversation_file_identity_at(old_path)
                     if current_identity != source_identity:
                         self.display_message(
@@ -878,16 +947,41 @@ class OpenInterpreter:
                             "> A conversation with that title already exists."
                         )
                         return False
+                    committed = False
                     try:
-                        os.replace(old_path, new_path)
-                    except OSError as e:
-                        self.display_message(
-                            f"> Could not rename conversation file: {e}"
+                        try:
+                            os.replace(old_path, new_path)
+                        except OSError as e:
+                            self.display_message(
+                                f"> Could not rename conversation file: {e}"
+                            )
+                            return False
+                        self._set_conversation_filename(
+                            new_filename, current_identity
                         )
-                        return False
-                    self._set_conversation_filename(new_filename, current_identity)
-                    self._conversation_rename_committed = True
-                    self._conversation_title_upgraded = True
+                        committed = True
+                        if rename_state is not None:
+                            rename_state["committed"] = True
+                        self._conversation_title_upgraded = True
+                    except BaseException as exc:
+                        # Ctrl-C can land after os.replace moved the file but
+                        # before the in-memory name was updated. Reconcile the
+                        # move while both reservations are still held.
+                        if not committed and not os.path.lexists(old_path):
+                            moved_identity = self._conversation_file_identity_at(
+                                new_path
+                            )
+                            if moved_identity == source_identity:
+                                self._set_conversation_filename(
+                                    new_filename, moved_identity
+                                )
+                                committed = True
+                                if rename_state is not None:
+                                    rename_state["committed"] = True
+                                self._conversation_title_upgraded = True
+                        if isinstance(exc, KeyboardInterrupt):
+                            exc.rename_committed = committed
+                        raise
             finally:
                 source_error = self._release_conversation_reservation(
                     source_reservation_path
@@ -922,6 +1016,7 @@ class OpenInterpreter:
         and the title transcript must come from it rather than from a live list
         a newer stream may already have appended to.
         """
+        source_directory = os.path.dirname(final_path)
         with self._conversation_lock:
             if self.offline or self._conversation_title_upgraded:
                 return
@@ -990,7 +1085,7 @@ class OpenInterpreter:
                 )
             collision_index += 1
 
-            new_path = os.path.join(self.conversation_history_path, new_filename)
+            new_path = os.path.join(source_directory, new_filename)
             try:
                 reservation_path = self._reserve_conversation_path(new_path)
             except OSError:
@@ -1020,6 +1115,10 @@ class OpenInterpreter:
                         if os.path.lexists(new_path):
                             continue
                         if self.conversation_filename != os.path.basename(final_path):
+                            return
+                        if not self._same_directory(
+                            self.conversation_history_path, source_directory
+                        ):
                             return
                         if self.messages is not source_messages:
                             return
@@ -1079,18 +1178,28 @@ class OpenInterpreter:
                 chat_thread = threading.Thread(
                     target=self.chat, args=(message, display, stream, True)
                 )  # True as in blocking = True
-                self._pending_chat_thread = chat_thread
-                chat_thread.start()
+                with self._pending_chat_lock:
+                    self._pending_chat_thread = chat_thread
+                    try:
+                        chat_thread.start()
+                    except BaseException:
+                        if self._pending_chat_thread is chat_thread:
+                            self._pending_chat_thread = None
+                        raise
                 return
 
             if stream:
                 return self._streaming_chat(message=message, display=display)
 
             # If stream=False, *pull* from the stream.
+            self._stream_result.messages = None
             for _ in self._streaming_chat(message=message, display=display):
                 pass
 
-            # Return new messages
+            # Return the accepted turn's captured slice rather than reading the
+            # live count after ownership was released to another turn.
+            if self._stream_result.messages is not None:
+                return self._stream_result.messages
             return self.messages[self.last_messages_count :]
 
         except GeneratorExit:
@@ -1156,6 +1265,12 @@ class OpenInterpreter:
                 suffix=".json.reserve",
                 dir=self.conversation_history_path,
             )
+            try:
+                self._write_reservation_metadata(fd)
+            except BaseException:
+                os.close(fd)
+                self._release_conversation_reservation(reservation_path)
+                raise
             os.close(fd)
             candidate = os.path.basename(reservation_path)[: -len(".reserve")]
             candidate_path = os.path.join(self.conversation_history_path, candidate)
@@ -1284,7 +1399,7 @@ class OpenInterpreter:
                     self.responding = False
                 raise
 
-    def _streaming_chat(self, message=None, display=True):
+    def _streaming_chat(self, message=None, display=True, stream_owner=None):
         # Sometimes a little more code -> a much better experience!
         # Display mode actually runs interpreter.chat(display=False, stream=True) from within the terminal_interface.
         # wraps the vanilla .chat(display=False) generator in a display.
@@ -1295,7 +1410,8 @@ class OpenInterpreter:
 
         # One-off message
         if message or message == "":
-            stream_owner = _StreamOwner()
+            if stream_owner is None:
+                stream_owner = _StreamOwner()
             (
                 reservation_path,
                 allocated_filename,
@@ -1318,7 +1434,13 @@ class OpenInterpreter:
             saved_messages = None
             try:
                 # This is where it all happens!
-                for chunk in self._respond_and_store():
+                try:
+                    respond_iter = self._respond_and_store(stream_owner=stream_owner)
+                except TypeError as exc:
+                    if "stream_owner" not in str(exc):
+                        raise
+                    respond_iter = self._respond_and_store()
+                for chunk in respond_iter:
                     response_started = True
                     yield chunk
                 completed = (
@@ -1399,15 +1521,31 @@ class OpenInterpreter:
                             # rename or save owns the path: save under a free
                             # sibling instead of overwriting it.
                             path_reserved_elsewhere = False
-                            if reservation_path is None:
-                                reservation_path = self._reserve_conversation_path(
-                                    final_path
-                                )
-                                if reservation_path is None:
-                                    path_reserved_elsewhere = True
-                                else:
-                                    reserved_path = final_path
                             on_disk = self._conversation_file_identity_at(final_path)
+                            in_place_save = False
+                            if reservation_path is None:
+                                try:
+                                    reservation_path = self._reserve_conversation_path(
+                                        final_path
+                                    )
+                                except OSError:
+                                    # A directory that refuses new entries must
+                                    # not prevent updating an already saved file
+                                    # the caller can still open for writing (the
+                                    # behavior of a plain in-place save).
+                                    if (
+                                        not allocated_filename
+                                        and on_disk is not None
+                                        and on_disk == self._conversation_file_identity
+                                    ):
+                                        in_place_save = True
+                                    else:
+                                        raise
+                                else:
+                                    if reservation_path is None:
+                                        path_reserved_elsewhere = True
+                                    else:
+                                        reserved_path = final_path
                             # A name allocated by this call is only committed once
                             # the JSON lands on disk. If the save fails, forget it:
                             # the reservation is released below, so a retry must
@@ -1415,9 +1553,12 @@ class OpenInterpreter:
                             # replacing whichever conversation takes the freed one.
                             first_save = allocated_filename and on_disk is None
                             replacement_filename = None
-                            if path_reserved_elsewhere or (
-                                not first_save
-                                and on_disk != self._conversation_file_identity
+                            if not in_place_save and (
+                                path_reserved_elsewhere
+                                or (
+                                    not first_save
+                                    and on_disk != self._conversation_file_identity
+                                )
                             ):
                                 # Another process replaced this conversation's
                                 # file while it was open (or a retargeted stream
@@ -1449,30 +1590,66 @@ class OpenInterpreter:
                                     on_disk = None
                             committed = False
                             try:
-                                fd, tmp_path = tempfile.mkstemp(
-                                    prefix=".tmp-",
-                                    suffix=".tmp",
-                                    dir=self.conversation_history_path,
-                                )
-                                try:
-                                    with os.fdopen(fd, "w", encoding="utf-8") as f:
-                                        json.dump(self.messages, f)
-                                        file_stat = os.fstat(f.fileno())
-                                    file_identity = (
-                                        file_stat.st_dev,
-                                        file_stat.st_ino,
-                                    )
-                                    os.replace(tmp_path, final_path)
+                                if in_place_save:
+                                    fd = os.open(final_path, os.O_WRONLY)
+                                    try:
+                                        file_stat = os.fstat(fd)
+                                        file_identity = (
+                                            file_stat.st_dev,
+                                            file_stat.st_ino,
+                                        )
+                                        if file_identity != on_disk:
+                                            raise OSError(
+                                                "Conversation file was replaced while saving."
+                                            )
+                                        os.ftruncate(fd, 0)
+                                        handle = os.fdopen(fd, "w", encoding="utf-8")
+                                        fd = None
+                                        with handle as f:
+                                            json.dump(self.messages, f)
+                                    finally:
+                                        if fd is not None:
+                                            os.close(fd)
                                     committed = True
                                     self._set_conversation_filename(
-                                        replacement_filename
-                                        if replacement_filename is not None
-                                        else self.conversation_filename,
-                                        file_identity,
+                                        self.conversation_filename, file_identity
                                     )
-                                finally:
-                                    if os.path.exists(tmp_path):
-                                        os.unlink(tmp_path)
+                                else:
+                                    fd, tmp_path = tempfile.mkstemp(
+                                        prefix=".tmp-",
+                                        suffix=".tmp",
+                                        dir=self.conversation_history_path,
+                                    )
+                                    try:
+                                        with os.fdopen(
+                                            fd, "w", encoding="utf-8"
+                                        ) as f:
+                                            json.dump(self.messages, f)
+                                            file_stat = os.fstat(f.fileno())
+                                        file_identity = (
+                                            file_stat.st_dev,
+                                            file_stat.st_ino,
+                                        )
+                                        if os.path.lexists(final_path):
+                                            # Match the plain open(..., "w")
+                                            # contract: replacing a directory
+                                            # entry must not bypass write access
+                                            # to the existing conversation file.
+                                            permission_fd = os.open(
+                                                final_path, os.O_WRONLY
+                                            )
+                                            os.close(permission_fd)
+                                        os.replace(tmp_path, final_path)
+                                        committed = True
+                                        self._set_conversation_filename(
+                                            replacement_filename
+                                            if replacement_filename is not None
+                                            else self.conversation_filename,
+                                            file_identity,
+                                        )
+                                    finally:
+                                        if os.path.exists(tmp_path):
+                                            os.unlink(tmp_path)
                                 saved_filename = self.conversation_filename
                                 saved_path = final_path
                                 saved_identity = file_identity
@@ -1510,8 +1687,12 @@ class OpenInterpreter:
                     self._release_conversation_reservation(reservation_path)
                     with self._conversation_lock:
                         if self._conversation_owner is stream_owner:
+                            stream_owner.result_messages = list(
+                                self.messages[self.last_messages_count :]
+                            )
                             self._conversation_owner = None
                             self.responding = False
+                self._stream_result.messages = stream_owner.result_messages
             if completed and self.conversation_history and saved_path is not None:
                 self._maybe_upgrade_conversation_title(
                     saved_path,
@@ -1524,7 +1705,7 @@ class OpenInterpreter:
             "`interpreter.chat()` requires a display. Set `display=True` or pass a message into `interpreter.chat(message)`."
         )
 
-    def _respond_and_store(self):
+    def _respond_and_store(self, stream_owner=None):
         """
         Pulls from the respond stream, adding delimiters. Some things, like active_line, console, confirmation... these act specially.
         Also assembles new messages and adds them to `self.messages`.
@@ -1542,17 +1723,28 @@ class OpenInterpreter:
             return False
 
         last_flag_base = None
-        stream_owner = self._conversation_owner
+        if stream_owner is None:
+            stream_owner = self._conversation_owner
 
         def owns_stream():
             # Direct callers (tests, async) have no stream owner token; the
-            # real streaming path captures its token when the response starts.
+            # real streaming path captures its accepted token when it starts.
             return stream_owner is None or self._conversation_owner is stream_owner
 
         try:
-            for chunk in respond(self):
+            with self._conversation_lock:
                 if not owns_stream():
                     return
+            try:
+                respond_iter = respond(self, stream_owner=stream_owner)
+            except TypeError as exc:
+                if "stream_owner" not in str(exc):
+                    raise
+                respond_iter = respond(self)
+            for chunk in respond_iter:
+                with self._conversation_lock:
+                    if not owns_stream():
+                        return
                 # For async usage
                 if hasattr(self, "stop_event") and self.stop_event.is_set():
                     print("Open Interpreter stopping.")
@@ -1567,15 +1759,18 @@ class OpenInterpreter:
                     and chunk.get("content", "") == None
                 ):
                     # If output wasn't yet produced, add an empty output
-                    if self.messages[-1]["role"] != "computer":
-                        self.messages.append(
-                            {
-                                "role": "computer",
-                                "type": "console",
-                                "format": "output",
-                                "content": "",
-                            }
-                        )
+                    with self._conversation_lock:
+                        if not owns_stream():
+                            return
+                        if self.messages[-1]["role"] != "computer":
+                            self.messages.append(
+                                {
+                                    "role": "computer",
+                                    "type": "console",
+                                    "format": "output",
+                                    "content": "",
+                                }
+                            )
 
                 # Handle the special "confirmation" chunk, which neither triggers a flag or creates a message
                 if chunk["type"] == "confirmation":
@@ -1603,19 +1798,23 @@ class OpenInterpreter:
                 # to that assistant code message. Storing it as its own message
                 # splits the code block and can leave only the tail selected
                 # for execution.
-                if (
-                    chunk.get("content") == ""
-                    and chunk.get("reasoning_content")
-                    and self.messages
-                    and self.messages[-1].get("role") == "assistant"
-                    and self.messages[-1].get("type") == "code"
-                ):
-                    self.messages[-1]["reasoning_content"] = (
-                        self.messages[-1].get("reasoning_content", "")
-                        + chunk["reasoning_content"]
-                    )
-                    yield chunk.copy()
-                    continue
+                if chunk.get("content") == "" and chunk.get("reasoning_content"):
+                    with self._conversation_lock:
+                        if not owns_stream():
+                            return
+                        handled_reasoning = bool(
+                            self.messages
+                            and self.messages[-1].get("role") == "assistant"
+                            and self.messages[-1].get("type") == "code"
+                        )
+                        if handled_reasoning:
+                            self.messages[-1]["reasoning_content"] = (
+                                self.messages[-1].get("reasoning_content", "")
+                                + chunk["reasoning_content"]
+                            )
+                    if handled_reasoning:
+                        yield chunk.copy()
+                        continue
 
                 # Check if the chunk's role, type, and format (if present) match the last_flag_base
                 if (
@@ -1635,24 +1834,27 @@ class OpenInterpreter:
                     # If they match, append the chunk's content to the current message's content
                     # (Except active_line, which shouldn't be stored)
                     if not is_ephemeral(chunk):
-                        if any(
-                            [
-                                (property in self.messages[-1])
-                                and (
-                                    self.messages[-1].get(property)
-                                    != chunk.get(property)
-                                )
-                                for property in ["role", "type", "format"]
-                            ]
-                        ):
-                            self.messages.append(chunk.copy())
-                        else:
-                            self.messages[-1]["content"] += chunk["content"]
-                            if chunk.get("reasoning_content"):
-                                self.messages[-1]["reasoning_content"] = (
-                                    self.messages[-1].get("reasoning_content", "")
-                                    + chunk["reasoning_content"]
-                                )
+                        with self._conversation_lock:
+                            if not owns_stream():
+                                return
+                            if any(
+                                [
+                                    (property in self.messages[-1])
+                                    and (
+                                        self.messages[-1].get(property)
+                                        != chunk.get(property)
+                                    )
+                                    for property in ["role", "type", "format"]
+                                ]
+                            ):
+                                self.messages.append(chunk.copy())
+                            else:
+                                self.messages[-1]["content"] += chunk["content"]
+                                if chunk.get("reasoning_content"):
+                                    self.messages[-1]["reasoning_content"] = (
+                                        self.messages[-1].get("reasoning_content", "")
+                                        + chunk["reasoning_content"]
+                                    )
                 else:
                     # If they don't match, yield a end message for the last message type and a start message for the new one
                     if last_flag_base:
@@ -1669,28 +1871,34 @@ class OpenInterpreter:
                     # The consumer can reset/start a replacement while this
                     # start marker is suspended; never append its pending chunk
                     # to the replacement's live conversation.
-                    if not owns_stream():
-                        return
-                    # Add the chunk as a new message
-                    if not is_ephemeral(chunk):
-                        self.messages.append(chunk.copy())
+                    with self._conversation_lock:
+                        if not owns_stream():
+                            return
+                        # Add the chunk as a new message
+                        if not is_ephemeral(chunk):
+                            self.messages.append(chunk.copy())
 
                 # Truncate the stored output before yielding control so an
                 # early-close save persists the same text as a completed
                 # stream; the streamed delta stays untruncated.
                 if chunk["type"] == "console" and chunk["format"] == "output":
-                    self.messages[-1]["content"] = truncate_output(
-                        self.messages[-1]["content"],
-                        self.max_output,
-                        add_scrollbars=self.computer.import_computer_api,  # I consider scrollbars to be a computer API thing
-                    )
+                    with self._conversation_lock:
+                        if not owns_stream():
+                            return
+                        self.messages[-1]["content"] = truncate_output(
+                            self.messages[-1]["content"],
+                            self.max_output,
+                            add_scrollbars=self.computer.import_computer_api,  # I consider scrollbars to be a computer API thing
+                        )
 
                 # Yield a copy so consumers keep incremental deltas; self.messages
                 # accumulates content on its own dicts (see issue #73).
                 yield chunk.copy()
 
             # Yield a final end flag
-            if last_flag_base and owns_stream():
+            with self._conversation_lock:
+                still_owner = owns_stream()
+            if last_flag_base and still_owner:
                 yield {**last_flag_base, "end": True}
         except GeneratorExit:
             raise  # gotta pass this up!

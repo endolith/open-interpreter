@@ -476,3 +476,15 @@ def test_wait_joins_non_blocking_chat_thread_before_returning():
     assert messages == [
         {"role": "assistant", "type": "message", "content": "reply"}
     ]
+
+
+def test_wait_ignores_nonblocking_thread_that_failed_to_start():
+    """A launch failure clears pending thread state so wait() never joins it."""
+    interpreter = OpenInterpreter()
+    with mock.patch(
+        "threading.Thread.start", side_effect=RuntimeError("cannot start")
+    ):
+        with pytest.raises(RuntimeError, match="cannot start"):
+            interpreter.chat(message="hello", blocking=False)
+    assert interpreter._pending_chat_thread is None
+    assert interpreter.wait() == []

@@ -5,6 +5,8 @@ import logging
 import os
 import socket
 import tempfile
+import threading
+from types import SimpleNamespace
 from datetime import datetime
 from pathlib import Path
 from unittest import mock
@@ -2666,6 +2668,9 @@ def test_streaming_chat_setup_failure_removes_appended_dict(tmp_path):
         next(oi._streaming_chat(message=submitted, display=False))
 
     assert oi.messages is original
+    assert oi.messages == [
+        {"role": "user", "type": "message", "content": "saved"}
+    ]
     assert "role" not in submitted
     assert oi.last_messages_count == 1
     assert oi.conversation_filename is None
@@ -2689,6 +2694,9 @@ def test_streaming_chat_reservation_setup_failure_rolls_back(tmp_path):
             next(oi._streaming_chat(message="hi", display=False))
 
     assert oi.messages is original
+    assert oi.messages == [
+        {"role": "user", "type": "message", "content": "saved"}
+    ]
     assert oi.last_messages_count == 1
     assert oi.conversation_filename == name
     assert oi._conversation_owner is None
@@ -3191,8 +3199,9 @@ def test_auto_title_eligibility_uses_saved_snapshot(tmp_path):
     path.write_text(json.dumps([]), encoding="utf-8")
     oi.conversation_filename = name
     oi.messages = [
-        {"role": "user", "type": "message", "content": "First"},
-        {"role": "user", "type": "message", "content": "Second"},
+        {"role": "user", "type": "message", "content": "First saved"},
+        {"role": "user", "type": "message", "content": "Second saved"},
+        {"role": "user", "type": "message", "content": "Third unsaved"},
     ]
     saved_snapshot = [oi.messages[0]]
     with mock.patch.object(
@@ -3208,9 +3217,13 @@ def test_auto_title_eligibility_uses_saved_snapshot(tmp_path):
         oi, "_run_llm_for_conversation_title_slug", return_value="Actual_title"
     ) as generate:
         oi._maybe_upgrade_conversation_title(
-            str(path), saved_messages=list(oi.messages)
+            str(path), saved_messages=list(oi.messages[:2])
         )
     generate.assert_called_once()
+    prompt = generate.call_args.args[0]
+    assert "First saved" in prompt
+    assert "Second saved" in prompt
+    assert "Third unsaved" not in prompt
     assert oi._conversation_title_upgraded is True
 
 
@@ -3326,7 +3339,7 @@ def test_reservation_owner_metadata_handles_missing_unreadable_and_invalid(tmp_p
     """Sentinel ownership checks fail safe for missing, unreadable, and malformed data."""
     oi = OpenInterpreter(conversation_history=True, offline=True)
     oi.conversation_history_path = str(tmp_path)
-    assert oi._reservation_owner_is_dead(str(tmp_path / "missing.reserve")) is True
+    assert oi._reservation_owner_is_dead(str(tmp_path / "missing.reserve")) is False
     directory = tmp_path / "dir.reserve"
     directory.mkdir()
     assert oi._reservation_owner_is_dead(str(directory)) is False
@@ -3446,9 +3459,7 @@ def test_chat_swallows_generator_exit():
 
 def test_respond_and_store_discards_chunk_after_ownership_loss():
     """A chunk yielded after the owner changed is not appended to messages."""
-    oi = OpenInterpreter(conversation_history=True, offline=True)
-    oi.conversation_history_path = str(Path(tempfile.mkdtemp()))
-    oi.display_message = lambda _message: None
+    oi = OpenInterpreter(conversation_history=False, offline=True)
     original = [{"role": "user", "type": "message", "content": "hi"}]
     oi.messages = original
     owner_a = object()
@@ -3462,3 +3473,357 @@ def test_respond_and_store_discards_chunk_after_ownership_loss():
     with mock.patch("interpreter.core.core.respond", fake_respond):
         assert list(oi._respond_and_store()) == []
     assert oi.messages == original
+
+
+def test_reservation_metadata_completes_short_writes(tmp_path):
+    """Reservation metadata is written in full across short os.write returns."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    path = tmp_path / "chat.json"
+    real_write = os.write
+
+    def short_write(fd, data):
+        return real_write(fd, data[:4])
+
+    with mock.patch("interpreter.core.core.os.write", side_effect=short_write):
+        reserved = oi._reserve_conversation_path(str(path))
+    try:
+        metadata = json.loads(Path(reserved).read_text(encoding="utf-8"))
+        assert metadata["pid"] == os.getpid()
+    finally:
+        oi._release_conversation_reservation(reserved)
+
+
+def test_reservation_metadata_zero_write_removes_sentinel(tmp_path):
+    """An incomplete metadata write raises and cleans up the sentinel."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    path = tmp_path / "chat.json"
+    sentinel = Path(oi._conversation_reservation_path(str(path)))
+    with mock.patch("interpreter.core.core.os.write", return_value=0):
+        with pytest.raises(OSError, match="Incomplete reservation metadata"):
+            oi._reserve_conversation_path(str(path))
+    assert not sentinel.exists()
+
+
+def test_mkstemp_fallback_reservations_record_owner_metadata(tmp_path):
+    """Both pathological mkstemp reservation fallbacks write reclaimable metadata."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    final_path = tmp_path / "conversation__January_01_2025_12-00-00.json"
+
+    with mock.patch.object(oi, "_conversation_filename_byte_budget", return_value=10):
+        _name, reserved = oi._reserve_replacement_conversation(str(final_path))
+    try:
+        metadata = json.loads(Path(reserved).read_text(encoding="utf-8"))
+        assert metadata["pid"] == os.getpid()
+    finally:
+        oi._release_conversation_reservation(reserved)
+
+    with mock.patch.object(oi, "_reserve_conversation_path", return_value=None):
+        reserved, allocated, candidate = oi._allocate_conversation_filename()
+    try:
+        assert allocated is True and candidate.endswith(".json")
+        metadata = json.loads(Path(reserved).read_text(encoding="utf-8"))
+        assert metadata["pid"] == os.getpid()
+    finally:
+        oi._release_conversation_reservation(reserved)
+
+
+def test_stale_reservation_reaper_recovers_abandoned_takeover_lock(tmp_path):
+    """A takeover lock left by a dead reaper is reclaimed by the next reaper."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    path = tmp_path / "chat.json"
+    sentinel = Path(oi._conversation_reservation_path(str(path)))
+    dead_metadata = json.dumps(
+        {"pid": 999_999_999, "host": socket.gethostname(), "created": 0}
+    )
+    sentinel.write_text(dead_metadata, encoding="utf-8")
+    reap_path = Path(oi._stale_reservation_reap_path(str(sentinel)))
+    reap_path.write_text(dead_metadata, encoding="utf-8")
+
+    assert oi._clear_stale_reservation(str(sentinel)) is True
+    assert not sentinel.exists()
+    assert not reap_path.exists()
+
+
+def test_rename_generated_title_rejects_unknown_file_identity(
+    interpreter_with_conversation_file,
+):
+    """A generated rename does not query the model when the file identity is unknown."""
+    oi = interpreter_with_conversation_file
+    oi.offline = False
+    oi.messages = [
+        {"role": "user", "type": "message", "content": "Make a title for this"}
+    ]
+    name = "missing__January_01_2025_12-00-00.json"
+    oi.conversation_filename = name
+    assert oi._conversation_file_identity is None
+    path = Path(oi.conversation_history_path) / name
+    original = [{"role": "user", "type": "message", "content": "saved"}]
+    path.write_text(json.dumps(original), encoding="utf-8")
+
+    with mock.patch.object(oi, "_run_llm_for_conversation_title_slug") as generate:
+        assert not oi.rename_conversation_file_from_llm_title()
+
+    generate.assert_not_called()
+    assert json.loads(path.read_text(encoding="utf-8")) == original
+
+
+def test_rename_rejects_directory_change_while_generating_title(
+    interpreter_with_conversation_file, tmp_path
+):
+    """A pending rename must not move a transcript into a newly selected directory."""
+    oi = interpreter_with_conversation_file
+    oi.offline = False
+    oi.messages = [
+        {"role": "user", "type": "message", "content": "Give this chat a title"}
+    ]
+    old_path = Path(oi.conversation_history_path) / oi.conversation_filename
+    other_directory = tmp_path / "other"
+    other_directory.mkdir()
+
+    def switch_directory(_transcript, **_kwargs):
+        oi.conversation_history_path = str(other_directory)
+        return "New_title"
+
+    with mock.patch.object(
+        oi, "_run_llm_for_conversation_title_slug", side_effect=switch_directory
+    ):
+        assert not oi.rename_conversation_file_from_llm_title()
+
+    assert old_path.is_file()
+    assert oi.conversation_filename == old_path.name
+    assert list(other_directory.iterdir()) == []
+    assert list(Path(oi.conversation_history_path).glob("*.reserve")) == []
+
+
+def test_auto_title_rejects_directory_change_while_generating_title(tmp_path):
+    """Auto-title must not move an already-saved file to a different history directory."""
+    oi = OpenInterpreter(conversation_history=True, offline=False)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+    name = "untitled__January_01_2025_12-00-00.json"
+    path = tmp_path / name
+    original = [{"role": "user", "type": "message", "content": "saved"}]
+    path.write_text(json.dumps(original), encoding="utf-8")
+    oi.conversation_filename = name
+    oi.messages = [
+        {"role": "user", "type": "message", "content": "First saved"},
+        {"role": "user", "type": "message", "content": "Second saved"},
+    ]
+    other_directory = tmp_path / "other"
+    other_directory.mkdir()
+
+    def switch_directory(_transcript):
+        oi.conversation_history_path = str(other_directory)
+        return "New_title"
+
+    with mock.patch.object(
+        oi, "_run_llm_for_conversation_title_slug", side_effect=switch_directory
+    ):
+        oi._maybe_upgrade_conversation_title(
+            str(path), saved_messages=list(oi.messages)
+        )
+
+    assert path.is_file()
+    assert json.loads(path.read_text(encoding="utf-8")) == original
+    assert oi.conversation_filename == name
+    assert list(other_directory.iterdir()) == []
+    assert list(tmp_path.glob("*.reserve")) == []
+
+
+def test_rename_reconciles_interrupt_after_file_move(
+    interpreter_with_conversation_file,
+):
+    """A KeyboardInterrupt after os.replace still updates the in-memory filename."""
+    oi = interpreter_with_conversation_file
+    old_path = Path(oi.conversation_history_path) / oi.conversation_filename
+    real_replace = os.replace
+
+    def replace_then_interrupt(source, destination):
+        real_replace(source, destination)
+        raise KeyboardInterrupt
+
+    with mock.patch(
+        "interpreter.core.core.os.replace", side_effect=replace_then_interrupt
+    ):
+        with pytest.raises(KeyboardInterrupt):
+            oi.rename_conversation_file_from_llm_title(manual_title="New title")
+
+    assert oi.conversation_filename.startswith("New_title__")
+    assert not old_path.exists()
+    assert (Path(oi.conversation_history_path) / oi.conversation_filename).is_file()
+    assert list(Path(oi.conversation_history_path).glob("*.reserve")) == []
+
+
+def test_respond_and_store_checks_accepted_token_before_starting(tmp_path):
+    """An explicit stale stream token must not adopt the live owner before respond()."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    owner_a = object()
+    owner_b = object()
+    oi._conversation_owner = owner_b
+    oi.messages = [{"role": "user", "type": "message", "content": "live"}]
+
+    with mock.patch("interpreter.core.core.respond", return_value=iter([])) as respond:
+        assert list(oi._respond_and_store(stream_owner=owner_a)) == []
+
+    respond.assert_not_called()
+    assert oi.messages == [{"role": "user", "type": "message", "content": "live"}]
+
+
+def test_blocking_chat_returns_captured_turn_after_replacement_starts(tmp_path):
+    """A replacement turn during title work must not change chat()'s returned messages."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+
+    def fake_respond(_interpreter, stream_owner=None):
+        yield {"role": "assistant", "type": "message", "content": "from A"}
+
+    def replace_during_title(*_args, **_kwargs):
+        oi.messages = [{"role": "user", "type": "message", "content": "from B"}]
+        oi.last_messages_count = 0
+
+    with mock.patch("interpreter.core.core.respond", fake_respond), mock.patch.object(
+        oi, "_maybe_upgrade_conversation_title", side_effect=replace_during_title
+    ):
+        result = oi.chat(message="A", display=False)
+
+    assert result == [{"role": "assistant", "type": "message", "content": "from A"}]
+
+
+def test_established_save_falls_back_to_in_place_when_reservation_unwritable(
+    tmp_path,
+):
+    """A writable existing file can still be updated when directory entries are refused."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    name = "untitled__January_01_2025_12-00-00.json"
+    path = tmp_path / name
+    original = [{"role": "user", "type": "message", "content": "old"}]
+    path.write_text(json.dumps(original), encoding="utf-8")
+    inode = path.stat().st_ino
+    oi.conversation_filename = name
+    assert oi._conversation_file_identity is not None
+    oi.display_message = lambda _message: None
+
+    def fake_respond(_interpreter, stream_owner=None):
+        yield {"role": "assistant", "type": "message", "content": "new"}
+
+    with mock.patch(
+        "interpreter.core.core.respond", fake_respond
+    ), mock.patch.object(
+        oi,
+        "_reserve_conversation_path",
+        side_effect=PermissionError(errno.EACCES, "no directory writes"),
+    ):
+        list(oi._streaming_chat(message="hi", display=False))
+
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert any(m.get("content") == "new" for m in saved)
+    assert path.stat().st_ino == inode
+    assert oi.conversation_filename == name
+
+
+def test_established_save_requires_write_access_to_existing_file(tmp_path):
+    """Replacing an existing file must not bypass the file's own write permission."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    name = "untitled__January_01_2025_12-00-00.json"
+    path = tmp_path / name
+    original = [{"role": "user", "type": "message", "content": "old"}]
+    path.write_text(json.dumps(original), encoding="utf-8")
+    oi.conversation_filename = name
+    oi.display_message = lambda _message: None
+
+    def fake_respond(_interpreter, stream_owner=None):
+        yield {"role": "assistant", "type": "message", "content": "new"}
+
+    real_open = os.open
+
+    def deny_file_write(target, flags, *args, **kwargs):
+        if target == str(path) and flags == os.O_WRONLY:
+            raise PermissionError(errno.EACCES, "read-only conversation file")
+        return real_open(target, flags, *args, **kwargs)
+
+    with mock.patch(
+        "interpreter.core.core.respond", fake_respond
+    ), mock.patch(
+        "interpreter.core.core.os.open", side_effect=deny_file_write
+    ):
+        with pytest.raises(PermissionError):
+            list(oi._streaming_chat(message="hi", display=False))
+
+    assert json.loads(path.read_text(encoding="utf-8")) == original
+    assert list(tmp_path.glob("*.reserve")) == []
+
+
+def test_respond_and_store_serializes_ownership_check_with_reset():
+    """A reset waits for a suspended store check so old output cannot enter successor."""
+    oi = OpenInterpreter(conversation_history=False, offline=True)
+    owner_a = object()
+    oi._conversation_owner = owner_a
+    oi.messages = [{"role": "user", "type": "message", "content": "A"}]
+
+    def fake_respond(_interpreter, stream_owner=None):
+        yield {"role": "assistant", "type": "message", "content": "late"}
+
+    started = threading.Event()
+    finished = threading.Event()
+    result = []
+
+    def consume():
+        started.set()
+        result.extend(oi._respond_and_store(stream_owner=owner_a))
+        finished.set()
+
+    with mock.patch("interpreter.core.core.respond", fake_respond):
+        oi._conversation_lock.acquire()
+        try:
+            worker = threading.Thread(target=consume)
+            worker.start()
+            assert started.wait(1)
+            assert not finished.wait(0.1)
+            oi.messages = [{"role": "user", "type": "message", "content": "B"}]
+            oi._conversation_owner = None
+        finally:
+            oi._conversation_lock.release()
+        worker.join(1)
+
+    assert not worker.is_alive()
+    assert result == []
+    assert oi.messages == [{"role": "user", "type": "message", "content": "B"}]
+
+
+def test_stale_respond_and_store_close_does_not_stop_current_terminal_run():
+    """Closing a stale response must only clean up its own terminal iterator."""
+    oi = OpenInterpreter(conversation_history=False, offline=True)
+
+    def hanging_run(code):
+        yield {"type": "console", "format": "output", "content": "x"}
+        yield {"type": "console", "format": "output", "content": "y"}
+
+    language = SimpleNamespace(run=hanging_run, stop=mock.Mock())
+    oi.computer.terminal._active_languages["fake"] = language
+    owner_a = object()
+    oi._conversation_owner = owner_a
+    oi.messages = [{"role": "user", "type": "message", "content": "A"}]
+
+    def fake_respond(interpreter, stream_owner=None):
+        for line in interpreter.computer.terminal._streaming_run(
+            "fake", "a", display=False
+        ):
+            yield {"role": "computer", **line}
+
+    with mock.patch("interpreter.core.core.respond", fake_respond):
+        stream_a = oi._respond_and_store(stream_owner=owner_a)
+        next(stream_a)
+        stream_b = oi.computer.terminal._streaming_run("fake", "b", display=False)
+        assert next(stream_b)["content"] == "x"
+        stream_a.close()
+        language.stop.assert_not_called()
+        stream_b.close()
+        language.stop.assert_called_once_with()

@@ -69,6 +69,7 @@ class Terminal:
             Java,
         ]
         self._active_languages = {}
+        self._active_run_tokens = {}
 
     def sudo_install(self, package):
         try:
@@ -182,6 +183,8 @@ class Terminal:
                 self._active_languages[language] = lang_class(self.computer)
             else:
                 self._active_languages[language] = lang_class()
+        run_token = object()
+        self._active_run_tokens[language] = run_token
         try:
             for chunk in self._active_languages[language].run(code):
                 # self.format_to_recipient can format some messages as having a certain recipient.
@@ -211,7 +214,13 @@ class Terminal:
                     print(chunk["content"], end="")
 
         except GeneratorExit:
-            self.stop()
+            # Only stop the runtime this run owns. A stale response stream
+            # closing after a replacement started must not interrupt it.
+            if self._active_run_tokens.get(language) is run_token:
+                self._active_languages[language].stop()
+        finally:
+            if self._active_run_tokens.get(language) is run_token:
+                self._active_run_tokens.pop(language, None)
 
     def stop(self):
         for language in self._active_languages.values():
