@@ -1116,3 +1116,145 @@ def test_post_execution_sync_stops_when_ownership_lost_before_request():
     assert len(calls) == 1
     assert "sync_code" not in calls[0][0]
     assert "computer.load_dict" in calls[0][0]
+
+
+def test_pre_execution_sync_launch_blocks_reset_until_request_finishes():
+    """Reset cannot revoke ownership between the pre-sync check and its request."""
+    interpreter = _code_interpreter(code="1+1")
+    interpreter.sync_computer = True
+    terminal_lock = ObservingRLock()
+    interpreter.computer.terminal._run_lock = terminal_lock
+    interpreter.computer.terminate = lambda: None
+    interpreter._conversation_lock = threading.RLock()
+    owner = SimpleNamespace(
+        response_cancelled=False, response_failed=False, response_incomplete=False
+    )
+    interpreter._conversation_owner = owner
+    interpreter.reset = lambda: OpenInterpreter.reset(interpreter)
+    entered = threading.Event()
+    release = threading.Event()
+    errors = []
+
+    def run(lang, code_to_run, **run_kwargs):
+        if run_kwargs.get("stream"):
+            return iter(
+                [{"type": "console", "format": "output", "content": "42"}]
+            )
+        if "computer.load_dict" in code_to_run:
+            entered.set()
+            assert release.wait(2)
+            assert interpreter._conversation_owner is owner
+            return iter(())
+        if "computer.to_dict()" in code_to_run:
+            return [{"type": "console", "format": "output", "content": "{}"}]
+        return iter(())
+
+    interpreter.computer.run = run
+    generator = respond(interpreter)
+    assert next(generator)["type"] == "confirmation"
+
+    def consume():
+        try:
+            list(generator)
+        except BaseException as exc:
+            errors.append(exc)
+
+    worker = threading.Thread(target=consume)
+    worker.start()
+    assert entered.wait(2)
+    reset_done = threading.Event()
+
+    def reset():
+        try:
+            interpreter.reset()
+        finally:
+            reset_done.set()
+
+    reset_thread = threading.Thread(target=reset)
+    reset_thread.start()
+    assert terminal_lock.attempted.wait(2)
+    assert interpreter._conversation_owner is owner
+    release.set()
+    worker.join(2)
+    reset_thread.join(2)
+
+    assert errors == []
+    assert reset_done.is_set()
+    assert interpreter._conversation_owner is None
+
+
+def test_post_execution_sync_applies_snapshot_atomically_against_reset():
+    """The final ownership check and load_dict hold the reset coordination locks."""
+    import json
+
+    interpreter = _code_interpreter(code="1+1")
+    interpreter.sync_computer = True
+    terminal_lock = ObservingRLock()
+    conversation_lock = ObservingRLock()
+    interpreter.computer.terminal._run_lock = terminal_lock
+    interpreter._conversation_lock = conversation_lock
+    interpreter.computer.terminate = lambda: None
+    owner = SimpleNamespace(
+        response_cancelled=False, response_failed=False, response_incomplete=False
+    )
+    interpreter._conversation_owner = owner
+    interpreter.reset = lambda: OpenInterpreter.reset(interpreter)
+    loaded = threading.Event()
+    allow_load = threading.Event()
+    errors = []
+
+    def load_dict(data):
+        assert conversation_lock._owner == threading.get_ident()
+        assert terminal_lock._owner == threading.get_ident()
+        loaded.set()
+        assert allow_load.wait(2)
+
+    interpreter.computer.load_dict = load_dict
+
+    def run(lang, code_to_run, **run_kwargs):
+        if run_kwargs.get("stream"):
+            return iter(
+                [{"type": "console", "format": "output", "content": "42"}]
+            )
+        if "computer_dict = computer.to_dict()" in code_to_run:
+            return [
+                {
+                    "type": "console",
+                    "format": "output",
+                    "content": json.dumps({"loaded": True}),
+                }
+            ]
+        return iter(())
+
+    interpreter.computer.run = run
+    generator = respond(interpreter)
+    assert next(generator)["type"] == "confirmation"
+
+    def consume():
+        try:
+            list(generator)
+        except BaseException as exc:
+            errors.append(exc)
+
+    worker = threading.Thread(target=consume)
+    worker.start()
+    assert loaded.wait(2)
+    reset_done = threading.Event()
+
+    def reset():
+        try:
+            interpreter.reset()
+        finally:
+            reset_done.set()
+
+    reset_thread = threading.Thread(target=reset)
+    reset_thread.start()
+    assert terminal_lock.attempted.wait(2)
+    assert interpreter._conversation_owner is owner
+    allow_load.set()
+    worker.join(2)
+    reset_thread.join(2)
+
+    assert errors == []
+    assert reset_done.is_set()
+    assert interpreter._conversation_owner is None

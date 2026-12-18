@@ -457,21 +457,34 @@ def respond(interpreter, stream_owner=None):
                 interpreter.computer.emit_images = interpreter.llm.supports_vision
                 interpreter.computer.max_output = interpreter.max_output
 
+                terminal_lock = getattr(
+                    getattr(interpreter.computer, "terminal", None),
+                    "_run_lock",
+                    None,
+                )
+                if not hasattr(type(terminal_lock), "__enter__"):
+                    terminal_lock = None
+
                 # sync up the interpreter's computer with your computer
                 try:
                     if interpreter.sync_computer and language == "python":
-                        if not current_under_lock():
-                            return
-                        computer_dict = interpreter.computer.to_dict()
-                        if "_hashes" in computer_dict:
-                            computer_dict.pop("_hashes")
-                        if "system_message" in computer_dict:
-                            computer_dict.pop("system_message")
-                        computer_json = json.dumps(computer_dict)
-                        if not current_under_lock():
-                            return
-                        sync_code = f"""import json\ncomputer.load_dict(json.loads('''{computer_json}'''))"""
-                        interpreter.computer.run("python", sync_code)
+                        # Keep reset from revoking ownership between the check
+                        # and the launch of the blocking sync request. Reset
+                        # takes this same terminal lock before clearing the
+                        # conversation owner.
+                        with terminal_lock or contextlib.nullcontext():
+                            if not current_under_lock():
+                                return
+                            computer_dict = interpreter.computer.to_dict()
+                            if "_hashes" in computer_dict:
+                                computer_dict.pop("_hashes")
+                            if "system_message" in computer_dict:
+                                computer_dict.pop("system_message")
+                            computer_json = json.dumps(computer_dict)
+                            if not current_under_lock():
+                                return
+                            sync_code = f"""import json\ncomputer.load_dict(json.loads('''{computer_json}'''))"""
+                            interpreter.computer.run("python", sync_code)
                         if not current_under_lock():
                             return
                 except Exception as e:
@@ -482,13 +495,6 @@ def respond(interpreter, stream_owner=None):
 
                 ## ↓ CODE IS RUN HERE
 
-                terminal_lock = getattr(
-                    getattr(interpreter.computer, "terminal", None),
-                    "_run_lock",
-                    None,
-                )
-                if not hasattr(type(terminal_lock), "__enter__"):
-                    terminal_lock = None
                 with terminal_lock or contextlib.nullcontext():
                     with conversation_lock or contextlib.nullcontext():
                         if not still_current():
@@ -512,27 +518,33 @@ def respond(interpreter, stream_owner=None):
                 # sync up your computer with the interpreter's computer
                 try:
                     if interpreter.sync_computer and language == "python":
-                        if not current_under_lock():
-                            return
-                        # sync up the interpreter's computer with your computer
-                        result = interpreter.computer.run(
-                            "python",
-                            """
-                            import json
-                            computer_dict = computer.to_dict()
-                            if '_hashes' in computer_dict:
-                                computer_dict.pop('_hashes')
-                            if "system_message" in computer_dict:
-                                computer_dict.pop("system_message")
-                            print(json.dumps(computer_dict))
-                            """,
-                        )
-                        result = result[-1]["content"]
-                        if not current_under_lock():
-                            return
-                        interpreter.computer.load_dict(
-                            json.loads(result.strip('"').strip("'"))
-                        )
+                        # Hold the terminal launch lock across the blocking
+                        # request, then the conversation lock across the final
+                        # ownership check and load_dict(). Reset takes those
+                        # locks in the same order, so it cannot clear ownership
+                        # between the check and applying the snapshot.
+                        with terminal_lock or contextlib.nullcontext():
+                            if not current_under_lock():
+                                return
+                            result = interpreter.computer.run(
+                                "python",
+                                """
+                                import json
+                                computer_dict = computer.to_dict()
+                                if '_hashes' in computer_dict:
+                                    computer_dict.pop('_hashes')
+                                if "system_message" in computer_dict:
+                                    computer_dict.pop("system_message")
+                                print(json.dumps(computer_dict))
+                                """,
+                            )
+                            result = result[-1]["content"]
+                            with conversation_lock or contextlib.nullcontext():
+                                if not still_current():
+                                    return
+                                interpreter.computer.load_dict(
+                                    json.loads(result.strip('"').strip("'"))
+                                )
                 except Exception as e:
                     if interpreter.debug:
                         raise
