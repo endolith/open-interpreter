@@ -6,6 +6,7 @@ import pytest
 from interpreter import OpenInterpreter
 from interpreter.core.llm.llm import Llm, SuppressDebugFilter
 from tests.helpers import TEST_LLM_MODEL
+from tokentrim.tokentrim import num_tokens_from_messages
 
 
 @pytest.fixture(autouse=True)
@@ -752,8 +753,12 @@ def test_run_reserves_completion_budget_when_trimming_an_auxiliary_title_request
     trim_max_tokens["auxiliary"] = run_with(True)
 
     assert trim_max_tokens["ordinary"] == 4000
-    # 2048 completion tokens plus the 25-token buffer.
-    assert trim_max_tokens["auxiliary"] == 4000 - 2048 - 25
+    # 2048 completion tokens plus the 25-token buffer, minus the marginal cost
+    # of budgeting the system message once.
+    system_tokens = num_tokens_from_messages(
+        [{"role": "system", "content": "s"}], None
+    ) - num_tokens_from_messages([], None)
+    assert trim_max_tokens["auxiliary"] == 4000 - 2048 - 25 - system_tokens
 
 
 def test_run_shows_terminal_hint_when_trim_unknown_model():
@@ -1229,8 +1234,12 @@ def test_auxiliary_title_request_uses_the_capped_output_limit():
     """
     captured = _capture_auxiliary_title_params(context_window=10000, max_tokens=3900)
 
+    system_tokens = num_tokens_from_messages(
+        [{"role": "system", "content": "s"}], None
+    ) - num_tokens_from_messages([], None)
     assert captured["params"]["max_tokens"] == 2048
-    assert captured["trim"][-1]["max_tokens"] == 10000 - 2048 - 25
+    assert captured["trim"][-1]["max_tokens"] == 10000 - 2048 - 25 - system_tokens
+    assert "system_message" not in captured["trim"][-1]
 
 
 def test_auxiliary_title_request_skips_when_prompt_cannot_fit():
@@ -1252,6 +1261,64 @@ def test_auxiliary_title_request_skips_when_prompt_cannot_fit():
     too_small = _capture_auxiliary_title_params(context_window=1024, max_tokens=None)
     assert too_small["trim"] == []
     assert too_small["params"] is None
+
+
+def test_auxiliary_title_request_keeps_a_short_transcript_near_budget():
+    """A prompt that fits one system copy and a short transcript is sent.
+
+    tokentrim 0.1.13 double-deducts a passed system_message; at the boundary
+    where there is room for one copy of the title instructions plus the short
+    transcript, trimming must keep the transcript and the guard must count
+    the exact provider list.
+    """
+    system_text = "Title instructions " * 20
+    converted = [
+        {"role": "system", "content": system_text},
+        {"role": "user", "content": "hi"},
+    ]
+    messages_in = [
+        {"role": "system", "type": "message", "content": system_text},
+        {"role": "user", "type": "message", "content": "hi"},
+    ]
+    combined = num_tokens_from_messages(converted, None)
+    system_standalone = num_tokens_from_messages([converted[0]], None)
+    assert combined < 2 * system_standalone
+
+    llm = Llm(_interp())
+    llm._is_loaded = True
+    llm.supports_functions = False
+    llm.supports_vision = False
+    llm.context_window = combined + 2048 + 25
+    llm.max_tokens = 2048
+    captured = {}
+
+    def fake_run(llm_obj, params):
+        captured["params"] = params
+        return iter(())
+
+    with mock.patch(
+        "interpreter.core.llm.llm.run_text_llm", side_effect=fake_run
+    ), mock.patch(
+        "interpreter.core.llm.llm.convert_to_openai_messages",
+        return_value=converted,
+    ):
+        list(llm.run(messages_in, auxiliary_title_request=True))
+
+    assert captured["params"]["messages"] == converted
+
+
+def test_auxiliary_title_request_skips_when_system_alone_exceeds_budget():
+    """A positive title budget smaller than one system message is skipped."""
+    system_tokens = num_tokens_from_messages(
+        [{"role": "system", "content": "s"}], None
+    ) - num_tokens_from_messages([], None)
+    captured = _capture_auxiliary_title_params(
+        context_window=2048 + 25 + system_tokens - 1,
+        max_tokens=2048,
+    )
+
+    assert captured["trim"] == []
+    assert captured["params"] is None
 
 
 def test_fixed_litellm_completions_suppresses_dummy_key_notice(capsys):

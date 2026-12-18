@@ -433,3 +433,35 @@ def test_setting_the_same_model_keeps_cached_vision(monkeypatch):
     llm.model = llm.model
 
     assert llm.supports_vision is True
+
+
+def test_auxiliary_title_request_does_not_require_vision_detection(monkeypatch):
+    """A text-only title request bypasses unresolved vision detection.
+
+    On OpenRouter with no cached capability and the catalog unavailable, an
+    ordinary chat must abort, but a title request only sends text and must
+    still reach its completion without mutating supports_vision.
+    """
+    llm = _llm_for_run()
+    llm.supports_vision = None
+    calls = []
+    monkeypatch.setattr(
+        llm_module,
+        "run_text_llm",
+        lambda llm_, params: calls.append(params) or iter(()),
+    )
+
+    def fail_detection(model):
+        raise AssertionError("vision detection must not run for a title request")
+
+    monkeypatch.setattr(llm_module, "_supports_vision", fail_detection)
+    messages = [
+        {"role": "system", "type": "message", "content": "system"},
+        {"role": "user", "type": "message", "content": "hello"},
+    ]
+
+    list(llm.run(messages, auxiliary_title_request=True))
+
+    assert len(calls) == 1
+    assert calls[0]["max_tokens"] == 1000
+    assert llm.supports_vision is None

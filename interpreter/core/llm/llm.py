@@ -176,25 +176,31 @@ class Llm:
             except:
                 self.supports_functions = False
 
-        # Resolve before touching messages so an unresolved model fails before
-        # the first model call, not only when an image arrives.
-        if self.supports_vision is None:
-            detected = _supports_vision(model)
-            if detected is None:
-                raise OpenRouterCatalogError(
-                    f"Could not determine whether {model} accepts images: the "
-                    "OpenRouter model catalog could not be fetched, or the model "
-                    "is not listed in it. Retry, or set `supports_vision` "
-                    "explicitly (e.g. `interpreter.llm.supports_vision = True`) "
-                    "to proceed."
-                )
-            # Auto-detected values are dropped when the model changes; an
-            # explicit assignment goes through the property setter instead.
-            self._supports_vision = detected
-            self._supports_vision_is_manual = False
+        # Title requests carry only text, so they must not resolve (or cache)
+        # vision support: an unreachable OpenRouter catalog must not block a
+        # title completion that would otherwise succeed.
+        if auxiliary_title_request:
+            vision_for_run = False
+        else:
+            # Resolve before touching messages so an unresolved model fails
+            # before the first model call, not only when an image arrives.
+            if self.supports_vision is None:
+                detected = _supports_vision(model)
+                if detected is None:
+                    raise OpenRouterCatalogError(
+                        f"Could not determine whether {model} accepts images: the "
+                        "OpenRouter model catalog could not be fetched, or the model "
+                        "is not listed in it. Retry, or set `supports_vision` "
+                        "explicitly (e.g. `interpreter.llm.supports_vision = True`) "
+                        "to proceed."
+                    )
+                # Auto-detected values are dropped when the model changes; an
+                # explicit assignment goes through the property setter instead.
+                self._supports_vision = detected
+                self._supports_vision_is_manual = False
 
-        # Never hand None to conversion: it only treats False as "no images".
-        vision_for_run = self.supports_vision is True
+            # Never hand None to conversion: it only treats False as "no images".
+            vision_for_run = self.supports_vision is True
         image_messages = [msg for msg in messages if msg["type"] == "image"]
 
         # Trim image messages if they're there
@@ -284,16 +290,25 @@ class Llm:
                     0, self.context_window - title_output_tokens - 25
                 )
 
+        auxiliary_transcript_budget = None
         if auxiliary_title_request:
             user_messages = [m for m in messages if m.get("role") == "user"]
             if not user_messages:
                 return
             if title_prompt_budget is not None:
+                # tokentrim 0.1.13 subtracts a passed system_message twice
+                # from max_tokens and prepends it to the result. Trim the
+                # transcript against the budget left after one copy and build
+                # the provider list ourselves so the guard below counts the
+                # exact list that will be sent. Subtract only the marginal
+                # cost of adding the system message: both standalone counts
+                # include tokentrim's shared trailing overhead.
                 system_tokens = num_tokens_from_messages(
                     [{"role": "system", "content": system_message}], None
-                )
+                ) - num_tokens_from_messages([], None)
                 if system_tokens >= title_prompt_budget:
                     return
+                auxiliary_transcript_budget = title_prompt_budget - system_tokens
 
         # Trim messages
         try:
@@ -309,11 +324,20 @@ class Llm:
                     trim_to_be_this_many_tokens = (
                         self.context_window - reserved_output_tokens - 25
                     )  # arbitrary buffer
-                messages = tt.trim(
-                    messages,
-                    system_message=system_message,
-                    max_tokens=trim_to_be_this_many_tokens,
-                )
+                if auxiliary_title_request and title_prompt_budget is not None:
+                    messages = tt.trim(
+                        messages,
+                        max_tokens=auxiliary_transcript_budget,
+                    )
+                    messages = [
+                        {"role": "system", "content": system_message}
+                    ] + messages
+                else:
+                    messages = tt.trim(
+                        messages,
+                        system_message=system_message,
+                        max_tokens=trim_to_be_this_many_tokens,
+                    )
             elif self.context_window and not self.max_tokens:
                 # Just trim to the context window if max_tokens not set. A
                 # title request still gets a completion back (capped above), so
@@ -324,11 +348,20 @@ class Llm:
                     if auxiliary_title_request
                     else self.context_window
                 )
-                messages = tt.trim(
-                    messages,
-                    system_message=system_message,
-                    max_tokens=trim_to_be_this_many_tokens,
-                )
+                if auxiliary_title_request and title_prompt_budget is not None:
+                    messages = tt.trim(
+                        messages,
+                        max_tokens=auxiliary_transcript_budget,
+                    )
+                    messages = [
+                        {"role": "system", "content": system_message}
+                    ] + messages
+                else:
+                    messages = tt.trim(
+                        messages,
+                        system_message=system_message,
+                        max_tokens=trim_to_be_this_many_tokens,
+                    )
             else:
                 try:
                     messages = tt.trim(
@@ -380,10 +413,7 @@ Continuing...
         if (
             auxiliary_title_request
             and title_prompt_budget is not None
-            and num_tokens_from_messages(
-                [{"role": "system", "content": system_message}] + messages, None
-            )
-            > title_prompt_budget
+            and num_tokens_from_messages(messages, None) > title_prompt_budget
         ):
             return
 
