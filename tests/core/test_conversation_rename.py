@@ -3,6 +3,7 @@ import hashlib
 import json
 import logging
 import os
+import socket
 import tempfile
 from datetime import datetime
 from pathlib import Path
@@ -555,10 +556,11 @@ def test_streaming_chat_saves_and_titles_after_normal_completion(tmp_path):
     oi._respond_and_store = respond
     snapshots = []
 
-    def require_saved_snapshot(final_path, source_identity=None):
+    def require_saved_snapshot(final_path, source_identity=None, saved_messages=None):
         # Reading at invocation proves the save ran before the title request.
         with open(final_path, encoding="utf-8") as f:
             snapshots.append(json.load(f))
+        snapshots.append(json.loads(json.dumps(saved_messages)))
 
     oi._maybe_upgrade_conversation_title = mock.Mock(
         side_effect=require_saved_snapshot
@@ -569,9 +571,11 @@ def test_streaming_chat_saves_and_titles_after_normal_completion(tmp_path):
     path = tmp_path / oi.conversation_filename
     assert path.is_file()
     assert json.loads(path.read_text(encoding="utf-8"))
-    assert snapshots == [json.loads(json.dumps(oi.messages))]
+    assert snapshots == [json.loads(json.dumps(oi.messages))] * 2
     oi._maybe_upgrade_conversation_title.assert_called_once_with(
-        str(path), source_identity=oi._conversation_file_identity
+        str(path),
+        source_identity=oi._conversation_file_identity,
+        saved_messages=oi.messages,
     )
 
 
@@ -2516,21 +2520,32 @@ def test_streaming_filename_strips_nul(tmp_path):
 
 
 def test_streaming_chat_cancelled_turn_skips_title(tmp_path):
-    """A title is not requested after respond reports a Ctrl-C cancellation."""
+    """A quota cancellation from respond skips the title request for that turn."""
+    import litellm
+
     oi = OpenInterpreter(conversation_history=True, offline=False)
     oi.conversation_history_path = str(tmp_path)
     oi.conversation_filename = "untitled__January_01_2025_12-00-00.json"
     oi.display_message = lambda _message: None
+    oi.messages = [
+        {"role": "user", "type": "message", "content": "first"},
+        {"role": "assistant", "type": "message", "content": "reply"},
+    ]
     oi._maybe_upgrade_conversation_title = mock.Mock()
 
-    def respond():
-        oi._response_cancelled = True
-        yield {"type": "message", "content": "partial"}
+    def quota_error(messages):
+        raise litellm.exceptions.RateLimitError(
+            "You exceeded your current quota", "openai", "gpt-4o"
+        )
 
-    oi._respond_and_store = respond
-    list(oi._streaming_chat(message="hi", display=False))
+    oi.llm.run = quota_error
+    with mock.patch(
+        "interpreter.core.respond.display_markdown_message"
+    ):
+        list(oi._streaming_chat(message="second", display=False))
     assert (tmp_path / oi.conversation_filename).is_file()
     oi._maybe_upgrade_conversation_title.assert_not_called()
+    assert oi.responding is False
 
 
 def test_streaming_chat_rejected_list_keeps_saved_snapshot(tmp_path):
@@ -3069,3 +3084,238 @@ def test_failed_dict_turn_without_role_restores_role_and_skips_save(tmp_path):
     assert oi._conversation_owner is None
     assert list(tmp_path.iterdir()) == []
 
+
+
+def test_streaming_retarget_to_reserved_destination_uses_sibling(tmp_path):
+    """Retargeting an active stream must not publish over a reserved destination.
+
+    The initial reservation belongs to the old name. If a Python caller changes
+    `conversation_filename` mid-stream to a path another writer has reserved,
+    finalization must release the old sentinel and save under a fresh sibling
+    instead of overwriting the reserved path.
+    """
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.conversation_filename = "initial__January_01_2025_12-00-00.json"
+    oi.display_message = lambda _message: None
+    initial_path = tmp_path / oi.conversation_filename
+    target_name = "target__January_01_2025_12-00-00.json"
+    target_path = tmp_path / target_name
+    target_sentinel = tmp_path / (target_name + ".reserve")
+    target_sentinel.write_text("", encoding="utf-8")
+
+    def reply():
+        yield {"type": "message", "content": "reply"}
+
+    oi._respond_and_store = reply
+    stream = oi._streaming_chat(message="hello", display=False)
+    next(stream)
+    oi.conversation_filename = target_name
+    list(stream)
+
+    assert not target_path.exists()
+    assert target_sentinel.is_file()
+    assert oi.conversation_filename == "target__January_01_2025_12-00-00_2.json"
+    assert (tmp_path / oi.conversation_filename).is_file()
+    assert not initial_path.exists()
+    assert list(tmp_path.glob("*.reserve")) == [target_sentinel]
+
+
+def test_streaming_retarget_to_free_destination_reserves_new_path(tmp_path):
+    """Retargeting to a free destination reserves that path and cleans both sentinels."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.conversation_filename = "initial__January_01_2025_12-00-00.json"
+    oi.display_message = lambda _message: None
+    first_name = oi.conversation_filename
+    target_name = "target__January_01_2025_12-00-00.json"
+
+    def reply():
+        yield {"type": "message", "content": "reply"}
+
+    oi._respond_and_store = reply
+    stream = oi._streaming_chat(message="hello", display=False)
+    next(stream)
+    oi.conversation_filename = target_name
+    list(stream)
+
+    assert (tmp_path / target_name).is_file()
+    assert not (tmp_path / first_name).exists()
+    assert oi.conversation_filename == target_name
+    assert list(tmp_path.glob("*.reserve")) == []
+
+
+def test_stale_stream_cannot_append_to_replacement_conversation(tmp_path):
+    """A stream resumed after reset must not write its pending chunk into the successor."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+
+    def fake_respond(_interpreter):
+        yield {"role": "assistant", "type": "message", "content": "from A"}
+
+    with mock.patch("interpreter.core.core.respond", fake_respond):
+        stream_a = oi._streaming_chat(message="first", display=False)
+        first_a = next(stream_a)
+        assert first_a["role"] == "assistant" and first_a.get("start") is True
+
+        oi.reset()
+        stream_b = oi._streaming_chat(message="second", display=False)
+        next(stream_b)
+        assert oi.messages == [
+            {"role": "user", "type": "message", "content": "second"}
+        ]
+
+        with pytest.raises(StopIteration):
+            next(stream_a)
+        assert oi.messages == [
+            {"role": "user", "type": "message", "content": "second"}
+        ]
+        stream_b.close()
+
+    assert oi.conversation_filename is not None
+    saved = json.loads(
+        (tmp_path / oi.conversation_filename).read_text(encoding="utf-8")
+    )
+    assert all("from A" not in m.get("content", "") for m in saved)
+
+
+def test_auto_title_eligibility_uses_saved_snapshot(tmp_path):
+    """Unsaved user turns from a newer stream must not make an older save title."""
+    oi = OpenInterpreter(conversation_history=True, offline=False)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+    name = "untitled__January_01_2025_12-00-00.json"
+    path = tmp_path / name
+    path.write_text(json.dumps([]), encoding="utf-8")
+    oi.conversation_filename = name
+    oi.messages = [
+        {"role": "user", "type": "message", "content": "First"},
+        {"role": "user", "type": "message", "content": "Second"},
+    ]
+    saved_snapshot = [oi.messages[0]]
+    with mock.patch.object(
+        oi, "_run_llm_for_conversation_title_slug"
+    ) as generate:
+        oi._maybe_upgrade_conversation_title(
+            str(path), saved_messages=saved_snapshot
+        )
+    generate.assert_not_called()
+    assert oi._conversation_title_upgraded is False
+
+    with mock.patch.object(
+        oi, "_run_llm_for_conversation_title_slug", return_value="Actual_title"
+    ) as generate:
+        oi._maybe_upgrade_conversation_title(
+            str(path), saved_messages=list(oi.messages)
+        )
+    generate.assert_called_once()
+    assert oi._conversation_title_upgraded is True
+
+
+def test_streaming_chat_responding_tracks_claimed_stream_lifecycle():
+    """responding turns on only when a stream claims ownership and clears on close."""
+    oi = OpenInterpreter(conversation_history=False, offline=True)
+    oi.display_message = lambda _message: None
+    seen = []
+
+    def respond():
+        seen.append(oi.responding)
+        yield {"type": "message", "content": "reply"}
+
+    oi._respond_and_store = respond
+    stream = oi.chat(stream=True, message="hi", display=False)
+    assert oi.responding is False
+    next(stream)
+    assert seen == [True]
+    assert oi.responding is True
+    stream.close()
+    assert oi.responding is False
+
+    other = oi.chat(stream=True, message="bye", display=False)
+    other.close()
+    assert oi.responding is False
+
+
+def test_streaming_budget_failure_skips_title_but_next_turn_titles(tmp_path):
+    """A budget-failed save stays untitled and does not consume the one-shot title."""
+    import litellm
+
+    oi = OpenInterpreter(conversation_history=True, offline=False)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+    oi.llm.max_budget = 5
+    first_turn = [
+        {"role": "user", "type": "message", "content": "First"},
+        {"role": "user", "type": "message", "content": "Second"},
+    ]
+    oi.llm.run = mock.Mock(
+        side_effect=litellm.exceptions.BudgetExceededError(
+            current_cost=0, max_budget=5
+        )
+    )
+    list(oi._streaming_chat(message=first_turn, display=False))
+    assert oi.conversation_filename is not None
+    assert (tmp_path / oi.conversation_filename).is_file()
+    assert oi._conversation_title_upgraded is False
+
+    oi.llm.run = lambda messages: iter(
+        [{"type": "message", "content": "finished"}]
+    )
+    with mock.patch.object(
+        oi, "_run_llm_for_conversation_title_slug", return_value="Budget_recovery"
+    ):
+        list(oi._streaming_chat(message="Third", display=False))
+    assert oi._conversation_title_upgraded is True
+    assert oi.conversation_filename.startswith("Budget_recovery__")
+    assert (tmp_path / oi.conversation_filename).is_file()
+
+
+def test_reservation_replaces_a_dead_process_sentinel(tmp_path):
+    """A sentinel left by a dead local process is cleared and reacquired safely."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    path = tmp_path / "chat.json"
+    sentinel = Path(oi._conversation_reservation_path(str(path)))
+    sentinel.write_text(
+        json.dumps(
+            {
+                "pid": 999_999_999,
+                "host": socket.gethostname(),
+                "created": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    reserved = oi._reserve_conversation_path(str(path))
+    try:
+        assert reserved == str(sentinel)
+        metadata = json.loads(sentinel.read_text(encoding="utf-8"))
+        assert metadata["pid"] == os.getpid()
+    finally:
+        oi._release_conversation_reservation(reserved)
+    assert not sentinel.exists()
+
+
+def test_stale_reservation_reaper_defers_to_an_existing_takeover_lock(tmp_path):
+    """A takeover lock stops a second reaper from unlinking a newly created sentinel."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    path = tmp_path / "chat.json"
+    sentinel = Path(oi._conversation_reservation_path(str(path)))
+    sentinel.write_text(
+        json.dumps(
+            {
+                "pid": 999_999_999,
+                "host": socket.gethostname(),
+                "created": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    reap_path = Path(oi._stale_reservation_reap_path(str(sentinel)))
+    reap_path.write_text("another reaper", encoding="utf-8")
+
+    assert oi._reserve_conversation_path(str(path)) is None
+    assert sentinel.is_file()
+    assert reap_path.is_file()

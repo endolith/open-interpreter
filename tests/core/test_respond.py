@@ -548,3 +548,88 @@ def test_alias_normalization_updates_the_code_message_not_trailing_reasoning():
 
     assert code["format"] == "python"
     assert "format" not in reasoning
+
+
+def test_respond_quota_error_exits_even_in_loop_mode():
+    """A quota error breaks respond() instead of re-entering the loop mode retry."""
+    import litellm
+
+    interpreter = _message_interpreter()
+    interpreter.loop = True
+    calls = {"n": 0}
+
+    def run(msgs):
+        calls["n"] += 1
+        raise litellm.exceptions.RateLimitError(
+            "You exceeded your current quota", "openai", "gpt-4o"
+        )
+
+    interpreter.llm.run = run
+    owner = SimpleNamespace(response_cancelled=False, response_failed=False)
+    interpreter._conversation_owner = owner
+    with mock.patch("interpreter.core.respond.display_markdown_message"):
+        list(respond(interpreter))
+
+    assert calls["n"] == 1
+    assert owner.response_cancelled is True
+    assert owner.response_failed is False
+
+
+def test_respond_budget_error_marks_owner_failed_without_cancelling_it():
+    """Budget failure flags only its own response stream as failed."""
+    import litellm
+
+    interpreter = _message_interpreter()
+    interpreter.llm.max_budget = 5
+    owner = SimpleNamespace(response_cancelled=False, response_failed=False)
+
+    def run(msgs):
+        raise litellm.exceptions.BudgetExceededError(current_cost=0, max_budget=5)
+
+    interpreter.llm.run = run
+    interpreter._conversation_owner = owner
+    list(respond(interpreter))
+
+    assert owner.response_failed is True
+    assert owner.response_cancelled is False
+
+
+def test_respond_stale_stream_does_not_execute_code_after_replacement():
+    """A stream that loses ownership while awaiting confirmation runs no code."""
+    interpreter = _code_interpreter(code="1+1")
+    owner_a = SimpleNamespace(response_cancelled=False, response_failed=False)
+    owner_b = SimpleNamespace(response_cancelled=False, response_failed=False)
+    interpreter._conversation_owner = owner_a
+    ran = []
+
+    def run(lang, code_to_run, **run_kwargs):
+        ran.append((lang, code_to_run))
+        yield {"type": "console", "format": "output", "content": "42"}
+
+    interpreter.computer.run = run
+    generator = respond(interpreter)
+    confirmation = next(generator)
+    assert confirmation["type"] == "confirmation"
+    interpreter._conversation_owner = owner_b
+    assert list(generator) == []
+    assert ran == []
+
+
+def test_respond_keyboard_interrupt_marks_only_its_own_stream_cancelled():
+    """Ctrl-C during execution cancels only the token of the interrupted stream."""
+    interpreter = _code_interpreter(code="1+1")
+    owner_a = SimpleNamespace(response_cancelled=False, response_failed=False)
+    owner_b = SimpleNamespace(response_cancelled=False, response_failed=False)
+    interpreter._conversation_owner = owner_a
+
+    def run(lang, code_to_run, **run_kwargs):
+        raise KeyboardInterrupt
+
+    interpreter.computer.run = run
+    generator = respond(interpreter)
+    assert next(generator)["type"] == "confirmation"
+    with pytest.raises(StopIteration):
+        next(generator)
+
+    assert owner_a.response_cancelled is True
+    assert owner_b.response_cancelled is False

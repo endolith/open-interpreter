@@ -40,8 +40,31 @@ def respond(interpreter):
 
     last_unsupported_code = ""
     insert_loop_message = False
+    stream_owner = getattr(interpreter, "_conversation_owner", None)
+
+    def still_current():
+        # A response stream that was reset/replaced must not run code or mutate
+        # the replacement conversation when its generator is resumed.
+        return (
+            stream_owner is None
+            or getattr(interpreter, "_conversation_owner", None) is stream_owner
+        )
+
+    def mark_cancelled():
+        if stream_owner is not None and hasattr(stream_owner, "response_cancelled"):
+            stream_owner.response_cancelled = True
+        elif stream_owner is None:
+            interpreter._response_cancelled = True
+
+    def mark_failed():
+        if stream_owner is not None and hasattr(stream_owner, "response_failed"):
+            stream_owner.response_failed = True
+        elif stream_owner is None:
+            interpreter._response_failed = True
 
     while True:
+        if not still_current():
+            return
         ## RENDER SYSTEM MESSAGE ##
 
         system_message = interpreter.system_message
@@ -115,13 +138,18 @@ def respond(interpreter):
             try:
                 for chunk in interpreter.llm.run(messages_for_llm):
                     yield {"role": "assistant", **chunk}
+                    if not still_current():
+                        return
 
+                if not still_current():
+                    return
                 llm_made_progress = (
                     len(interpreter.messages),
                     interpreter.messages[-1].get("content"),
                 ) != transcript_before_llm
 
             except litellm.exceptions.BudgetExceededError:
+                mark_failed()
                 interpreter.display_message(
                     f"""> Max budget exceeded
 
@@ -152,7 +180,7 @@ def respond(interpreter):
                     and ("exceeded" in str(e).lower() or
                          "insufficient_quota" in str(e).lower())
                 ):
-                    interpreter._response_cancelled = True
+                    mark_cancelled()
                     display_markdown_message(
                         f""" > You ran out of current quota for OpenAI's API, please check your plan and billing details. You can either wait for the quota to reset or upgrade your plan.
 
@@ -161,6 +189,7 @@ def respond(interpreter):
                         You can also use `interpreter --max_budget [higher USD amount]` to set a budget for your sessions.
                         """
                     )
+                    break
 
                 elif (
                     interpreter.offline == False and "not have access" in str(e).lower()
@@ -352,6 +381,9 @@ def respond(interpreter):
                     # We need to tell python what we (the generator) should do if they exit
                     break
 
+                if not still_current():
+                    return
+
                 # They may have edited the code! Grab it again
                 code = [m for m in interpreter.messages if m["type"] == "code"][-1][
                     "content"
@@ -411,6 +443,8 @@ def respond(interpreter):
 
                 for line in interpreter.computer.run(language, code, stream=True):
                     yield {"role": "computer", **line}
+                    if not still_current():
+                        return
 
                 ## ↑ CODE IS RUN HERE
 
@@ -450,7 +484,7 @@ def respond(interpreter):
                 }
 
             except KeyboardInterrupt:
-                interpreter._response_cancelled = True
+                mark_cancelled()
                 break  # It's fine.
             except:
                 yield {
@@ -482,6 +516,8 @@ def respond(interpreter):
                     for task_status in loop_breakers
                 )
             ):
+                if not still_current():
+                    return
                 # Remove past loop_message messages
                 interpreter.messages = [
                     message
