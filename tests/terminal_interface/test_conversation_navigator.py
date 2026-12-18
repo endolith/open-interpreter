@@ -273,3 +273,53 @@ def test_conversation_navigator_records_the_identity_of_the_file_it_read(tmp_pat
         current.st_dev,
         current.st_ino,
     )
+
+
+def test_conversation_navigator_handles_exit_folder_and_unknown_choice(tmp_path):
+    """The menu loop handles exit, opening the folder, and a stale unknown choice."""
+    conv_dir = tmp_path / "conversations"
+    conv_dir.mkdir()
+    (conv_dir / "test_chat__2024.json").write_text("[]")
+    interpreter = SimpleNamespace(
+        display_message=mock.Mock(),
+        messages=[],
+        chat=mock.Mock(),
+        conversation_filename=None,
+        _conversation_title_upgraded=False,
+        _conversation_lock=threading.RLock(),
+    )
+
+    with mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.get_storage_path",
+        return_value=str(conv_dir),
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.inquirer.prompt",
+        return_value=None,
+    ):
+        conversation_navigator(interpreter)
+    interpreter.chat.assert_not_called()
+
+    with mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.get_storage_path",
+        return_value=str(conv_dir),
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.inquirer.prompt",
+        return_value={"name": "Open Folder →"},
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.open_folder"
+    ) as open_folder:
+        conversation_navigator(interpreter)
+    open_folder.assert_called_once_with(str(conv_dir))
+
+    with mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.get_storage_path",
+        return_value=str(conv_dir),
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.inquirer.prompt",
+        side_effect=[{"name": "ghost choice"}, None],
+    ):
+        conversation_navigator(interpreter)
+    assert any(
+        "conversation list changed" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
