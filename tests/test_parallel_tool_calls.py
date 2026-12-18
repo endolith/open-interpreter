@@ -9,7 +9,12 @@ further LLM calls — instead of being silently dropped.
 import json
 from types import SimpleNamespace
 
-from interpreter.core.llm.run_tool_calling_llm import run_tool_calling_llm
+from interpreter.core.llm.run_tool_calling_llm import (
+    _entry_has_function_name,
+    _queued_call_owns_id,
+    _queued_call_owns_index,
+    run_tool_calling_llm,
+)
 
 
 def _tool_entry(call_id, code, index=None):
@@ -868,3 +873,111 @@ def test_unmarked_raw_code_sibling_still_queues():
     assert len(queued) == 1
     assert queued[0]["name"] == "python"
     assert queued[0]["arguments"] == "print('two')"
+
+
+def test_primary_call_absorbs_a_late_id():
+    """A running call opened without an id accepts the id from a later fragment.
+
+    The first fragment can open the call with only a function name; a later
+    fragment supplies the provider id without starting a queued sibling.
+    """
+    full = json.dumps({"language": "python", "code": "print('one')"})
+    opening = SimpleNamespace(
+        function=SimpleNamespace(name="execute", arguments=full[:20])
+    )
+    tail = SimpleNamespace(
+        id="call_1",
+        function=SimpleNamespace(name=None, arguments=full[20:]),
+    )
+    llm = _fake_llm(
+        [
+            {"choices": [{"delta": {"tool_calls": [opening]}}]},
+            {"choices": [{"delta": {"tool_calls": [tail]}}]},
+        ]
+    )
+
+    chunks = list(
+        run_tool_calling_llm(llm, {"messages": [{"role": "user", "content": "go"}]})
+    )
+
+    assert _code_contents(chunks) == "print('one')"
+    assert getattr(llm.interpreter, "_pending_tool_calls", []) == []
+
+
+def test_repeated_empty_sibling_placeholder_is_not_queued():
+    """Duplicate empty sibling fragments stay placeholders and are not published.
+
+    A provider can repeat an empty id/index entry before sending its content.
+    The repeated empty entry attaches to the existing placeholder, and an
+    unfinished placeholder must not be queued as an executable call.
+    """
+    first = _tool_entry("call_1", "print('one')", index=0)
+    empty = SimpleNamespace(
+        id="call_2",
+        index=1,
+        function=SimpleNamespace(name=None, arguments=None),
+    )
+    llm = _fake_llm(
+        [
+            {"choices": [{"delta": {"tool_calls": [first, empty]}}]},
+            {"choices": [{"delta": {"tool_calls": [empty]}}]},
+        ]
+    )
+
+    chunks = list(
+        run_tool_calling_llm(llm, {"messages": [{"role": "user", "content": "go"}]})
+    )
+
+    assert _code_contents(chunks) == "print('one')"
+    assert getattr(llm.interpreter, "_pending_tool_calls", []) == []
+
+
+def test_queue_routing_helpers_default_to_the_interpreter_queue():
+    """Routing helpers read the interpreter queue when no queue is passed.
+
+    The id/index ownership checks and missing-function guard are used while
+    routing a later fragment; their default lookup must see a queue stored on
+    the interpreter, and an entry without a function must not look named.
+    """
+    llm = _fake_llm([])
+    llm.interpreter._pending_tool_calls = [{"ids": ["call_2"], "index": 1}]
+
+    assert _queued_call_owns_index(llm, 1) is True
+    assert _queued_call_owns_index(llm, 0) is False
+    assert _queued_call_owns_id(llm, "call_2") is True
+    assert _queued_call_owns_id(llm, "call_1") is False
+    assert _entry_has_function_name(SimpleNamespace(function=None)) is False
+
+
+def test_replayed_queue_skips_placeholder_entries_when_stamping():
+    """A placeholder left in a queued list keeps its shape during stamping.
+
+    The completion stamps review and message metadata on remaining queued
+    calls, but a placeholder is not executable and must be left untouched
+    rather than treated as a real call.
+    """
+    messages = [{"role": "user", "content": "go"}]
+    valid = {
+        "id": "call_2",
+        "name": "execute",
+        "arguments": json.dumps({"language": "python", "code": "print('two')"}),
+        "messages": messages,
+    }
+    placeholder = {
+        "id": "call_3",
+        "ids": ["call_3"],
+        "index": 2,
+        "name": None,
+        "arguments": "",
+        "placeholder": True,
+    }
+    llm = _fake_llm([])
+    llm.interpreter.messages = messages
+    llm.interpreter._pending_tool_calls = [valid, placeholder]
+
+    chunks = list(
+        run_tool_calling_llm(llm, {"messages": messages})
+    )
+
+    assert "print('two')" in _code_contents(chunks)
+    assert llm.interpreter._pending_tool_calls == [placeholder]
