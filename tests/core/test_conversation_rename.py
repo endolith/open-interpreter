@@ -4768,3 +4768,52 @@ def test_conversation_filename_setter_waits_for_conversation_lock(tmp_path):
     holder.join(2)
     setter.join(2)
     assert oi.conversation_filename == "B.json"
+
+
+def test_interrupted_reservation_cleanup_clears_stream_state(tmp_path):
+    """Ctrl-C during reservation cleanup cannot strand the stream owner."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.conversation_filename = "interrupt__January_01_2025_12-00-00.json"
+    oi.display_message = lambda _message: None
+
+    def reply():
+        yield {"type": "message", "content": "one"}
+
+    oi._respond_and_store = reply
+    oi._release_conversation_reservation = mock.Mock(
+        side_effect=KeyboardInterrupt
+    )
+    stream = oi._streaming_chat(message="hello", display=False)
+    next(stream)
+
+    with pytest.raises(KeyboardInterrupt):
+        stream.close()
+
+    assert oi._conversation_owner is None
+    assert oi.responding is False
+
+
+def test_interrupted_reservation_cleanup_preserves_successor_owner(tmp_path):
+    """Cleanup after an interrupt must not clear a successor stream's ownership."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.conversation_filename = "interrupt__January_01_2025_12-00-00.json"
+    oi.display_message = lambda _message: None
+
+    def reply():
+        yield {"type": "message", "content": "one"}
+
+    oi._respond_and_store = reply
+    oi._release_conversation_reservation = mock.Mock(
+        side_effect=KeyboardInterrupt
+    )
+    stream = oi._streaming_chat(message="hello", display=False)
+    next(stream)
+    successor = object()
+    oi._conversation_owner = successor
+
+    with pytest.raises(KeyboardInterrupt):
+        stream.close()
+
+    assert oi._conversation_owner is successor
