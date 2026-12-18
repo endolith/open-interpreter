@@ -1377,3 +1377,84 @@ def test_fixed_litellm_completions_suppresses_dummy_key_notice(capsys):
     assert "suppress_dummy_key_notice" not in calls[0]
     assert capsys.readouterr().out == ""
     warning.assert_called_once()
+
+
+def test_auxiliary_title_request_skips_function_support_detection():
+    """Title requests use the text runner and must not probe or cache function support."""
+    interp = _interp()
+    llm = Llm(interp)
+    llm._is_loaded = True
+    llm.supports_functions = None
+    llm.supports_vision = False
+    captured = {}
+
+    def capture_text(_llm, params):
+        captured["params"] = params
+        return iter(())
+
+    with mock.patch(
+        "interpreter.core.llm.llm.litellm.supports_function_calling",
+        side_effect=AssertionError("should not probe"),
+    ), mock.patch(
+        "interpreter.core.llm.llm.run_text_llm", side_effect=capture_text
+    ):
+        list(llm.run(_MESSAGES, auxiliary_title_request=True))
+
+    assert llm.supports_functions is None
+    assert "conversation_title_plain_stream" in captured["params"]
+
+
+def test_function_support_probe_propagates_keyboard_interrupt():
+    """Ctrl-C during capability detection is not cached as unsupported."""
+    interp = _interp()
+    llm = Llm(interp)
+    llm._is_loaded = True
+    llm.supports_functions = None
+    llm.supports_vision = False
+    with mock.patch(
+        "interpreter.core.llm.llm.litellm.supports_function_calling",
+        side_effect=KeyboardInterrupt,
+    ):
+        with pytest.raises(KeyboardInterrupt):
+            list(llm.run(_MESSAGES))
+    assert llm.supports_functions is None
+
+
+@pytest.mark.parametrize(
+    "failure_method, failure",
+    [("post", RuntimeError("pull failed")), ("post", KeyboardInterrupt())],
+)
+def test_load_ollama_startup_failure_clears_readiness(failure_method, failure):
+    """Pull/show failures during Ollama startup clear readiness so the next call retries."""
+    interp = _interp()
+    interp.computer.ai = SimpleNamespace(chat=mock.Mock())
+    llm = Llm(interp)
+    llm.model = "ollama/llama3"
+    llm.api_base = "http://ollama:11434"
+    tags_response = mock.Mock()
+    tags_response.ok = True
+    tags_response.json.return_value = {"models": []}
+
+    with mock.patch(
+        "interpreter.core.llm.llm.requests.get", return_value=tags_response
+    ), mock.patch(
+        "interpreter.core.llm.llm.requests.post", side_effect=failure
+    ):
+        with pytest.raises(type(failure)):
+            llm.load()
+    assert llm._is_loaded is False
+
+
+def test_load_model_info_keyboard_interrupt_clears_readiness():
+    """Ctrl-C while querying model info propagates and permits a later load retry."""
+    interp = _interp()
+    llm = Llm(interp)
+    llm.model = "unknown-model"
+    llm.context_window = None
+    with mock.patch(
+        "interpreter.core.llm.llm.litellm.get_model_info",
+        side_effect=KeyboardInterrupt,
+    ):
+        with pytest.raises(KeyboardInterrupt):
+            llm.load()
+    assert llm._is_loaded is False
