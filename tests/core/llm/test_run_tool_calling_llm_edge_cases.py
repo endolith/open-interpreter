@@ -904,3 +904,38 @@ def test_closed_stream_discards_response_local_queued_fragments():
     next(generator)
     generator.close()
     assert llm.interpreter._pending_tool_calls == []
+
+
+def test_unusable_tool_entry_keeps_text_and_reasoning():
+    """Dropping an empty tool_calls payload keeps text and reasoning together.
+
+    Rebuilding the delta as content-only lost reasoning_content when a provider
+    sent assistant text, reasoning, and an empty function payload in one delta.
+    """
+    llm = _make_llm()
+
+    def chat(**params):
+        yield {
+            "choices": [
+                {
+                    "delta": {
+                        "content": "hello",
+                        "reasoning_content": "thinking",
+                        "tool_calls": [
+                            SimpleNamespace(
+                                function=SimpleNamespace(name=None, arguments=None)
+                            )
+                        ],
+                    }
+                }
+            ]
+        }
+
+    llm.completions = chat
+    chunks = list(
+        run_tool_calling_llm(llm, {"messages": [{"role": "user", "content": "hi"}]})
+    )
+
+    assert chunks == [
+        {"type": "message", "content": "hello", "reasoning_content": "thinking"}
+    ]

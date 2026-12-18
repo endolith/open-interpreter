@@ -462,6 +462,18 @@ def respond(interpreter):
                 }
 
         else:
+            if (
+                getattr(interpreter.llm, "supports_functions", True)
+                and get_pending_tool_calls(interpreter)
+            ):
+                # A response can queue complete calls and still yield no code,
+                # for example when the selected primary call arrived with no
+                # arguments. Drain them before the loop branch rewrites
+                # history: that rewrite makes the runner see a replacement
+                # history and discard the queue. Ending here would also leave
+                # the calls pending until the next user turn drops them.
+                continue
+
             ## LOOP MESSAGE
             # This makes it utter specific phrases if it doesn't want to be told to "Proceed."
 
@@ -507,17 +519,6 @@ def respond(interpreter):
                 # Send model the loop_message:
                 insert_loop_message = True
 
-                continue
-
-            if (
-                getattr(interpreter.llm, "supports_functions", True)
-                and get_pending_tool_calls(interpreter)
-            ):
-                # A response can queue complete calls and still yield no code,
-                # for example when the selected primary call arrived with no
-                # arguments. Ending here would leave those calls pending until
-                # the next user turn drops them as stale, so serve the next
-                # queued call instead of reporting the turn finished.
                 continue
 
             # Doesn't want to run code. We're done!

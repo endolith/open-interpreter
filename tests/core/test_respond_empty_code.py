@@ -220,3 +220,38 @@ def test_repeated_unsupported_code_with_queue_serves_pending_tool_call():
 
     assert ("python", "print(2)") in executed
     assert interpreter._pending_tool_calls == []
+
+
+def test_loop_mode_drains_queued_calls_before_rewriting_history():
+    """Queued sibling calls run before the loop branch rewrites history.
+
+    With loop_message equal to the user text, the loop rewrite removes the
+    user message. The runner would then see a replacement history and clear
+    the queue, so the sibling must be served first.
+    """
+    interpreter = _interpreter_without_code()
+    interpreter.loop = True
+    interpreter.loop_message = "go"
+    interpreter.loop_breakers = ["done"]
+    executed = _record_computer_runs(interpreter)
+    observed = []
+
+    def run(messages):
+        observed.append([m.get("content") for m in interpreter.messages])
+        if len(observed) == 1:
+            interpreter._pending_tool_calls = [_execute_call("print(2)")]
+            yield {"type": "message", "content": "still working"}
+            return
+        if interpreter._pending_tool_calls:
+            interpreter._pending_tool_calls.pop(0)
+            yield _code_chunk("print(2)")
+            return
+        yield {"type": "message", "content": "done"}
+
+    interpreter.llm.run = run
+    chunks = _drive(interpreter)
+
+    assert ("python", "print(2)") in executed
+    assert "go" in observed[1]
+    assert interpreter._pending_tool_calls == []
+    assert any(chunk.get("type") == "code" for chunk in chunks)

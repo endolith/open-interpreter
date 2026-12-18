@@ -678,9 +678,10 @@ def run_tool_calling_llm(llm, request_params):
                 # dict() it), so drop the key and keep any message content,
                 # rather than crashing (#254). dict() works on plain dicts and
                 # litellm Delta objects alike; .items() only works on the
-                # former (#267).
-                content = delta["content"] if "content" in delta else None
-                delta = {"content": content} if content else {}
+                # former (#267). Dropping only tool_calls keeps text and
+                # reasoning from the same delta together in history.
+                delta = dict(delta)
+                delta.pop("tool_calls", None)
             # The pipeline executes one call per turn: queue any entries for
             # other calls so they run on later turns instead of being
             # silently dropped.
