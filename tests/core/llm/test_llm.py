@@ -466,6 +466,29 @@ def test_load_ollama_downloads_and_pings_model():
     interp.display_message.assert_any_call("*Model loaded.*\n")
 
 
+def test_load_ollama_ping_failure_restores_max_tokens_and_readiness():
+    """A failed Ollama warm-up ping restores max_tokens and allows a retry load."""
+    interp = _interp()
+    interp.computer.ai = SimpleNamespace(
+        chat=mock.Mock(side_effect=RuntimeError("ping failed"))
+    )
+    llm = Llm(interp)
+    llm.model = "ollama/llama3"
+    llm.api_base = "http://ollama:11434"
+    llm.context_window = 8192
+    llm.max_tokens = 1638
+    tags_response = mock.Mock()
+    tags_response.ok = True
+    tags_response.json.return_value = {"models": [{"name": "llama3:latest"}]}
+
+    with mock.patch("interpreter.core.llm.llm.requests.get", return_value=tags_response):
+        with pytest.raises(RuntimeError, match="ping failed"):
+            llm.load()
+
+    assert llm.max_tokens == 1638
+    assert llm._is_loaded is False
+
+
 def test_load_ollama_exits_when_ollama_unreachable():
     """llm.load exits (SystemExit) with a download hint when ollama isn't
     reachable."""
@@ -851,7 +874,7 @@ def test_auxiliary_title_request_trims_unknown_model_without_hint():
         )
 
     interp.display_message.assert_not_called()
-    assert trim_calls[-1]["max_tokens"] == 8000
+    assert trim_calls[-1]["max_tokens"] == 8000 - 2048
     assert captured["params"]["max_tokens"] == 2048
     assert captured["params"]["suppress_dummy_key_notice"] is True
 
