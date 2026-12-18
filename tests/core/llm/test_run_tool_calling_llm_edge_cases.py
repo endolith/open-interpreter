@@ -522,6 +522,37 @@ def test_replaced_history_clears_pending_tool_calls():
     assert interpreter.messages is replacement
     assert interpreter._pending_tool_calls == []
 
+
+def test_continued_history_preserves_pending_tool_calls():
+    """Passing the same conversation back keeps queued sibling calls.
+
+    An external executor appends the primary tool output to interpreter.messages
+    and calls chat(messages) again; queued siblings must survive that list
+    input, unlike a replacement history.
+    """
+    from interpreter.core.core import OpenInterpreter
+
+    interpreter = OpenInterpreter.__new__(OpenInterpreter)
+    snapshot = [{"role": "user", "content": "go"}]
+    interpreter.messages = snapshot
+    interpreter.last_messages_count = 1
+    interpreter.conversation_history = False
+    pending = [{"id": "sibling", "messages": snapshot}]
+    interpreter._pending_tool_calls = pending
+    continued = snapshot + [
+        {"role": "assistant", "type": "code", "format": "python", "content": "1"},
+        {"role": "computer", "type": "console", "format": "output", "content": "1"},
+    ]
+
+    with mock.patch.object(
+        OpenInterpreter, "_respond_and_store", lambda self: iter(())
+    ):
+        list(interpreter._streaming_chat(message=continued, display=False))
+
+    assert interpreter.messages is continued
+    assert interpreter._pending_tool_calls is pending
+
+
 def test_changed_user_messages_clear_stale_queued_calls():
     """Queued calls are served on an unchanged retry, cleared on new input.
 
@@ -578,11 +609,41 @@ def test_changed_user_messages_clear_stale_queued_calls():
 
 
 def test_computer_image_does_not_clear_queued_calls():
-    """A normalized computer image must not look like a new user turn.
+    """A computer image appended to the same history keeps queued calls.
 
     convert_to_openai_messages turns the image message into role user, but the
-    raw interpreter message is role computer, so the queued call still belongs
-    to the current turn and must be served.
+    raw interpreter message is role computer and it extends the snapshot the
+    queue was created for, so the queued call still belongs to this turn.
+    """
+    llm = _make_llm()
+    snapshot = [{"role": "user", "content": "go"}]
+    llm.interpreter._pending_tool_calls = [
+        {
+            "id": "q",
+            "name": "execute",
+            "arguments": '{"language": "python", "code": "print(1)"}',
+            "messages": snapshot,
+        }
+    ]
+    llm.interpreter.messages = snapshot + [
+        {"role": "computer", "type": "image", "format": "path", "content": "x.png"}
+    ]
+
+    chunks = list(
+        run_tool_calling_llm(
+            llm, {"messages": [{"role": "user", "content": "image"}]}
+        )
+    )
+
+    assert any(c.get("type") == "code" for c in chunks)
+    assert llm.interpreter._pending_tool_calls == []
+
+
+def test_replacement_history_ending_in_computer_image_clears_queued_calls():
+    """A computer image cannot rescue queued calls from a replaced history.
+
+    Skipping the prefix check for image tails let a restored conversation
+    reuse a sibling call queued against the previous conversation.
     """
     llm = _make_llm()
     snapshot = [{"role": "user", "content": "go"}]
@@ -595,13 +656,82 @@ def test_computer_image_does_not_clear_queued_calls():
         }
     ]
     llm.interpreter.messages = [
-        {"role": "computer", "type": "image", "format": "path", "content": "x.png"}
+        {"role": "user", "content": "different conversation"},
+        {"role": "computer", "type": "image", "format": "path", "content": "x.png"},
     ]
 
+    def fresh_chat(**params):
+        yield {"choices": [{"delta": {"content": "fresh"}}]}
+
+    llm.completions = fresh_chat
     chunks = list(
         run_tool_calling_llm(
-            llm, {"messages": [{"role": "user", "content": "image"}]}
+            llm, {"messages": [{"role": "user", "content": "different conversation"}]}
         )
+    )
+
+    assert llm.interpreter._pending_tool_calls == []
+    assert chunks == [{"type": "message", "content": "fresh"}]
+
+
+def test_new_user_message_hidden_behind_computer_tail_clears_queued_calls():
+    """A new user turn appended before computer output still clears the queue.
+
+    The tail role alone missed the new turn when the application appended the
+    user message and then submitted a computer-output dict.
+    """
+    llm = _make_llm()
+    snapshot = [{"role": "user", "content": "go"}]
+    llm.interpreter._pending_tool_calls = [
+        {
+            "id": "q",
+            "name": "execute",
+            "arguments": '{"language": "python", "code": "print(2)"}',
+            "messages": snapshot,
+        }
+    ]
+    llm.interpreter.messages = snapshot + [
+        {"role": "user", "content": "never mind"},
+        {"role": "computer", "type": "console", "format": "output", "content": "ok"},
+    ]
+
+    def fresh_chat(**params):
+        yield {"choices": [{"delta": {"content": "fresh"}}]}
+
+    llm.completions = fresh_chat
+    chunks = list(
+        run_tool_calling_llm(
+            llm, {"messages": [{"role": "user", "content": "never mind"}]}
+        )
+    )
+
+    assert llm.interpreter._pending_tool_calls == []
+    assert chunks == [{"type": "message", "content": "fresh"}]
+
+
+def test_external_executor_continuation_keeps_queued_calls():
+    """Appending tool output to the snapshot keeps siblings for the next turn."""
+    llm = _make_llm()
+    snapshot = [{"role": "user", "content": "go"}]
+    llm.interpreter._pending_tool_calls = [
+        {
+            "id": "q",
+            "name": "execute",
+            "arguments": '{"language": "python", "code": "print(2)"}',
+            "messages": snapshot,
+        }
+    ]
+    llm.interpreter.messages = snapshot + [
+        {"role": "assistant", "type": "code", "format": "python", "content": "1"},
+        {"role": "computer", "type": "console", "format": "output", "content": "1"},
+    ]
+
+    def unwanted_chat(**params):
+        raise AssertionError("queued continuation must not call the LLM")
+
+    llm.completions = unwanted_chat
+    chunks = list(
+        run_tool_calling_llm(llm, {"messages": [{"role": "user", "content": "go"}]})
     )
 
     assert any(c.get("type") == "code" for c in chunks)

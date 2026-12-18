@@ -16,6 +16,7 @@ from ..terminal_interface.utils.oi_dir import oi_dir
 from .computer.computer import Computer
 from .default_system_message import default_system_message
 from .llm.llm import Llm
+from .llm.run_tool_calling_llm import history_continues_snapshot
 from .respond import respond
 from .utils.telemetry import send_telemetry
 from .utils.truncate_output import truncate_output
@@ -241,13 +242,18 @@ class OpenInterpreter:
                 )
             # List (this is like the OpenAI API)
             elif isinstance(message, list):
+                pending = getattr(self, "_pending_tool_calls", None)
+                if pending:
+                    queued_messages = pending[0].get("messages")
+                    # An external executor passes the same conversation back
+                    # after running the primary call, so its queued siblings
+                    # must survive. A replacement history starts a different
+                    # conversation and must clear them.
+                    if queued_messages is None or not history_continues_snapshot(
+                        message, queued_messages
+                    ):
+                        self._pending_tool_calls = []
                 self.messages = message
-                # Replacing the history starts a different conversation, so
-                # calls queued against the old one must not replay into it.
-                # The runner's new-user-turn check cannot catch this: it only
-                # fires when the new history ends in a user message, and a
-                # replacement may well end in computer output.
-                self._pending_tool_calls = []
 
             # Now that the user's messages have been added, we set last_messages_count.
             # This way we will only return the messages after what they added.

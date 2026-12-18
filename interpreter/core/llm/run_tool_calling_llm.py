@@ -14,6 +14,28 @@ from .utils.parse_partial_json import parse_partial_json
 _pending_tool_calls_context = ContextVar("pending_tool_calls_context", default=None)
 
 
+def history_continues_snapshot(current, snapshot):
+    """Whether ``current`` is the same conversation as ``snapshot``.
+
+    A retry passes the unchanged snapshot; an external executor appends the
+    assistant response and its tool output to it before continuing. Anything
+    else (a shorter history, or one whose leading entries changed) is a
+    replacement conversation whose queued calls must not replay.
+    """
+    return isinstance(current, list) and isinstance(snapshot, list) and (
+        current == snapshot
+        or (len(current) > len(snapshot) and current[: len(snapshot)] == snapshot)
+    )
+
+
+def _appended_turn_has_user_message(current, snapshot):
+    """Whether entries added after ``snapshot`` start a new user turn."""
+    return any(
+        isinstance(entry, dict) and entry.get("role") == "user"
+        for entry in current[len(snapshot) :]
+    )
+
+
 def get_pending_tool_calls(interpreter):
     """Return the pending tool-call queue active for this request.
 
@@ -429,25 +451,18 @@ def run_tool_calling_llm(llm, request_params):
             if raw_last_role == "user":
                 pending_calls.clear()
         elif current != queued_token:
-            continues_own_history = (
-                isinstance(current, list)
-                and isinstance(queued_token, list)
-                and len(current) > len(queued_token)
-                and current[: len(queued_token)] == queued_token
+            continues_own_history = history_continues_snapshot(current, queued_token)
+            new_user_turn = continues_own_history and _appended_turn_has_user_message(
+                current, queued_token
             )
-            is_computer_image = (
-                raw_last_role == "computer"
-                and bool(raw_messages)
-                and raw_messages[-1].get("type") == "image"
-            )
-            if (
-                (continues_own_history and raw_last_role == "user")
-                or (not continues_own_history and not is_computer_image)
-            ):
+            if not continues_own_history or new_user_turn:
                 # Drop queued calls on a replacement history or a new user
                 # turn. A same-conversation continuation may append assistant
-                # or computer output, including via an external executor;
-                # normalized computer images also belong to the current turn.
+                # or computer output, including via an external executor, but
+                # an appended user message (even hidden behind a
+                # computer-output tail) starts a new turn. A computer image
+                # only continues the queued history when the raw history still
+                # extends its snapshot.
                 pending_calls.clear()
     if pending_calls:
         # A previous turn received more tool calls than the pipeline can
