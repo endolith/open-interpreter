@@ -640,9 +640,12 @@ def test_streaming_chat_keeps_an_established_name_when_a_later_save_fails(tmp_pa
     """
     oi = OpenInterpreter(conversation_history=True, offline=False)
     oi.conversation_history_path = str(tmp_path)
-    oi.conversation_filename = "untitled__January_01_2025_12-00-00.json"
     oi.display_message = lambda _message: None
-    (tmp_path / oi.conversation_filename).write_text("{}", encoding="utf-8")
+    name = "untitled__January_01_2025_12-00-00.json"
+    path = tmp_path / name
+    path.write_text("{}", encoding="utf-8")
+    oi.conversation_filename = name
+    assert oi._conversation_file_identity is not None
 
     def respond():
         yield {"type": "message", "content": "reply"}
@@ -655,7 +658,8 @@ def test_streaming_chat_keeps_an_established_name_when_a_later_save_fails(tmp_pa
         with pytest.raises(OSError, match="disk full"):
             list(oi._streaming_chat(message="hi", display=False))
 
-    assert oi.conversation_filename == "untitled__January_01_2025_12-00-00.json"
+    assert oi.conversation_filename == name
+    assert path.read_text(encoding="utf-8") == "{}"
 
 
 def test_streaming_chat_uses_a_short_temp_prefix(tmp_path):
@@ -2495,10 +2499,13 @@ def test_streaming_chat_rejected_list_keeps_saved_snapshot(tmp_path):
     """A list that fails validation before output must not overwrite history."""
     oi = OpenInterpreter(conversation_history=True, offline=True)
     oi.conversation_history_path = str(tmp_path)
-    oi.conversation_filename = "untitled__January_01_2025_12-00-00.json"
-    path = tmp_path / oi.conversation_filename
+    name = "untitled__January_01_2025_12-00-00.json"
+    path = tmp_path / name
     original = [{"role": "user", "type": "message", "content": "saved"}]
     path.write_text(json.dumps(original), encoding="utf-8")
+    inode = path.stat().st_ino
+    oi.conversation_filename = name
+    assert oi._conversation_file_identity is not None
     oi.messages = original
 
     def fail():
@@ -2510,6 +2517,9 @@ def test_streaming_chat_rejected_list_keeps_saved_snapshot(tmp_path):
         list(oi._streaming_chat(message=[{"role": "bad"}], display=False))
     assert json.loads(path.read_text(encoding="utf-8")) == original
     assert oi.messages == original
+    assert oi.conversation_filename == name
+    assert path.stat().st_ino == inode
+    assert list(tmp_path.glob("*.json")) == [path]
 
 
 def test_rename_rejects_unknown_file_identity(
@@ -2540,3 +2550,155 @@ def test_configured_filename_conflict_saves_sibling(tmp_path):
     assert oi.conversation_filename != name
     assert json.loads(occupied.read_text(encoding="utf-8")) == {"other": True}
     assert (tmp_path / oi.conversation_filename).is_file()
+
+
+def test_streaming_chat_setup_failure_restores_replacement_history(tmp_path):
+    """A failed history-directory setup leaves the previous conversation intact.
+
+    Submitting replacement list B must not leave B installed under A's saved
+    filename when setup raises before the responder runs.
+    """
+    history_path = tmp_path / "conversations"
+    history_path.write_text("not a directory", encoding="utf-8")
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(history_path)
+    oi.conversation_filename = "untitled__January_01_2025_12-00-00.json"
+    original = [{"role": "user", "type": "message", "content": "saved"}]
+    oi.messages = original
+    oi.last_messages_count = 1
+    replacement = [{"role": "user", "type": "message", "content": "new"}]
+
+    with pytest.raises(OSError):
+        next(oi._streaming_chat(message=replacement, display=False))
+
+    assert oi.messages is original
+    assert oi.last_messages_count == 1
+    assert oi.conversation_filename == "untitled__January_01_2025_12-00-00.json"
+    assert oi._conversation_owner is None
+
+
+def test_streaming_chat_setup_failure_removes_appended_string(tmp_path):
+    """A string submitted during failed setup is removed from the history."""
+    history_path = tmp_path / "conversations"
+    history_path.write_text("not a directory", encoding="utf-8")
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(history_path)
+    original = [{"role": "user", "type": "message", "content": "saved"}]
+    oi.messages = original
+    oi.last_messages_count = 1
+
+    with pytest.raises(OSError):
+        next(oi._streaming_chat(message="new", display=False))
+
+    assert oi.messages is original
+    assert oi.messages == [{"role": "user", "type": "message", "content": "saved"}]
+    assert oi.last_messages_count == 1
+    assert oi.conversation_filename is None
+    assert oi._conversation_owner is None
+
+
+def test_streaming_chat_setup_failure_removes_appended_dict(tmp_path):
+    """A dict submitted during failed setup is removed and keeps its keys."""
+    history_path = tmp_path / "conversations"
+    history_path.write_text("not a directory", encoding="utf-8")
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(history_path)
+    original = [{"role": "user", "type": "message", "content": "saved"}]
+    oi.messages = original
+    oi.last_messages_count = 1
+    submitted = {"type": "message", "content": "new"}
+
+    with pytest.raises(OSError):
+        next(oi._streaming_chat(message=submitted, display=False))
+
+    assert oi.messages is original
+    assert "role" not in submitted
+    assert oi.last_messages_count == 1
+    assert oi.conversation_filename is None
+    assert oi._conversation_owner is None
+
+
+def test_streaming_chat_reservation_setup_failure_rolls_back(tmp_path):
+    """A configured-name reservation failure leaves the turn unsubmitted."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    name = "configured__January_01_2025_12-00-00.json"
+    oi.conversation_filename = name
+    original = [{"role": "user", "type": "message", "content": "saved"}]
+    oi.messages = original
+    oi.last_messages_count = 1
+
+    with mock.patch.object(
+        oi, "_reserve_conversation_path", side_effect=OSError("no")
+    ):
+        with pytest.raises(OSError, match="no"):
+            next(oi._streaming_chat(message="hi", display=False))
+
+    assert oi.messages is original
+    assert oi.last_messages_count == 1
+    assert oi.conversation_filename == name
+    assert oi._conversation_owner is None
+
+
+def test_streaming_chat_saves_turn_when_history_enabled_mid_stream(tmp_path):
+    """Enabling history mid-stream still saves the current turn."""
+    oi = OpenInterpreter(conversation_history=False, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+
+    def fake_respond(_interpreter):
+        oi.conversation_history = True
+        yield {"role": "assistant", "type": "message", "content": "reply"}
+
+    with mock.patch("interpreter.core.core.respond", fake_respond):
+        list(oi._streaming_chat(message="Hello there world", display=False))
+
+    assert oi.conversation_filename is not None
+    saved = json.loads(
+        (tmp_path / oi.conversation_filename).read_text(encoding="utf-8")
+    )
+    assert saved[-1] == {"role": "assistant", "type": "message", "content": "reply"}
+    assert list(tmp_path.glob("*.reserve")) == []
+
+
+def test_early_close_saves_truncated_console_output(tmp_path):
+    """Closing a stream after an oversized console chunk persists truncated text.
+
+    The streamed delta keeps the full output, but the stored copy must be
+    truncated before control is yielded to the consumer so the early-close
+    save matches a completed snapshot.
+    """
+    oi = OpenInterpreter(conversation_history=True, offline=True, max_output=100)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+
+    def fake_respond(_interpreter):
+        yield {
+            "role": "computer",
+            "type": "console",
+            "format": "output",
+            "content": "x" * 500,
+        }
+
+    chunks = []
+    with mock.patch("interpreter.core.core.respond", fake_respond):
+        stream = oi._streaming_chat(message="hi", display=False)
+        try:
+            for chunk in stream:
+                chunks.append(chunk)
+                if chunk.get("content"):
+                    break
+        finally:
+            stream.close()
+
+    streamed = "".join(
+        chunk.get("content", "")
+        for chunk in chunks
+        if chunk.get("type") == "console" and chunk.get("format") == "output"
+    )
+    assert streamed == "x" * 500
+    saved = json.loads(
+        (tmp_path / oi.conversation_filename).read_text(encoding="utf-8")
+    )
+    assert "Output truncated" in saved[-1]["content"]
+    assert len(saved[-1]["content"]) < 500

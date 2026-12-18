@@ -887,14 +887,69 @@ class OpenInterpreter:
 
             raise
 
+    def _allocate_conversation_filename(self):
+        """Allocate and reserve a new conversation filename.
+
+        The caller holds ``_conversation_lock`` and has created the history
+        directory. Returns ``(reservation_path, allocated_filename,
+        allocated_candidate)`` and records the chosen name on the interpreter.
+        """
+        first_few_words = self._conversation_filename_opening_words()
+        date = datetime.now().strftime("%B_%d_%Y_%H-%M-%S")
+        # Reserve the name before streaming. Two conversations started in the
+        # same second with the same opening words would otherwise pick one
+        # path, and the save in `finally` would replace the other conversation.
+        # Kept on the words side of the separator so the date segment stays
+        # intact for the title-upgrade path.
+        for attempt in range(1, 101):
+            name_prefix = (
+                first_few_words
+                if attempt == 1
+                else f"{first_few_words}_{attempt}"
+            )
+            candidate = "__".join([name_prefix, date]) + ".json"
+            candidate_path = os.path.join(self.conversation_history_path, candidate)
+            if os.path.lexists(candidate_path):
+                continue
+            # Reserve with a non-.json sentinel: an empty .json here would
+            # appear in --conversations and make its json.load() fail while
+            # this conversation streams.
+            reservation_path = self._reserve_conversation_path(candidate_path)
+            if reservation_path is None:
+                continue
+            if os.path.lexists(candidate_path):
+                self._release_conversation_reservation(reservation_path)
+                continue
+            self.conversation_filename = candidate
+            return reservation_path, True, candidate
+        # Pathological: 100 conversations with the same opening words in one
+        # second. Fall back to a guaranteed-unique temp name rather than
+        # reusing a reserved path. Keep a date segment so the name stays
+        # eligible for the automatic title upgrade.
+        while True:
+            fd, reservation_path = tempfile.mkstemp(
+                prefix=f".{first_few_words}__{date}_",
+                suffix=".json.reserve",
+                dir=self.conversation_history_path,
+            )
+            os.close(fd)
+            candidate = os.path.basename(reservation_path)[: -len(".reserve")]
+            candidate_path = os.path.join(self.conversation_history_path, candidate)
+            if os.path.lexists(candidate_path):
+                self._release_conversation_reservation(reservation_path)
+                continue
+            self.conversation_filename = candidate
+            return reservation_path, True, candidate
+
     def _begin_conversation_stream(self, message, stream_owner):
         """Claim one response stream and prepare its conversation file.
 
         A second stream on the same interpreter must not take over the
         active stream's uncommitted filename or overwrite its conversation.
         Claiming ownership before mutating messages makes rejection leave
-        the conversation untouched; the stream clears the owner when its
-        save finishes.
+        the conversation untouched; a failure during setup restores the
+        previous session state before re-raising. The stream clears the
+        owner when its save finishes.
         """
         reservation_path = None
         allocated_filename = False
@@ -905,18 +960,29 @@ class OpenInterpreter:
                     "A response is already streaming for this interpreter."
                 )
             self._conversation_owner = stream_owner
+            previous_messages = self.messages
+            previous_last_messages_count = self.last_messages_count
+            previous_filename = self._conversation_filename
+            previous_identity = self._conversation_file_identity
+            appended_message = None
+            dict_role_added = False
             try:
                 ## We support multiple formats for the incoming message:
                 # Dict (these are passed directly in)
                 if isinstance(message, dict):
                     if "role" not in message:
                         message["role"] = "user"
+                        dict_role_added = True
+                    appended_message = message
                     self.messages.append(message)
                 # String (we construct a user message dict)
                 elif isinstance(message, str):
-                    self.messages.append(
-                        {"role": "user", "type": "message", "content": message}
-                    )
+                    appended_message = {
+                        "role": "user",
+                        "type": "message",
+                        "content": message,
+                    }
+                    self.messages.append(appended_message)
                 # List (this is like the OpenAI API)
                 elif isinstance(message, list):
                     self.messages = message
@@ -940,77 +1006,44 @@ class OpenInterpreter:
                     os.makedirs(self.conversation_history_path, exist_ok=True)
 
                     if not self.conversation_filename:
-                        first_few_words = self._conversation_filename_opening_words()
-                        date = datetime.now().strftime("%B_%d_%Y_%H-%M-%S")
-                        # Reserve the name before streaming. Two conversations
-                        # started in the same second with the same opening words
-                        # would otherwise pick one path, and the save in `finally`
-                        # would replace the other conversation. Kept on the words
-                        # side of the separator so the date segment stays intact
-                        # for the title-upgrade path.
-                        for attempt in range(1, 101):
-                            name_prefix = (
-                                first_few_words
-                                if attempt == 1
-                                else f"{first_few_words}_{attempt}"
-                            )
-                            candidate = "__".join([name_prefix, date]) + ".json"
-                            candidate_path = os.path.join(
-                                self.conversation_history_path, candidate
-                            )
-                            if os.path.lexists(candidate_path):
-                                continue
-                            # Reserve with a non-.json sentinel: an empty .json
-                            # here would appear in --conversations and make its
-                            # json.load() fail while this conversation streams.
+                        (
+                            reservation_path,
+                            allocated_filename,
+                            allocated_candidate,
+                        ) = self._allocate_conversation_filename()
+
+                    if (
+                        reservation_path is None
+                        and self.conversation_filename
+                        and self._conversation_file_identity is None
+                    ):
+                        protected_path = os.path.join(
+                            self.conversation_history_path,
+                            self.conversation_filename,
+                        )
+                        if not os.path.lexists(protected_path):
                             reservation_path = self._reserve_conversation_path(
-                                candidate_path
+                                protected_path
                             )
-                            if reservation_path is None:
-                                continue
-                            if os.path.lexists(candidate_path):
-                                self._release_conversation_reservation(reservation_path)
-                                reservation_path = None
-                                continue
-                            self.conversation_filename = candidate
-                            allocated_filename = True
-                            allocated_candidate = candidate
-                            break
-                        else:
-                            # Pathological: 100 conversations with the same opening
-                            # words in one second. Fall back to a guaranteed-unique
-                            # temp name rather than reusing a reserved path. Keep a
-                            # date segment so the name stays eligible for the
-                            # automatic title upgrade.
-                            while True:
-                                fd, reservation_path = tempfile.mkstemp(
-                                    prefix=f".{first_few_words}__{date}_",
-                                    suffix=".json.reserve",
-                                    dir=self.conversation_history_path,
-                                )
-                                os.close(fd)
-                                candidate = os.path.basename(reservation_path)[
-                                    : -len(".reserve")
-                                ]
-                                candidate_path = os.path.join(
-                                    self.conversation_history_path, candidate
-                                )
-                                if os.path.lexists(candidate_path):
-                                    self._release_conversation_reservation(
-                                        reservation_path
-                                    )
-                                    reservation_path = None
-                                    continue
-                                self.conversation_filename = candidate
-                                allocated_filename = True
-                                allocated_candidate = candidate
-                                break
                 return (
                     reservation_path,
                     allocated_filename,
                     allocated_candidate,
                 )
             except BaseException:
+                if isinstance(message, list):
+                    self.messages = previous_messages
+                elif (
+                    appended_message is not None
+                    and self.messages is previous_messages
+                    and self.messages
+                    and self.messages[-1] is appended_message
+                ):
+                    self.messages.pop()
+                self.last_messages_count = previous_last_messages_count
+                self._set_conversation_filename(previous_filename, previous_identity)
+                if dict_role_added and isinstance(message, dict):
+                    message.pop("role", None)
                 if reservation_path is not None:
                     self._release_conversation_reservation(reservation_path)
                 if self._conversation_owner is stream_owner:
@@ -1033,25 +1066,6 @@ class OpenInterpreter:
             reservation_path, allocated_filename, allocated_candidate = (
                 self._begin_conversation_stream(message, stream_owner)
             )
-            if (
-                reservation_path is None
-                and self.conversation_history
-                and self.conversation_filename
-                and self._conversation_file_identity is None
-            ):
-                protected_path = os.path.join(
-                    self.conversation_history_path, self.conversation_filename
-                )
-                if not os.path.lexists(protected_path):
-                    try:
-                        reservation_path = self._reserve_conversation_path(
-                            protected_path
-                        )
-                    except BaseException:
-                        with self._conversation_lock:
-                            if self._conversation_owner is stream_owner:
-                                self._conversation_owner = None
-                        raise
             completed = False
             save_allowed = True
             response_started = False
@@ -1086,6 +1100,21 @@ class OpenInterpreter:
                 try:
                     with self._conversation_lock:
                         owns_conversation = self._conversation_owner is stream_owner
+                        if (
+                            owns_conversation
+                            and save_allowed
+                            and self.conversation_history
+                            and not self.conversation_filename
+                        ):
+                            # History was switched on after setup skipped
+                            # allocation. Allocate and reserve under the lock so
+                            # this turn is both saved and owned by a name.
+                            os.makedirs(self.conversation_history_path, exist_ok=True)
+                            (
+                                reservation_path,
+                                allocated_filename,
+                                allocated_candidate,
+                            ) = self._allocate_conversation_filename()
                         if (
                             owns_conversation
                             and save_allowed
@@ -1345,17 +1374,19 @@ class OpenInterpreter:
                     if not is_ephemeral(chunk):
                         self.messages.append(chunk.copy())
 
-                # Yield a copy so consumers keep incremental deltas; self.messages
-                # accumulates content on its own dicts (see issue #73).
-                yield chunk.copy()
-
-                # Truncate output if it's console output
+                # Truncate the stored output before yielding control so an
+                # early-close save persists the same text as a completed
+                # stream; the streamed delta stays untruncated.
                 if chunk["type"] == "console" and chunk["format"] == "output":
                     self.messages[-1]["content"] = truncate_output(
                         self.messages[-1]["content"],
                         self.max_output,
                         add_scrollbars=self.computer.import_computer_api,  # I consider scrollbars to be a computer API thing
                     )
+
+                # Yield a copy so consumers keep incremental deltas; self.messages
+                # accumulates content on its own dicts (see issue #73).
+                yield chunk.copy()
 
             # Yield a final end flag
             if last_flag_base:
