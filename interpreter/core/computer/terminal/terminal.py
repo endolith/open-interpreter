@@ -189,47 +189,51 @@ class Terminal:
             runtime = self._active_languages[language]
             run_token = object()
             self._active_run_tokens[language] = run_token
-        try:
-            for chunk in runtime.run(code):
-                # self.format_to_recipient can format some messages as having a certain recipient.
-                # Here we add that to the LMC messages:
-                if chunk["type"] == "console" and chunk.get("format") == "output":
-                    recipient, content = parse_for_recipient(chunk["content"])
-                    if recipient:
-                        chunk["recipient"] = recipient
-                        chunk["content"] = content
 
-                    # Sometimes, we want to hide the traceback to preserve tokens.
-                    # (is this a good idea?)
-                    if "@@@HIDE_TRACEBACK@@@" in content:
-                        chunk["content"] = (
-                            "Stopping execution.\n\n"
-                            + content.split("@@@HIDE_TRACEBACK@@@")[-1].strip()
-                        )
+        def consume():
+            try:
+                for chunk in runtime.run(code):
+                    # self.format_to_recipient can format some messages as having a certain recipient.
+                    # Here we add that to the LMC messages:
+                    if chunk["type"] == "console" and chunk.get("format") == "output":
+                        recipient, content = parse_for_recipient(chunk["content"])
+                        if recipient:
+                            chunk["recipient"] = recipient
+                            chunk["content"] = content
 
-                yield chunk
+                        # Sometimes, we want to hide the traceback to preserve tokens.
+                        # (is this a good idea?)
+                        if "@@@HIDE_TRACEBACK@@@" in content:
+                            chunk["content"] = (
+                                "Stopping execution.\n\n"
+                                + content.split("@@@HIDE_TRACEBACK@@@")[-1].strip()
+                            )
 
-                # Print it also if display = True
-                if (
-                    display
-                    and chunk.get("format") != "active_line"
-                    and chunk.get("content")
-                ):
-                    print(chunk["content"], end="")
+                    yield chunk
 
-        except GeneratorExit:
-            # Only stop the runtime this run owns. A stale response stream
-            # closing after a replacement started must not interrupt it, and a
-            # reset may already have terminated and removed the runtime.
-            with self._run_lock:
-                if self._active_run_tokens.get(language) is run_token:
-                    runtime = self._active_languages.get(language)
-                    if runtime is not None:
-                        runtime.stop()
-        finally:
-            with self._run_lock:
-                if self._active_run_tokens.get(language) is run_token:
-                    self._active_run_tokens.pop(language, None)
+                    # Print it also if display = True
+                    if (
+                        display
+                        and chunk.get("format") != "active_line"
+                        and chunk.get("content")
+                    ):
+                        print(chunk["content"], end="")
+
+            except GeneratorExit:
+                # Only stop the runtime this run owns. A stale response stream
+                # closing after a replacement started must not interrupt it, and a
+                # reset may already have terminated and removed the runtime.
+                with self._run_lock:
+                    if self._active_run_tokens.get(language) is run_token:
+                        current_runtime = self._active_languages.get(language)
+                        if current_runtime is not None:
+                            current_runtime.stop()
+            finally:
+                with self._run_lock:
+                    if self._active_run_tokens.get(language) is run_token:
+                        self._active_run_tokens.pop(language, None)
+
+        return consume()
 
     def stop(self):
         with self._run_lock:
@@ -240,11 +244,11 @@ class Terminal:
     def terminate(self):
         with self._run_lock:
             for language_name in list(self._active_languages.keys()):
-                # No run can keep ownership of a runtime that terminate removes.
-                self._active_run_tokens.pop(language_name, None)
                 language = self._active_languages[language_name]
-                if (
-                    language
-                ):  # Not sure why this is None sometimes. We should look into this
+                if language is not None:
+                    # Keep the run token until shutdown succeeds so an
+                    # interrupted terminate leaves the stream able to stop the
+                    # still-registered runtime.
                     language.terminate()
                 del self._active_languages[language_name]
+                self._active_run_tokens.pop(language_name, None)

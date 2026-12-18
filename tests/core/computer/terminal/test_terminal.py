@@ -396,3 +396,30 @@ def test_apt_install_shortcut_ignores_compound_commands(code):
 
     sudo_install.assert_not_called()
     assert seen == [("shell", code)]
+
+
+def test_terminate_interrupt_preserves_runtime_and_run_token():
+    """An interrupted terminate leaves the runtime stoppable by its own stream."""
+    terminal = Terminal(computer=_bare_computer())
+
+    def hanging_run(code):
+        yield {"type": "console", "format": "output", "content": "x"}
+        yield {"type": "console", "format": "output", "content": "y"}
+
+    language = SimpleNamespace(
+        run=hanging_run,
+        stop=mock.Mock(),
+        terminate=mock.Mock(side_effect=KeyboardInterrupt),
+    )
+    terminal._active_languages["fake"] = language
+    stream = terminal._streaming_run("fake", "x", display=False)
+    assert next(stream)["content"] == "x"
+
+    with pytest.raises(KeyboardInterrupt):
+        terminal.terminate()
+
+    assert terminal._active_languages["fake"] is language
+    assert "fake" in terminal._active_run_tokens
+    stream.close()
+    language.stop.assert_called_once_with()
+    assert terminal._active_run_tokens == {}

@@ -19,6 +19,7 @@ from interpreter import OpenInterpreter
 from interpreter.terminal_interface.conversation_navigator import (
     conversation_navigator,
 )
+from tests.helpers import ObservingRLock
 
 
 @pytest.fixture
@@ -2550,7 +2551,7 @@ def test_streaming_chat_cancelled_turn_skips_title(tmp_path):
         "interpreter.core.respond.display_markdown_message"
     ):
         list(oi._streaming_chat(message="second", display=False))
-    assert (tmp_path / oi.conversation_filename).is_file()
+    assert not (tmp_path / oi.conversation_filename).exists()
     oi._maybe_upgrade_conversation_title.assert_not_called()
     assert oi.responding is False
 
@@ -3273,8 +3274,8 @@ def test_streaming_budget_failure_skips_title_but_next_turn_titles(tmp_path):
         )
     )
     list(oi._streaming_chat(message=first_turn, display=False))
-    assert oi.conversation_filename is not None
-    assert (tmp_path / oi.conversation_filename).is_file()
+    assert oi.conversation_filename is None
+    assert list(tmp_path.glob("*.json")) == []
     assert oi._conversation_title_upgraded is False
 
     oi.llm.run = lambda messages: iter(
@@ -3776,20 +3777,24 @@ def test_established_save_requires_write_access_to_existing_file(tmp_path):
 def test_respond_and_store_serializes_ownership_check_with_reset():
     """A reset waits for a suspended store check so old output cannot enter successor."""
     oi = OpenInterpreter(conversation_history=False, offline=True)
+    oi._conversation_lock = ObservingRLock()
     owner_a = object()
     oi._conversation_owner = owner_a
     oi.messages = [{"role": "user", "type": "message", "content": "A"}]
 
-    def fake_respond(_interpreter, stream_owner=None):
-        yield {"role": "assistant", "type": "message", "content": "late"}
+    entered = threading.Event()
 
-    started = threading.Event()
+    def fake_respond(_interpreter, stream_owner=None):
+        entered.set()
+        return iter(
+            [{"role": "assistant", "type": "message", "content": "late"}]
+        )
+
     finished = threading.Event()
     result = []
     future = Future()
 
     def consume():
-        started.set()
         try:
             result.extend(oi._respond_and_store(stream_owner=owner_a))
             future.set_result(None)
@@ -3799,21 +3804,19 @@ def test_respond_and_store_serializes_ownership_check_with_reset():
             finished.set()
 
     with mock.patch("interpreter.core.core.respond", fake_respond):
-        oi._conversation_lock.acquire()
-        try:
+        with oi._conversation_lock:
             worker = threading.Thread(target=consume)
             worker.start()
-            assert started.wait(1)
+            assert oi._conversation_lock.attempted.wait(1)
             assert not finished.wait(0.1)
             oi.messages = [{"role": "user", "type": "message", "content": "B"}]
             oi._conversation_owner = None
-        finally:
-            oi._conversation_lock.release()
         worker.join(1)
         future.result(timeout=1)
 
     assert not worker.is_alive()
     assert result == []
+    assert not entered.is_set()
     assert oi.messages == [{"role": "user", "type": "message", "content": "B"}]
 
 
@@ -4020,3 +4023,231 @@ def test_stale_reservation_reaper_lock_serializes_concurrent_reapers(tmp_path):
     assert finished.is_set()
     assert outcome == [True]
     assert not sentinel.exists()
+
+
+def test_streaming_chat_separates_opening_words_from_title_date(tmp_path):
+    """Repeated underscores in opening words never create a second title separator."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+    oi._respond_and_store = lambda *args, **kwargs: iter(
+        [{"role": "assistant", "type": "message", "content": "reply"}]
+    )
+
+    list(oi._streaming_chat(message="alpha__beta", display=False))
+
+    assert oi.conversation_filename.startswith("alpha_beta__")
+    assert oi.conversation_filename.count("__") == 1
+    assert (tmp_path / oi.conversation_filename).is_file()
+
+
+def test_manual_rename_preserves_legacy_date_suffix(tmp_path):
+    """A legacy filename with a doubled separator keeps its actual trailing date."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    old_name = "alpha__beta__January_01_2025_12-00-00.json"
+    (tmp_path / old_name).write_text(json.dumps([]), encoding="utf-8")
+    oi.conversation_filename = old_name
+    oi.display_message = lambda _message: None
+
+    assert oi.rename_conversation_file_from_llm_title(manual_title="New title")
+
+    assert oi.conversation_filename == "New_title__January_01_2025_12-00-00.json"
+    assert (tmp_path / oi.conversation_filename).is_file()
+    assert not (tmp_path / old_name).exists()
+
+
+def test_retarget_between_begin_and_save_releases_original_reservation(tmp_path):
+    """The reservation recorded by setup is the actual path it reserved, not a live selector."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+    initial_name = "initial__January_01_2025_12-00-00.json"
+    target_name = "target__January_01_2025_12-00-00.json"
+    oi.conversation_filename = initial_name
+    real_begin = oi._begin_conversation_stream
+
+    def raced_begin(message, stream_owner):
+        result = real_begin(message, stream_owner)
+        oi.conversation_filename = target_name
+        return result
+
+    with mock.patch.object(
+        oi, "_begin_conversation_stream", side_effect=raced_begin
+    ), mock.patch(
+        "interpreter.core.core.respond",
+        lambda *args, **kwargs: iter(
+            [{"role": "assistant", "type": "message", "content": "reply"}]
+        ),
+    ):
+        list(oi._streaming_chat(message="hello", display=False))
+
+    assert not (tmp_path / initial_name).exists()
+    assert (tmp_path / target_name).is_file()
+    assert not list(tmp_path.glob("*.reserve"))
+
+
+def test_streaming_chat_refuses_to_replace_symlinked_history(tmp_path):
+    """Saving through a symlink to another file is rejected without touching the target."""
+    target = tmp_path / "target.json"
+    old_snapshot = [{"role": "user", "type": "message", "content": "old"}]
+    target.write_text(json.dumps({"messages": old_snapshot}), encoding="utf-8")
+    link = tmp_path / "linked__January_01_2025_12-00-00.json"
+    try:
+        os.symlink(target.name, link)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unavailable on this platform")
+
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.conversation_filename = link.name
+    oi.display_message = lambda _message: None
+
+    with mock.patch(
+        "interpreter.core.core.respond",
+        lambda *args, **kwargs: iter(
+            [{"role": "assistant", "type": "message", "content": "new"}]
+        ),
+    ):
+        with pytest.raises(OSError, match="symlink"):
+            list(oi._streaming_chat(message="hello", display=False))
+
+    assert link.is_symlink()
+    assert json.loads(target.read_text(encoding="utf-8")) == {"messages": old_snapshot}
+    assert not list(tmp_path.glob("*.reserve"))
+    assert not list(tmp_path.glob("*.tmp"))
+    assert oi.responding is False
+    assert oi._conversation_owner is None
+
+
+@pytest.mark.parametrize("failure", ["budget", "quota"])
+def test_streaming_failed_reply_after_assistant_chunk_is_not_persisted(tmp_path, failure):
+    """Budget or quota errors after streamed content leave the committed snapshot untouched."""
+    import litellm
+
+    name = "existing__January_01_2025_12-00-00.json"
+    path = tmp_path / name
+    old_snapshot = [{"role": "user", "type": "message", "content": "old"}]
+    path.write_text(json.dumps({"messages": old_snapshot}), encoding="utf-8")
+    oi = OpenInterpreter(conversation_history=True, offline=False)
+    oi.conversation_history_path = str(tmp_path)
+    oi.conversation_filename = name
+    oi.messages = list(old_snapshot)
+    oi.display_message = lambda _message: None
+    oi._maybe_upgrade_conversation_title = mock.Mock()
+
+    def run(messages):
+        yield {"type": "message", "content": "partial reply"}
+        if failure == "budget":
+            raise litellm.exceptions.BudgetExceededError(current_cost=0, max_budget=5)
+        raise litellm.exceptions.RateLimitError(
+            "You exceeded your current quota", "openai", "gpt-4o"
+        )
+
+    oi.llm.run = run
+    with mock.patch("interpreter.core.respond.display_markdown_message"):
+        chunks = list(oi._streaming_chat(message="second", display=False))
+
+    assert any(chunk.get("content") == "partial reply" for chunk in chunks)
+    assert json.loads(path.read_text(encoding="utf-8")) == {"messages": old_snapshot}
+    oi._maybe_upgrade_conversation_title.assert_not_called()
+    assert oi.responding is False
+
+
+def test_wait_returns_joined_turn_result_after_replacement_starts(tmp_path):
+    """wait() returns the completed turn's result even if a new conversation replaced messages."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+    title_entered = threading.Event()
+    allow_title = threading.Event()
+
+    def block_title(*args, **kwargs):
+        title_entered.set()
+        assert allow_title.wait(5)
+
+    try:
+        with mock.patch(
+            "interpreter.core.core.respond",
+            lambda *args, **kwargs: iter(
+                [{"role": "assistant", "type": "message", "content": "from A"}]
+            ),
+        ), mock.patch.object(
+            oi, "_maybe_upgrade_conversation_title", side_effect=block_title
+        ):
+            oi.chat(message="A", display=False, blocking=False)
+            assert title_entered.wait(5)
+            oi.messages = [{"role": "user", "type": "message", "content": "B"}]
+            oi.last_messages_count = 0
+            allow_title.set()
+            result = oi.wait()
+    finally:
+        allow_title.set()
+
+    assert result == [{"role": "assistant", "type": "message", "content": "from A"}]
+
+
+def test_respond_and_store_checks_ownership_before_pending_confirmation():
+    """Ownership lost while an end flag is suspended must suppress a pending confirmation."""
+    oi = OpenInterpreter(conversation_history=False, offline=True)
+    oi.auto_run = False
+    owner = object()
+    oi._conversation_owner = owner
+
+    def fake_respond(_interpreter, stream_owner=None):
+        yield {"role": "assistant", "type": "message", "content": "hi"}
+        yield {"role": "computer", "type": "confirmation", "content": {}}
+
+    with mock.patch("interpreter.core.core.respond", fake_respond):
+        stream = oi._respond_and_store(stream_owner=owner)
+        seen = []
+        for chunk in stream:
+            seen.append(chunk)
+            if chunk.get("end"):
+                break
+        oi._conversation_owner = None
+        assert list(stream) == []
+
+    assert any(chunk.get("end") for chunk in seen)
+    assert not any(chunk.get("type") == "confirmation" for chunk in seen)
+
+
+def test_respond_and_store_checks_ownership_before_next_start_event():
+    """Ownership lost while an end flag is suspended must suppress the next start marker."""
+    oi = OpenInterpreter(conversation_history=False, offline=True)
+    owner = object()
+    oi._conversation_owner = owner
+
+    def fake_respond(_interpreter, stream_owner=None):
+        yield {"role": "assistant", "type": "message", "content": "hi"}
+        yield {"role": "computer", "type": "console", "format": "output", "content": "out"}
+
+    with mock.patch("interpreter.core.core.respond", fake_respond):
+        stream = oi._respond_and_store(stream_owner=owner)
+        seen = []
+        for chunk in stream:
+            seen.append(chunk)
+            if chunk.get("end"):
+                break
+        oi._conversation_owner = None
+        assert list(stream) == []
+
+    assert any(chunk.get("end") for chunk in seen)
+    assert not any(chunk.get("start") and chunk.get("role") == "computer" for chunk in seen)
+
+
+def test_reset_clears_conversation_owner_before_terminating_computer():
+    """reset() revokes conversation ownership before terminating language runtimes."""
+    oi = OpenInterpreter(conversation_history=False, offline=True)
+    oi._conversation_owner = object()
+    oi.messages = [{"role": "user", "type": "message", "content": "A"}]
+    seen = {}
+
+    def terminate():
+        seen["owner"] = oi._conversation_owner
+        seen["messages"] = list(oi.messages)
+
+    oi.computer.terminate = terminate
+    oi.reset()
+
+    assert seen == {"owner": None, "messages": []}

@@ -6,6 +6,7 @@ from unittest import mock
 
 import pytest
 import sys
+from concurrent.futures import Future
 
 from interpreter import OpenInterpreter
 from interpreter.terminal_interface import magic_commands
@@ -157,12 +158,25 @@ def test_handle_load_message_waits_for_an_auto_title_rename(tmp_path):
         assert allow_replace.wait(5)
         return real_replace(src, dst, *args, **kwargs)
 
-    upgrade = threading.Thread(
-        target=interpreter._maybe_upgrade_conversation_title, args=(str(final_path),)
-    )
-    load = threading.Thread(
-        target=magic_commands.handle_load_message, args=(interpreter, str(loaded))
-    )
+    upgrade_done = Future()
+    load_done = Future()
+
+    def run_upgrade():
+        try:
+            interpreter._maybe_upgrade_conversation_title(str(final_path))
+            upgrade_done.set_result(None)
+        except BaseException as exc:
+            upgrade_done.set_exception(exc)
+
+    def run_load():
+        try:
+            magic_commands.handle_load_message(interpreter, str(loaded))
+            load_done.set_result(None)
+        except BaseException as exc:
+            load_done.set_exception(exc)
+
+    upgrade = threading.Thread(target=run_upgrade)
+    load = threading.Thread(target=run_load)
 
     with mock.patch.object(
         interpreter, "_run_llm_for_conversation_title_slug", return_value="Fresh_title"
@@ -180,6 +194,13 @@ def test_handle_load_message_waits_for_an_auto_title_rename(tmp_path):
         upgrade.join(5)
         load.join(5)
 
+    upgrade_done.result(timeout=1)
+    load_done.result(timeout=1)
+    assert not upgrade.is_alive()
+    assert not load.is_alive()
+    renamed_path = tmp_path / "Fresh_title__January_01_2025_12-00-00.json"
+    assert renamed_path.is_file()
+    assert not final_path.exists()
     assert interpreter.messages == loaded_messages
     assert interpreter.conversation_filename is None
 

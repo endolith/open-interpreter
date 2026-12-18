@@ -64,6 +64,12 @@ def respond(interpreter, stream_owner=None):
         elif stream_owner is None:
             interpreter._response_failed = True
 
+    conversation_lock = getattr(interpreter, "_conversation_lock", None)
+
+    def current_under_lock():
+        with conversation_lock or contextlib.nullcontext():
+            return still_current()
+
     while True:
         if not still_current():
             return
@@ -118,6 +124,8 @@ def respond(interpreter, stream_owner=None):
             )
             # Yield two newlines to separate the LLMs reply from previous messages.
             yield {"role": "assistant", "type": "message", "content": "\n\n"}
+            if not current_under_lock():
+                return
             insert_loop_message = False
 
         ### RUN THE LLM ###
@@ -133,22 +141,26 @@ def respond(interpreter, stream_owner=None):
 
         if _pending_code_message(interpreter.messages) is None:
             # No code is pending: call the LLM. A code block runs below.
-            transcript_before_llm = (
-                len(interpreter.messages),
-                interpreter.messages[-1].get("content"),
-            )
+            with conversation_lock or contextlib.nullcontext():
+                if not still_current():
+                    return
+                transcript_before_llm = (
+                    len(interpreter.messages),
+                    interpreter.messages[-1].get("content"),
+                )
             try:
                 for chunk in interpreter.llm.run(messages_for_llm):
                     yield {"role": "assistant", **chunk}
                     if not still_current():
                         return
 
-                if not still_current():
-                    return
-                llm_made_progress = (
-                    len(interpreter.messages),
-                    interpreter.messages[-1].get("content"),
-                ) != transcript_before_llm
+                with conversation_lock or contextlib.nullcontext():
+                    if not still_current():
+                        return
+                    llm_made_progress = (
+                        len(interpreter.messages),
+                        interpreter.messages[-1].get("content"),
+                    ) != transcript_before_llm
 
             except litellm.exceptions.BudgetExceededError:
                 mark_failed()
@@ -443,12 +455,27 @@ def respond(interpreter, stream_owner=None):
 
                 ## ↓ CODE IS RUN HERE
 
-                for line in interpreter.computer.run(language, code, stream=True):
+                terminal_lock = getattr(
+                    getattr(interpreter.computer, "terminal", None),
+                    "_run_lock",
+                    None,
+                )
+                with terminal_lock or contextlib.nullcontext():
+                    with conversation_lock or contextlib.nullcontext():
+                        if not still_current():
+                            return
+                        computer_stream = interpreter.computer.run(
+                            language, code, stream=True
+                        )
+                for line in computer_stream:
                     yield {"role": "computer", **line}
                     if not still_current():
                         return
 
                 ## ↑ CODE IS RUN HERE
+
+                if not current_under_lock():
+                    return
 
                 # sync up your computer with the interpreter's computer
                 try:

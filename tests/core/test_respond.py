@@ -1,4 +1,5 @@
 import itertools
+import threading
 from types import SimpleNamespace
 from unittest import mock
 
@@ -6,6 +7,7 @@ import pytest
 
 from interpreter import OpenInterpreter
 from interpreter.core.respond import _pending_code_message, respond
+from tests.helpers import ObservingRLock
 
 
 class FakeLanguage:
@@ -721,3 +723,90 @@ def test_respond_returns_before_loop_retry_when_ownership_lost():
     trigger.llm.run = run
     assert len(list(respond(trigger))) == 1
     assert trigger._conversation_owner is owner_b
+
+
+def test_respond_stops_if_ownership_lost_after_loop_separator_yield():
+    """A stale loop retry exits after the separator yield before calling the LLM again."""
+    interpreter = _message_interpreter()
+    owner_a = SimpleNamespace(response_cancelled=False, response_failed=False)
+    owner_b = SimpleNamespace(response_cancelled=False, response_failed=False)
+    interpreter._conversation_owner = owner_a
+    interpreter.loop = True
+    interpreter.loop_message = "continue"
+    interpreter.loop_breakers = ["stop"]
+    calls = []
+
+    def run(msgs):
+        calls.append(list(msgs))
+        if len(calls) == 1:
+            interpreter.messages.append(
+                {"role": "assistant", "type": "message", "content": "partial"}
+            )
+        return iter([])
+
+    interpreter.llm.run = run
+    generator = respond(interpreter)
+    assert next(generator)["content"] == "\n\n"
+    interpreter._conversation_owner = owner_b
+    assert list(generator) == []
+    assert len(calls) == 1
+
+
+def test_respond_stops_if_ownership_lost_before_terminal_run_launch():
+    """Ownership is rechecked at terminal launch after earlier confirmation checks pass."""
+    interpreter = _code_interpreter(code="1+1")
+    owner_a = SimpleNamespace(response_cancelled=False, response_failed=False)
+    owner_b = SimpleNamespace(response_cancelled=False, response_failed=False)
+    interpreter._conversation_owner = owner_a
+    ran = []
+
+    class SwitchingComputer(SimpleNamespace):
+        def __setattr__(self, name, value):
+            if name == "emit_images":
+                interpreter._conversation_owner = owner_b
+            super().__setattr__(name, value)
+
+    original_computer = interpreter.computer
+    switched = SwitchingComputer(**original_computer.__dict__)
+    interpreter.computer = switched
+
+    def run(lang, code_to_run, **run_kwargs):
+        ran.append((lang, code_to_run))
+        yield {"type": "console", "format": "output", "content": "42"}
+
+    switched.run = run
+    generator = respond(interpreter)
+    assert next(generator)["type"] == "confirmation"
+    assert list(generator) == []
+    assert ran == []
+
+
+def test_respond_reads_llm_progress_under_conversation_lock():
+    """The post-LLM progress check reads messages while holding the conversation lock."""
+    interpreter = _message_interpreter()
+    lock = ObservingRLock()
+    interpreter._conversation_lock = lock
+    original_messages = interpreter.messages
+
+    class SpyMessages(list):
+        def __init__(self, values):
+            super().__init__(values)
+            self.arm = False
+            self.states = []
+
+        def __len__(self):
+            if self.arm:
+                self.states.append(lock._depth > 0)
+                self.arm = False
+            return super().__len__()
+
+    messages = SpyMessages(original_messages)
+    interpreter.messages = messages
+    interpreter.llm.run = lambda msgs: iter(
+        [{"type": "message", "content": "hello"}]
+    )
+    generator = respond(interpreter)
+    assert next(generator)["content"] == "hello"
+    messages.arm = True
+    assert list(generator) == []
+    assert messages.states == [True]
