@@ -11,6 +11,7 @@ from interpreter.terminal_interface.conversation_navigator import (
     conversation_navigator,
     open_folder,
 )
+from tests.helpers import ObservingRLock
 
 
 def test_conversation_navigator_missing_dir(tmp_path, capsys):
@@ -69,6 +70,53 @@ def test_conversation_navigator_loads_selected_conversation(tmp_path):
     assert seen["upgraded"] is True
 
 
+def test_conversation_navigator_loads_renamed_selection_after_refresh(tmp_path):
+    """A selection renamed before open explains the change and refreshes the menu."""
+    conv_dir = tmp_path / "conversations"
+    conv_dir.mkdir()
+    old_path = conv_dir / "old_chat__2024.json"
+    new_path = conv_dir / "new_chat__2024.json"
+    messages = [{"role": "user", "type": "message", "content": "renamed"}]
+    old_path.write_text(json.dumps(messages))
+
+    interpreter = SimpleNamespace(
+        display_message=mock.Mock(),
+        messages=[],
+        chat=mock.Mock(),
+        conversation_filename=None,
+        _conversation_title_upgraded=False,
+        _conversation_lock=threading.RLock(),
+    )
+    calls = {"n": 0}
+
+    def prompt(_questions):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            old_path.rename(new_path)
+            return {"name": "old chat... (2024)"}
+        return {"name": "new chat... (2024)"}
+
+    with mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.get_storage_path",
+        return_value=str(conv_dir),
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.inquirer.prompt",
+        side_effect=prompt,
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.render_past_conversation"
+    ):
+        conversation_navigator(interpreter)
+
+    assert calls["n"] == 2
+    assert any(
+        "moved or renamed" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
+    assert interpreter.messages == messages
+    assert interpreter.conversation_filename == new_path.name
+    interpreter.chat.assert_called_once()
+
+
 def test_conversation_navigator_waits_for_the_conversation_lock(tmp_path):
     """Selecting a conversation must not interleave with an auto-title rename.
 
@@ -81,7 +129,7 @@ def test_conversation_navigator_waits_for_the_conversation_lock(tmp_path):
     conv_dir.mkdir()
     messages = [{"role": "user", "type": "message", "content": "hi"}]
     (conv_dir / "test_chat__2024.json").write_text(json.dumps(messages))
-    lock = threading.RLock()
+    lock = ObservingRLock()
 
     interpreter = SimpleNamespace(
         display_message=mock.Mock(),
@@ -116,7 +164,10 @@ def test_conversation_navigator_waits_for_the_conversation_lock(tmp_path):
             holder.start()
             assert holding.wait(5)
             navigator.start()
-            navigator.join(timeout=0.3)
+            # Observe the navigator's attempt to acquire the held lock instead
+            # of relying on a timing-based join timeout.
+            assert lock.attempted.wait(5)
+            assert holding.is_set()
             # The load takes the same lock, so it cannot land before the rename.
             assert navigator.is_alive()
         finally:

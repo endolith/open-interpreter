@@ -9,7 +9,7 @@ import sys
 
 from interpreter import OpenInterpreter
 from interpreter.terminal_interface import magic_commands
-from tests.helpers import TEST_LLM_MODEL
+from tests.helpers import ObservingRLock, TEST_LLM_MODEL
 
 
 def _interpreter(**kwargs):
@@ -130,6 +130,8 @@ def test_handle_load_message_waits_for_an_auto_title_rename(tmp_path):
     )
     interpreter.offline = False
     interpreter.display_message = mock.Mock()
+    observing_lock = ObservingRLock()
+    interpreter._conversation_lock = observing_lock
     filename = "untitled__January_01_2025_12-00-00.json"
     final_path = tmp_path / filename
     final_path.write_text("[]", encoding="utf-8")
@@ -169,7 +171,8 @@ def test_handle_load_message_waits_for_an_auto_title_rename(tmp_path):
             upgrade.start()
             assert replace_started.wait(5)
             load.start()
-            load.join(timeout=0.3)
+            # Observe the load's attempted acquisition instead of a timeout.
+            assert observing_lock.attempted.wait(5)
             # The load takes the same lock, so it cannot land before the rename.
             assert load.is_alive()
         finally:
@@ -366,6 +369,16 @@ def test_handle_magic_command_debug_redirects_to_verbose():
             magic_commands.handle_magic_command(interpreter, "%debug true")
     sleep.assert_called_once_with(1.5)
     handle_verbose.assert_called_once_with(interpreter, "true")
+
+
+def test_handle_magic_command_splits_on_tab_whitespace():
+    """A tab between %rename and its title is command whitespace, not title text."""
+    interpreter = _interpreter()
+    with mock.patch.object(
+        magic_commands, "handle_rename_conversation"
+    ) as handle_rename:
+        magic_commands.handle_magic_command(interpreter, "%rename\tMy title")
+    handle_rename.assert_called_once_with(interpreter, "My title")
 
 
 def test_handle_magic_command_unknown_invokes_default():
@@ -726,3 +739,15 @@ def test_handle_rename_conversation_survives_a_keyboard_interrupt(
         **expected_kwargs
     )
     interpreter.display_message.assert_called_once_with("> Rename cancelled.")
+
+
+def test_handle_rename_conversation_does_not_cancel_after_commit():
+    """An interrupt after the core committed the rename is not reported as cancelled."""
+    interpreter = _interpreter(_conversation_rename_committed=True)
+    interpreter.rename_conversation_file_from_llm_title = mock.Mock(
+        side_effect=KeyboardInterrupt
+    )
+
+    magic_commands.handle_rename_conversation(interpreter, "My title")
+
+    interpreter.display_message.assert_not_called()

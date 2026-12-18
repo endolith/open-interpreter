@@ -60,7 +60,7 @@ def handle_help(self, arguments):
         "%info": "Show system and interpreter information",
         "%jupyter": "Export the conversation to a Jupyter notebook file",
         "%markdown [path]": "Export the conversation to a specified Markdown path. If no path is provided, it will be saved to the Downloads folder with a generated conversation name.",
-        "%rename [title]": "Rename the saved conversation JSON on disk. With no title, the model generates one from the full chat (like the automatic title). With text, that string becomes the filename prefix directly.",
+        "%rename [title]": "Rename the saved conversation JSON on disk. With no title, the model generates one from the available transcript (filtered and capped like the automatic title). With text, that title is sanitized into a filename and may be shortened to fit the filesystem limit.",
     }
 
     base_message = ["> **Available Commands:**\n\n"]
@@ -180,6 +180,7 @@ def handle_load_message(self, json_path):
         # conversation over the one we left.
         self.conversation_filename = None
         self._conversation_owner = None
+        self.responding = False
         # The loaded messages are a new conversation for title purposes too, so
         # the old conversation's one-attempt flag must not suppress its title.
         self._conversation_title_upgraded = False
@@ -326,9 +327,11 @@ def handle_rename_conversation(self, arguments):
         else:
             self.rename_conversation_file_from_llm_title(use_full_transcript=True)
     except KeyboardInterrupt:
-        # A cancel while waiting for the title generation returns to the prompt
-        # instead of tearing down the session.
-        self.display_message("> Rename cancelled.")
+        # A cancel while waiting for title generation returns to the prompt
+        # instead of tearing down the session. Once the core reports that the
+        # move committed, an interrupt during the final message is not a cancel.
+        if not getattr(self, "_conversation_rename_committed", False):
+            self.display_message("> Rename cancelled.")
     print("")
 
 
@@ -380,8 +383,9 @@ def handle_magic_command(self, user_input):
     }
 
     user_input = user_input[1:].strip()  # Capture the part after the `%`
-    command = user_input.split(" ")[0]
-    arguments = user_input[len(command) :].strip()
+    parts = user_input.split(None, 1)
+    command = parts[0] if parts else ""
+    arguments = parts[1].strip() if len(parts) > 1 else ""
 
     if command == "debug":
         print(

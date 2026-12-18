@@ -30,60 +30,72 @@ def conversation_navigator(interpreter):
         print(f"No conversations found in {conversations_dir}")
         return None
 
-    # Get list of all JSON files in the directory and sort them by modification time, newest first
-    json_files = sorted(
-        [f for f in os.listdir(conversations_dir) if f.endswith(".json")],
-        key=lambda x: os.path.getmtime(os.path.join(conversations_dir, x)),
-        reverse=True,
-    )
-
-    # Make a dict that maps reformatted "First few words... (September 23rd)" -> "First_few_words__September_23rd.json" (original file name)
-    readable_names_and_filenames = {}
-    for filename in json_files:
-        name = (
-            filename.replace(".json", "")
-            .replace(".JSON", "")
-            .replace("__", "... (")
-            .replace("_", " ")
-            + ")"
+    while True:
+        # Get list of all JSON files in the directory and sort them by modification time, newest first
+        json_files = sorted(
+            [f for f in os.listdir(conversations_dir) if f.endswith(".json")],
+            key=lambda x: os.path.getmtime(os.path.join(conversations_dir, x)),
+            reverse=True,
         )
-        readable_names_and_filenames[name] = filename
 
-    # Add the option to open the folder. This doesn't map to a filename, we'll catch it
-    readable_names_and_filenames_list = list(readable_names_and_filenames.keys())
-    readable_names_and_filenames_list = [
-        "Open Folder →"
-    ] + readable_names_and_filenames_list
+        # Make a dict that maps reformatted "First few words... (September 23rd)" -> "First_few_words__September_23rd.json" (original file name)
+        readable_names_and_filenames = {}
+        for filename in json_files:
+            name = (
+                filename.replace(".json", "")
+                .replace(".JSON", "")
+                .replace("__", "... (")
+                .replace("_", " ")
+                + ")"
+            )
+            readable_names_and_filenames[name] = filename
 
-    # Use inquirer to let the user select a file
-    questions = [
-        inquirer.List(
-            "name",
-            message="",
-            choices=readable_names_and_filenames_list,
-        ),
-    ]
-    answers = inquirer.prompt(questions)
+        # Add the option to open the folder. This doesn't map to a filename, we'll catch it
+        readable_names_and_filenames_list = list(readable_names_and_filenames.keys())
+        readable_names_and_filenames_list = [
+            "Open Folder →"
+        ] + readable_names_and_filenames_list
 
-    # User chose to exit
-    if not answers:
-        return
+        # Use inquirer to let the user select a file
+        questions = [
+            inquirer.List(
+                "name",
+                message="",
+                choices=readable_names_and_filenames_list,
+            ),
+        ]
+        answers = inquirer.prompt(questions)
 
-    # If the user selected to open the folder, do so and return
-    if answers["name"] == "Open Folder →":
-        open_folder(conversations_dir)
-        return
+        # User chose to exit
+        if not answers:
+            return
 
-    selected_filename = readable_names_and_filenames[answers["name"]]
+        # If the user selected to open the folder, do so and return
+        if answers["name"] == "Open Folder →":
+            open_folder(conversations_dir)
+            return
 
-    # Open the selected file and load the JSON data. Stat while the handle is
-    # open: another process can replace the path during the read, and the
-    # identity of the file actually read is what the next save must compare
-    # against.
-    selected_path = os.path.join(conversations_dir, selected_filename)
-    with open(selected_path, "r") as f:
-        messages = json.load(f)
-        selected_stat = os.fstat(f.fileno())
+        selected_filename = readable_names_and_filenames.get(answers["name"])
+        if selected_filename is None:
+            interpreter.display_message(
+                "> The conversation list changed. Refreshing it..."
+            )
+            continue
+
+        # Open the selected file and load the JSON data. Stat while the handle is
+        # open: another process can replace the path during the read, and the
+        # identity of the file actually read is what the next save must compare
+        # against.
+        selected_path = os.path.join(conversations_dir, selected_filename)
+        try:
+            with open(selected_path, "r") as f:
+                messages = json.load(f)
+                selected_stat = os.fstat(f.fileno())
+            break
+        except FileNotFoundError:
+            interpreter.display_message(
+                "> That conversation was moved or renamed. Refreshing the list..."
+            )
 
     # Pass the data into render_past_conversation
     render_past_conversation(messages)
@@ -97,6 +109,7 @@ def conversation_navigator(interpreter):
         interpreter.messages = messages
         interpreter.conversation_filename = selected_filename
         interpreter._conversation_owner = None
+        interpreter.responding = False
         # Do not run one-shot LLM rename on resumed logs (filename is already chosen on disk).
         interpreter._conversation_title_upgraded = True
         interpreter._conversation_file_identity = (
