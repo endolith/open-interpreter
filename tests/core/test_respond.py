@@ -810,3 +810,53 @@ def test_respond_reads_llm_progress_under_conversation_lock():
     messages.arm = True
     assert list(generator) == []
     assert messages.states == [True]
+
+
+def test_respond_does_not_hold_conversation_lock_across_computer_run_call():
+    """Terminal launch holds the run lock but not the conversation lock during computer.run."""
+    interpreter = _code_interpreter(code="1+1")
+    interpreter._conversation_lock = threading.RLock()
+    interpreter.computer.terminal._run_lock = threading.RLock()
+    owner = SimpleNamespace(response_cancelled=False, response_failed=False)
+    interpreter._conversation_owner = owner
+    run_entered = threading.Event()
+    allow_run = threading.Event()
+
+    def blocking_run(lang, code_to_run, **run_kwargs):
+        run_entered.set()
+        assert allow_run.wait(5)
+        return iter([{"type": "console", "format": "output", "content": "42"}])
+
+    interpreter.computer.run = blocking_run
+    generator = respond(interpreter)
+    assert next(generator)["type"] == "confirmation"
+    chunks = []
+    errors = []
+    finished = threading.Event()
+
+    def consume():
+        try:
+            for chunk in generator:
+                chunks.append(chunk)
+                if chunk.get("format") == "active_line":
+                    break
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            finished.set()
+
+    worker = threading.Thread(target=consume)
+    worker.start()
+    try:
+        assert run_entered.wait(2)
+        acquired = interpreter._conversation_lock.acquire(blocking=False)
+        if acquired:
+            interpreter._conversation_lock.release()
+        assert acquired
+    finally:
+        allow_run.set()
+        worker.join(2)
+
+    assert finished.is_set()
+    assert errors == []
+    assert any(chunk.get("content") == "42" for chunk in chunks)

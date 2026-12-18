@@ -2,6 +2,7 @@
 This file defines the Interpreter class.
 It's the main file. `from interpreter import interpreter` will import an instance of this class.
 """
+import contextlib
 import contextvars
 import hashlib
 import json
@@ -2010,21 +2011,30 @@ class OpenInterpreter:
             raise  # gotta pass this up!
 
     def reset(self):
-        with self._conversation_lock:
-            self.messages = []
-            self.last_messages_count = 0
-            # The autosave names the conversation file after the messages' first
-            # entry and keeps writing to that name, so it identifies the messages
-            # just dropped. Drop it with them, or the next turn overwrites the old
-            # conversation's file with the new conversation.
-            self.conversation_filename = None
-            self._conversation_owner = None
-            self.responding = False
-            # The title flag belongs to the conversation whose messages were just
-            # dropped; the next conversation should be eligible for an auto title.
-            self._conversation_title_upgraded = False
-        self.computer.terminate()  # Terminates all languages
-        self.computer._has_imported_computer_api = False  # Flag reset
+        # Coordinate the ownership revocation with terminal launch so a stream
+        # cannot pass its ownership check and claim a run token while reset is
+        # replacing the conversation.
+        terminal_lock = getattr(
+            getattr(self.computer, "terminal", None), "_run_lock", None
+        )
+        if not hasattr(type(terminal_lock), "__enter__"):
+            terminal_lock = None
+        with terminal_lock or contextlib.nullcontext():
+            with self._conversation_lock:
+                self.messages = []
+                self.last_messages_count = 0
+                # The autosave names the conversation file after the messages' first
+                # entry and keeps writing to that name, so it identifies the messages
+                # just dropped. Drop it with them, or the next turn overwrites the old
+                # conversation's file with the new conversation.
+                self.conversation_filename = None
+                self._conversation_owner = None
+                self.responding = False
+                # The title flag belongs to the conversation whose messages were just
+                # dropped; the next conversation should be eligible for an auto title.
+                self._conversation_title_upgraded = False
+            self.computer.terminate()  # Terminates all languages
+            self.computer._has_imported_computer_api = False  # Flag reset
 
     def display_message(self, markdown):
         # This is just handy for start_script in profiles.

@@ -460,13 +460,18 @@ def respond(interpreter, stream_owner=None):
                     "_run_lock",
                     None,
                 )
+                if not hasattr(type(terminal_lock), "__enter__"):
+                    terminal_lock = None
                 with terminal_lock or contextlib.nullcontext():
                     with conversation_lock or contextlib.nullcontext():
                         if not still_current():
                             return
-                        computer_stream = interpreter.computer.run(
-                            language, code, stream=True
-                        )
+                    # Terminal.run claims its run token synchronously for a
+                    # streaming run; do not hold the conversation lock across
+                    # the call, which could block reset during execution.
+                    computer_stream = interpreter.computer.run(
+                        language, code, stream=True
+                    )
                 for line in computer_stream:
                     yield {"role": "computer", **line}
                     if not still_current():

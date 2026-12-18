@@ -2,6 +2,7 @@
 This file handles conversations.
 """
 
+import contextlib
 import json
 import os
 import platform
@@ -113,17 +114,25 @@ def conversation_navigator(interpreter):
     # this runs, so replace the conversation's state under the same lock it
     # takes; otherwise the title request could rename the file this conversation
     # just adopted, or adopt a name for the conversation being replaced.
-    with interpreter._conversation_lock:
-        interpreter.messages = messages
-        interpreter.conversation_filename = selected_filename
-        interpreter._conversation_owner = None
-        interpreter.responding = False
-        # Do not run one-shot LLM rename on resumed logs (filename is already chosen on disk).
-        interpreter._conversation_title_upgraded = True
-        interpreter._conversation_file_identity = (
-            selected_stat.st_dev,
-            selected_stat.st_ino,
-        )
+    terminal_lock = getattr(
+        getattr(getattr(interpreter, "computer", None), "terminal", None),
+        "_run_lock",
+        None,
+    )
+    if not hasattr(type(terminal_lock), "__enter__"):
+        terminal_lock = None
+    with terminal_lock or contextlib.nullcontext():
+        with interpreter._conversation_lock:
+            interpreter.messages = messages
+            interpreter.conversation_filename = selected_filename
+            interpreter._conversation_owner = None
+            interpreter.responding = False
+            # Do not run one-shot LLM rename on resumed logs (filename is already chosen on disk).
+            interpreter._conversation_title_upgraded = True
+            interpreter._conversation_file_identity = (
+                selected_stat.st_dev,
+                selected_stat.st_ino,
+            )
 
     # Start the chat
     interpreter.chat()

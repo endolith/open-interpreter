@@ -1,3 +1,4 @@
+import contextlib
 import contextvars
 import json
 import os
@@ -179,18 +180,26 @@ def handle_load_message(self, json_path):
     # another thread. Replace the conversation's state under the same lock so
     # the title request cannot hand the old file's new name to this
     # conversation.
-    with self._conversation_lock:
-        self.messages = messages
-        # The loaded messages are a different conversation from the one that was
-        # open, and the autosave name belongs to that one. Drop it with the
-        # messages it named, as `reset()` does, or the next turn writes the loaded
-        # conversation over the one we left.
-        self.conversation_filename = None
-        self._conversation_owner = None
-        self.responding = False
-        # The loaded messages are a new conversation for title purposes too, so
-        # the old conversation's one-attempt flag must not suppress its title.
-        self._conversation_title_upgraded = False
+    terminal_lock = getattr(
+        getattr(getattr(self, "computer", None), "terminal", None),
+        "_run_lock",
+        None,
+    )
+    if not hasattr(type(terminal_lock), "__enter__"):
+        terminal_lock = None
+    with terminal_lock or contextlib.nullcontext():
+        with self._conversation_lock:
+            self.messages = messages
+            # The loaded messages are a different conversation from the one that was
+            # open, and the autosave name belongs to that one. Drop it with the
+            # messages it named, as `reset()` does, or the next turn writes the loaded
+            # conversation over the one we left.
+            self.conversation_filename = None
+            self._conversation_owner = None
+            self.responding = False
+            # The loaded messages are a new conversation for title purposes too, so
+            # the old conversation's one-attempt flag must not suppress its title.
+            self._conversation_title_upgraded = False
 
     self.display_message(f"> messages json loaded from {os.path.abspath(json_path)}")
 
