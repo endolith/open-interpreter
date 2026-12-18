@@ -4738,3 +4738,33 @@ def test_streaming_chat_does_not_publish_reply_after_provider_exception(tmp_path
         list(stream)
 
     assert list(tmp_path.glob("*.json")) == []
+
+
+def test_conversation_filename_setter_waits_for_conversation_lock(tmp_path):
+    """Filename and identity updates cannot interleave with another retarget."""
+    oi = OpenInterpreter(conversation_history=False, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi._conversation_lock = ObservingRLock()
+    holding = threading.Event()
+    release = threading.Event()
+
+    def hold():
+        with oi._conversation_lock:
+            holding.set()
+            assert release.wait(2)
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    assert holding.wait(2)
+    setter = threading.Thread(
+        target=lambda: setattr(oi, "conversation_filename", "B.json")
+    )
+    setter.start()
+    try:
+        assert oi._conversation_lock.attempted.wait(2)
+        assert oi.conversation_filename is None
+    finally:
+        release.set()
+    holder.join(2)
+    setter.join(2)
+    assert oi.conversation_filename == "B.json"

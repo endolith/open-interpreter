@@ -439,16 +439,19 @@ class OpenInterpreter:
         would make the next save overwrite that conversation. Omitting
         ``identity`` re-stats ``value`` for callers that only assign a name.
         """
-        self._conversation_filename = value
-        if identity is not _CONVERSATION_IDENTITY_UNSET:
-            self._conversation_file_identity = identity
-            return
-        self._conversation_file_identity = None
-        path = getattr(self, "conversation_history_path", None)
-        if value and path:
-            self._conversation_file_identity = self._conversation_file_identity_at(
-                os.path.join(path, value)
-            )
+        with self._conversation_lock:
+            self._conversation_filename = value
+            if identity is not _CONVERSATION_IDENTITY_UNSET:
+                self._conversation_file_identity = identity
+                return
+            self._conversation_file_identity = None
+            path = getattr(self, "conversation_history_path", None)
+            if value and path:
+                self._conversation_file_identity = (
+                    self._conversation_file_identity_at(
+                        os.path.join(path, value)
+                    )
+                )
 
     @staticmethod
     def _conversation_file_identity_at(path):
@@ -1837,15 +1840,18 @@ class OpenInterpreter:
                 finally:
                     # The sentinel must be released even when temporary-file
                     # creation failed or a concurrent reset dropped the name
-                    # before the save ran, or the name stays refused.
-                    self._release_conversation_reservation(reservation_path)
-                    with self._conversation_lock:
-                        if self._conversation_owner is stream_owner:
-                            stream_owner.result_messages = list(
-                                self.messages[self.last_messages_count :]
-                            )
-                            self._conversation_owner = None
-                            self.responding = False
+                    # before the save ran, or the name stays refused. Owner
+                    # cleanup must still run if that release is interrupted.
+                    try:
+                        self._release_conversation_reservation(reservation_path)
+                    finally:
+                        with self._conversation_lock:
+                            if self._conversation_owner is stream_owner:
+                                stream_owner.result_messages = list(
+                                    self.messages[self.last_messages_count :]
+                                )
+                                self._conversation_owner = None
+                                self.responding = False
                 self._stream_result.messages = stream_owner.result_messages
             if completed and self.conversation_history and saved_path is not None:
                 self._maybe_upgrade_conversation_title(
