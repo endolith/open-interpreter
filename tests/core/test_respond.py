@@ -860,3 +860,25 @@ def test_respond_does_not_hold_conversation_lock_across_computer_run_call():
     assert finished.is_set()
     assert errors == []
     assert any(chunk.get("content") == "42" for chunk in chunks)
+
+
+def test_respond_stops_after_computer_iterator_ends_when_ownership_lost():
+    """A stale stream does not sync after an empty computer iterator ends."""
+    interpreter = _code_interpreter(code="1+1")
+    interpreter.sync_computer = True
+    interpreter.computer.to_dict = lambda: {}
+    owner_a = SimpleNamespace(response_cancelled=False, response_failed=False)
+    owner_b = SimpleNamespace(response_cancelled=False, response_failed=False)
+    interpreter._conversation_owner = owner_a
+    calls = []
+
+    def run(lang, code_to_run, **run_kwargs):
+        calls.append((lang, code_to_run))
+        interpreter._conversation_owner = owner_b
+        return iter(())
+
+    interpreter.computer.run = run
+    generator = respond(interpreter)
+    assert next(generator)["type"] == "confirmation"
+    assert list(generator) == []
+    assert len(calls) == 1
