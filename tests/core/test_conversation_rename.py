@@ -1,9 +1,11 @@
 import errno
+import hashlib
 import json
 import logging
 import os
 import tempfile
 from datetime import datetime
+from pathlib import Path
 from unittest import mock
 
 import pytest
@@ -235,6 +237,42 @@ def test_manual_rename_rechecks_the_destination_after_reserving(
         assert f.read() == "raced"
     assert sentinels == [os.path.join(oi.conversation_history_path, raced_filename) + ".reserve"]
     assert not os.path.exists(sentinels[0])
+
+
+def test_auto_title_skips_when_source_is_reserved(interpreter_with_conversation_file):
+    """Automatic titling must not move a source another writer has reserved."""
+    oi = interpreter_with_conversation_file
+    oi.offline = False
+    oi.messages = [
+        {"role": "user", "type": "message", "content": "First"},
+        {"role": "assistant", "type": "message", "content": "One"},
+        {"role": "user", "type": "message", "content": "Second"},
+    ]
+    final_path = os.path.join(oi.conversation_history_path, oi.conversation_filename)
+    source_sentinel = final_path + ".reserve"
+    with open(source_sentinel, "w", encoding="utf-8") as f:
+        f.write("")
+
+    with mock.patch.object(
+        oi, "_run_llm_for_conversation_title_slug", return_value="Auto_title"
+    ):
+        oi._maybe_upgrade_conversation_title(final_path)
+
+    assert oi.conversation_filename == "untitled__January_01_2025_12-00-00.json"
+    assert os.path.isfile(final_path)
+    assert os.path.isfile(source_sentinel)
+    assert not os.path.exists(
+        os.path.join(
+            oi.conversation_history_path,
+            "Auto_title__January_01_2025_12-00-00.json",
+        )
+    )
+    assert not os.path.exists(
+        os.path.join(
+            oi.conversation_history_path,
+            "Auto_title__January_01_2025_12-00-00.json.reserve",
+        )
+    )
 
 
 def test_manual_rename_marks_title_upgraded(interpreter_with_conversation_file):
@@ -2702,3 +2740,332 @@ def test_early_close_saves_truncated_console_output(tmp_path):
     )
     assert "Output truncated" in saved[-1]["content"]
     assert len(saved[-1]["content"]) < 500
+
+
+def test_failed_string_turn_is_rolled_back_and_not_saved(tmp_path):
+    """A provider failure before output must not persist a string user turn.
+
+    Dict and list messages already suppress the save and roll back the
+    appended user message when the response fails before yielding anything;
+    string input takes the same path so a failed turn leaves no JSON file and
+    releases its reservation.
+    """
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+
+    def fail():
+        raise RuntimeError("provider unavailable")
+        yield
+
+    oi._respond_and_store = fail
+    with pytest.raises(RuntimeError, match="provider unavailable"):
+        list(oi._streaming_chat(message="hello", display=False))
+
+    assert oi.messages == []
+    assert oi.conversation_filename is None
+    assert oi._conversation_owner is None
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_explicit_new_filename_respects_existing_reservation(tmp_path):
+    """A selected new filename whose reservation exists must not be written.
+
+    Another writer (for example a rename targeting that name) holds the
+    sentinel. Starting the stream must fail before the response runs rather
+    than overwriting that writer's reservation or file.
+    """
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+    name = "chosen__January_01_2025_12-00-00.json"
+    sentinel = tmp_path / (name + ".reserve")
+    sentinel.write_text("", encoding="utf-8")
+    oi.conversation_filename = name
+    oi.messages = []
+    oi._respond_and_store = lambda: iter([{"type": "message", "content": "reply"}])
+
+    with pytest.raises(RuntimeError, match="reserved"):
+        list(oi._streaming_chat(message="hello", display=False))
+
+    assert oi.messages == []
+    assert oi.conversation_filename == name
+    assert oi._conversation_owner is None
+    assert sentinel.is_file()
+    assert not (tmp_path / name).exists()
+
+
+def test_explicit_near_limit_filename_saves_with_hashed_reservation(tmp_path):
+    """A valid filename that leaves no room for `.reserve` still saves.
+
+    The reservation uses a fixed-length hashed sentinel beside the file instead
+    of failing with ENAMETOOLONG, and the sentinel is removed after the save.
+    """
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+    name_max = oi._conversation_filename_byte_budget()
+    name = "x" * (name_max - len(".json")) + ".json"
+    assert len(name.encode("utf-8")) == name_max
+    assert len((name + ".reserve").encode("utf-8")) > name_max
+    oi.conversation_filename = name
+    oi.messages = []
+    oi._respond_and_store = lambda: iter([{"type": "message", "content": "reply"}])
+
+    list(oi._streaming_chat(message="hello", display=False))
+
+    saved_path = tmp_path / name
+    assert saved_path.is_file()
+    assert oi.conversation_filename == name
+    assert not [path for path in tmp_path.iterdir() if path.name.endswith(".reserve")]
+    assert json.loads(saved_path.read_text(encoding="utf-8"))[0]["content"] == "hello"
+
+
+def test_save_respects_source_reservation_and_uses_sibling(tmp_path):
+    """A save must not overwrite a path another writer has reserved.
+
+    When the source sentinel is already held (for example by a rename), the
+    conversation saves under a free sibling so neither committed version is
+    lost.
+    """
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+    original = tmp_path / "untitled__January_01_2025_12-00-00.json"
+    original.write_text(json.dumps({"messages": ["ours"]}), encoding="utf-8")
+    oi.conversation_filename = original.name
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(original))
+    sentinel = tmp_path / (original.name + ".reserve")
+    sentinel.write_text("", encoding="utf-8")
+    oi._respond_and_store = lambda: iter([{"type": "message", "content": "reply"}])
+
+    list(oi._streaming_chat(message="hi", display=False))
+
+    assert oi.conversation_filename == "untitled__January_01_2025_12-00-00_2.json"
+    assert json.loads(original.read_text(encoding="utf-8")) == {"messages": ["ours"]}
+    assert sentinel.is_file()
+    assert (tmp_path / oi.conversation_filename).is_file()
+    assert not (tmp_path / (oi.conversation_filename + ".reserve")).exists()
+
+
+def test_rename_aborts_when_source_is_reserved(interpreter_with_conversation_file):
+    """A rename must not move a source whose reservation another writer holds."""
+    oi = interpreter_with_conversation_file
+    old_path = os.path.join(oi.conversation_history_path, oi.conversation_filename)
+    source_sentinel = old_path + ".reserve"
+    Path(source_sentinel).write_text("", encoding="utf-8")
+
+    assert not oi.rename_conversation_file_from_llm_title(manual_title="New title")
+
+    assert oi.conversation_filename == "untitled__January_01_2025_12-00-00.json"
+    assert os.path.isfile(old_path)
+    assert os.path.isfile(source_sentinel)
+    assert [
+        path
+        for path in Path(oi.conversation_history_path).iterdir()
+        if path.name.endswith(".reserve")
+        and path.name != os.path.basename(source_sentinel)
+    ] == []
+
+
+def test_rename_holds_source_reservation_during_replace(
+    interpreter_with_conversation_file,
+):
+    """Manual rename reserves both source and destination across os.replace."""
+    oi = interpreter_with_conversation_file
+    old_path = os.path.join(oi.conversation_history_path, oi.conversation_filename)
+    real_replace = os.replace
+    observed = {}
+
+    def checking_replace(source, destination):
+        observed["source"] = os.path.isfile(str(source) + ".reserve")
+        observed["destination"] = os.path.isfile(str(destination) + ".reserve")
+        real_replace(source, destination)
+
+    with mock.patch(
+        "interpreter.core.core.os.replace", side_effect=checking_replace
+    ):
+        assert oi.rename_conversation_file_from_llm_title(manual_title="New title")
+
+    assert observed == {"source": True, "destination": True}
+    assert not os.path.exists(old_path)
+    assert [
+        path
+        for path in Path(oi.conversation_history_path).iterdir()
+        if path.name.endswith(".reserve")
+    ] == []
+
+
+def test_tiny_name_budget_uses_bounded_hashed_reservation(tmp_path):
+    """When even the hashed suffix cannot fit, return a stable full-digest sentinel."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    path = str(tmp_path / "x.json")
+
+    with mock.patch.object(oi, "_conversation_filename_byte_budget", return_value=10):
+        reservation = oi._conversation_reservation_path(path)
+
+    expected = tmp_path / (
+        ".oi-reserve-" + hashlib.sha256(b"x.json").hexdigest() + ".reserve"
+    )
+    assert reservation == str(expected)
+
+
+def test_reservation_close_failure_cleans_up_sentinel(tmp_path):
+    """A close failure after creating the sentinel removes it before re-raising."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    path = str(tmp_path / "x.json")
+    real_close = os.close
+
+    def close_then_fail(fd):
+        real_close(fd)
+        raise OSError("close failed")
+
+    with mock.patch(
+        "interpreter.core.core.os.close", side_effect=close_then_fail
+    ):
+        with pytest.raises(OSError, match="close failed"):
+            oi._reserve_conversation_path(path)
+
+    assert not (tmp_path / "x.json.reserve").exists()
+
+
+def test_reservation_close_and_unlink_failures_still_raise_close_error(tmp_path):
+    """A failed sentinel cleanup must not hide why the reservation failed."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    path = str(tmp_path / "x.json")
+    real_close = os.close
+
+    def close_then_fail(fd):
+        real_close(fd)
+        raise OSError("close failed")
+
+    with mock.patch(
+        "interpreter.core.core.os.close", side_effect=close_then_fail
+    ), mock.patch(
+        "interpreter.core.core.os.unlink", side_effect=OSError("unlink failed")
+    ):
+        with pytest.raises(OSError, match="close failed"):
+            oi._reserve_conversation_path(path)
+
+    sentinel = tmp_path / "x.json.reserve"
+    assert sentinel.exists()
+    sentinel.unlink()
+
+
+def test_manual_rename_reports_source_reservation_error(
+    interpreter_with_conversation_file,
+):
+    """A source sentinel that cannot be created aborts the rename safely."""
+    oi = interpreter_with_conversation_file
+    old_path = os.path.join(oi.conversation_history_path, oi.conversation_filename)
+    real_reserve = oi._reserve_conversation_path
+
+    def reserve(path):
+        if path == old_path:
+            raise OSError(errno.EROFS, "read-only directory")
+        return real_reserve(path)
+
+    with mock.patch.object(oi, "_reserve_conversation_path", side_effect=reserve):
+        assert not oi.rename_conversation_file_from_llm_title(manual_title="New title")
+
+    assert os.path.isfile(old_path)
+    assert oi.conversation_filename == "untitled__January_01_2025_12-00-00.json"
+    assert [
+        path
+        for path in Path(oi.conversation_history_path).iterdir()
+        if path.name.endswith(".reserve")
+    ] == []
+
+
+def test_manual_rename_rechecks_destination_after_source_reservation(
+    interpreter_with_conversation_file,
+):
+    """A destination appearing after the source reservation is still rejected."""
+    oi = interpreter_with_conversation_file
+    old_path = os.path.join(oi.conversation_history_path, oi.conversation_filename)
+    raced_path = os.path.join(
+        oi.conversation_history_path,
+        "New_title__January_01_2025_12-00-00.json",
+    )
+    real_reserve = oi._reserve_conversation_path
+
+    def reserve(path):
+        reserved = real_reserve(path)
+        if path == old_path:
+            Path(raced_path).write_text("raced", encoding="utf-8")
+        return reserved
+
+    with mock.patch.object(oi, "_reserve_conversation_path", side_effect=reserve):
+        assert not oi.rename_conversation_file_from_llm_title(manual_title="New title")
+
+    assert Path(raced_path).read_text(encoding="utf-8") == "raced"
+    assert os.path.isfile(old_path)
+    assert [
+        path
+        for path in Path(oi.conversation_history_path).iterdir()
+        if path.name.endswith(".reserve")
+    ] == []
+
+
+def test_auto_title_reports_source_reservation_error(
+    interpreter_with_conversation_file,
+):
+    """Automatic titling aborts when the source sentinel cannot be created."""
+    oi = interpreter_with_conversation_file
+    oi.offline = False
+    oi.messages = [
+        {"role": "user", "type": "message", "content": "First"},
+        {"role": "assistant", "type": "message", "content": "One"},
+        {"role": "user", "type": "message", "content": "Second"},
+    ]
+    final_path = os.path.join(oi.conversation_history_path, oi.conversation_filename)
+    real_reserve = oi._reserve_conversation_path
+
+    def reserve(path):
+        if path == final_path:
+            raise OSError(errno.EROFS, "read-only directory")
+        return real_reserve(path)
+
+    with mock.patch.object(oi, "_reserve_conversation_path", side_effect=reserve):
+        with mock.patch.object(
+            oi, "_run_llm_for_conversation_title_slug", return_value="Auto_title"
+        ):
+            oi._maybe_upgrade_conversation_title(final_path)
+
+    assert os.path.isfile(final_path)
+    assert oi.conversation_filename == "untitled__January_01_2025_12-00-00.json"
+    assert not (
+        Path(oi.conversation_history_path)
+        / "Auto_title__January_01_2025_12-00-00.json"
+    ).exists()
+    assert [
+        path
+        for path in Path(oi.conversation_history_path).iterdir()
+        if path.name.endswith(".reserve")
+    ] == []
+
+
+def test_failed_dict_turn_without_role_restores_role_and_skips_save(tmp_path):
+    """A failed dict turn restores the caller's dict and saves nothing."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+    message = {"type": "message", "content": "hello"}
+
+    def fail():
+        raise RuntimeError("provider unavailable")
+        yield
+
+    oi._respond_and_store = fail
+    with pytest.raises(RuntimeError, match="provider unavailable"):
+        list(oi._streaming_chat(message=message, display=False))
+
+    assert message == {"type": "message", "content": "hello"}
+    assert oi.messages == []
+    assert oi.conversation_filename is None
+    assert oi._conversation_owner is None
+    assert list(tmp_path.iterdir()) == []
+
