@@ -423,3 +423,70 @@ def test_terminate_interrupt_preserves_runtime_and_run_token():
     stream.close()
     language.stop.assert_called_once_with()
     assert terminal._active_run_tokens == {}
+
+
+def test_unstarted_stream_close_revokes_pending_token_and_keeps_active_run():
+    """Preparing then closing a successor must not disturb an active run's ownership."""
+    terminal = Terminal(computer=_bare_computer())
+
+    def hanging_run(code):
+        yield {"type": "console", "format": "output", "content": "x"}
+        yield {"type": "console", "format": "output", "content": "y"}
+
+    language = SimpleNamespace(run=hanging_run, stop=mock.Mock())
+    terminal._active_languages["fake"] = language
+    stream_a = terminal._streaming_run("fake", "a", display=False)
+    assert next(stream_a)["content"] == "x"
+    stream_b = terminal._streaming_run("fake", "b", display=False)
+    assert terminal._pending_run_tokens
+    stream_b.close()
+    assert terminal._pending_run_tokens == {}
+    stream_a.close()
+    language.stop.assert_called_once_with()
+
+
+def test_reset_invalidates_prepared_stream_before_consumption():
+    """A stream prepared before reset must not launch a runtime afterward."""
+    terminal = Terminal(computer=_bare_computer())
+    called = []
+
+    def ever_run(code):
+        called.append(code)
+        yield {"type": "console", "format": "output", "content": "x"}
+
+    language = SimpleNamespace(run=ever_run, stop=mock.Mock(), terminate=mock.Mock())
+    terminal._active_languages["fake"] = language
+    stream = terminal._streaming_run("fake", "x", display=False)
+
+    terminal.terminate()
+
+    assert list(stream) == []
+    assert called == []
+    assert terminal._pending_run_tokens == {}
+    assert terminal._active_run_tokens == {}
+
+
+def test_prepared_stream_invalidated_when_runtime_identity_is_replaced():
+    """Consumption checks runtime identity, so a different runtime cannot be launched."""
+    terminal = Terminal(computer=_bare_computer())
+    old_called = []
+    new_called = []
+
+    def old_run(code):
+        old_called.append(code)
+        yield {"type": "console", "format": "output", "content": "old"}
+
+    def new_run(code):
+        new_called.append(code)
+        yield {"type": "console", "format": "output", "content": "new"}
+
+    old_runtime = SimpleNamespace(run=old_run, stop=mock.Mock())
+    new_runtime = SimpleNamespace(run=new_run, stop=mock.Mock())
+    terminal._active_languages["fake"] = old_runtime
+    stream = terminal._streaming_run("fake", "x", display=False)
+    terminal._active_languages["fake"] = new_runtime
+
+    assert list(stream) == []
+    assert old_called == []
+    assert new_called == []
+    assert terminal._pending_run_tokens == {}

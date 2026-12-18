@@ -53,6 +53,38 @@ def _terminate_live_terminals():
 atexit.register(_terminate_live_terminals)
 
 
+class _PreparedRun:
+    """Iterator wrapper that revokes its pending launch token even if never started."""
+
+    def __init__(self, generator, discard_pending):
+        self._generator = generator
+        self._discard_pending = discard_pending
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        return next(self._generator)
+
+    def send(self, value):
+        return self._generator.send(value)
+
+    def throw(self, *args):
+        return self._generator.throw(*args)
+
+    def close(self):
+        try:
+            self._generator.close()
+        finally:
+            self._discard_pending()
+
+    def __del__(self):
+        try:
+            self._discard_pending()
+        except Exception:
+            pass
+
+
 class Terminal:
     def __init__(self, computer):
         _LIVE_TERMINALS.add(self)
@@ -71,6 +103,9 @@ class Terminal:
         ]
         self._active_languages = {}
         self._active_run_tokens = {}
+        # A prepared stream is not allowed to take cancellation ownership from
+        # an already-running stream until iteration actually starts.
+        self._pending_run_tokens = {}
         self._run_lock = threading.RLock()
 
     def sudo_install(self, package):
@@ -188,9 +223,32 @@ class Terminal:
                     self._active_languages[language] = lang_class()
             runtime = self._active_languages[language]
             run_token = object()
-            self._active_run_tokens[language] = run_token
+            self._pending_run_tokens.setdefault(language, {})[run_token] = runtime
+
+        def discard_pending():
+            with self._run_lock:
+                pending = self._pending_run_tokens.get(language)
+                if pending is not None and pending.get(run_token) is runtime:
+                    pending.pop(run_token, None)
+                    if not pending:
+                        self._pending_run_tokens.pop(language, None)
 
         def consume():
+            with self._run_lock:
+                pending = self._pending_run_tokens.get(language)
+                launch_valid = (
+                    pending is not None
+                    and pending.get(run_token) is runtime
+                    and self._active_languages.get(language) is runtime
+                )
+                if pending is not None:
+                    pending.pop(run_token, None)
+                    if not pending:
+                        self._pending_run_tokens.pop(language, None)
+                if launch_valid:
+                    self._active_run_tokens[language] = run_token
+            if not launch_valid:
+                return
             try:
                 for chunk in runtime.run(code):
                     # self.format_to_recipient can format some messages as having a certain recipient.
@@ -233,7 +291,7 @@ class Terminal:
                     if self._active_run_tokens.get(language) is run_token:
                         self._active_run_tokens.pop(language, None)
 
-        return consume()
+        return _PreparedRun(consume(), discard_pending)
 
     def stop(self):
         with self._run_lock:
@@ -252,3 +310,4 @@ class Terminal:
                     language.terminate()
                 del self._active_languages[language_name]
                 self._active_run_tokens.pop(language_name, None)
+            self._pending_run_tokens.clear()
