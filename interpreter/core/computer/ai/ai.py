@@ -105,7 +105,7 @@ def fast_llm(llm, system_message, user_message):
     return "".join(
         chunk.get("content") or ""
         for chunk in response
-        if chunk.get("type") == "message"
+        if chunk.get("type") in ("message", "code")
     )
 
 

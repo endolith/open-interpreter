@@ -23,7 +23,7 @@ def test_fast_llm_returns_joined_message_content_without_restoring_state():
         lambda messages: iter(
             [
                 {"type": "message", "content": "ans"},
-                {"type": "message", "content": "wer"},
+                {"type": "code", "content": "wer"},
             ]
         )
     )
