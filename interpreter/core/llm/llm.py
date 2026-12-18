@@ -33,6 +33,12 @@ logger = logging.getLogger("LiteLLM")
 # the reserved completion budget, and their tests in agreement.
 AUXILIARY_TITLE_MAX_TOKENS = 2048
 
+# Generated %rename and auto-title requests must not wait forever if a local
+# Ollama server accepts startup requests but never replies. Metadata probes
+# get a short bound; a model pull gets a separate download allowance.
+OLLAMA_TITLE_METADATA_TIMEOUT = 10
+OLLAMA_TITLE_PULL_TIMEOUT = 300
+
 
 class SuppressDebugFilter(logging.Filter):
     def filter(self, record):
@@ -127,7 +133,7 @@ class Llm:
         """
 
         if not self._is_loaded:
-            self.load()
+            self.load(auxiliary_title_request=auxiliary_title_request)
 
         if (
             self.max_tokens is not None
@@ -517,7 +523,7 @@ Continuing...
         if changed and not getattr(self, "_supports_vision_is_manual", False):
             self._supports_vision = None
 
-    def load(self):
+    def load(self, auxiliary_title_request=False):
         if self._is_loaded:
             return
 
@@ -532,9 +538,21 @@ Continuing...
                     "OLLAMA_HOST", "http://localhost:11434"
                 )
                 names = []
+                metadata_timeout = (
+                    {"timeout": OLLAMA_TITLE_METADATA_TIMEOUT}
+                    if auxiliary_title_request
+                    else {}
+                )
+                pull_timeout = (
+                    {"timeout": OLLAMA_TITLE_PULL_TIMEOUT}
+                    if auxiliary_title_request
+                    else {}
+                )
                 try:
                     # List out all downloaded ollama models. Will fail if ollama isn't installed
-                    response = requests.get(f"{api_base}/api/tags")
+                    response = requests.get(
+                        f"{api_base}/api/tags", **metadata_timeout
+                    )
                     if response.ok:
                         data = response.json()
                         names = [
@@ -544,8 +562,13 @@ Continuing...
                         ]
 
                 except Exception as e:
-                    print(str(e))
                     self._is_loaded = False
+                    if auxiliary_title_request:
+                        # A title request is best-effort: propagate the timeout
+                        # so the caller returns the existing filename, without
+                        # terminating the interactive session.
+                        raise
+                    print(str(e))
                     self.interpreter.display_message(
                         f"> Ollama not found\n\nPlease download Ollama from [ollama.com](https://ollama.com/) to use `{model_name}`.\n"
                     )
@@ -555,13 +578,17 @@ Continuing...
                 if model_name not in names:
                     self.interpreter.display_message(f"\nDownloading {model_name}...\n")
                     requests.post(
-                        f"{api_base}/api/pull", json={"name": model_name}
+                        f"{api_base}/api/pull",
+                        json={"name": model_name},
+                        **pull_timeout,
                     )
 
                 # Get context window if not set
                 if self.context_window == None:
                     response = requests.post(
-                        f"{api_base}/api/show", json={"name": model_name}
+                        f"{api_base}/api/show",
+                        json={"name": model_name},
+                        **metadata_timeout,
                     )
                     model_info = response.json().get("model_info", {})
                     context_length = None
@@ -582,7 +609,12 @@ Continuing...
                 old_max_tokens = self.max_tokens
                 self.max_tokens = 1
                 try:
-                    self.interpreter.computer.ai.chat("ping")
+                    ping_kwargs = (
+                        {"auxiliary_title_request": True}
+                        if auxiliary_title_request
+                        else {}
+                    )
+                    self.interpreter.computer.ai.chat("ping", **ping_kwargs)
                 except BaseException:
                     self._is_loaded = False
                     raise

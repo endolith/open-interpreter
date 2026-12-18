@@ -141,7 +141,7 @@ class Ai:
     def __init__(self, computer):
         self.computer = computer
 
-    def chat(self, text, base64=None):
+    def chat(self, text, base64=None, auxiliary_title_request=False):
         messages = [
             {
                 "role": "system",
@@ -155,7 +155,10 @@ class Ai:
                 {"role": "user", "type": "image", "format": "base64", "content": base64}
             )
         response = ""
-        for chunk in self.computer.interpreter.llm.run(messages):
+        run_kwargs = (
+            {"auxiliary_title_request": True} if auxiliary_title_request else {}
+        )
+        for chunk in self.computer.interpreter.llm.run(messages, **run_kwargs):
             if "content" in chunk:
                 response += chunk.get("content")
         return response

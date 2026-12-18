@@ -466,6 +466,110 @@ def test_load_ollama_downloads_and_pings_model():
     interp.display_message.assert_any_call("*Model loaded.*\n")
 
 
+def test_load_ollama_title_warmup_propagates_interrupt_policy():
+    """Title warm-up passes the auxiliary request policy through the Ollama ping."""
+    interp = _interp()
+    interp.computer.ai = SimpleNamespace(chat=mock.Mock())
+    llm = Llm(interp)
+    llm.model = "ollama/llama3"
+    llm.api_base = "http://ollama:11434"
+    llm.context_window = 8192
+    llm.max_tokens = 1638
+    tags_response = mock.Mock()
+    tags_response.ok = True
+    tags_response.json.return_value = {"models": [{"name": "llama3:latest"}]}
+
+    with mock.patch("interpreter.core.llm.llm.requests.get", return_value=tags_response):
+        llm.load(auxiliary_title_request=True)
+
+    interp.computer.ai.chat.assert_called_once_with(
+        "ping", auxiliary_title_request=True
+    )
+
+
+def test_load_ollama_title_startup_requests_are_bounded():
+    """Title warm-up bounds tags, pull, and show requests with explicit timeouts."""
+    interp = _interp()
+    interp.computer.ai = SimpleNamespace(chat=mock.Mock())
+    llm = Llm(interp)
+    llm.model = "ollama/llama3"
+    llm.api_base = "http://ollama:11434"
+    tags_response = mock.Mock()
+    tags_response.ok = True
+    tags_response.json.return_value = {"models": []}
+    show_response = mock.Mock()
+    show_response.json.return_value = {
+        "model_info": {"llama3.context_length": 8192}
+    }
+
+    with mock.patch(
+        "interpreter.core.llm.llm.requests.get", return_value=tags_response
+    ) as get, mock.patch(
+        "interpreter.core.llm.llm.requests.post",
+        side_effect=[mock.Mock(), show_response],
+    ) as post:
+        llm.load(auxiliary_title_request=True)
+
+    get.assert_called_once_with(
+        "http://ollama:11434/api/tags",
+        timeout=10,
+    )
+    assert post.call_args_list[0] == mock.call(
+        "http://ollama:11434/api/pull",
+        json={"name": "llama3:latest"},
+        timeout=300,
+    )
+    assert post.call_args_list[1] == mock.call(
+        "http://ollama:11434/api/show",
+        json={"name": "llama3:latest"},
+        timeout=10,
+    )
+
+
+def test_load_ollama_title_startup_timeout_is_retryable():
+    """A title startup timeout propagates without terminating and leaves load retryable."""
+    import requests
+
+    interp = _interp()
+    interp.computer.ai = SimpleNamespace(chat=mock.Mock())
+    llm = Llm(interp)
+    llm.model = "ollama/llama3"
+    llm.api_base = "http://ollama:11434"
+
+    with mock.patch(
+        "interpreter.core.llm.llm.requests.get", side_effect=requests.Timeout("slow")
+    ):
+        with pytest.raises(requests.Timeout):
+            llm.load(auxiliary_title_request=True)
+
+    assert llm._is_loaded is False
+    interp.display_message.assert_not_called()
+    interp.computer.ai.chat.assert_not_called()
+
+
+def test_load_ollama_title_warmup_keyboard_interrupt_propagates():
+    """Ctrl-C during title warm-up propagates and restores retryable readiness."""
+    interp = _interp()
+    interp.computer.ai = SimpleNamespace(
+        chat=mock.Mock(side_effect=KeyboardInterrupt)
+    )
+    llm = Llm(interp)
+    llm.model = "ollama/llama3"
+    llm.api_base = "http://ollama:11434"
+    llm.context_window = 8192
+    llm.max_tokens = 1638
+    tags_response = mock.Mock()
+    tags_response.ok = True
+    tags_response.json.return_value = {"models": [{"name": "llama3:latest"}]}
+
+    with mock.patch("interpreter.core.llm.llm.requests.get", return_value=tags_response):
+        with pytest.raises(KeyboardInterrupt):
+            llm.load(auxiliary_title_request=True)
+
+    assert llm._is_loaded is False
+    assert llm.max_tokens == 1638
+
+
 def test_load_ollama_ping_failure_restores_max_tokens_and_readiness():
     """A failed Ollama warm-up ping restores max_tokens and allows a retry load."""
     interp = _interp()

@@ -79,6 +79,22 @@ def test_ai_chat_concatenates_llm_output():
     ]
 
 
+def test_ai_chat_forwards_auxiliary_title_policy():
+    """Ai.chat(auxiliary_title_request=True) forwards the flag to llm.run."""
+    computer = SimpleNamespace(
+        interpreter=SimpleNamespace(
+            llm=SimpleNamespace(run=mock.Mock(return_value=[]))
+        )
+    )
+    ai = Ai(computer)
+
+    ai.chat("ping", auxiliary_title_request=True)
+
+    assert computer.interpreter.llm.run.call_args.kwargs == {
+        "auxiliary_title_request": True
+    }
+
+
 def test_ai_chat_appends_image_message_for_base64():
     """Ai.chat(base64=...) adds an image message after the user message."""
     computer = SimpleNamespace(
