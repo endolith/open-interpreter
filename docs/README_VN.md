@@ -278,7 +278,7 @@ Trong chế độ tương tác, bạn có thể dùng các lệnh sau để cả
 - `%tokens [prompt]`: (_Thử nghiệm_) Tính số token sẽ được gửi cùng prompt tiếp theo làm ngữ cảnh và ước tính chi phí. Tùy chọn tính token và chi phí ước tính của `prompt` nếu được cung cấp. Dựa vào [phương thức `cost_per_token()` của LiteLLM](https://docs.litellm.ai/docs/completion/token_usage#2-cost_per_token) để ước tính chi phí.
 - `%jupyter`: Xuất cuộc trò chuyện ra tệp Jupyter notebook.
 - `%markdown [path]`: Xuất cuộc trò chuyện ra đường dẫn Markdown chỉ định. Nếu không có đường dẫn, sẽ lưu vào thư mục Downloads với tên cuộc trò chuyện được tạo tự động.
-- `%rename [tiêu đề]`: Đổi tên tệp JSON cuộc trò chuyện đã lưu trên đĩa. Nếu không có tiêu đề, mô hình tạo tiêu đề từ bản ghi có sẵn (lọc giống tiêu đề tự động nhưng có thể bao gồm nhiều cuộc trò chuyện hơn: tối đa 250.000 ký tự so với 12.000 cho tiêu đề tự động). Khi có văn bản, tiêu đề được làm sạch thành tên tệp và có thể bị rút ngắn cho vừa giới hạn hệ thống tệp.
+- `%rename [tiêu đề]`: Đổi tên tệp JSON cuộc trò chuyện đã lưu trên đĩa. Nếu không có tiêu đề, mô hình tạo tiêu đề từ bản ghi có sẵn (lọc giống tiêu đề tự động nhưng có thể bao gồm nhiều nội dung hơn của cuộc trò chuyện hiện tại: tối đa 250.000 ký tự so với 12.000 cho tiêu đề tự động); thao tác này cần gọi mô hình trực tuyến và không khả dụng khi `offline` là True. Khi có văn bản, tiêu đề được làm sạch thành tên tệp, có thể bị rút ngắn cho vừa giới hạn hệ thống tệp và hoạt động offline mà không cần gọi mô hình.
 - `%info`: Hiển thị thông tin hệ thống và interpreter.
 - `%help`: Hiển thị thông báo trợ giúp.
 
