@@ -4652,3 +4652,68 @@ def test_pending_chunk_store_waits_for_reset_and_stays_out_of_successor():
     assert finished.is_set()
     assert results == []
     assert oi.messages == []
+
+
+def test_opening_words_skips_non_dict_and_non_string_messages():
+    """Filename opening words ignore unusable history entries and use the next text."""
+    oi = OpenInterpreter(conversation_history=False, offline=True)
+    oi.messages = [
+        None,
+        {"role": "user", "type": "message", "content": 123},
+        {"role": "user", "type": "message", "content": "hello world"},
+    ]
+
+    assert oi._conversation_filename_opening_words() == "hello"
+
+
+def test_release_missing_conversation_reservation_is_a_noop(tmp_path):
+    """Cleaning up an already-missing reservation path returns without error."""
+    missing = str(tmp_path / "gone.json.reserve")
+
+    assert OpenInterpreter._release_conversation_reservation(missing) is None
+
+
+def test_streaming_chat_ignores_chmod_failure_when_saving(tmp_path):
+    """A filesystem that rejects chmod still receives the replacement snapshot."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    name = "untitled__January_01_2025_12-00-00.json"
+    path = tmp_path / name
+    path.write_text(
+        json.dumps([{"role": "user", "type": "message", "content": "old"}]),
+        encoding="utf-8",
+    )
+    oi.conversation_filename = name
+    oi.display_message = lambda _message: None
+
+    def fake_respond(_interpreter, stream_owner=None):
+        yield {"role": "assistant", "type": "message", "content": "new"}
+
+    with mock.patch(
+        "interpreter.core.core.os.chmod", side_effect=OSError("unsupported")
+    ), mock.patch("interpreter.core.core.respond", fake_respond):
+        list(oi._streaming_chat(message="hi", display=False))
+
+    assert json.loads(path.read_text(encoding="utf-8"))[-1]["content"] == "new"
+
+
+def test_streaming_chat_reraises_unrelated_type_error_from_responder():
+    """TypeError unrelated to the stream_owner compatibility probe is not retried."""
+    oi = OpenInterpreter(conversation_history=False, offline=True)
+
+    with mock.patch.object(
+        oi, "_respond_and_store", side_effect=TypeError("unrelated failure")
+    ):
+        with pytest.raises(TypeError, match="unrelated failure"):
+            list(oi._streaming_chat(message="hi", display=False))
+
+
+def test_respond_and_store_reraises_unrelated_type_error_from_respond():
+    """The direct response wrapper only retries the stream_owner signature probe."""
+    oi = OpenInterpreter(conversation_history=False, offline=True)
+
+    with mock.patch(
+        "interpreter.core.core.respond", side_effect=TypeError("unrelated failure")
+    ):
+        with pytest.raises(TypeError, match="unrelated failure"):
+            list(oi._respond_and_store())

@@ -990,3 +990,129 @@ def test_post_execution_sync_rechecks_ownership_before_loading_snapshot():
 
     assert loaded == []
     assert not any(chunk.get("format") == "active_line" for chunk in chunks)
+
+
+def test_llm_response_stops_when_ownership_is_lost_during_run():
+    """A response stream stops before completing its LLM loop after ownership changes."""
+    interpreter = _code_interpreter()
+    owner_a = SimpleNamespace(
+        response_cancelled=False, response_failed=False, response_incomplete=False
+    )
+    owner_b = SimpleNamespace(
+        response_cancelled=False, response_failed=False, response_incomplete=False
+    )
+    interpreter._conversation_owner = owner_a
+    interpreter.messages = [
+        {"role": "user", "type": "message", "content": "hello"}
+    ]
+
+    def run(messages):
+        interpreter._conversation_owner = owner_b
+        yield {"type": "message", "role": "assistant", "content": "hi"}
+
+    interpreter.llm.run = run
+    chunks = list(respond(interpreter))
+
+    assert any(chunk.get("content") == "hi" for chunk in chunks)
+
+
+def test_pre_execution_sync_stops_when_ownership_lost_before_snapshot():
+    """Ownership is checked before the pre-execution sync snapshot is exported."""
+    interpreter = _code_interpreter(code="1+1")
+    interpreter.sync_computer = True
+    owner_a = SimpleNamespace(
+        response_cancelled=False, response_failed=False, response_incomplete=False
+    )
+    owner_b = SimpleNamespace(
+        response_cancelled=False, response_failed=False, response_incomplete=False
+    )
+    interpreter._conversation_owner = owner_a
+    calls = []
+
+    class TriggerComputer(SimpleNamespace):
+        def __setattr__(self, name, value):
+            if name == "emit_images" and getattr(self, "_armed", False):
+                interpreter._conversation_owner = owner_b
+            super().__setattr__(name, value)
+
+    computer = TriggerComputer()
+    computer.__dict__.update(interpreter.computer.__dict__)
+    computer.to_dict = lambda: calls.append("to_dict") or {}
+    interpreter.computer = computer
+    generator = respond(interpreter)
+    assert next(generator)["type"] == "confirmation"
+    computer._armed = True
+    assert list(generator) == []
+    assert calls == []
+
+
+def test_pre_execution_sync_stops_when_ownership_lost_after_request():
+    """Ownership is rechecked after sending a pre-execution sync request."""
+    interpreter = _code_interpreter(code="1+1")
+    interpreter.sync_computer = True
+    owner_a = SimpleNamespace(
+        response_cancelled=False, response_failed=False, response_incomplete=False
+    )
+    owner_b = SimpleNamespace(
+        response_cancelled=False, response_failed=False, response_incomplete=False
+    )
+    interpreter._conversation_owner = owner_a
+    calls = []
+    interpreter.computer.to_dict = lambda: {}
+
+    def run(lang, code_to_run, **run_kwargs):
+        calls.append(code_to_run)
+        if "computer.load_dict" in code_to_run and not run_kwargs.get("stream"):
+            interpreter._conversation_owner = owner_b
+            return iter(())
+        if run_kwargs.get("stream"):
+            return iter(
+                [{"type": "console", "format": "output", "content": "42"}]
+            )
+        return iter(())
+
+    interpreter.computer.run = run
+    generator = respond(interpreter)
+    assert next(generator)["type"] == "confirmation"
+    assert list(generator) == []
+    assert len(calls) == 1
+    assert "computer.load_dict" in calls[0]
+
+
+def test_post_execution_sync_stops_when_ownership_lost_before_request():
+    """Ownership is checked before requesting the post-execution sync snapshot."""
+    interpreter = _code_interpreter(code="1+1")
+    interpreter.sync_computer = True
+    owner_a = SimpleNamespace(
+        response_cancelled=False, response_failed=False, response_incomplete=False
+    )
+    owner_b = SimpleNamespace(
+        response_cancelled=False, response_failed=False, response_incomplete=False
+    )
+    interpreter._conversation_owner = owner_a
+    reads = {"count": 0}
+
+    class TriggerInterpreter(SimpleNamespace):
+        def __getattribute__(self, name):
+            if name == "sync_computer":
+                reads["count"] += 1
+                if reads["count"] == 2:
+                    interpreter._conversation_owner = owner_b
+            return super().__getattribute__(name)
+
+    original = interpreter
+    interpreter = TriggerInterpreter()
+    interpreter.__dict__.update(original.__dict__)
+    calls = []
+    interpreter.computer.run = lambda lang, code, **kw: (
+        iter([{"type": "console", "format": "output", "content": "42"}])
+        if kw.get("stream")
+        else calls.append((code, kw)) or iter(())
+    )
+    generator = respond(interpreter)
+    assert next(generator)["type"] == "confirmation"
+    list(generator)
+
+    assert len(calls) == 1
+    assert "sync_code" not in calls[0][0]
+    assert "computer.load_dict" in calls[0][0]

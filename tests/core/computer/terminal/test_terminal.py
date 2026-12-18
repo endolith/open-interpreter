@@ -490,3 +490,38 @@ def test_prepared_stream_invalidated_when_runtime_identity_is_replaced():
     assert old_called == []
     assert new_called == []
     assert terminal._pending_run_tokens == {}
+
+
+def test_prepared_stream_wrapper_forwards_send_throw_and_close():
+    """The prepared-stream wrapper exposes iterator protocol operations and cleanup."""
+    terminal = Terminal(computer=_bare_computer())
+    stopped = []
+
+    def streaming(code):
+        yield {"type": "console", "format": "output", "content": "a"}
+        yield {"type": "console", "format": "output", "content": "b"}
+
+    language = SimpleNamespace(
+        run=streaming, stop=lambda: stopped.append(True)
+    )
+    terminal._active_languages["fake"] = language
+    stream = terminal._streaming_run("fake", "x", display=False)
+
+    assert stream.send(None)["content"] == "a"
+    with pytest.raises(ValueError, match="boom"):
+        stream.throw(ValueError("boom"))
+    stream.close()
+
+
+def test_stop_stops_every_registered_language():
+    """Terminal.stop() explicitly stops each active runtime."""
+    terminal = Terminal(computer=_bare_computer())
+    stops = []
+    first = SimpleNamespace(stop=lambda: stops.append("first"))
+    second = SimpleNamespace(stop=lambda: stops.append("second"))
+    terminal._active_languages["first"] = first
+    terminal._active_languages["second"] = second
+
+    terminal.stop()
+
+    assert stops == ["first", "second"]

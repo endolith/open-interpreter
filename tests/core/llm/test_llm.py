@@ -1787,3 +1787,21 @@ def test_ollama_title_warmup_skip_is_not_reported_loaded_and_can_retry():
     assert llm._is_loaded is True
     assert len(dispatched) == 1
     assert dispatched[0]["max_tokens"] == 1
+
+
+def test_internal_auxiliary_context_and_no_user_message_short_circuit():
+    """The internal context sets the request policy and empty user requests return early."""
+    from interpreter.core.llm.llm import _AUXILIARY_REQUEST
+
+    llm = Llm(_interp())
+    llm._is_loaded = True
+    llm.supports_functions = False
+    llm.supports_vision = False
+    messages = [
+        {"role": "system", "type": "message", "content": "system only"},
+    ]
+
+    with llm._auxiliary_title_request(announce=False):
+        assert _AUXILIARY_REQUEST.get() == {"announce": False}
+        assert list(llm.run(messages)) == []
+    assert _AUXILIARY_REQUEST.get() is None
