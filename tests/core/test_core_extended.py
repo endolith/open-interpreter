@@ -455,3 +455,24 @@ def test_chat_merges_reasoning_into_the_current_code_message():
     code_messages = [m for m in interpreter.messages if m["type"] == "code"]
     assert len(code_messages) == 1
     assert code_messages[0]["reasoning_content"] == "thinking"
+
+
+def test_wait_joins_non_blocking_chat_thread_before_returning():
+    """wait() must not return before a non-blocking chat thread has claimed and finished."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = lambda _message: None
+    interpreter.last_messages_count = 0
+    interpreter.messages = []
+
+    def fake_respond():
+        interpreter.messages.append(
+            {"role": "assistant", "type": "message", "content": "reply"}
+        )
+        yield {"role": "assistant", "type": "message", "content": "reply"}
+
+    interpreter._respond_and_store = fake_respond
+    interpreter.chat(message="hello", display=False, blocking=False)
+    messages = interpreter.wait()
+    assert messages == [
+        {"role": "assistant", "type": "message", "content": "reply"}
+    ]

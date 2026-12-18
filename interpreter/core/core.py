@@ -247,6 +247,13 @@ class OpenInterpreter:
         self = local_setup(self)
 
     def wait(self):
+        # A non-blocking chat returns before its thread claims ownership, so
+        # wait must join that thread instead of observing responding only.
+        pending_thread = getattr(self, "_pending_chat_thread", None)
+        if pending_thread is not None and pending_thread is not threading.current_thread():
+            pending_thread.join()
+            if getattr(self, "_pending_chat_thread", None) is pending_thread:
+                self._pending_chat_thread = None
         while self.responding:
             time.sleep(0.2)
         # Return new messages
@@ -1072,6 +1079,7 @@ class OpenInterpreter:
                 chat_thread = threading.Thread(
                     target=self.chat, args=(message, display, stream, True)
                 )  # True as in blocking = True
+                self._pending_chat_thread = chat_thread
                 chat_thread.start()
                 return
 
