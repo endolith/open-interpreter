@@ -2,6 +2,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 import tiktoken
 
+from ...llm.run_tool_calling_llm import isolated_pending_tool_calls
+
 
 def split_into_chunks(text, tokens, llm, overlap):
     """Split text into token-sized windows that overlap by ``overlap`` tokens.
@@ -92,13 +94,14 @@ def chunk_responses(responses, tokens, llm):
 def fast_llm(llm, system_message, user_message):
     old_messages = llm.interpreter.messages
     old_system_message = llm.interpreter.system_message
-    try:
-        llm.interpreter.system_message = system_message
-        llm.interpreter.messages = []
-        response = llm.interpreter.chat(user_message)
-    finally:
-        llm.interpreter.messages = old_messages
-        llm.interpreter.system_message = old_system_message
+    with isolated_pending_tool_calls(llm.interpreter):
+        try:
+            llm.interpreter.system_message = system_message
+            llm.interpreter.messages = []
+            response = llm.interpreter.chat(user_message)
+        finally:
+            llm.interpreter.messages = old_messages
+            llm.interpreter.system_message = old_system_message
     return response[-1].get("content")
 
 
@@ -155,9 +158,10 @@ class Ai:
                 {"role": "user", "type": "image", "format": "base64", "content": base64}
             )
         response = ""
-        for chunk in self.computer.interpreter.llm.run(messages):
-            if "content" in chunk:
-                response += chunk.get("content")
+        with isolated_pending_tool_calls(self.computer.interpreter):
+            for chunk in self.computer.interpreter.llm.run(messages):
+                if "content" in chunk:
+                    response += chunk.get("content")
         return response
 
         # Old way

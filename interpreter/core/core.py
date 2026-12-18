@@ -16,6 +16,7 @@ from ..terminal_interface.utils.oi_dir import oi_dir
 from .computer.computer import Computer
 from .default_system_message import default_system_message
 from .llm.llm import Llm
+from .llm.run_tool_calling_llm import history_continues_snapshot
 from .respond import respond
 from .utils.telemetry import send_telemetry
 from .utils.truncate_output import truncate_output
@@ -241,6 +242,21 @@ class OpenInterpreter:
                 )
             # List (this is like the OpenAI API)
             elif isinstance(message, list):
+                pending = getattr(self, "_pending_tool_calls", None)
+                if pending is not None:
+                    queued_messages = pending[0].get("messages") if pending else None
+                    # An external executor passes the same conversation back
+                    # after running the primary call, so its queued siblings
+                    # must survive. A replacement history starts a different
+                    # conversation and must clear them, including when the old
+                    # queue was already empty: a paused publisher holding that
+                    # list must not be able to publish into this replacement.
+                    if (
+                        not pending
+                        or queued_messages is None
+                        or not history_continues_snapshot(message, queued_messages)
+                    ):
+                        self._pending_tool_calls = []
                 self.messages = message
 
             # Now that the user's messages have been added, we set last_messages_count.
@@ -474,6 +490,8 @@ class OpenInterpreter:
         # just dropped. Drop it with them, or the next turn overwrites the old
         # conversation's file with the new conversation.
         self.conversation_filename = None
+        # Drop tool calls queued by an earlier response (see run_tool_calling_llm)
+        self._pending_tool_calls = []
 
     def display_message(self, markdown):
         # This is just handy for start_script in profiles.

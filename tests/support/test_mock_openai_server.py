@@ -393,6 +393,23 @@ def test_parallel_tool_deltas_talk_then_release():
     assert parallel_tool_deltas(first_turn) is None
 
 
+def test_parallel_tool_deltas_talk_after_two_tool_results():
+    """Both tool results in the transcript produce the closing line.
+
+    Executing each queued sibling stores its own assistant turn and tool
+    result, so the two-result transcript has two assistant messages and two
+    tool results before the next completion request.
+    """
+    messages = [
+        {"role": "user", "content": "run two things in parallel: go"},
+        {"role": "assistant", "content": ""},
+        {"role": "tool", "content": "No output"},
+        {"role": "assistant", "content": ""},
+        {"role": "tool", "content": "No output"},
+    ]
+    assert parallel_tool_deltas(messages) == [{"content": "Parallel calls complete."}]
+
+
 def test_parallel_tool_deltas_ignore_unrelated_prompts():
     """Prompts without the keyword never enter the parallel scenario."""
     messages = [{"role": "user", "content": "Please demonstrate a tool chain"}]

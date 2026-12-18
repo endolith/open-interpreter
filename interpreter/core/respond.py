@@ -8,6 +8,7 @@ os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
 import litellm
 
 from ..terminal_interface.utils.display_markdown_message import display_markdown_message
+from .llm.run_tool_calling_llm import get_pending_tool_calls
 from .render_message import render_message
 
 
@@ -319,8 +320,14 @@ def respond(interpreter):
                     if code != last_unsupported_code:
                         last_unsupported_code = code
                         continue
-                    else:
-                        break
+                    if (
+                        getattr(interpreter.llm, "supports_functions", True)
+                        and get_pending_tool_calls(interpreter)
+                    ):
+                        # Do not strand queued sibling calls when the primary
+                        # response repeats an unsupported block.
+                        continue
+                    break
 
                 # Is there any code at all?
                 if code.strip() == "":
@@ -332,6 +339,14 @@ def respond(interpreter):
                     }
                     # Without breaking, the loop re-enters this branch forever because
                     # the code message is still empty.
+                    if (
+                        getattr(interpreter.llm, "supports_functions", True)
+                        and get_pending_tool_calls(interpreter)
+                    ):
+                        # Empty primary code must not strand queued siblings;
+                        # the warning is stored, so the next iteration can
+                        # serve the queue.
+                        continue
                     break
 
                 # Yield a message, such that the user can stop code execution if they want to
@@ -351,10 +366,13 @@ def respond(interpreter):
                     # We need to tell python what we (the generator) should do if they exit
                     break
 
-                # They may have edited the code! Grab it again
-                code = [m for m in interpreter.messages if m["type"] == "code"][-1][
-                    "content"
-                ]
+                # They may have edited the code! Grab it again from the
+                # approved message itself. The transcript tail may now belong
+                # to an independent response that appended code while this
+                # confirmation was waiting; executing that block under this
+                # approval would run code the user never confirmed.
+                code = code_message["content"]
+                language = code_message["format"].lower().strip()
 
                 # don't let it import computer — we handle that!
                 if interpreter.computer.import_computer_api and language == "python":
@@ -459,6 +477,18 @@ def respond(interpreter):
                 }
 
         else:
+            if (
+                getattr(interpreter.llm, "supports_functions", True)
+                and get_pending_tool_calls(interpreter)
+            ):
+                # A response can queue complete calls and still yield no code,
+                # for example when the selected primary call arrived with no
+                # arguments. Drain them before the loop branch rewrites
+                # history: that rewrite makes the runner see a replacement
+                # history and discard the queue. Ending here would also leave
+                # the calls pending until the next user turn drops them.
+                continue
+
             ## LOOP MESSAGE
             # This makes it utter specific phrases if it doesn't want to be told to "Proceed."
 

@@ -398,7 +398,12 @@ def parallel_tool_deltas(messages: list) -> list[dict] | None:
             _tool_call_delta("call_parallel_1", "execute", python_args, index=0),
             _tool_call_delta("call_parallel_2", "execute", shell_args, index=1),
         ]
-    if turns == 1:
+    tool_results = [
+        message
+        for message in _messages_since_keyword(messages, _PARALLEL_KEYWORD)
+        if message.get("role") == "tool"
+    ]
+    if turns == 1 or (turns == 2 and len(tool_results) >= 2):
         return [{"content": "Parallel calls complete."}]
     return None
 

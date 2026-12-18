@@ -5,12 +5,14 @@ and ``chunk_responses`` are covered by ``test_ai_helpers.py`` (the pre-existing
 tests on main).
 """
 
+import json
 from types import SimpleNamespace
 import pytest
 from unittest import mock
 
 from interpreter.core.computer.ai import ai as ai_mod
 from interpreter.core.computer.ai.ai import Ai, fast_llm
+from interpreter.core.llm.run_tool_calling_llm import run_tool_calling_llm
 
 
 def test_fast_llm_restores_interpreter_state():
@@ -100,6 +102,42 @@ def test_ai_chat_appends_image_message_for_base64():
         {"role": "user", "type": "message", "content": "hi"},
         {"role": "user", "type": "image", "format": "base64", "content": "abc123"},
     ]
+
+
+def test_ai_chat_isolates_pending_tool_queue_from_owning_conversation():
+    """computer.ai.chat() must not consume the outer response's queued call.
+
+    The helper shares the interpreter's Llm instance. Without an isolated
+    queue context, its run_tool_calling_llm call pops the outer pending tool
+    call and returns that execution code as the helper's own answer.
+    """
+    queued = {
+        "id": "call_2",
+        "ids": ["call_2"],
+        "index": 1,
+        "name": "execute",
+        "arguments": json.dumps({"language": "python", "code": "print(2)"}),
+    }
+    interpreter = SimpleNamespace(
+        verbose=False,
+        messages=[{"role": "user", "type": "message", "content": "outer"}],
+        computer=SimpleNamespace(terminal=SimpleNamespace(languages=[])),
+        _pending_tool_calls=[queued],
+    )
+
+    def completions(**params):
+        yield {"choices": [{"delta": {"content": "helper answer"}}]}
+
+    llm = SimpleNamespace(
+        interpreter=interpreter,
+        completions=completions,
+        run=lambda messages: run_tool_calling_llm(llm, {"messages": messages}),
+    )
+    interpreter.llm = llm
+    computer = SimpleNamespace(interpreter=interpreter)
+
+    assert Ai(computer).chat("independent question") == "helper answer"
+    assert interpreter._pending_tool_calls == [queued]
 
 
 def test_query_reduce_chunks_collapses_many_responses_to_one():
