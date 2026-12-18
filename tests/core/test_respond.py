@@ -633,3 +633,91 @@ def test_respond_keyboard_interrupt_marks_only_its_own_stream_cancelled():
 
     assert owner_a.response_cancelled is True
     assert owner_b.response_cancelled is False
+
+
+def test_respond_returns_when_ownership_changes_before_first_loop_guard():
+    """Ownership lost between token capture and the first loop guard exits cleanly."""
+    interpreter = _message_interpreter()
+    owner_a = SimpleNamespace(response_cancelled=False, response_failed=False)
+    owner_b = SimpleNamespace(response_cancelled=False, response_failed=False)
+
+    class SwitchingOwnerInterpreter(SimpleNamespace):
+        def __getattribute__(self, name):
+            if name == "_conversation_owner":
+                values = object.__getattribute__(self, "_owner_values")
+                return values.pop(0) if values else None
+            return super().__getattribute__(name)
+
+    trigger = SwitchingOwnerInterpreter(**interpreter.__dict__)
+    object.__setattr__(trigger, "_owner_values", [owner_a, owner_b])
+    assert list(respond(trigger)) == []
+
+
+def test_respond_returns_when_ownership_lost_after_llm_chunk():
+    """A stale stream exits after yielding an LLM chunk if its owner was replaced."""
+    interpreter = _message_interpreter()
+    owner_a = SimpleNamespace(response_cancelled=False, response_failed=False)
+    owner_b = SimpleNamespace(response_cancelled=False, response_failed=False)
+    interpreter._conversation_owner = owner_a
+    interpreter.llm.run = lambda msgs: iter(
+        [{"type": "message", "content": "hello"}]
+    )
+    generator = respond(interpreter)
+    assert next(generator)["content"] == "hello"
+    interpreter._conversation_owner = owner_b
+    assert list(generator) == []
+
+
+def test_respond_returns_when_ownership_lost_during_empty_llm_run():
+    """A stale stream exits after an LLM run that finished during a reset."""
+    interpreter = _message_interpreter()
+    owner_a = SimpleNamespace(response_cancelled=False, response_failed=False)
+    owner_b = SimpleNamespace(response_cancelled=False, response_failed=False)
+    interpreter._conversation_owner = owner_a
+
+    def run(_msgs):
+        interpreter._conversation_owner = owner_b
+        return iter(())
+
+    interpreter.llm.run = run
+    assert list(respond(interpreter)) == []
+
+
+def test_respond_returns_when_ownership_lost_after_computer_line():
+    """A stale stream stops after a computer output line when its owner changed."""
+    interpreter = _code_interpreter(code="1+1")
+    owner_a = SimpleNamespace(response_cancelled=False, response_failed=False)
+    owner_b = SimpleNamespace(response_cancelled=False, response_failed=False)
+    interpreter._conversation_owner = owner_a
+    generator = respond(interpreter)
+    assert next(generator)["type"] == "confirmation"
+    assert next(generator)["type"] == "console"
+    interpreter._conversation_owner = owner_b
+    assert list(generator) == []
+
+
+def test_respond_returns_before_loop_retry_when_ownership_lost():
+    """Loop mode checks ownership after the loop breakers are read."""
+    interpreter = _message_interpreter()
+    owner_a = SimpleNamespace(response_cancelled=False, response_failed=False)
+    owner_b = SimpleNamespace(response_cancelled=False, response_failed=False)
+    interpreter._conversation_owner = owner_a
+    interpreter.loop = True
+
+    class TriggerInterpreter(SimpleNamespace):
+        def __getattribute__(self, name):
+            if name == "loop_breakers":
+                object.__setattr__(self, "_conversation_owner", owner_b)
+            return super().__getattribute__(name)
+
+    trigger = TriggerInterpreter(**interpreter.__dict__)
+
+    def run(_msgs):
+        trigger.messages.append(
+            {"role": "assistant", "type": "message", "content": "done"}
+        )
+        yield {"type": "message", "content": "done"}
+
+    trigger.llm.run = run
+    assert len(list(respond(trigger))) == 1
+    assert trigger._conversation_owner is owner_b

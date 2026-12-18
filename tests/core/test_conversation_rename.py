@@ -9,6 +9,7 @@ from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
+import psutil
 import pytest
 
 from interpreter import OpenInterpreter
@@ -3319,3 +3320,145 @@ def test_stale_reservation_reaper_defers_to_an_existing_takeover_lock(tmp_path):
     assert oi._reserve_conversation_path(str(path)) is None
     assert sentinel.is_file()
     assert reap_path.is_file()
+
+
+def test_reservation_owner_metadata_handles_missing_unreadable_and_invalid(tmp_path):
+    """Sentinel ownership checks fail safe for missing, unreadable, and malformed data."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    assert oi._reservation_owner_is_dead(str(tmp_path / "missing.reserve")) is True
+    directory = tmp_path / "dir.reserve"
+    directory.mkdir()
+    assert oi._reservation_owner_is_dead(str(directory)) is False
+    invalid = tmp_path / "invalid.reserve"
+    invalid.write_text("not json", encoding="utf-8")
+    assert oi._reservation_owner_is_dead(str(invalid)) is False
+    foreign = tmp_path / "foreign.reserve"
+    foreign.write_text(
+        json.dumps(
+            {
+                "pid": 123,
+                "host": socket.gethostname() + "-foreign",
+                "created": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert oi._reservation_owner_is_dead(str(foreign)) is False
+
+
+def test_reservation_owner_metadata_checks_process_identity(tmp_path):
+    """Reused PIDs, zombies, and permission errors are classified safely."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    sentinel = tmp_path / "owner.reserve"
+    sentinel.write_text(
+        json.dumps(
+            {
+                "pid": 123,
+                "host": socket.gethostname(),
+                "created": 100.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    with mock.patch("interpreter.core.core.psutil.Process") as process_cls:
+        process = process_cls.return_value
+        process.create_time.return_value = 200.0
+        assert oi._reservation_owner_is_dead(str(sentinel)) is True
+        process.create_time.return_value = 100.0
+        process.status.return_value = psutil.STATUS_ZOMBIE
+        assert oi._reservation_owner_is_dead(str(sentinel)) is True
+        process.status.return_value = psutil.STATUS_RUNNING
+        assert oi._reservation_owner_is_dead(str(sentinel)) is False
+        process_cls.side_effect = psutil.AccessDenied(123)
+        assert oi._reservation_owner_is_dead(str(sentinel)) is False
+        process_cls.side_effect = RuntimeError("unexpected")
+        assert oi._reservation_owner_is_dead(str(sentinel)) is False
+
+
+def test_stale_reservation_reaper_handles_recheck_and_unlink_errors(tmp_path):
+    """Reaper rechecks ownership and tolerates unlink races or cleanup errors."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    sentinel = tmp_path / "chat.reserve"
+    sentinel.write_text("{}", encoding="utf-8")
+
+    with mock.patch.object(
+        oi, "_reservation_owner_is_dead", side_effect=[True, False]
+    ):
+        assert oi._clear_stale_reservation(str(sentinel)) is False
+    assert sentinel.is_file()
+    assert not Path(oi._stale_reservation_reap_path(str(sentinel))).exists()
+
+    real_unlink = os.unlink
+
+    def missing_on_target(path):
+        if path == str(sentinel):
+            raise FileNotFoundError(path)
+        return real_unlink(path)
+
+    with mock.patch.object(
+        oi, "_reservation_owner_is_dead", return_value=True
+    ), mock.patch(
+        "interpreter.core.core.os.unlink", side_effect=missing_on_target
+    ):
+        assert oi._clear_stale_reservation(str(sentinel)) is True
+    assert sentinel.is_file()
+
+    with mock.patch.object(
+        oi, "_reservation_owner_is_dead", return_value=True
+    ), mock.patch(
+        "interpreter.core.core.os.unlink",
+        side_effect=PermissionError(errno.EACCES, "denied"),
+    ):
+        assert oi._clear_stale_reservation(str(sentinel)) is False
+    assert sentinel.is_file()
+
+
+def test_auto_title_skips_when_new_owner_claimed_before_handoff(
+    interpreter_with_conversation_file,
+):
+    """A newer ownership claim prevents an older save from consuming the title flag."""
+    oi = interpreter_with_conversation_file
+    oi.offline = False
+    oi.messages = [
+        {"role": "user", "type": "message", "content": "First"},
+        {"role": "user", "type": "message", "content": "Second"},
+    ]
+    oi._conversation_owner = object()
+    final_path = os.path.join(oi.conversation_history_path, oi.conversation_filename)
+    with mock.patch.object(
+        oi, "_run_llm_for_conversation_title_slug"
+    ) as generate:
+        oi._maybe_upgrade_conversation_title(final_path)
+    generate.assert_not_called()
+    assert oi._conversation_title_upgraded is False
+
+
+def test_chat_swallows_generator_exit():
+    """Non-streaming chat treats an early GeneratorExit as a clean stop."""
+    oi = OpenInterpreter(conversation_history=False, offline=True)
+    oi.messages = []
+    with mock.patch.object(oi, "_streaming_chat", side_effect=GeneratorExit):
+        assert oi.chat(message="hi", display=False) is None
+
+
+def test_respond_and_store_discards_chunk_after_ownership_loss():
+    """A chunk yielded after the owner changed is not appended to messages."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(Path(tempfile.mkdtemp()))
+    oi.display_message = lambda _message: None
+    original = [{"role": "user", "type": "message", "content": "hi"}]
+    oi.messages = original
+    owner_a = object()
+    owner_b = object()
+    oi._conversation_owner = owner_a
+
+    def fake_respond(_interpreter):
+        oi._conversation_owner = owner_b
+        yield {"role": "assistant", "type": "message", "content": "late"}
+
+    with mock.patch("interpreter.core.core.respond", fake_respond):
+        assert list(oi._respond_and_store()) == []
+    assert oi.messages == original
