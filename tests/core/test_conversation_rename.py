@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import socket
+import stat
 import tempfile
 import threading
 from types import SimpleNamespace
@@ -89,13 +90,20 @@ def test_rename_rejected_when_no_title_fits_component_limit(tmp_path):
     oi.conversation_history_path = str(tmp_path)
     messages = []
     oi.display_message = messages.append
-    date = "1" * 240
+    date = "January_01_2025"
     old_name = f"a__{date}.json"
     old_path = tmp_path / old_name
     old_path.write_text(json.dumps({"messages": []}), encoding="utf-8")
     oi.conversation_filename = old_name
+    # Make the fixed suffix and its .reserve companion consume the whole budget.
+    exhausted_budget = len(f"__{date}.json") + len(".reserve")
 
-    assert oi.rename_conversation_file_from_llm_title(manual_title="Notes") is False
+    with mock.patch.object(
+        oi, "_conversation_filename_byte_budget", return_value=exhausted_budget
+    ):
+        assert (
+            oi.rename_conversation_file_from_llm_title(manual_title="Notes") is False
+        )
 
     assert oi.conversation_filename == old_name
     assert old_path.exists()
@@ -4507,18 +4515,18 @@ def test_manual_rename_rejects_symlink_inserted_during_title(tmp_path):
 
     def replace_with_symlink(_transcript, **_kwargs):
         original.unlink()
-        original.symlink_to(target.name)
+        try:
+            original.symlink_to(target.name)
+        except (OSError, NotImplementedError):
+            pytest.skip("symlinks unavailable on this platform")
         return "Fresh_title"
 
-    try:
-        with mock.patch.object(
-            oi,
-            "_run_llm_for_conversation_title_slug",
-            side_effect=replace_with_symlink,
-        ):
-            assert oi.rename_conversation_file_from_llm_title() is False
-    except (OSError, NotImplementedError):
-        pytest.skip("symlinks unavailable on this platform")
+    with mock.patch.object(
+        oi,
+        "_run_llm_for_conversation_title_slug",
+        side_effect=replace_with_symlink,
+    ):
+        assert oi.rename_conversation_file_from_llm_title() is False
 
     assert original.is_symlink()
     assert target.is_file()
@@ -4557,22 +4565,22 @@ def test_auto_title_rejects_symlink_inserted_during_title(tmp_path):
 
     def replace_with_symlink(_transcript, **_kwargs):
         original.unlink()
-        original.symlink_to(target.name)
+        try:
+            original.symlink_to(target.name)
+        except (OSError, NotImplementedError):
+            pytest.skip("symlinks unavailable on this platform")
         return "Fresh_title"
 
-    try:
-        with mock.patch.object(
-            oi,
-            "_run_llm_for_conversation_title_slug",
-            side_effect=replace_with_symlink,
-        ):
-            oi._maybe_upgrade_conversation_title(
-                str(original),
-                source_identity=source_identity,
-                saved_messages=oi.messages,
-            )
-    except (OSError, NotImplementedError):
-        pytest.skip("symlinks unavailable on this platform")
+    with mock.patch.object(
+        oi,
+        "_run_llm_for_conversation_title_slug",
+        side_effect=replace_with_symlink,
+    ):
+        oi._maybe_upgrade_conversation_title(
+            str(original),
+            source_identity=source_identity,
+            saved_messages=oi.messages,
+        )
 
     assert original.is_symlink()
     assert target.is_file()
@@ -5949,9 +5957,19 @@ def test_automatic_title_save_uses_directory_pinned_before_repoint(tmp_path):
 
 def test_autosave_rejects_untraversable_parent_before_normalizing(tmp_path):
     """A missing selector component cannot collapse away during autosave."""
+    selector = os.path.join("missing", "..", "chat.json")
+    selector_parent = os.path.dirname(os.path.join(str(tmp_path), selector))
+    try:
+        os.stat(selector_parent)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        pytest.skip(f"native traversal failure unavailable on this platform: {exc}")
+    else:
+        pytest.skip("platform resolves .. before traversing the missing component")
     oi = OpenInterpreter(conversation_history=True, offline=True)
     oi.conversation_history_path = str(tmp_path)
-    oi.conversation_filename = os.path.join("missing", "..", "chat.json")
+    oi.conversation_filename = selector
     oi.display_message = lambda _message: None
     oi._respond_and_store = lambda: iter(
         [{"role": "assistant", "type": "message", "content": "reply"}]
@@ -6006,3 +6024,198 @@ def test_reservation_metadata_write_interrupt_leaves_stream_clean(tmp_path):
     assert not list(tmp_path.glob("*.json"))
     assert oi._conversation_owner is None
     assert oi.responding is False
+
+
+
+def test_autosave_defers_to_export_reservation_without_retargeting(tmp_path):
+    """A transient export reservation pauses autosave instead of switching files."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    name = "chat__January_01_2025_12-00-00.json"
+    path = tmp_path / name
+    previous_messages = [
+        {"role": "user", "type": "message", "content": "before"},
+        {"role": "assistant", "type": "message", "content": "old reply"},
+    ]
+    path.write_text(json.dumps({"messages": previous_messages}), encoding="utf-8")
+    oi.conversation_filename = name
+    oi.messages = list(previous_messages)
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(path))
+    oi.display_message = lambda _message: None
+    oi._respond_and_store = lambda: iter(
+        [{"role": "assistant", "type": "message", "content": "reply"}]
+    )
+
+    export_reservation = oi._reserve_export_path(str(path))
+    assert export_reservation is not None
+    try:
+        list(oi._streaming_chat(message="during export", display=False))
+
+        assert oi.conversation_filename == name
+        assert json.loads(path.read_text(encoding="utf-8")) == {
+            "messages": previous_messages
+        }
+        stem = Path(name).stem
+        assert list(tmp_path.glob(f"{stem}_*.json")) == []
+    finally:
+        content = getattr(export_reservation, "content", None)
+        if content is not None:
+            oi._release_owned_conversation_reservation(
+                export_reservation, content
+            )
+        else:
+            oi._release_conversation_reservation(export_reservation)
+
+    # The deferred turn is replayed as soon as the export releases the path,
+    # without requiring another chat call.
+    assert json.loads(path.read_text(encoding="utf-8")) == oi.messages
+    assert list(tmp_path.glob("*.reserve")) == []
+
+    list(oi._streaming_chat(message="after export", display=False))
+
+    assert oi.conversation_filename == name
+    assert json.loads(path.read_text(encoding="utf-8")) == json.loads(
+        json.dumps(oi.messages)
+    )
+    assert list(tmp_path.glob(f"{stem}_*.json")) == []
+    assert list(tmp_path.glob("*.reserve")) == []
+
+
+def test_fallback_reservation_secures_and_verifies_owner_readable_sentinel(tmp_path):
+    """mkstemp fallback strengthens mode and returns the verified metadata bytes."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    fd, reservation_path = tempfile.mkstemp(dir=tmp_path, suffix=".reserve")
+    os.chmod(reservation_path, 0o644)
+
+    content = oi._finish_fallback_reservation(fd, reservation_path)
+
+    if os.name != "nt":
+        assert stat.S_IMODE(os.stat(reservation_path).st_mode) == 0o600
+    assert Path(reservation_path).read_bytes() == content
+    assert json.loads(content.decode("utf-8"))["pid"] == os.getpid()
+    with pytest.raises(OSError):
+        os.fstat(fd)
+
+    os.unlink(reservation_path)
+
+
+def test_fallback_reservation_removes_sentinel_when_readback_fails(tmp_path):
+    """A sentinel whose metadata cannot be read back is unlinked, not returned."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    fd, reservation_path = tempfile.mkstemp(dir=tmp_path, suffix=".reserve")
+
+    with mock.patch.object(
+        oi, "_write_reservation_metadata", return_value=b'{"pid": 0}'
+    ):
+        with pytest.raises(OSError, match="not readable after creation"):
+            oi._finish_fallback_reservation(fd, reservation_path)
+
+    assert not os.path.exists(reservation_path)
+    with pytest.raises(OSError):
+        os.fstat(fd)
+
+
+def test_deferred_save_generation_discards_older_snapshot(tmp_path):
+    """A newer committed turn supersedes a deferred snapshot for the same path."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    name = "chat__January_01_2025_12-00-00.json"
+    path = tmp_path / name
+    old_messages = [{"role": "user", "type": "message", "content": "old"}]
+    path.write_text(json.dumps({"messages": old_messages}), encoding="utf-8")
+    oi.conversation_filename = name
+    oi.messages = list(old_messages)
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(path))
+    key = oi._deferred_conversation_save_key(str(path))
+    oi._queue_deferred_conversation_save(
+        str(path),
+        name,
+        [{"role": "user", "type": "message", "content": "stale"}],
+        completed=True,
+        lifecycle=oi._conversation_lifecycle,
+    )
+
+    oi._advance_conversation_save_generation(str(path))
+    oi._flush_deferred_conversation_save(key)
+
+    assert key not in oi._deferred_conversation_saves
+    assert json.loads(path.read_text(encoding="utf-8")) == {
+        "messages": old_messages
+    }
+
+
+def test_deferred_save_read_only_replay_is_dropped_with_notice(tmp_path):
+    """A deferred replay that cannot open its target fails forward, not on every release."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = mock.Mock()
+    name = "chat__January_01_2025_12-00-00.json"
+    path = tmp_path / name
+    old_messages = [{"role": "user", "type": "message", "content": "old"}]
+    path.write_text(json.dumps({"messages": old_messages}), encoding="utf-8")
+    oi.conversation_filename = name
+    oi.messages = list(old_messages)
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(path))
+    key = oi._deferred_conversation_save_key(str(path))
+    oi._queue_deferred_conversation_save(
+        str(path),
+        name,
+        [{"role": "user", "type": "message", "content": "new"}],
+        completed=True,
+        lifecycle=oi._conversation_lifecycle,
+    )
+    real_open = os.open
+
+    def deny_target(target, *args, **kwargs):
+        if os.fspath(target) == os.fspath(path):
+            raise PermissionError("read-only target")
+        return real_open(target, *args, **kwargs)
+
+    with mock.patch.object(os, "open", side_effect=deny_target):
+        oi._flush_deferred_conversation_save(key)
+
+    assert key not in oi._deferred_conversation_saves
+    assert json.loads(path.read_text(encoding="utf-8")) == {
+        "messages": old_messages
+    }
+    assert any(
+        "Could not save the latest conversation turn" in call.args[0]
+        for call in oi.display_message.call_args_list
+    )
+
+
+def test_foreign_export_reservation_saves_to_sibling_without_deferring(tmp_path):
+    """A reservation this interpreter cannot release is not treated as its own export."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+    name = "chat__January_01_2025_12-00-00.json"
+    path = tmp_path / name
+    old_messages = [{"role": "user", "type": "message", "content": "old"}]
+    path.write_text(json.dumps({"messages": old_messages}), encoding="utf-8")
+    oi.conversation_filename = name
+    oi.messages = list(old_messages)
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(path))
+    oi._respond_and_store = lambda: iter(
+        [{"role": "assistant", "type": "message", "content": "reply"}]
+    )
+    exporter = OpenInterpreter(conversation_history=True, offline=True)
+    reservation = exporter._reserve_export_path(str(path))
+    assert reservation is not None
+    try:
+        list(oi._streaming_chat(message="new", display=False))
+
+        assert oi.conversation_filename != name
+        assert getattr(oi, "_deferred_conversation_saves", {}) == {}
+        assert json.loads(path.read_text(encoding="utf-8")) == {
+            "messages": old_messages
+        }
+        saved = tmp_path / oi.conversation_filename
+        assert saved.exists()
+        assert json.loads(saved.read_text(encoding="utf-8")) == oi.messages
+    finally:
+        content = getattr(reservation, "content", None)
+        if content is not None:
+            exporter._release_owned_conversation_reservation(reservation, content)
+        else:
+            exporter._release_conversation_reservation(reservation)

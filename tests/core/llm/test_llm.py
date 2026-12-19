@@ -1,7 +1,9 @@
+import sys
 from types import SimpleNamespace
 from unittest import mock
 
 import pytest
+from interpreter.core.llm import llm as llm_module
 
 from interpreter import OpenInterpreter
 from interpreter.core.llm.llm import (
@@ -9,6 +11,9 @@ from interpreter.core.llm.llm import (
     SuppressDebugFilter,
     _auxiliary_title_request_context,
     _auxiliary_title_token_count,
+    _get_title_encoding,
+    _title_text_token_count,
+    _trim_auxiliary_title_messages,
 )
 from tests.helpers import TEST_LLM_MODEL
 
@@ -28,7 +33,7 @@ def _use_local_title_encoding(monkeypatch):
     """Keep title counting tests local and independent of tiktoken downloads."""
     monkeypatch.setattr(
         "interpreter.core.llm.llm._get_title_encoding",
-        lambda: _LOCAL_TITLE_ENCODING,
+        lambda *_args, **_kwargs: _LOCAL_TITLE_ENCODING,
     )
 
 
@@ -186,7 +191,10 @@ def _run_capture(llm, messages, function_calling=True, **run_kwargs):
     with mock.patch(f"interpreter.core.llm.llm.{target}", side_effect=fake_run):
         with mock.patch(
             "interpreter.core.llm.llm.convert_to_openai_messages",
-            side_effect=lambda msgs, **kwargs: msgs,
+            side_effect=lambda msgs, system_message=None, **kwargs: (
+            ([{"role": "system", "content": system_message}] if system_message is not None else [])
+            + list(msgs)
+        ),
         ):
             with mock.patch(
                 "interpreter.core.llm.llm.tt.trim", side_effect=lambda msgs, **kwargs: msgs
@@ -575,17 +583,68 @@ def test_load_ollama_title_startup_requests_are_bounded():
     ) as post:
         llm.load(auxiliary_title_request=True)
 
-    get.assert_called_once_with(
-        "http://ollama:11434/api/tags",
-        timeout=10,
+    get.assert_called_once()
+    assert get.call_args.args == ("http://ollama:11434/api/tags",)
+    assert get.call_args.kwargs["stream"] is True
+    assert 0 < get.call_args.kwargs["timeout"] <= 10
+    assert len(post.call_args_list) == 1
+    show_call = post.call_args_list[0]
+    assert show_call.args == ("http://ollama:11434/api/show",)
+    assert show_call.kwargs["json"] == {"name": "llama3:latest"}
+    assert show_call.kwargs["stream"] is True
+    assert 0 < show_call.kwargs["timeout"] <= 10
+
+
+def test_load_ollama_stale_show_does_not_publish_or_restore_over_selection():
+    """A model chosen during /api/show loads later with only its own limits."""
+    interp = _interp()
+    interp.computer.ai = SimpleNamespace(_warm_up_ollama=mock.Mock())
+    llm = Llm(interp)
+    llm.model = "ollama/llama3"
+    llm.api_base = "http://ollama:11434"
+    tags_response = mock.Mock()
+    tags_response.ok = True
+    tags_response.json.return_value = {
+        "models": [{"name": "llama3:latest"}, {"name": "qwen3:latest"}]
+    }
+    stale_show = mock.Mock()
+    stale_show.json.return_value = {
+        "model_info": {"llama3.context_length": 8192}
+    }
+    replacement_show = mock.Mock()
+    replacement_show.json.return_value = {
+        "model_info": {"qwen3.context_length": 4096}
+    }
+    show_calls = 0
+
+    def post(url, **kwargs):
+        nonlocal show_calls
+        if url.endswith("/api/show"):
+            show_calls += 1
+            if show_calls == 1:
+                llm.model = "ollama/qwen3"
+                return stale_show
+            return replacement_show
+        return mock.Mock()
+
+    with mock.patch(
+        "interpreter.core.llm.llm.requests.get", return_value=tags_response
+    ), mock.patch("interpreter.core.llm.llm.requests.post", side_effect=post):
+        assert llm.load() is False
+        assert llm.model == "ollama/qwen3"
+        assert llm.context_window is None
+        assert llm.max_tokens is None
+        assert llm._is_loaded is False
+        interp.computer.ai._warm_up_ollama.assert_not_called()
+
+        assert llm.load() is True
+
+    assert llm.model == "ollama/qwen3:latest"
+    assert llm.context_window == 4096
+    assert llm.max_tokens == 819
+    interp.computer.ai._warm_up_ollama.assert_called_once_with(
+        auxiliary_title_request=False
     )
-    assert post.call_args_list == [
-        mock.call(
-            "http://ollama:11434/api/show",
-            json={"name": "llama3:latest"},
-            timeout=10,
-        )
-    ]
 
 
 def test_load_ollama_title_missing_model_does_not_download():
@@ -902,7 +961,10 @@ def test_run_trims_to_context_window_when_max_tokens_unset():
         ):
             with mock.patch(
                 "interpreter.core.llm.llm.convert_to_openai_messages",
-                side_effect=lambda msgs, **kwargs: msgs,
+                side_effect=lambda msgs, system_message=None, **kwargs: (
+            ([{"role": "system", "content": system_message}] if system_message is not None else [])
+            + list(msgs)
+        ),
             ):
                 list(
                     llm.run(
@@ -949,7 +1011,10 @@ def test_run_reserves_completion_budget_when_trimming_an_auxiliary_title_request
             ):
                 with mock.patch(
                     "interpreter.core.llm.llm.convert_to_openai_messages",
-                    side_effect=lambda msgs, **kwargs: msgs,
+                    side_effect=lambda msgs, system_message=None, **kwargs: (
+            ([{"role": "system", "content": system_message}] if system_message is not None else [])
+            + list(msgs)
+        ),
                 ):
                     _run_maybe_auxiliary(
                         llm,
@@ -998,7 +1063,10 @@ def test_run_shows_terminal_hint_when_trim_unknown_model():
     ):
         with mock.patch(
             "interpreter.core.llm.llm.convert_to_openai_messages",
-            side_effect=lambda msgs, **kwargs: msgs,
+            side_effect=lambda msgs, system_message=None, **kwargs: (
+            ([{"role": "system", "content": system_message}] if system_message is not None else [])
+            + list(msgs)
+        ),
         ):
             with mock.patch("interpreter.core.llm.llm.tt.trim", side_effect=failing_trim):
                 list(
@@ -1046,7 +1114,10 @@ def test_auxiliary_title_request_trims_unknown_model_without_hint():
         "interpreter.core.llm.llm.run_text_llm", side_effect=capture_params
     ), mock.patch(
         "interpreter.core.llm.llm.convert_to_openai_messages",
-        side_effect=lambda msgs, **kwargs: msgs,
+        side_effect=lambda msgs, system_message=None, **kwargs: (
+            ([{"role": "system", "content": system_message}] if system_message is not None else [])
+            + list(msgs)
+        ),
     ), mock.patch(
         "interpreter.core.llm.llm._trim_auxiliary_title_messages",
         side_effect=trim_unknown_then_fallback,
@@ -1092,7 +1163,10 @@ def test_run_shows_python_hint_when_trim_unknown_model_not_terminal():
     ):
         with mock.patch(
             "interpreter.core.llm.llm.convert_to_openai_messages",
-            side_effect=lambda msgs, **kwargs: msgs,
+            side_effect=lambda msgs, system_message=None, **kwargs: (
+            ([{"role": "system", "content": system_message}] if system_message is not None else [])
+            + list(msgs)
+        ),
         ):
             with mock.patch("interpreter.core.llm.llm.tt.trim", side_effect=failing_trim):
                 list(
@@ -1128,7 +1202,10 @@ def test_run_reunites_system_message_when_trim_always_fails():
     ):
         with mock.patch(
             "interpreter.core.llm.llm.convert_to_openai_messages",
-            side_effect=lambda msgs, **kwargs: msgs,
+            side_effect=lambda msgs, system_message=None, **kwargs: (
+            ([{"role": "system", "content": system_message}] if system_message is not None else [])
+            + list(msgs)
+        ),
         ):
             with mock.patch("interpreter.core.llm.llm.tt.trim", side_effect=always_fail):
                 list(
@@ -1385,7 +1462,14 @@ def test_auxiliary_title_request_skips_the_profile_user_template():
     # branch tightens the timeout.
     assert captured["params"]["timeout"] == 120
 
-    list(llm.run(messages))
+    with mock.patch(
+        "interpreter.core.llm.llm.tt.trim",
+        side_effect=lambda msgs, system_message=None, **kwargs: (
+            ([{"role": "system", "content": system_message}] if system_message is not None else [])
+            + list(msgs)
+        ),
+    ):
+        list(llm.run(messages))
 
     user_contents = [
         message["content"]
@@ -1426,7 +1510,10 @@ def _capture_auxiliary_title_params(
         "interpreter.core.llm.llm.run_text_llm", side_effect=fake_run
     ), mock.patch(
         "interpreter.core.llm.llm.convert_to_openai_messages",
-        side_effect=lambda msgs, **kwargs: msgs,
+        side_effect=lambda msgs, system_message=None, **kwargs: (
+            ([{"role": "system", "content": system_message}] if system_message is not None else [])
+            + list(msgs)
+        ),
     ), mock.patch(
         "interpreter.core.llm.llm._trim_auxiliary_title_messages",
         side_effect=record_trim,
@@ -1540,11 +1627,12 @@ def test_auxiliary_title_request_accounts_for_listed_model_limit():
         [{"role": "system", "content": "s"}]
     ) - _title_count([])
     assert captured["params"]["max_tokens"] == 2048
-    assert captured["trim"] == [
-        {
-            "max_tokens": listed_limit - 2048 - 25 - system_tokens,
-        }
-    ]
+    assert len(captured["trim"]) == 1
+    assert (
+        captured["trim"][0]["max_tokens"]
+        == listed_limit - 2048 - 25 - system_tokens
+    )
+    assert "encoding" in captured["trim"][0]
     assert [m["role"] for m in captured["params"]["messages"]] == [
         "system",
         "user",
@@ -1704,6 +1792,30 @@ def test_load_model_info_keyboard_interrupt_clears_readiness():
     assert llm._is_loaded is False
 
 
+def test_run_rejects_override_clamped_to_zero_by_tiny_context_window():
+    """A positive override that rounds to zero is rejected, not silently omitted."""
+    interp = _interp()
+    llm = Llm(interp)
+    llm._is_loaded = True
+    llm.supports_functions = False
+    llm.supports_vision = False
+    llm.context_window = 4
+    llm.max_tokens = 100
+    messages = [
+        {"role": "system", "type": "message", "content": "s"},
+        {"role": "user", "type": "message", "content": "ping"},
+    ]
+
+    with mock.patch(
+        "interpreter.core.llm.llm.run_text_llm",
+        side_effect=AssertionError("invalid override must not dispatch"),
+    ):
+        with pytest.raises(ValueError, match="zero after clamping"):
+            list(llm.run(messages, max_tokens=5))
+
+    assert llm.max_tokens == 100
+
+
 def test_run_validates_max_tokens_override_without_mutating_configured_cap(capsys):
     """An invalid configured cap must not distort or be changed by a per-call override."""
     llm = Llm(_interp())
@@ -1746,15 +1858,13 @@ def test_run_rejects_nonpositive_max_tokens_override():
             list(llm.run(_MESSAGES, max_tokens=invalid))
 
 
-def test_run_returns_false_when_load_skips_dispatch():
-    """A skipped load must report no dispatch instead of looking like an empty response."""
+def test_run_raises_retryable_error_when_ordinary_load_skips_dispatch():
+    """An ordinary request must not look like an empty successful turn after skipped startup."""
     llm = Llm(_interp())
     llm._is_loaded = False
     with mock.patch.object(llm, "load", return_value=False):
-        generator = llm.run(_MESSAGES)
-        with pytest.raises(StopIteration) as stopped:
-            next(generator)
-    assert stopped.value.value is False
+        with pytest.raises(RuntimeError, match="startup did not dispatch"):
+            list(llm.run(_MESSAGES))
 
 
 def test_run_rejects_public_auxiliary_title_policy_kwarg():
@@ -1888,7 +1998,10 @@ def test_ollama_title_warmup_skip_is_not_reported_loaded_and_can_retry():
         "interpreter.core.llm.llm.requests.post", return_value=retry_show_response
     ), mock.patch(
         "interpreter.core.llm.llm.convert_to_openai_messages",
-        side_effect=lambda msgs, **kwargs: msgs,
+        side_effect=lambda msgs, system_message=None, **kwargs: (
+            ([{"role": "system", "content": system_message}] if system_message is not None else [])
+            + list(msgs)
+        ),
     ), mock.patch(
         "interpreter.core.llm.llm.run_text_llm", side_effect=fake_run_text
     ):
@@ -1956,7 +2069,10 @@ def test_auxiliary_title_request_propagates_trim_keyboard_interrupt():
         side_effect=KeyboardInterrupt,
     ), mock.patch(
         "interpreter.core.llm.llm.convert_to_openai_messages",
-        side_effect=lambda msgs, **kwargs: msgs,
+        side_effect=lambda msgs, system_message=None, **kwargs: (
+            ([{"role": "system", "content": system_message}] if system_message is not None else [])
+            + list(msgs)
+        ),
     ), mock.patch(
         "interpreter.core.llm.llm.run_text_llm", runner
     ):
@@ -2013,10 +2129,15 @@ def test_title_tokenizer_failure_uses_conservative_budget_fallback():
     assert sent[0] == {"role": "system", "content": "system"}
     assert sent[1]["content"].startswith("xxx")
     assert len(sent[1]["content"]) < 2000
-    assert (
-        _auxiliary_title_token_count(sent, encoding=None)
-        <= 500 - 100 - 25
-    )
+    expected_bound = 3
+    for message in sent:
+        expected_bound += 4
+        for key, value in message.items():
+            expected_bound += len(str(value).encode("utf-8", "surrogatepass"))
+            if key == "name":
+                expected_bound += 2
+            expected_bound += len(str(key).encode("utf-8", "surrogatepass"))
+    assert expected_bound <= 500 - 100 - 25
 
 
 def test_auxiliary_title_request_counts_literal_tokenizer_markers(capsys):
@@ -2034,16 +2155,28 @@ def test_auxiliary_title_request_counts_literal_tokenizer_markers(capsys):
         {"role": "user", "type": "message", "content": marker_content},
     ]
     captured = {}
+    encode_calls = []
+
+    class RecordingEncoder:
+        def encode(self, text, **options):
+            encode_calls.append((text, options))
+            return _LOCAL_TITLE_ENCODING.encode(text, **options)
 
     def capture_params(llm_obj, params):
         captured["params"] = params
         return iter(())
 
     with mock.patch(
+        "interpreter.core.llm.llm._get_title_encoding",
+        return_value=RecordingEncoder(),
+    ), mock.patch(
         "interpreter.core.llm.llm.run_text_llm", side_effect=capture_params
     ), mock.patch(
         "interpreter.core.llm.llm.convert_to_openai_messages",
-        side_effect=lambda msgs, **kwargs: msgs,
+        side_effect=lambda msgs, system_message=None, **kwargs: (
+            ([{"role": "system", "content": system_message}] if system_message is not None else [])
+            + list(msgs)
+        ),
     ):
         with _auxiliary_title_request_context():
             list(llm.run(messages))
@@ -2053,6 +2186,51 @@ def test_auxiliary_title_request_counts_literal_tokenizer_markers(capsys):
     assert sent[1]["content"].startswith("<|endoftext|>")
     assert len(sent[1]["content"]) < len(marker_content)
     assert _title_count(sent) <= 500 - 100 - 25
+    assert any(
+        "<|endoftext|>" in text and options.get("disallowed_special") == ()
+        for text, options in encode_calls
+    )
+
+
+def test_auxiliary_title_trim_keeps_bounded_start_and_end_with_marker():
+    """Oversized transcript excerpt retains both ends around an omission marker."""
+    content = "BEGIN " + ("middle " * 400) + "END"
+    trimmed = _trim_auxiliary_title_messages(
+        [{"role": "user", "content": content}],
+        max_tokens=200,
+        encoding=_LOCAL_TITLE_ENCODING,
+    )
+    result = trimmed[0]["content"]
+    assert result.startswith("BEGIN")
+    assert result.endswith("END")
+    assert "middle of conversation omitted" in result
+    assert len(result) < len(content)
+    assert _title_count(trimmed) <= 200
+
+
+def test_auxiliary_title_uses_tokenizer_for_selected_model():
+    """Title budgeting resolves and uses the selected model's tokenizer."""
+    llm = Llm(_interp())
+    llm._is_loaded = True
+    llm.supports_functions = False
+    llm.supports_vision = False
+    llm.model = "gpt-4o"
+    selected_models = []
+
+    def get_encoding(model=None):
+        selected_models.append(model)
+        return _LOCAL_TITLE_ENCODING
+
+    with mock.patch(
+        "interpreter.core.llm.llm._get_title_encoding", side_effect=get_encoding
+    ), mock.patch(
+        "interpreter.core.llm.llm.run_text_llm", return_value=iter(())
+    ):
+        with _auxiliary_title_request_context():
+            list(llm.run(_MESSAGES))
+
+    assert selected_models
+    assert set(selected_models) == {"gpt-4o"}
 
 
 def test_auxiliary_title_request_rejects_oversized_result_from_trimmer():
@@ -2075,10 +2253,13 @@ def test_auxiliary_title_request_rejects_oversized_result_from_trimmer():
 
     with mock.patch(
         "interpreter.core.llm.llm._trim_auxiliary_title_messages",
-        side_effect=lambda msgs, max_tokens: msgs,
+        side_effect=lambda msgs, max_tokens, **_kwargs: msgs,
     ), mock.patch(
         "interpreter.core.llm.llm.convert_to_openai_messages",
-        side_effect=lambda msgs, **kwargs: msgs,
+        side_effect=lambda msgs, system_message=None, **kwargs: (
+            ([{"role": "system", "content": system_message}] if system_message is not None else [])
+            + list(msgs)
+        ),
     ), mock.patch(
         "interpreter.core.llm.llm.run_text_llm",
         side_effect=AssertionError("oversized title prompt must not dispatch"),
@@ -2121,3 +2302,283 @@ def test_title_tokenizer_keyboard_interrupt_propagates():
         with _auxiliary_title_request_context():
             with pytest.raises(KeyboardInterrupt):
                 list(llm.run(_MESSAGES))
+
+
+def test_title_encoding_resolves_selected_model_and_caches_failure(monkeypatch):
+    """Model tokenizer lookup caches successes and conservative failures."""
+    monkeypatch.setattr(llm_module, "_TITLE_ENCODINGS", {})
+    encoding = object()
+    monkeypatch.setitem(
+        sys.modules,
+        "tiktoken",
+        SimpleNamespace(encoding_for_model=lambda model: encoding),
+    )
+    assert _get_title_encoding("gpt-4o") is encoding
+    assert _get_title_encoding("gpt-4o") is encoding
+
+    def unknown_model(model):
+        raise KeyError(model)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "tiktoken",
+        SimpleNamespace(encoding_for_model=unknown_model),
+    )
+    assert _get_title_encoding("unknown-model") is None
+    assert _get_title_encoding("unknown-model") is None
+
+
+def test_title_encoding_propagates_interrupt_and_falls_back_to_none(monkeypatch):
+    """Ctrl-C is not cached, while ordinary tokenizer failures are conservative."""
+    monkeypatch.setattr(llm_module, "_TITLE_ENCODINGS", {})
+
+    def interrupted_model(model):
+        raise KeyboardInterrupt
+
+    monkeypatch.setitem(
+        sys.modules,
+        "tiktoken",
+        SimpleNamespace(encoding_for_model=interrupted_model),
+    )
+    with pytest.raises(KeyboardInterrupt):
+        _get_title_encoding("gpt-4o")
+
+
+def test_default_title_encoding_initializes_once_and_handles_errors(monkeypatch):
+    """The default cl100k tokenizer initializes once and falls back on failure."""
+    monkeypatch.setattr(llm_module, "_TITLE_ENCODING_READY", False)
+    monkeypatch.setattr(llm_module, "_TITLE_ENCODING", None)
+    encoding = object()
+    monkeypatch.setitem(
+        sys.modules,
+        "tiktoken",
+        SimpleNamespace(get_encoding=lambda name: encoding),
+    )
+    assert _get_title_encoding() is encoding
+    assert _get_title_encoding() is encoding
+
+    monkeypatch.setattr(llm_module, "_TITLE_ENCODING_READY", False)
+
+    def interrupted_encoding(name):
+        raise KeyboardInterrupt
+
+    monkeypatch.setitem(
+        sys.modules,
+        "tiktoken",
+        SimpleNamespace(get_encoding=interrupted_encoding),
+    )
+    with pytest.raises(KeyboardInterrupt):
+        _get_title_encoding()
+
+    monkeypatch.setattr(llm_module, "_TITLE_ENCODING_READY", False)
+    monkeypatch.setitem(
+        sys.modules,
+        "tiktoken",
+        SimpleNamespace(get_encoding=lambda name: (_ for _ in ()).throw(ValueError(name))),
+    )
+    assert _get_title_encoding() is None
+
+
+def test_title_token_count_without_encoder_uses_utf8_bytes():
+    """An unavailable tokenizer still counts every UTF-8 byte of a field."""
+    assert _title_text_token_count("héllo", None) == len("héllo".encode())
+
+
+def test_auxiliary_title_count_defaults_encoder_and_handles_non_dicts(monkeypatch):
+    """Default counting handles raw messages, names, and unavailable encoders."""
+    monkeypatch.setattr(llm_module, "_get_title_encoding", lambda: None)
+    messages = [
+        {"role": "user", "content": "hi", "name": "caller"},
+        "raw message",
+    ]
+    expected = 3
+    for message in messages:
+        expected += 4
+        if not isinstance(message, dict):
+            expected += len(str(message).encode())
+            continue
+        for key, value in message.items():
+            expected += len(str(value).encode())
+            if key == "name":
+                expected += 2
+            expected += len(str(key).encode())
+    assert _auxiliary_title_token_count(messages) == expected
+
+
+def test_trim_title_messages_defaults_encoder_and_bounds_tiny_budget(monkeypatch):
+    """Trimming handles default encoding and reports no fit for tiny messages."""
+    monkeypatch.setattr(llm_module, "_get_title_encoding", lambda: None)
+    assert _trim_auxiliary_title_messages([], None) == []
+    assert _trim_auxiliary_title_messages([], 0) == []
+    assert _trim_auxiliary_title_messages([{"role": "user", "content": "x"}], 1) == []
+    assert _trim_auxiliary_title_messages([{"role": "user", "content": "long text"}], 1) == []
+    kept = _trim_auxiliary_title_messages(
+        [{"role": "user", "content": "hello world"}], 100
+    )
+    assert kept == [{"role": "user", "content": "hello world"}]
+
+
+def test_ollama_metadata_deadline_is_shared_and_bounds_parsing():
+    """Metadata tags/show and body parsing share one bounded startup budget."""
+    import threading
+
+    import requests
+    from interpreter.core.llm import llm as llm_module
+
+    interp = _interp()
+    interp.computer.ai = SimpleNamespace(_warm_up_ollama=mock.Mock())
+    llm = Llm(interp)
+    llm.model = "ollama/llama3"
+    llm.api_base = "http://ollama:11434"
+    tags_response = mock.Mock()
+    tags_response.ok = True
+    tags_response.json.return_value = {"models": [{"name": "llama3:latest"}]}
+    show_response = mock.Mock()
+    show_response.json.return_value = {
+        "model_info": {"llama3.context_length": 8192}
+    }
+    seen_timeouts = []
+
+    def bounded(callback, timeout=None):
+        seen_timeouts.append(timeout)
+        return callback()
+
+    times = iter([0.0, 2.0, 2.0, 4.0, 4.0])
+    with mock.patch.object(
+        llm_module.time, "monotonic", side_effect=lambda: next(times)
+    ), mock.patch.object(
+        llm_module, "_run_with_metadata_deadline", side_effect=bounded
+    ), mock.patch(
+        "interpreter.core.llm.llm.requests.get", return_value=tags_response
+    ), mock.patch(
+        "interpreter.core.llm.llm.requests.post", return_value=show_response
+    ):
+        assert llm.load(auxiliary_title_request=True, announce=False) is True
+
+    assert seen_timeouts == [8.0, 6.0]
+
+    release = threading.Event()
+    try:
+        with pytest.raises(requests.Timeout):
+            llm_module._run_with_metadata_deadline(
+                lambda: (release.wait(2), {"model_info": {}})[1], 0.01
+            )
+    finally:
+        release.set()
+
+
+def test_load_ollama_timeout_preserves_limits_set_while_tags_pending():
+    """Metadata timeout cleanup only reverts limits that startup wrote."""
+    import requests
+
+    interp = _interp()
+    interp.computer.ai = SimpleNamespace(_warm_up_ollama=mock.Mock())
+    llm = Llm(interp)
+    llm.model = "ollama/llama3"
+    llm.api_base = "http://ollama:11434"
+
+    def slow_tags(url, **kwargs):
+        llm.context_window = 111
+        llm.max_tokens = 22
+        raise requests.Timeout("slow tags")
+
+    with mock.patch(
+        "interpreter.core.llm.llm.requests.get", side_effect=slow_tags
+    ):
+        with pytest.raises(requests.Timeout):
+            llm.load(auxiliary_title_request=True, announce=False)
+
+    assert llm._is_loaded is False
+    assert llm.context_window == 111
+    assert llm.max_tokens == 22
+
+
+def test_load_ollama_skipped_warmup_preserves_superseded_limit():
+    """Failed startup restores only discoveries the caller did not replace."""
+    interp = _interp()
+
+    def skip_warmup(**kwargs):
+        llm.max_tokens = 222
+        return False
+
+    interp.computer.ai = SimpleNamespace(_warm_up_ollama=skip_warmup)
+    llm = Llm(interp)
+    llm.model = "ollama/llama3"
+    llm.api_base = "http://ollama:11434"
+    tags_response = mock.Mock()
+    tags_response.ok = True
+    tags_response.json.return_value = {"models": [{"name": "llama3:latest"}]}
+    show_response = mock.Mock()
+    show_response.json.return_value = {
+        "model_info": {"llama3.context_length": 8192}
+    }
+
+    with mock.patch(
+        "interpreter.core.llm.llm.requests.get", return_value=tags_response
+    ), mock.patch(
+        "interpreter.core.llm.llm.requests.post", return_value=show_response
+    ):
+        assert llm.load(auxiliary_title_request=True, announce=False) is False
+
+    assert llm._is_loaded is False
+    assert llm.context_window is None
+    assert llm.max_tokens == 222
+
+
+def test_auxiliary_title_context_does_not_leak_into_nested_request():
+    """The outer title policy is passed explicitly, not inherited by nested runs."""
+    from interpreter.core.llm.llm import _AUXILIARY_REQUEST
+
+    outer = Llm(_interp())
+    inner = Llm(_interp())
+    captured = {}
+
+    def outer_impl(messages, auxiliary_context, *, max_tokens=None):
+        captured["outer"] = auxiliary_context
+        assert _AUXILIARY_REQUEST.get() is None
+        list(inner.run(messages))
+        assert _AUXILIARY_REQUEST.get() is None
+        if False:
+            yield
+
+    def inner_impl(messages, auxiliary_context, *, max_tokens=None):
+        captured["inner"] = auxiliary_context
+        if False:
+            yield
+
+    outer._run_with_auxiliary_context = outer_impl
+    inner._run_with_auxiliary_context = inner_impl
+    messages = [{"role": "user", "type": "message", "content": "title"}]
+
+    with outer._auxiliary_title_request(announce=False):
+        list(outer.run(messages))
+        assert _AUXILIARY_REQUEST.get() == {"announce": False}
+
+    assert captured == {"outer": {"announce": False}, "inner": None}
+    assert _AUXILIARY_REQUEST.get() is None
+
+
+def test_auxiliary_title_excerpt_accepts_exact_full_prompt_budget():
+    """The shortest marked excerpt fits exactly without double-counting framing."""
+    marker = llm_module._TITLE_MESSAGE_OMITTED_MARKER
+    content = "A" + ("x" * 100) + "Z"
+    expected = [{"role": "user", "content": "A" + marker + "Z"}]
+    budget = _auxiliary_title_token_count(
+        expected, encoding=_LOCAL_TITLE_ENCODING
+    )
+
+    trimmed = _trim_auxiliary_title_messages(
+        [{"role": "user", "content": content}],
+        max_tokens=budget,
+        encoding=_LOCAL_TITLE_ENCODING,
+    )
+
+    assert trimmed == expected
+    assert _auxiliary_title_token_count(
+        trimmed, encoding=_LOCAL_TITLE_ENCODING
+    ) == budget
+    assert _trim_auxiliary_title_messages(
+        [{"role": "user", "content": content}],
+        max_tokens=budget - 1,
+        encoding=_LOCAL_TITLE_ENCODING,
+    ) == []

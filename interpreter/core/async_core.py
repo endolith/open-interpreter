@@ -22,6 +22,18 @@ from .core import OpenInterpreter
 last_start_time = 0
 
 try:
+    from janus import AsyncQueueShutDown as _JanusAsyncQueueShutDown
+    from janus import SyncQueueShutDown as _JanusSyncQueueShutDown
+except ImportError:
+
+    class _JanusAsyncQueueShutDown(Exception):
+        pass
+
+    class _JanusSyncQueueShutDown(Exception):
+        pass
+
+
+try:
     import janus
     import uvicorn
     from fastapi import (
@@ -43,7 +55,11 @@ except:
 
 
 complete_message = {"role": "server", "type": "status", "content": "complete"}
+cancelled_message = {"role": "server", "type": "status", "content": "cancelled"}
 _RESPOND_LIFECYCLE_UNSET = object()
+_OUTPUT_QUEUE_UNSET = object()
+_OUTPUT_QUEUE_RESET = object()
+_ANY_WORKER = object()
 
 LOCAL_ORIGIN_HOSTS = frozenset({"127.0.0.1", "localhost", "[::1]"})
 
@@ -97,8 +113,13 @@ class AsyncInterpreter(OpenInterpreter):
         self.output_queue = None
         self.unsent_messages = deque()
         self._respond_iterator = None
+        self._respond_iterator_owner = None
         self._approval_event = threading.Event()
         self._approval_granted = False
+        self._approval_owner = None
+        self._confirmation_owner = None
+        self._approval_lifecycle = None
+        self._confirmation_lifecycle = None
         self.pending_confirmation = None
         self.pending_confirmation_digest = None
         self.id = os.getenv("INTERPRETER_ID", datetime.now().timestamp())
@@ -114,17 +135,107 @@ class AsyncInterpreter(OpenInterpreter):
         # For the 01. This lets the OAI compatible server accumulate context before responding.
         self.context_mode = False
 
-    def _clear_pending_confirmation(self):
+    def _conversation_reset_locked(self, previous_lifecycle):
+        """Revoke old-lifecycle approvals and channels at the lifecycle swap."""
+        current_lifecycle = getattr(self, "_conversation_lifecycle", None)
+        if self._approval_lifecycle is not current_lifecycle:
+            self._approval_granted = False
+            self._approval_owner = None
+            self._approval_lifecycle = None
+            self._approval_event.set()
+        if self._confirmation_lifecycle is not current_lifecycle:
+            self.pending_confirmation = None
+            self.pending_confirmation_digest = None
+            self._confirmation_owner = None
+            self._confirmation_lifecycle = None
+        previous_queue = self.output_queue
+        # Parked frames belong to the conversation being replaced and must not
+        # lead a reconnecting client into the new turn.
+        self.unsent_messages.clear()
+        if previous_queue is None:
+            return None
+        # Allocate the replacement channel before any new turn can admit
+        # output. Closing the old channel cancels a sender parked in
+        # await output(), so it reconnects instead of staying bound to the
+        # detached turn or forwarding an old complete frame.
+        self.output_queue = janus.Queue()
+        return previous_queue
+
+    def reset(self):
+        # Captured for subclasses/tests that replace OpenInterpreter.reset()
+        # without running the lifecycle hook.
+        previous_queue = self.output_queue
+        previous_approval_owner = self._approval_owner
+        previous_confirmation_owner = self._confirmation_owner
+        queue_to_close = super().reset()
+        if queue_to_close is None:
+            with self._conversation_lock:
+                if (
+                    previous_approval_owner is not None
+                    and self._approval_owner is previous_approval_owner
+                ):
+                    self._approval_granted = False
+                    self._approval_owner = None
+                    self._approval_lifecycle = None
+                    self._approval_event.set()
+                if (
+                    previous_confirmation_owner is not None
+                    and self._confirmation_owner is previous_confirmation_owner
+                ):
+                    self._clear_pending_confirmation(
+                        owner=previous_confirmation_owner
+                    )
+                if (
+                    previous_queue is not None
+                    and self.output_queue is previous_queue
+                ):
+                    self.output_queue = janus.Queue()
+                    queue_to_close = previous_queue
+        if queue_to_close is not None:
+            try:
+                # Janus close() does not wake a getter parked on async_q.get(),
+                # so hand that waiter a sentinel before closing the detached
+                # queue; output() then reconnects to the replacement queue.
+                queue_to_close.sync_q.put(_OUTPUT_QUEUE_RESET)
+            except Exception:
+                pass
+            try:
+                queue_to_close.close()
+            except Exception:
+                pass
+
+    def _clear_pending_confirmation(self, owner=_ANY_WORKER):
+        if owner is not _ANY_WORKER and self._confirmation_owner is not owner:
+            return False
         self.pending_confirmation = None
         self.pending_confirmation_digest = None
+        self._confirmation_owner = None
+        self._confirmation_lifecycle = None
+        return True
 
-    def _cancel_pending_approval(self):
+    def _cancel_pending_approval(self, owner=_ANY_WORKER):
+        if owner is not _ANY_WORKER and self._approval_owner is not owner:
+            return False
         self._approval_granted = False
+        self._approval_lifecycle = None
         self._approval_event.set()
+        return True
 
-    def _reset_respond_iterator(self):
-        self._respond_iterator = None
-        self._clear_pending_confirmation()
+    def _reset_respond_iterator(self, owner=_ANY_WORKER):
+        if owner is _ANY_WORKER:
+            self._respond_iterator = None
+            self._respond_iterator_owner = None
+            self._approval_owner = None
+            self._approval_lifecycle = None
+            self._clear_pending_confirmation()
+            return
+        if self._respond_iterator_owner is owner:
+            self._respond_iterator = None
+            self._respond_iterator_owner = None
+        if self._approval_owner is owner:
+            self._approval_owner = None
+            self._approval_lifecycle = None
+        self._clear_pending_confirmation(owner=owner)
 
     def _approve_pending_confirmation(self, digest: Optional[str] = None) -> bool:
         if self.pending_confirmation is None:
@@ -173,6 +284,7 @@ class AsyncInterpreter(OpenInterpreter):
                 conversation_lifecycle = getattr(
                     self, "_conversation_lifecycle", None
                 )
+                conversation_output_queue = self.output_queue
                 if self.messages and self.messages[-1].get("type") == "command":
                     command = self.messages[-1]["content"]
                     self.messages.pop()
@@ -218,19 +330,47 @@ class AsyncInterpreter(OpenInterpreter):
                     return
 
             self.stop_event.clear()
-            self._reset_respond_iterator()
+            with conversation_lock or contextlib.nullcontext():
+                self._reset_respond_iterator()
+                conversation_lifecycle = getattr(
+                    self, "_conversation_lifecycle", None
+                )
+                conversation_output_queue = self.output_queue
+                if conversation_output_queue is None:
+                    conversation_output_queue = janus.Queue()
+                    self.output_queue = conversation_output_queue
             self.respond_thread = threading.Thread(
-                target=self.respond, args=(run_code, conversation_lifecycle)
+                target=self.respond,
+                args=(
+                    run_code,
+                    conversation_lifecycle,
+                    conversation_output_queue,
+                ),
             )
             self.respond_thread.start()
 
     async def output(self):
-        if self.output_queue == None:
-            self.output_queue = janus.Queue()
-        return await self.output_queue.async_q.get()
+        while True:
+            queue = self.output_queue
+            if queue is None:
+                queue = self.output_queue = janus.Queue()
+            try:
+                output = await queue.async_q.get()
+            except (RuntimeError, _JanusAsyncQueueShutDown):
+                if queue is not self.output_queue:
+                    continue
+                raise
+            if output is _OUTPUT_QUEUE_RESET or queue is not self.output_queue:
+                # Reset detached this turn's queue. Drop anything already
+                # queued on it and wait on the replacement channel instead.
+                continue
+            return output
 
     def respond(
-        self, run_code=None, conversation_lifecycle=_RESPOND_LIFECYCLE_UNSET
+        self,
+        run_code=None,
+        conversation_lifecycle=_RESPOND_LIFECYCLE_UNSET,
+        output_queue=_OUTPUT_QUEUE_UNSET,
     ):
         stream_lifecycle = (
             getattr(self, "_conversation_lifecycle", None)
@@ -239,11 +379,29 @@ class AsyncInterpreter(OpenInterpreter):
         )
 
         conversation_lock = getattr(self, "_conversation_lock", None)
+        if output_queue is _OUTPUT_QUEUE_UNSET:
+            output_queue = self.output_queue
+        worker = object()
+        worker_iterator = None
 
         def stream_is_current():
             return (
                 getattr(self, "_conversation_lifecycle", None) is stream_lifecycle
             )
+
+        def settle_cancelled_turn():
+            if output_queue is not None:
+                for payload in (cancelled_message, complete_message):
+                    try:
+                        output_queue.sync_q.put(payload)
+                    except (
+                        RuntimeError,
+                        _JanusAsyncQueueShutDown,
+                        _JanusSyncQueueShutDown,
+                    ):
+                        # Reset closes the detached channel; a parked sender
+                        # was already cancelled, so no terminal frame is needed.
+                        pass
 
         for attempt in range(5):  # 5 attempts
             try:
@@ -252,37 +410,49 @@ class AsyncInterpreter(OpenInterpreter):
 
                 sent_chunks = False
 
-                if not stream_is_current():
-                    self._cancel_pending_approval()
-                    self._reset_respond_iterator()
-                    return
+                with conversation_lock or contextlib.nullcontext():
+                    if not stream_is_current():
+                        self._cancel_pending_approval(worker)
+                        self._reset_respond_iterator(worker)
+                        settle_cancelled_turn()
+                        return
 
-                if self._respond_iterator is None:
-                    try:
-                        respond_source = self._respond_and_store(
-                            conversation_lifecycle=stream_lifecycle
-                        )
-                    except TypeError as exc:
-                        if "conversation_lifecycle" not in str(exc):
-                            raise
-                        respond_source = self._respond_and_store()
-                    self._respond_iterator = iter(respond_source)
+                    if self._respond_iterator is None:
+                        try:
+                            respond_source = self._respond_and_store(
+                                conversation_lifecycle=stream_lifecycle
+                            )
+                        except TypeError as exc:
+                            if "conversation_lifecycle" not in str(exc):
+                                raise
+                            respond_source = self._respond_and_store()
+                        worker_iterator = iter(respond_source)
+                        self._respond_iterator = worker_iterator
+                        self._respond_iterator_owner = worker
+                    elif self._respond_iterator_owner is None:
+                        self._respond_iterator_owner = worker
+                        worker_iterator = self._respond_iterator
+                    elif self._respond_iterator_owner is worker:
+                        worker_iterator = self._respond_iterator
+                    else:
+                        return
 
                 while True:
                     if self.stop_event.is_set():
-                        self._cancel_pending_approval()
-                        self._reset_respond_iterator()
+                        self._cancel_pending_approval(worker)
+                        self._reset_respond_iterator(worker)
                         return
 
                     try:
-                        chunk_og = next(self._respond_iterator)
+                        chunk_og = next(worker_iterator)
                     except StopIteration:
-                        self._reset_respond_iterator()
+                        self._reset_respond_iterator(worker)
                         break
 
                     if not stream_is_current():
-                        self._cancel_pending_approval()
-                        self._reset_respond_iterator()
+                        self._cancel_pending_approval(worker)
+                        self._reset_respond_iterator(worker)
+                        settle_cancelled_turn()
                         return
 
                     chunk = (
@@ -293,39 +463,58 @@ class AsyncInterpreter(OpenInterpreter):
                         if run_code:
                             run_code = False
                         elif not self.auto_run:
-                            self.pending_confirmation = chunk["content"]
-                            self.pending_confirmation_digest = confirmation_digest(
-                                chunk["content"]
-                            )
-                            chunk["confirmation_id"] = self.pending_confirmation_digest
+                            with conversation_lock or contextlib.nullcontext():
+                                if not stream_is_current():
+                                    self._cancel_pending_approval(worker)
+                                    self._reset_respond_iterator(worker)
+                                    settle_cancelled_turn()
+                                    return
+                                self.pending_confirmation = chunk["content"]
+                                self.pending_confirmation_digest = confirmation_digest(
+                                    chunk["content"]
+                                )
+                                self._confirmation_owner = worker
+                                self._confirmation_lifecycle = stream_lifecycle
+                                self._approval_owner = worker
+                                self._approval_lifecycle = stream_lifecycle
+                                chunk["confirmation_id"] = (
+                                    self.pending_confirmation_digest
+                                )
 
-                            if self.print:
-                                print("\n")
-                            if self.debug:
-                                print("Interpreter produced this chunk:", chunk)
+                                if self.print:
+                                    print("\n")
+                                if self.debug:
+                                    print("Interpreter produced this chunk:", chunk)
 
-                            self.output_queue.sync_q.put(chunk)
-                            sent_chunks = True
+                                output_queue.sync_q.put(chunk)
+                                sent_chunks = True
 
-                            self._approval_granted = False
-                            self._approval_event.clear()
-                            self.output_queue.sync_q.put(complete_message)
+                                self._approval_granted = False
+                                self._approval_event.clear()
+                                output_queue.sync_q.put(complete_message)
                             self._approval_event.wait()
 
-                            if not self._approval_granted:
-                                # The turn was already marked complete above, before
-                                # parking on the approval. Sending a second one here
-                                # would land as the first frame of whatever the
-                                # client sends next.
-                                self._reset_respond_iterator()
-                                return
+                            with conversation_lock or contextlib.nullcontext():
+                                approved = (
+                                    stream_is_current()
+                                    and self._approval_owner is worker
+                                    and self._approval_granted
+                                )
+                                if not approved:
+                                    # The turn was already marked complete above,
+                                    # before parking on the approval. Sending a
+                                    # second one here would land as the first
+                                    # frame of whatever the client sends next.
+                                    self._cancel_pending_approval(worker)
+                                    self._reset_respond_iterator(worker)
+                                    return
 
-                            self._clear_pending_confirmation()
+                                self._clear_pending_confirmation(worker)
                             continue
 
                     if self.stop_event.is_set():
-                        self._cancel_pending_approval()
-                        self._reset_respond_iterator()
+                        self._cancel_pending_approval(worker)
+                        self._reset_respond_iterator(worker)
                         return
 
                     if self.print:
@@ -354,8 +543,14 @@ class AsyncInterpreter(OpenInterpreter):
                     if self.debug:
                         print("Interpreter produced this chunk:", chunk)
 
-                    self.output_queue.sync_q.put(chunk)
+                    output_queue.sync_q.put(chunk)
                     sent_chunks = True
+
+                if not stream_is_current():
+                    self._cancel_pending_approval(worker)
+                    self._reset_respond_iterator(worker)
+                    settle_cancelled_turn()
+                    return
 
                 if not sent_chunks:
                     print("ERROR. NO CHUNKS SENT. TRYING AGAIN.")
@@ -369,8 +564,9 @@ class AsyncInterpreter(OpenInterpreter):
                     ]
                     with conversation_lock or contextlib.nullcontext():
                         if not stream_is_current():
-                            self._cancel_pending_approval()
-                            self._reset_respond_iterator()
+                            self._cancel_pending_approval(worker)
+                            self._reset_respond_iterator(worker)
+                            settle_cancelled_turn()
                             return
                         self.messages.append(
                             {
@@ -381,32 +577,50 @@ class AsyncInterpreter(OpenInterpreter):
                         )
                     time.sleep(1)
                 else:
-                    self.output_queue.sync_q.put(complete_message)
+                    output_queue.sync_q.put(complete_message)
                     if self.debug:
                         print("\nServer response complete.\n")
                     return
 
             except Exception as e:
+                if not stream_is_current():
+                    self._cancel_pending_approval(worker)
+                    self._reset_respond_iterator(worker)
+                    settle_cancelled_turn()
+                    return
                 error = traceback.format_exc() + "\n" + str(e)
                 error_message = {
                     "role": "server",
                     "type": "error",
                     "content": traceback.format_exc() + "\n" + str(e),
                 }
-                self.output_queue.sync_q.put(error_message)
-                self.output_queue.sync_q.put(complete_message)
-                print("\n\n--- SENT ERROR: ---\n\n")
-                print(error)
-                print("\n\n--- (ERROR ABOVE WAS SENT) ---\n\n")
+                try:
+                    output_queue.sync_q.put(error_message)
+                    output_queue.sync_q.put(complete_message)
+                    print("\n\n--- SENT ERROR: ---\n\n")
+                    print(error)
+                    print("\n\n--- (ERROR ABOVE WAS SENT) ---\n\n")
+                finally:
+                    # A failed worker must release its iterator even if the
+                    # terminal frame could not be published. Owner-scoped
+                    # cleanup leaves any successor worker untouched.
+                    with conversation_lock or contextlib.nullcontext():
+                        self._cancel_pending_approval(worker)
+                        self._reset_respond_iterator(worker)
                 return
 
+        if not stream_is_current():
+            self._cancel_pending_approval(worker)
+            self._reset_respond_iterator(worker)
+            settle_cancelled_turn()
+            return
         error_message = {
             "role": "server",
             "type": "error",
             "content": "No chunks sent or unknown error.",
         }
-        self.output_queue.sync_q.put(error_message)
-        self.output_queue.sync_q.put(complete_message)
+        output_queue.sync_q.put(error_message)
+        output_queue.sync_q.put(complete_message)
         raise Exception("No chunks sent or unknown error.")
 
     def accumulate(self, chunk):

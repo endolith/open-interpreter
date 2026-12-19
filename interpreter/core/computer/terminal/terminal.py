@@ -1,5 +1,6 @@
 import atexit
 import contextvars
+import inspect
 import os
 import re
 import time
@@ -57,13 +58,19 @@ atexit.register(_terminate_live_terminals)
 class _LaunchGuard:
     """Authorization for a pending launch, including nested initialization runs."""
 
-    def __init__(self, terminal, language, runtime, run_token):
+    def __init__(self, terminal, language, runtime, run_token, parent_guard=None):
         self._terminal = terminal
         self._language = language
         self._runtime = runtime
         self._run_token = run_token
+        self._parent_guard = parent_guard
 
     def _is_current_locked(self):
+        if (
+            self._parent_guard is not None
+            and not self._parent_guard._is_current_locked()
+        ):
+            return False
         terminal = self._terminal
         pending = terminal._pending_run_tokens.get(self._language)
         return (
@@ -120,19 +127,41 @@ class _RunAdmission:
             callback()
             return True
 
+    def run_if_active(self, callback):
+        """Run cancellation under the lock only if this run owns active dispatch."""
+        with self._terminal._run_lock:
+            if not self._is_current_locked():
+                return False
+            if (
+                self._terminal._active_run_tokens.get(self._language)
+                is not self._run_token
+            ):
+                return False
+            callback()
+            return True
+
     def _activate_locked(self):
         terminal = self._terminal
         pending = terminal._pending_run_tokens.get(self._language)
         if pending is not None:
             # A dispatch supersedes other unsubmitted launches on this runtime.
-            # A parent launch stays authorized while its nested initializer runs.
+            # Every still-current ancestor stays authorized while its nested
+            # initializer runs, so the outer block can resume afterward.
             allowed = {self._run_token}
-            if self._parent_guard is not None:
-                allowed.add(self._parent_guard._run_token)
-            for token in list(pending):
-                if token not in allowed:
-                    pending.pop(token, None)
-            pending.pop(self._run_token, None)
+            guard = self._parent_guard
+            while guard is not None:
+                allowed.add(guard._run_token)
+                guard = guard._parent_guard
+            if self._parent_guard is None:
+                # A user block supersedes older launches. An internal
+                # initializer dispatch must leave unrelated Python blocks
+                # waiting for setup instead of revoking them.
+                for token in list(pending):
+                    if token not in allowed:
+                        pending.pop(token, None)
+                pending.pop(self._run_token, None)
+            else:
+                pending.pop(self._run_token, None)
             if not pending:
                 terminal._pending_run_tokens.pop(self._language, None)
         if not self._activated:
@@ -210,6 +239,41 @@ def _uses_admission_starter(runtime):
         return False
     return True
 
+def _admitted_generator_start(generator, admission, lock):
+    """Start a lazy custom run hook before taking over cancellation ownership.
+
+    The first iterator step performs the backend startup, so it runs while the
+    launch is still pending and the predecessor keeps cancellation ownership.
+    Only once that step yields do we verify this launch is still authorized and
+    promote it to active.
+    """
+    with lock:
+        if not admission._is_current_locked():
+            return
+    try:
+        first = next(generator)
+    except StopIteration:
+        return
+    with lock:
+        if not admission._is_current_locked():
+            try:
+                generator.close()
+            except Exception:
+                pass
+            return
+        admission._activate_locked()
+    yield first
+    yield from generator
+
+
+def _guard_chain_tokens(guard):
+    """Return run tokens for a guard and all of its still-authorized ancestors."""
+    tokens = set()
+    while guard is not None:
+        tokens.add(guard._run_token)
+        guard = guard._parent_guard
+    return tokens
+
 
 _NESTED_RUN_GUARD = contextvars.ContextVar(
     "open_interpreter_nested_run_guard", default=None
@@ -237,9 +301,14 @@ class Terminal:
         # an already-running stream until iteration actually starts.
         self._pending_run_tokens = {}
         self._run_lock = threading.RLock()
-        # Flags currently being initialized in a worker; used only as a
-        # recursion guard, separate from the completed import flags.
-        self._initializing_flags = set()
+        # Wakes concurrent launches waiting for another launch to finish setup
+        # on the runtime they are about to execute in.
+        self._initialization_condition = threading.Condition(self._run_lock)
+        # Flags currently being initialized, mapped to the runtime that owns
+        # each claim. A reset replaces the runtime, so its successor may start
+        # setup before the old callback exits without the old callback
+        # clearing the new claim.
+        self._initializing_flags = {}
         # Run tokens whose consuming streams are still open, so a completed
         # successor can restore a still-live predecessor's cancellation owner.
         self._live_run_tokens = set()
@@ -342,13 +411,11 @@ class Terminal:
             return []
         initializations = []
         with self._run_lock:
-            in_progress = set(self._initializing_flags)
             computer_api_done = self.computer._has_imported_computer_api
             skills_done = self.computer._has_imported_skills
         if (
             self.computer.import_computer_api
             and not computer_api_done
-            and "_has_imported_computer_api" not in in_progress
             and "computer" in code
             and os.getenv("INTERPRETER_COMPUTER_API", "True") != "False"
         ):
@@ -364,11 +431,7 @@ class Terminal:
             initializations.append(
                 ("_has_imported_computer_api", import_computer_api)
             )
-        if (
-            self.computer.import_skills
-            and not skills_done
-            and "_has_imported_skills" not in in_progress
-        ):
+        if self.computer.import_skills and not skills_done:
             initializations.append(
                 ("_has_imported_skills", self.computer.skills.import_skills)
             )
@@ -382,11 +445,11 @@ class Terminal:
         initializations=None,
         parent_guard=None,
     ):
-        if parent_guard is not None and not parent_guard.is_current():
-            # A nested initialization request that outlived a reset must not
-            # recreate the runtime the reset just removed.
-            return iter(())
         with self._run_lock:
+            if parent_guard is not None and not parent_guard._is_current_locked():
+                # A nested initialization request that outlived a reset must
+                # not construct or warm up the runtime the reset just removed.
+                return iter(())
             if language not in self._active_languages:
                 # Get the language. Pass in self.computer *if it takes a single argument*
                 # but pass in nothing if it doesn't. This makes custom languages easier to add / understand.
@@ -399,7 +462,9 @@ class Terminal:
             run_token = object()
             self._pending_run_tokens.setdefault(language, {})[run_token] = runtime
 
-        launch_guard = _LaunchGuard(self, language, runtime, run_token)
+        launch_guard = _LaunchGuard(
+            self, language, runtime, run_token, parent_guard=parent_guard
+        )
 
         def discard_pending():
             with self._run_lock:
@@ -432,22 +497,58 @@ class Terminal:
             with self._run_lock:
                 self._live_run_tokens.add(run_token)
             try:
-                if initializations:
-                    selected = []
-                    with self._run_lock:
-                        if not launch_is_prepared_locked():
-                            return
-                        for flag_name, initialize in initializations:
-                            if getattr(self.computer, flag_name, False):
+                selected = []
+                if initializations or language == "python":
+                    while True:
+                        with self._run_lock:
+                            if not launch_is_prepared_locked():
+                                return
+                            candidates = list(initializations or [])
+                            if language == "python":
+                                # Re-select setup now that the executing runtime
+                                # is known; a reset may have cleared flags since
+                                # Terminal.run() first looked at them.
+                                candidates.extend(
+                                    self._python_initializations(language, code)
+                                )
+                            deduplicated = {}
+                            for flag_name, initialize in candidates:
+                                deduplicated.setdefault(flag_name, initialize)
+
+                            authorized_chain = _guard_chain_tokens(parent_guard)
+                            waiting = False
+                            proposed = []
+                            for flag_name, initialize in deduplicated.items():
+                                if getattr(self.computer, flag_name, False):
+                                    continue
+                                claim = self._initializing_flags.get(flag_name)
+                                if claim is not None:
+                                    claim_runtime, claim_token = claim
+                                    if claim_runtime is runtime:
+                                        if claim_token in authorized_chain:
+                                            # Re-entrant import from the same
+                                            # initializer launch chain.
+                                            continue
+                                        # An unrelated block on the same kernel
+                                        # must wait rather than run before setup.
+                                        waiting = True
+                                        break
+                                proposed.append((flag_name, initialize))
+                            if waiting:
+                                self._initialization_condition.wait(timeout=0.05)
                                 continue
-                            if flag_name in self._initializing_flags:
-                                continue
-                            # Mark in progress before running the callback; the
-                            # completed flag is only set after the callback
-                            # returns while this launch is still authorized.
-                            self._initializing_flags.add(flag_name)
-                            in_progress_flags.append(flag_name)
-                            selected.append((flag_name, initialize))
+                            for flag_name, _initialize in proposed:
+                                # Mark in progress before running the callback;
+                                # the completed flag is only set after it returns.
+                                self._initializing_flags[flag_name] = (
+                                    runtime,
+                                    run_token,
+                                )
+                                in_progress_flags.append(flag_name)
+                            if proposed:
+                                self._initialization_condition.notify_all()
+                            selected = proposed
+                            break
                     for flag_name, initialize in selected:
                         if not launch_is_prepared():
                             return
@@ -460,27 +561,43 @@ class Terminal:
                             if not launch_is_prepared_locked():
                                 return
                             setattr(self.computer, flag_name, True)
-                            self._initializing_flags.discard(flag_name)
+                            if self._initializing_flags.get(flag_name) == (
+                                runtime,
+                                run_token,
+                            ):
+                                self._initializing_flags.pop(flag_name, None)
+                                self._initialization_condition.notify_all()
                             in_progress_flags.remove(flag_name)
 
                 admission = _RunAdmission(
                     self, language, runtime, run_token, parent_guard
                 )
+                deferred_activation = False
                 if _uses_admission_starter(runtime):
                     # begin_run dispatches backend work through the admission,
                     # which checks ownership under _run_lock. Calling it outside
                     # the lock keeps reset responsive during kernel waits.
                     runtime_stream = runtime.begin_run(code, admission)
+                    runtime_iterator = iter(runtime_stream)
                 else:
                     # A custom language overriding run() keeps its own hook. The
                     # callable is entered under the lock so a reset cannot land
-                    # between the ownership check and the custom dispatch.
+                    # between the ownership check and eager dispatch. A generator
+                    # body does not start on call, so keep its token revocable
+                    # until iteration actually begins.
                     with self._run_lock:
                         if not admission._is_current_locked():
                             return
                         runtime_stream = runtime.run(code)
-                        admission._activate_locked()
-                runtime_iterator = iter(runtime_stream)
+                        if inspect.isgenerator(runtime_stream):
+                            deferred_activation = True
+                        else:
+                            admission._activate_locked()
+                    runtime_iterator = iter(runtime_stream)
+                    if deferred_activation:
+                        runtime_iterator = _admitted_generator_start(
+                            runtime_iterator, admission, self._run_lock
+                        )
 
                 for chunk in runtime_iterator:
                     # self.format_to_recipient can format some messages as having a certain recipient.
@@ -520,7 +637,6 @@ class Terminal:
                             current_runtime.stop()
             finally:
                 with self._run_lock:
-                    self._initializing_flags.difference_update(in_progress_flags)
                     pending = self._pending_run_tokens.get(language)
                     if (
                         pending is not None
@@ -542,6 +658,16 @@ class Terminal:
                             self._active_run_tokens[language] = previous
                         else:
                             self._active_run_tokens.pop(language, None)
+                    removed_claim = False
+                    for flag_name in in_progress_flags:
+                        if self._initializing_flags.get(flag_name) == (
+                            runtime,
+                            run_token,
+                        ):
+                            self._initializing_flags.pop(flag_name, None)
+                            removed_claim = True
+                    if removed_claim:
+                        self._initialization_condition.notify_all()
                     self._live_run_tokens.discard(run_token)
 
         return _PreparedRun(consume(), discard_pending)
@@ -556,6 +682,7 @@ class Terminal:
         """Revoke prepared launches that belong to a replaced conversation."""
         with self._run_lock:
             self._pending_run_tokens.clear()
+            self._initialization_condition.notify_all()
 
     def terminate(self):
         with self._run_lock:
@@ -572,3 +699,4 @@ class Terminal:
                 del self._active_languages[language_name]
                 self._active_run_tokens.pop(language_name, None)
             self._pending_run_tokens.clear()
+            self._initialization_condition.notify_all()

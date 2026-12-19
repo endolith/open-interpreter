@@ -6,6 +6,7 @@ and exception propagation.
 """
 
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 
@@ -72,7 +73,14 @@ def test_fast_llm_drains_a_fenced_summary_in_plain_text_mode():
         }
 
     llm.completions = completions
-    summary = fast_llm(llm, "summarize", "user text")
+    with mock.patch(
+        "interpreter.core.llm.llm.tt.trim",
+        side_effect=lambda msgs, system_message=None, **kwargs: (
+            ([{"role": "system", "content": system_message}] if system_message is not None else [])
+            + list(msgs)
+        ),
+    ):
+        summary = fast_llm(llm, "summarize", "user text")
 
     assert summary == "Intro\n```text\nbody\n```\nConclusion"
     assert "tools" not in captured

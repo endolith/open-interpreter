@@ -3046,7 +3046,11 @@ class TestAsyncInputCommandGaps(TestCase):
         self.assertEqual(kwargs["target"], self.interpreter.respond)
         self.assertEqual(
             kwargs["args"],
-            (None, getattr(self.interpreter, "_conversation_lifecycle", None)),
+            (
+                None,
+                getattr(self.interpreter, "_conversation_lifecycle", None),
+                self.interpreter.output_queue,
+            ),
         )
         thread_cls.return_value.start.assert_called_once_with()
 
@@ -3212,3 +3216,34 @@ def test_provider_failure_keeps_stop_command_for_end_frame():
 
     assert interpreter.stop_event.is_set() is True
     assert all(message.get("type") != "command" for message in interpreter.messages)
+
+
+def test_reset_revokes_old_lifecycle_channels_and_pending_state():
+    """Reset releases old approvals, parked delivery, and the previous output queue."""
+    interpreter = AsyncInterpreter()
+    old_owner = object()
+    old_queue = janus.Queue()
+    interpreter.output_queue = old_queue
+    interpreter.unsent_messages.append({"type": "message", "content": "old"})
+    interpreter._conversation_lifecycle = object()
+    interpreter._approval_lifecycle = interpreter._conversation_lifecycle
+    interpreter._confirmation_lifecycle = interpreter._conversation_lifecycle
+    interpreter._approval_owner = old_owner
+    interpreter._confirmation_owner = old_owner
+    interpreter._approval_granted = True
+    interpreter._approval_event.clear()
+    interpreter.pending_confirmation = {"code": "old"}
+    interpreter.pending_confirmation_digest = "digest"
+
+    interpreter.reset()
+
+    assert interpreter.output_queue is not old_queue
+    assert interpreter.unsent_messages == type(interpreter.unsent_messages)()
+    assert interpreter._approval_granted is False
+    assert interpreter._approval_owner is None
+    assert interpreter._approval_lifecycle is None
+    assert interpreter._approval_event.is_set()
+    assert interpreter.pending_confirmation is None
+    assert interpreter.pending_confirmation_digest is None
+    assert interpreter._confirmation_owner is None
+    assert interpreter._confirmation_lifecycle is None
