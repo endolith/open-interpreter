@@ -109,7 +109,24 @@ def fast_llm(llm, system_message, user_message):
         {"role": "user", "type": "message", "content": user_message},
     ]
     with _plain_text_request_context():
-        response = list(llm.run(messages))
+        stream = llm.run(messages)
+        if stream is False:
+            raise RuntimeError(
+                "Summary request was not dispatched because the selected model "
+                "changed; retry the request."
+            )
+        iterator = iter(stream)
+        response = []
+        while True:
+            try:
+                response.append(next(iterator))
+            except StopIteration as stop:
+                if stop.value is False:
+                    raise RuntimeError(
+                        "Summary request was not dispatched because the selected "
+                        "model changed; retry the request."
+                    )
+                break
     return "".join(
         chunk.get("content") or ""
         for chunk in response
