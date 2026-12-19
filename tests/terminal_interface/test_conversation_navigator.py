@@ -1195,3 +1195,40 @@ def test_conversation_navigator_refreshes_when_file_vanishes_during_read(tmp_pat
         for call in interpreter.display_message.call_args_list
     )
     interpreter.chat.assert_not_called()
+
+def test_conversation_navigator_refreshes_when_file_removed_after_read(tmp_path):
+    """A rename after the open handle was read must refresh, not adopt the old name."""
+    conv_dir = tmp_path / "conversations"
+    conv_dir.mkdir()
+    path = conv_dir / "chat__2024.json"
+    path.write_text(
+        json.dumps([{"role": "user", "type": "message", "content": "hi"}])
+    )
+    interpreter = _navigator_interpreter()
+    prompts = iter([{"name": "chat... (2024)"}, None])
+    real_load = json.load
+
+    def load_then_unlink(handle):
+        loaded = real_load(handle)
+        path.unlink()
+        return loaded
+
+    with mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.get_storage_path",
+        return_value=str(conv_dir),
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.inquirer.prompt",
+        side_effect=lambda _questions: next(prompts),
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.json.load",
+        side_effect=load_then_unlink,
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.render_past_conversation"
+    ):
+        conversation_navigator(interpreter)
+
+    assert any(
+        "moved or renamed" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
+    interpreter.chat.assert_not_called()

@@ -203,10 +203,13 @@ def conversation_navigator(interpreter):
                     )
                     continue
                 messages = json.load(f)
-                # A swap to a symlink during the read is still rejected; a
-                # regular replacement during the read is caught by the next
-                # save through the opened handle's recorded identity.
-                if os.path.islink(selected_path):
+                # Re-stat the recorded pathname after the read. A swap to a
+                # symlink is still rejected, and a rename that unlinked the
+                # entry during the read must refresh instead of adopting the
+                # stale filename. A regular replacement during the read is
+                # caught by the next save through the handle's identity.
+                post_read_stat = os.lstat(selected_path)
+                if stat.S_ISLNK(post_read_stat.st_mode):
                     reject_symlink()
                     continue
             break
