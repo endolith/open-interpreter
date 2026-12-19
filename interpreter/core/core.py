@@ -33,6 +33,7 @@ from .utils.filesystem_path import (
     canonical_filesystem_path,
     filesystem_absolute_path,
     replacement_file_mode,
+    require_traversable_directory,
     same_filesystem_path,
     tempfile_directory,
 )
@@ -886,6 +887,8 @@ class OpenInterpreter:
         if len(encoded) > available:
             slug = encoded[: max(available, 0)].decode("utf-8", "ignore")
             slug = slug.rstrip("._-")
+        if not slug:
+            return None
         return f"{slug}{fixed}"
 
     def _conversation_reservation_path(self, path):
@@ -1060,12 +1063,20 @@ class OpenInterpreter:
         # Resolve the parent now while the path's spelling still describes
         # the directory we are creating the sentinel in. Release sites use
         # this captured path even if a selector later changes.
+        absolute_path = filesystem_absolute_path(path)
+        require_traversable_directory(
+            os.path.dirname(absolute_path) or os.curdir
+        )
         reservation_path = canonical_filesystem_path(
             self._conversation_reservation_path(path)
         )
         while True:
             try:
-                fd = os.open(reservation_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                fd = os.open(
+                    reservation_path,
+                    os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                    0o600,
+                )
             except FileExistsError:
                 if not os.path.lexists(reservation_path):
                     continue
@@ -1077,9 +1088,17 @@ class OpenInterpreter:
             break
         try:
             try:
+                if hasattr(os, "fchmod"):
+                    os.fchmod(fd, 0o600)
                 content = self._write_reservation_metadata(fd)
             finally:
                 os.close(fd)
+            with open(reservation_path, "rb") as check:
+                readable_content = check.read(1024)
+            if readable_content != content:
+                raise OSError(
+                    "Conversation reservation metadata is not readable after creation"
+                )
         except BaseException:
             try:
                 os.unlink(reservation_path)
@@ -1388,6 +1407,11 @@ class OpenInterpreter:
             date_segment = datetime.now().strftime("%B_%d_%Y_%H-%M-%S")
 
         new_filename = self._conversation_title_filename(slug, date_segment)
+        if new_filename is None:
+            self.display_message(
+                "> Could not derive a valid filename from that title within the filesystem component limit."
+            )
+            return False
 
         if new_filename == source_filename:
             self.display_message("> Filename unchanged after sanitization.")
@@ -1595,7 +1619,7 @@ class OpenInterpreter:
             return
 
         base_filename = self._conversation_title_filename(slug, date_segment)
-        if base_filename == self.conversation_filename:
+        if base_filename is None or base_filename == self.conversation_filename:
             return
 
         collision_index = 0
@@ -1606,6 +1630,8 @@ class OpenInterpreter:
                 new_filename = self._conversation_title_filename(
                     slug, date_segment, collision_index
                 )
+                if new_filename is None:
+                    return
             collision_index += 1
 
             new_path = os.path.join(source_directory, new_filename)
@@ -1846,8 +1872,8 @@ class OpenInterpreter:
         # eligible for the automatic title upgrade.
         while True:
             fd, reservation_path = tempfile.mkstemp(
-                prefix=f".{first_few_words}__{date}_",
-                suffix=".json.reserve",
+                prefix=f".{first_few_words}_",
+                suffix=f"__{date}.json.reserve",
                 dir=tempfile_directory(history_directory),
             )
             reservation_path = canonical_filesystem_path(reservation_path)
@@ -2151,8 +2177,10 @@ class OpenInterpreter:
                                     selected_filename,
                                 )
                             )
+                            selected_parent = os.path.dirname(selected_path)
+                            require_traversable_directory(selected_parent)
                             final_path = os.path.join(
-                                os.path.realpath(os.path.dirname(selected_path)),
+                                os.path.realpath(selected_parent),
                                 os.path.basename(selected_path),
                             )
                             if os.path.islink(final_path):
@@ -2730,6 +2758,8 @@ class OpenInterpreter:
                 self._conversation_title_upgraded = False
             self.computer.terminate()  # Terminates all languages
             self.computer._has_imported_computer_api = False  # Flag reset
+            # Skills were imported into the terminated Python kernel too.
+            self.computer._has_imported_skills = False
 
     def display_message(self, markdown):
         # This is just handy for start_script in profiles.

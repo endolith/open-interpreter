@@ -1,6 +1,7 @@
 """Filesystem path helpers that preserve the OS's symlink resolution order."""
 
 import os
+import stat
 
 
 def filesystem_absolute_path(path):
@@ -47,6 +48,21 @@ def canonical_filesystem_path(path):
     if not leaf:
         return os.path.realpath(absolute)
     return os.path.join(os.path.realpath(parent or os.curdir), leaf)
+
+
+def require_traversable_directory(path):
+    """Require an existing, searchable directory before resolving path normalization.
+
+    ``os.path.realpath`` and ``tempfile.mkstemp`` normalize away missing
+    components such as ``missing/..``. Resolve the original parent through the
+    filesystem first so a destination cannot be written after traversal failed.
+    """
+    info = os.stat(path)
+    if not stat.S_ISDIR(info.st_mode):
+        raise NotADirectoryError(path)
+    if os.name != "nt" and not os.access(path, os.X_OK):
+        raise PermissionError(path)
+    return info
 
 
 def same_filesystem_path(first, second):

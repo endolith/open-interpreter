@@ -319,6 +319,17 @@ def test_reset_resets_last_messages_count():
     assert interpreter.last_messages_count == 0
 
 
+def test_reset_clears_imported_skills_flag_for_next_kernel():
+    """reset() allows the successor Python kernel to import skills again."""
+    interpreter = OpenInterpreter()
+    interpreter.computer._has_imported_computer_api = True
+    interpreter.computer._has_imported_skills = True
+    with mock.patch.object(interpreter.computer, "terminate"):
+        interpreter.reset()
+    assert interpreter.computer._has_imported_computer_api is False
+    assert interpreter.computer._has_imported_skills is False
+
+
 def test_reset_starts_a_new_conversation_file(tmp_path):
     """reset() drops conversation_filename along with the messages.
 

@@ -83,6 +83,25 @@ def test_rename_with_manual_title(interpreter_with_conversation_file):
     )
 
 
+def test_rename_rejected_when_no_title_fits_component_limit(tmp_path):
+    """A valid manual title still fails when the fixed suffix leaves no bytes."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    messages = []
+    oi.display_message = messages.append
+    date = "1" * 240
+    old_name = f"a__{date}.json"
+    old_path = tmp_path / old_name
+    old_path.write_text(json.dumps({"messages": []}), encoding="utf-8")
+    oi.conversation_filename = old_name
+
+    assert oi.rename_conversation_file_from_llm_title(manual_title="Notes") is False
+
+    assert oi.conversation_filename == old_name
+    assert old_path.exists()
+    assert any("component limit" in message for message in messages)
+
+
 def test_rename_with_empty_manual_title_rejected(interpreter_with_conversation_file):
     """Invalid manual titles must not rename the conversation file."""
     oi = interpreter_with_conversation_file
@@ -819,9 +838,11 @@ def test_run_llm_title_ignores_chunks_without_content(
     assert oi._run_llm_for_conversation_title_slug("User: Hello") == "Title"
 
 
-def test_streaming_chat_without_history_skips_save_and_title():
+def test_streaming_chat_without_history_skips_save_and_title(tmp_path):
     """Disabling conversation history bypasses disk persistence and title upgrade."""
     oi = OpenInterpreter(conversation_history=False, offline=False)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
 
     def respond():
         yield {"type": "message", "content": "reply"}
@@ -832,6 +853,7 @@ def test_streaming_chat_without_history_skips_save_and_title():
     list(oi._streaming_chat(message="hi", display=False))
 
     oi._maybe_upgrade_conversation_title.assert_not_called()
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_title_transcript_trim_keeps_both_ends():
@@ -1226,12 +1248,19 @@ def test_naming_falls_back_to_a_temp_name_when_every_candidate_is_reserved(tmp_p
     raced = {"done": False, "path": None}
 
     def racing_mkstemp(*args, **kwargs):
+        if raced["done"]:
+            # Force a random component containing "__" before the date.
+            path = os.path.join(
+                kwargs["dir"],
+                kwargs["prefix"] + "ab__cd12" + kwargs["suffix"],
+            )
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR)
+            return fd, path
         fd, path = real_mkstemp(*args, **kwargs)
-        if not raced["done"]:
-            raced["done"] = True
-            # Another process claims the name between mkstemp and the recheck.
-            raced["path"] = str(path)[: -len(".reserve")]
-            Path(raced["path"]).write_text("raced", encoding="utf-8")
+        raced["done"] = True
+        # Another process claims the name between mkstemp and the recheck.
+        raced["path"] = str(path)[: -len(".reserve")]
+        Path(raced["path"]).write_text("raced", encoding="utf-8")
         return fd, path
 
     with mock.patch("interpreter.core.core.datetime") as frozen:
@@ -1250,8 +1279,14 @@ def test_naming_falls_back_to_a_temp_name_when_every_candidate_is_reserved(tmp_p
     assert raced["path"] is not None
     assert Path(raced["path"]).read_text(encoding="utf-8") == "raced"
     assert oi.conversation_filename != os.path.basename(raced["path"])
-    # The fallback keeps the date segment so automatic titling still accepts it.
-    assert f"__{date}_" in oi.conversation_filename
+    # The fallback keeps the fixed date suffix before .json even when the
+    # random component contains "__", so automatic titling still accepts it.
+    assert oi.conversation_filename.endswith(f"__{date}.json")
+    assert "ab__cd12" in oi.conversation_filename
+    assert (
+        oi._conversation_filename_date_segment(oi.conversation_filename)
+        == date
+    )
     # Only the 100 stale sentinels remain: the raced mkstemp reservation was
     # unlinked when it lost, and ours is unlinked once the stream finishes.
     assert len(list(tmp_path.glob("*.reserve"))) == 100
@@ -1512,6 +1547,7 @@ def test_generated_rename_checks_the_file_before_asking_the_model(
     """
     oi = interpreter_with_conversation_file
     oi.offline = False
+    oi.messages = [{"role": "user", "type": "message", "content": "Unsaved message"}]
     os.remove(os.path.join(oi.conversation_history_path, oi.conversation_filename))
     oi.llm = mock.Mock()
     shown = []
@@ -5755,8 +5791,11 @@ def test_title_transcript_honors_template_without_content_placeholder():
     )
 
     oi.user_message_template = "Title prompt wrapper: {content}"
-    assert "private first" in oi._conversation_auto_title_transcript()
-    assert "private second" in oi._conversation_auto_title_transcript()
+    assert oi._conversation_auto_title_transcript() == (
+        "User: private first\n\n"
+        "Assistant: reply\n\n"
+        "User: private second"
+    )
 
 
 def test_date_segment_returns_none_for_undated_basename():
@@ -5894,15 +5933,58 @@ def test_automatic_title_save_uses_directory_pinned_before_repoint(tmp_path):
 
     with mock.patch.object(
         oi, "_maybe_upgrade_conversation_title", side_effect=repoint_before_upgrade
-    ):
+    ), mock.patch.object(
+        oi, "_run_llm_for_conversation_title_slug", return_value="Fresh_title"
+    ) as generate:
         list(oi._streaming_chat(message="Third question", display=False))
 
     assert upgrade_calls["n"] == 1
+    generate.assert_not_called()
     assert first_file.is_file()
     assert (second / name).is_file()
     assert oi.conversation_filename == name
     assert not (first / "Fresh_title__January_01_2025_12-00-00.json").exists()
     assert not (second / "Fresh_title__January_01_2025_12-00-00.json").exists()
+
+
+def test_autosave_rejects_untraversable_parent_before_normalizing(tmp_path):
+    """A missing selector component cannot collapse away during autosave."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.conversation_filename = os.path.join("missing", "..", "chat.json")
+    oi.display_message = lambda _message: None
+    oi._respond_and_store = lambda: iter(
+        [{"role": "assistant", "type": "message", "content": "reply"}]
+    )
+
+    with pytest.raises(FileNotFoundError):
+        list(oi._streaming_chat(message="hello", display=False))
+
+    assert not (tmp_path / "chat.json").exists()
+    assert not (tmp_path / "missing").exists()
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_reservation_is_owner_readable_even_with_restrictive_umask(tmp_path):
+    """A sentinel that cleanup cannot read must not be returned as acquired."""
+    if os.name == "nt":
+        pytest.skip("POSIX umask controls owner read permission on Windows differently")
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    path = tmp_path / "chat__January_01_2025_12-00-00.json"
+    previous_umask = os.umask(0o477)
+    try:
+        reserved = oi._reserve_conversation_path(str(path))
+        assert reserved is not None
+        content = oi._reservation_file_content(str(reserved))
+        assert content is not None
+        assert json.loads(content.decode("utf-8"))["pid"] == os.getpid()
+    finally:
+        os.umask(previous_umask)
+        if "reserved" in locals() and reserved is not None:
+            oi._release_conversation_reservation(str(reserved))
+
+    assert not os.path.exists(str(reserved))
 
 
 def test_reservation_metadata_write_interrupt_leaves_stream_clean(tmp_path):
