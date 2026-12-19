@@ -525,3 +525,21 @@ def test_stop_stops_every_registered_language():
     terminal.stop()
 
     assert stops == ["first", "second"]
+
+
+def test_unstarted_stream_throw_revokes_pending_token():
+    """Throwing into an unstarted prepared stream must revoke its pending launch token."""
+    terminal = Terminal(computer=_bare_computer())
+
+    def ever_run(code):
+        yield {"type": "console", "format": "output", "content": "x"}
+
+    language = SimpleNamespace(run=ever_run, stop=mock.Mock())
+    terminal._active_languages["fake"] = language
+    stream = terminal._streaming_run("fake", "x", display=False)
+    assert terminal._pending_run_tokens
+
+    with pytest.raises(ValueError, match="boom"):
+        stream.throw(ValueError("boom"))
+
+    assert terminal._pending_run_tokens == {}

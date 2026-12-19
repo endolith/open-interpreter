@@ -16,6 +16,18 @@ def filesystem_absolute_path(path):
     """
     path = os.fspath(path)
     if os.path.isabs(path):
+        if (
+            os.name == "nt"
+            and path[:1] in ("\\", "/")
+            and not path.startswith(("\\\\", "//"))
+        ):
+            drive, tail = os.path.splitdrive(path)
+            if not drive and tail.startswith(("\\", "/")):
+                # Windows root-relative paths (``\history``) have no drive
+                # component: joining one later to another drive moves it.
+                # Capture the current drive while leaving the tail unresolved.
+                current_drive, _ = os.path.splitdrive(os.path.abspath(os.curdir))
+                return os.path.join(current_drive, tail)
         return path
     drive, tail = os.path.splitdrive(path)
     if drive:

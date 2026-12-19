@@ -39,7 +39,26 @@ AUXILIARY_TITLE_MAX_TOKENS = 2048
 # Ollama server accepts startup requests but never replies. Metadata probes
 # get a short bound; a model pull gets a separate download allowance.
 OLLAMA_TITLE_METADATA_TIMEOUT = 10
-OLLAMA_TITLE_PULL_TIMEOUT = 300
+
+
+def _auxiliary_title_token_count(messages):
+    """Count a title request conservatively if the tokenizer cannot initialize.
+
+    Automatic titling must not fail or send an unchecked prompt just because
+    tiktoken needs to fetch an encoding and the network is unavailable.
+    """
+    try:
+        return num_tokens_from_messages(messages, None)
+    except KeyboardInterrupt:
+        raise
+    except Exception:
+        try:
+            encoded = json.dumps(messages, ensure_ascii=False).encode("utf-8")
+        except (TypeError, ValueError):
+            return None
+        # Round up against UTF-8 bytes and add per-message framing overhead so
+        # the local fallback errs on the side of trimming/skipping.
+        return (len(encoded) + 1) // 2 + 4 * len(messages) + 8
 
 # Title generation is an internal request policy, never a public run() option:
 # an embedding that forwards caller keyword arguments must not be able to
@@ -171,9 +190,11 @@ class Llm:
         )
 
         if not self._is_loaded:
-            self.load(
+            loaded = self.load(
                 auxiliary_title_request=auxiliary_title_request, announce=announce
             )
+            if loaded is False:
+                return
 
         if max_tokens is None:
             effective_max_tokens = self.max_tokens
@@ -371,9 +392,13 @@ class Llm:
                 # exact list that will be sent. Subtract only the marginal
                 # cost of adding the system message: both standalone counts
                 # include tokentrim's shared trailing overhead.
-                system_tokens = num_tokens_from_messages(
-                    [{"role": "system", "content": system_message}], None
-                ) - num_tokens_from_messages([], None)
+                system_count = _auxiliary_title_token_count(
+                    [{"role": "system", "content": system_message}]
+                )
+                empty_count = _auxiliary_title_token_count([])
+                if system_count is None or empty_count is None:
+                    return False
+                system_tokens = system_count - empty_count
                 if system_tokens >= title_prompt_budget:
                     return False
                 auxiliary_transcript_budget = title_prompt_budget - system_tokens
@@ -486,12 +511,10 @@ Continuing...
 
             pass
 
-        if (
-            auxiliary_title_request
-            and title_prompt_budget is not None
-            and num_tokens_from_messages(messages, None) > title_prompt_budget
-        ):
-            return False
+        if auxiliary_title_request and title_prompt_budget is not None:
+            final_count = _auxiliary_title_token_count(messages)
+            if final_count is None or final_count > title_prompt_budget:
+                return False
 
         if auxiliary_title_request and not any(
             message.get("role") == "user" for message in messages
@@ -596,7 +619,7 @@ Continuing...
 
     def load(self, auxiliary_title_request=False, announce=True):
         if self._is_loaded:
-            return
+            return True
 
         if self.model.startswith("ollama/") and not ":" in self.model:
             self.model = self.model + ":latest"
@@ -613,11 +636,6 @@ Continuing...
                 names = []
                 metadata_timeout = (
                     {"timeout": OLLAMA_TITLE_METADATA_TIMEOUT}
-                    if auxiliary_title_request
-                    else {}
-                )
-                pull_timeout = (
-                    {"timeout": OLLAMA_TITLE_PULL_TIMEOUT}
                     if auxiliary_title_request
                     else {}
                 )
@@ -647,6 +665,12 @@ Continuing...
                     )
                     exit()
 
+                # A title request must not provision/download a model as a
+                # side effect. Only an interactive model load may pull it.
+                if model_name not in names and auxiliary_title_request:
+                    self._is_loaded = False
+                    return False
+
                 # Download model if not already installed
                 if model_name not in names:
                     if announce:
@@ -656,7 +680,6 @@ Continuing...
                     requests.post(
                         f"{api_base}/api/pull",
                         json={"name": model_name},
-                        **pull_timeout,
                     )
 
                 # Get context window if not set
@@ -699,7 +722,7 @@ Continuing...
                     self._is_loaded = False
                     self.context_window = previous_context_window
                     self.max_tokens = previous_max_tokens
-                    return
+                    return False
 
                 if announce:
                     self.interpreter.display_message("*Model loaded.*\n")
@@ -725,6 +748,7 @@ Continuing...
                 self.context_window = previous_context_window
                 self.max_tokens = previous_max_tokens
             raise
+        return True
 
 
 def _fill_reasoning_content(params):

@@ -20,9 +20,14 @@ from .utils.local_storage_path import get_storage_path
 def conversation_navigator(interpreter):
     import time
 
-    conversations_dir = filesystem_absolute_path(
-        getattr(interpreter, "conversation_history_path", None)
-        or get_storage_path("conversations")
+    # Resolve the history directory itself before listing. The selected
+    # directory is then adopted by the interpreter, so retargeting the original
+    # symlink during the read cannot make the next save point at another log.
+    conversations_dir = os.path.realpath(
+        filesystem_absolute_path(
+            getattr(interpreter, "conversation_history_path", None)
+            or get_storage_path("conversations")
+        )
     )
 
     interpreter.display_message(
@@ -51,12 +56,16 @@ def conversation_navigator(interpreter):
             path = os.path.join(conversations_dir, filename)
             try:
                 mtime = os.path.getmtime(path)
-                stat_result = os.stat(path)
+                stat_result = os.lstat(path)
             except FileNotFoundError:
                 # A concurrent rename can remove the old name before the new
                 # name is visible in this snapshot. Rebuild instead of showing
                 # an empty or stale menu.
                 listing_changed = True
+                continue
+            if not stat.S_ISREG(stat_result.st_mode):
+                # FIFOs block on read without a writer, and symlinks/directories
+                # are not resumable conversation files.
                 continue
             json_file_mtimes.append((mtime, filename))
             json_file_identities[filename] = (
@@ -138,7 +147,11 @@ def conversation_navigator(interpreter):
         # above from following the link into another file. Where the platform
         # cannot supply it, the lstat checks below still reject a symlink or a
         # directory entry that no longer matches the opened handle.
-        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        open_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
         try:
             fd = os.open(selected_path, open_flags)
         except OSError as exc:
@@ -226,6 +239,7 @@ def conversation_navigator(interpreter):
             interpreter.conversation_history_path = conversations_dir
             interpreter.conversation_filename = selected_filename
             interpreter._conversation_owner = None
+            interpreter._conversation_lifecycle = object()
             interpreter.responding = False
             # Do not run one-shot LLM rename on resumed logs (filename is already chosen on disk).
             interpreter._conversation_title_upgraded = True

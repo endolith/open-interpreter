@@ -70,7 +70,12 @@ class _PreparedRun:
         return self._generator.send(value)
 
     def throw(self, *args):
-        return self._generator.throw(*args)
+        try:
+            return self._generator.throw(*args)
+        finally:
+            # An unstarted generator closes without running consume(), so
+            # revoke the pending launch token even when throw() never starts it.
+            self._discard_pending()
 
     def close(self):
         try:

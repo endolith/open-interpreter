@@ -2,11 +2,17 @@ import contextlib
 import contextvars
 import json
 import os
+import stat as stat_module
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime
 
+from ..core.utils.filesystem_path import (
+    filesystem_absolute_path,
+    tempfile_directory,
+)
 from ..core.utils.system_debug_info import system_info
 from .utils.count_tokens import count_messages_tokens
 from .utils.export_to_markdown import export_to_markdown
@@ -163,10 +169,68 @@ def handle_save_message(self, json_path):
         json_path = "messages.json"
     if not json_path.endswith(".json"):
         json_path += ".json"
-    with open(json_path, "w") as f:
-        json.dump(self.messages, f, indent=2)
 
-    self.display_message(f"> messages json export to {os.path.abspath(json_path)}")
+    reserve = getattr(self, "_reserve_conversation_path", None)
+    if not callable(reserve):
+        # Lightweight interpreter stubs used by embedders/tests predate the
+        # history publication protocol; keep the plain export working.
+        with open(json_path, "w") as f:
+            json.dump(self.messages, f, indent=2)
+        self.display_message(
+            f"> messages json export to {os.path.abspath(json_path)}"
+        )
+        return
+
+    export_path = filesystem_absolute_path(json_path)
+    reservation_path = reserve(export_path)
+    if reservation_path is None:
+        self.display_message(
+            "> Export target is being written by another process; choose a "
+            "different path."
+        )
+        return
+    reservation_content = getattr(
+        self, "_reservation_file_content", lambda _path: None
+    )(reservation_path)
+    temp_path = None
+    try:
+        fd, temp_path = tempfile.mkstemp(
+            prefix=".tmp-",
+            suffix=".tmp",
+            dir=tempfile_directory(os.path.dirname(export_path)),
+        )
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(self.messages, f, indent=2)
+        if os.path.exists(export_path):
+            existing_mode = stat_module.S_IMODE(os.stat(export_path).st_mode)
+            try:
+                os.chmod(temp_path, existing_mode)
+            except OSError:
+                pass
+        os.replace(temp_path, export_path)
+        temp_path = None
+    finally:
+        if temp_path is not None and os.path.exists(temp_path):
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
+        release = getattr(self, "_release_conversation_reservation", None)
+        if callable(release):
+            if reservation_content is not None:
+                owned_release = getattr(
+                    self, "_release_owned_conversation_reservation", None
+                )
+                if callable(owned_release):
+                    owned_release(reservation_path, reservation_content)
+                else:
+                    release(reservation_path)
+            else:
+                release(reservation_path)
+
+    self.display_message(
+        f"> messages json export to {os.path.abspath(json_path)}"
+    )
 
 
 def handle_load_message(self, json_path):
@@ -203,6 +267,7 @@ def handle_load_message(self, json_path):
             # conversation over the one we left.
             self.conversation_filename = None
             self._conversation_owner = None
+            self._conversation_lifecycle = object()
             self.responding = False
             # The loaded messages are a new conversation for title purposes too, so
             # the old conversation's one-attempt flag must not suppress its title.

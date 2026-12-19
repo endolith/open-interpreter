@@ -575,6 +575,7 @@ def test_streaming_chat_saves_and_titles_after_normal_completion(tmp_path):
 
     def require_saved_snapshot(final_path, source_identity=None, saved_messages=None):
         # Reading at invocation proves the save ran before the title request.
+        assert saved_messages is not oi.messages
         with open(final_path, encoding="utf-8") as f:
             snapshots.append(json.load(f))
         snapshots.append(json.loads(json.dumps(saved_messages)))
@@ -4401,6 +4402,12 @@ def test_manual_rename_rejects_symlink_source_before_model_call(
 ):
     """A symlinked conversation path is refused before generating a title."""
     oi = interpreter_with_conversation_file
+    oi.offline = False
+    oi.messages = [
+        {"role": "user", "type": "message", "content": "Give this chat a title"}
+    ]
+    messages = []
+    oi.display_message = messages.append
     path = Path(oi.conversation_history_path) / oi.conversation_filename
     target = tmp_path / "target.json"
     target.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
@@ -4413,6 +4420,7 @@ def test_manual_rename_rejects_symlink_source_before_model_call(
 
     assert oi.rename_conversation_file_from_llm_title() is False
     oi.llm.run.assert_not_called()
+    assert any("symlink" in message.lower() for message in messages)
     assert path.is_symlink()
     assert json.loads(target.read_text(encoding="utf-8")) == {"messages": []}
 
@@ -4980,7 +4988,18 @@ def test_rename_captures_relative_source_directory_across_cwd_change(
         json.dumps([{"role": "user", "type": "message", "content": "saved"}]),
         encoding="utf-8",
     )
-    os.link(original_path, other_dir / name)
+    try:
+        os.link(original_path, other_dir / name)
+    except OSError as error:
+        if error.errno in {
+            errno.EPERM,
+            errno.EACCES,
+            errno.ENOTSUP,
+            errno.EOPNOTSUPP,
+            errno.EXDEV,
+        }:
+            pytest.skip("hard links unavailable on this filesystem")
+        raise
     oi = OpenInterpreter(conversation_history=True, offline=False)
     oi.conversation_history_path = "."
     oi.display_message = lambda _message: None
@@ -5428,3 +5447,147 @@ def test_title_transcript_honors_template_without_content_placeholder():
     oi.user_message_template = "Title prompt wrapper: {content}"
     assert "private first" in oi._conversation_auto_title_transcript()
     assert "private second" in oi._conversation_auto_title_transcript()
+
+
+def test_date_segment_uses_basename_for_nested_selector():
+    """A directory containing ``__`` must not mask the filename's date suffix."""
+    assert (
+        OpenInterpreter._conversation_filename_date_segment(
+            "team__notes/Chat__March_04_2024_05-06-07.json"
+        )
+        == "March_04_2024_05-06-07"
+    )
+
+
+def test_replacement_fallback_shortens_overlong_date_suffix(tmp_path):
+    """An overlong legacy date suffix is replaced before building the fallback name."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    long_date = "A" * 45
+    final_path = str(tmp_path / f"x__{long_date}.json")
+    clock = mock.Mock()
+    clock.now.return_value = datetime(2025, 1, 1, 12, 0, 0)
+
+    with mock.patch.object(
+        oi, "_conversation_filename_byte_budget", return_value=60
+    ), mock.patch("interpreter.core.core.datetime", clock):
+        destination, reservation = oi._reserve_replacement_conversation(final_path)
+
+    try:
+        basename = os.path.basename(destination)
+        assert len((basename + ".reserve").encode("utf-8")) <= 60
+        assert oi._conversation_filename_date_segment(basename) == (
+            "January_01_2025_12-00-00"
+        )
+        assert os.path.exists(reservation)
+    finally:
+        oi._release_conversation_reservation(reservation)
+
+
+def test_manual_rename_pins_directory_across_history_symlink_repoint(tmp_path):
+    """Retargeting the history symlink during title generation must not move another file."""
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    name = "chat__January_01_2025_12-00-00.json"
+    first_file = first / name
+    first_file.write_text(
+        json.dumps([{"role": "user", "type": "message", "content": "saved"}]),
+        encoding="utf-8",
+    )
+    try:
+        os.link(first_file, second / name)
+        link = tmp_path / "history"
+        link.symlink_to(first, target_is_directory=True)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"symlinks/hardlinks unavailable on this platform: {exc}")
+    oi = OpenInterpreter(conversation_history=True, offline=False)
+    oi.conversation_history_path = str(link)
+    oi.conversation_filename = name
+    oi.messages = [{"role": "user", "type": "message", "content": "title me"}]
+    oi.display_message = lambda _message: None
+    stat_result = first_file.stat()
+    oi._conversation_file_identity = (stat_result.st_dev, stat_result.st_ino)
+
+    def title_then_repoint(_transcript, **_kwargs):
+        link.unlink()
+        link.symlink_to(second, target_is_directory=True)
+        return "Fresh_title"
+
+    with mock.patch.object(
+        oi, "_run_llm_for_conversation_title_slug", side_effect=title_then_repoint
+    ):
+        assert oi.rename_conversation_file_from_llm_title() is False
+
+    assert first_file.is_file()
+    assert (second / name).is_file()
+    assert oi.conversation_filename == name
+    assert list(first.glob("*.reserve")) == []
+    assert list(second.glob("*.reserve")) == []
+
+
+def test_automatic_title_save_uses_directory_pinned_before_repoint(tmp_path):
+    """A history symlink repointed during auto-titling must not move the other file."""
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    name = "untitled__January_01_2025_12-00-00.json"
+    first_file = first / name
+    first_file.write_text(json.dumps({"messages": []}), encoding="utf-8")
+    try:
+        os.link(first_file, second / name)
+        link = tmp_path / "history"
+        link.symlink_to(first, target_is_directory=True)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"symlinks/hardlinks unavailable on this platform: {exc}")
+    oi = OpenInterpreter(conversation_history=True, offline=False)
+    oi.conversation_history_path = str(link)
+    oi.conversation_filename = name
+    oi.messages = [
+        {"role": "user", "type": "message", "content": "First question"},
+        {"role": "user", "type": "message", "content": "Second question"},
+    ]
+    oi.display_message = lambda _message: None
+    oi._respond_and_store = lambda: iter(
+        [{"role": "assistant", "type": "message", "content": "reply"}]
+    )
+    first_stat = first_file.stat()
+    oi._conversation_file_identity = (first_stat.st_dev, first_stat.st_ino)
+
+    def title_then_repoint(_transcript, **_kwargs):
+        link.unlink()
+        link.symlink_to(second, target_is_directory=True)
+        return "Fresh_title"
+
+    with mock.patch.object(
+        oi, "_run_llm_for_conversation_title_slug", side_effect=title_then_repoint
+    ):
+        list(oi._streaming_chat(message="Third question", display=False))
+
+    assert first_file.is_file()
+    assert (second / name).is_file()
+    assert not (first / "Fresh_title__January_01_2025_12-00-00.json").exists()
+    assert not (second / "Fresh_title__January_01_2025_12-00-00.json").exists()
+
+
+def test_reservation_metadata_read_interrupt_releases_stream(tmp_path):
+    """Ctrl-C while reading reservation metadata cleans up the sentinel and owner."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+    oi._respond_and_store = lambda: iter(
+        [{"role": "assistant", "type": "message", "content": "reply"}]
+    )
+
+    with mock.patch.object(
+        oi, "_reservation_file_content", side_effect=KeyboardInterrupt
+    ):
+        with pytest.raises(KeyboardInterrupt):
+            list(oi._streaming_chat(message="hello", display=False))
+
+    assert list(tmp_path.glob("*.reserve")) == []
+    assert not list(tmp_path.glob("*.json"))
+    assert oi._conversation_owner is None
+    assert oi.responding is False

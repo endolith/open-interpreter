@@ -529,7 +529,7 @@ def test_load_ollama_title_warmup_propagates_interrupt_policy():
 
 
 def test_load_ollama_title_startup_requests_are_bounded():
-    """Title warm-up bounds tags, pull, and show requests with explicit timeouts."""
+    """Title warm-up bounds metadata requests and never pulls a missing model."""
     interp = _interp()
     interp.computer.ai = SimpleNamespace(_warm_up_ollama=mock.Mock())
     llm = Llm(interp)
@@ -537,7 +537,7 @@ def test_load_ollama_title_startup_requests_are_bounded():
     llm.api_base = "http://ollama:11434"
     tags_response = mock.Mock()
     tags_response.ok = True
-    tags_response.json.return_value = {"models": []}
+    tags_response.json.return_value = {"models": [{"name": "llama3:latest"}]}
     show_response = mock.Mock()
     show_response.json.return_value = {
         "model_info": {"llama3.context_length": 8192}
@@ -546,8 +546,7 @@ def test_load_ollama_title_startup_requests_are_bounded():
     with mock.patch(
         "interpreter.core.llm.llm.requests.get", return_value=tags_response
     ) as get, mock.patch(
-        "interpreter.core.llm.llm.requests.post",
-        side_effect=[mock.Mock(), show_response],
+        "interpreter.core.llm.llm.requests.post", return_value=show_response
     ) as post:
         llm.load(auxiliary_title_request=True)
 
@@ -555,16 +554,34 @@ def test_load_ollama_title_startup_requests_are_bounded():
         "http://ollama:11434/api/tags",
         timeout=10,
     )
-    assert post.call_args_list[0] == mock.call(
-        "http://ollama:11434/api/pull",
-        json={"name": "llama3:latest"},
-        timeout=300,
-    )
-    assert post.call_args_list[1] == mock.call(
-        "http://ollama:11434/api/show",
-        json={"name": "llama3:latest"},
-        timeout=10,
-    )
+    assert post.call_args_list == [
+        mock.call(
+            "http://ollama:11434/api/show",
+            json={"name": "llama3:latest"},
+            timeout=10,
+        )
+    ]
+
+
+def test_load_ollama_title_missing_model_does_not_download():
+    """A generated title fails without provisioning a missing Ollama model."""
+    interp = _interp()
+    interp.computer.ai = SimpleNamespace(_warm_up_ollama=mock.Mock())
+    llm = Llm(interp)
+    llm.model = "ollama/llama3"
+    llm.api_base = "http://ollama:11434"
+    tags_response = mock.Mock()
+    tags_response.ok = True
+    tags_response.json.return_value = {"models": []}
+
+    with mock.patch(
+        "interpreter.core.llm.llm.requests.get", return_value=tags_response
+    ), mock.patch("interpreter.core.llm.llm.requests.post") as post:
+        assert llm.load(auxiliary_title_request=True, announce=False) is False
+
+    post.assert_not_called()
+    interp.computer.ai._warm_up_ollama.assert_not_called()
+    assert llm._is_loaded is False
 
 
 def test_load_ollama_title_startup_timeout_is_retryable():
@@ -1691,8 +1708,8 @@ def test_ollama_auto_title_load_suppresses_and_explicit_load_announces(capsys):
     interp.display_message.assert_called_once_with("*Model loaded.*\n")
 
 
-def test_ollama_auto_title_download_announcement_suppressed(capsys):
-    """A missing Ollama title model downloads silently when announcement is off."""
+def test_ollama_auto_title_missing_model_stays_silent(capsys):
+    """Automatic titling neither downloads a missing model nor announces loading."""
     interp = _interp()
     llm = Llm(interp)
     llm.model = "ollama/llama3"
@@ -1703,28 +1720,17 @@ def test_ollama_auto_title_download_announcement_suppressed(capsys):
     tags_response = mock.Mock()
     tags_response.ok = True
     tags_response.json.return_value = {"models": []}
-    show_response = mock.Mock()
-    show_response.json.return_value = {
-        "model_info": {"llama3.context_length": 8192}
-    }
 
     with mock.patch(
         "interpreter.core.llm.llm.requests.get", return_value=tags_response
-    ), mock.patch(
-        "interpreter.core.llm.llm.requests.post",
-        side_effect=[mock.Mock(), show_response],
-    ) as post:
-        llm.load(auxiliary_title_request=True, announce=False)
+    ), mock.patch("interpreter.core.llm.llm.requests.post") as post:
+        assert llm.load(auxiliary_title_request=True, announce=False) is False
 
     out = capsys.readouterr().out
     assert "Downloading" not in out
     assert "Loading" not in out
     interp.display_message.assert_not_called()
-    assert post.call_args_list[0] == mock.call(
-        "http://ollama:11434/api/pull",
-        json={"name": "llama3:latest"},
-        timeout=300,
-    )
+    post.assert_not_called()
 
 
 def test_ollama_title_warmup_skip_is_not_reported_loaded_and_can_retry():
@@ -1855,3 +1861,66 @@ def test_auxiliary_title_request_propagates_trim_keyboard_interrupt():
             _run_title(llm, _MESSAGES)
 
     runner.assert_not_called()
+
+
+def test_title_run_stops_when_model_load_returns_unsuccessful():
+    """A title request must not dispatch after load reports it could not prepare."""
+    interp = _interp()
+    llm = Llm(interp)
+    llm._is_loaded = False
+    llm.supports_functions = False
+    llm.supports_vision = False
+
+    with mock.patch.object(llm, "load", return_value=False), mock.patch(
+        "interpreter.core.llm.llm.run_text_llm",
+        side_effect=AssertionError("must not dispatch"),
+    ):
+        with _auxiliary_title_request_context():
+            assert list(llm.run(_MESSAGES)) == []
+
+
+def test_title_tokenizer_failure_uses_conservative_budget_fallback():
+    """Tokenizer initialization failure falls back locally and still bounds prompts."""
+    interp = _interp()
+    llm = Llm(interp)
+    llm._is_loaded = True
+    llm.supports_functions = False
+    llm.supports_vision = False
+    llm.context_window = 500
+    llm.max_tokens = 100
+    messages = [
+        {"role": "system", "type": "message", "content": "system"},
+        {"role": "user", "type": "message", "content": "x" * 2000},
+    ]
+
+    with mock.patch(
+        "interpreter.core.llm.llm.num_tokens_from_messages",
+        side_effect=RuntimeError("tokenizer download failed"),
+    ), mock.patch(
+        "interpreter.core.llm.llm.tt.trim",
+        side_effect=RuntimeError("tokenizer download failed"),
+    ), mock.patch(
+        "interpreter.core.llm.llm.run_text_llm",
+        side_effect=AssertionError("unbounded title prompt must not dispatch"),
+    ):
+        with _auxiliary_title_request_context():
+            assert list(llm.run(messages)) == []
+
+
+def test_title_tokenizer_keyboard_interrupt_propagates():
+    """Ctrl-C during title token counting is not swallowed by the fallback."""
+    interp = _interp()
+    llm = Llm(interp)
+    llm._is_loaded = True
+    llm.supports_functions = False
+    llm.supports_vision = False
+    llm.context_window = 500
+    llm.max_tokens = 100
+
+    with mock.patch(
+        "interpreter.core.llm.llm.num_tokens_from_messages",
+        side_effect=KeyboardInterrupt,
+    ):
+        with _auxiliary_title_request_context():
+            with pytest.raises(KeyboardInterrupt):
+                list(llm.run(_MESSAGES))

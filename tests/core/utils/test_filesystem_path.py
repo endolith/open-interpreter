@@ -46,10 +46,30 @@ def test_filesystem_absolute_path_keeps_fully_qualified_path_unchanged():
     )
     with mock.patch(
         "interpreter.core.utils.filesystem_path.os.path", fake_path
+    ), mock.patch(
+        "interpreter.core.utils.filesystem_path.os.name", "nt"
     ):
         result = filesystem_absolute_path(r"C:\work\history")
 
     assert result == r"C:\work\history"
+
+
+def test_filesystem_absolute_path_keeps_windows_unc_path_unchanged():
+    """A UNC path is already absolute and must not be anchored to the current drive."""
+    fake_path = SimpleNamespace(
+        isabs=lambda path: True,
+        splitdrive=mock.Mock(side_effect=AssertionError("UNC needs no split")),
+        abspath=mock.Mock(side_effect=AssertionError("UNC needs no abspath")),
+        join=mock.Mock(side_effect=AssertionError("UNC needs no join")),
+    )
+    with mock.patch(
+        "interpreter.core.utils.filesystem_path.os.path", fake_path
+    ), mock.patch(
+        "interpreter.core.utils.filesystem_path.os.name", "nt"
+    ):
+        result = filesystem_absolute_path(r"\\server\share\history.json")
+
+    assert result == r"\\server\share\history.json"
 
 
 def test_canonical_filesystem_path_resolves_directory_without_leaf(tmp_path):
@@ -66,3 +86,25 @@ def test_canonical_filesystem_path_resolves_directory_without_leaf(tmp_path):
 
     assert result == os.path.realpath(str(link) + os.sep)
     assert result == str(target.resolve())
+
+
+def test_filesystem_absolute_path_anchors_windows_root_relative_to_current_drive():
+    """A root-relative Windows path keeps the current drive instead of switching drives."""
+    fake_path = SimpleNamespace(
+        isabs=lambda path: path.startswith(("\\", "/", "C:", "D:")),
+        splitdrive=lambda path: (
+            ("C:", path[2:]) if path.startswith("C:") else
+            ("D:", path[2:]) if path.startswith("D:") else
+            ("", path)
+        ),
+        abspath=lambda path: r"C:\work" if path == os.curdir else path,
+        join=lambda base, tail: base.rstrip("\\") + "\\" + tail.lstrip("\\"),
+    )
+    with mock.patch(
+        "interpreter.core.utils.filesystem_path.os.path", fake_path
+    ), mock.patch(
+        "interpreter.core.utils.filesystem_path.os.name", "nt"
+    ):
+        result = filesystem_absolute_path(r"\history")
+
+    assert result == r"C:\history"

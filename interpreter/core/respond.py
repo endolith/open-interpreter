@@ -43,10 +43,19 @@ def respond(interpreter, stream_owner=None):
     insert_loop_message = False
     if stream_owner is None:
         stream_owner = getattr(interpreter, "_conversation_owner", None)
+    conversation_lifecycle = getattr(interpreter, "_conversation_lifecycle", None)
 
     def still_current():
         # A response stream that was reset/replaced must not run code or mutate
-        # the replacement conversation when its generator is resumed.
+        # the replacement conversation when its generator is resumed. Ownerless
+        # responses (AsyncInterpreter) bind to the lifecycle token because they
+        # have no stream-owner identity to compare.
+        if (
+            conversation_lifecycle is not None
+            and getattr(interpreter, "_conversation_lifecycle", None)
+            is not conversation_lifecycle
+        ):
+            return False
         return (
             stream_owner is None
             or getattr(interpreter, "_conversation_owner", None) is stream_owner
@@ -78,6 +87,13 @@ def respond(interpreter, stream_owner=None):
     def current_under_lock():
         with conversation_lock or contextlib.nullcontext():
             return still_current()
+
+    def lifecycle_current():
+        return (
+            conversation_lifecycle is None
+            or getattr(interpreter, "_conversation_lifecycle", None)
+            is conversation_lifecycle
+        )
 
     def launch_is_current(transcript, pending=None):
         """Check ownership and the captured transcript under the conversation lock.
@@ -178,6 +194,8 @@ def respond(interpreter, stream_owner=None):
 
         if insert_loop_message:
             # Yield two newlines to separate the LLMs reply from previous messages.
+            if not current_under_lock():
+                return
             yield {"role": "assistant", "type": "message", "content": "\n\n"}
             if not current_under_lock():
                 return
@@ -233,13 +251,11 @@ def respond(interpreter, stream_owner=None):
             )
             try:
                 for chunk in interpreter.llm.run(messages_for_llm):
+                    if not lifecycle_current():
+                        return
                     yield {"role": "assistant", **chunk}
                     if not still_current():
                         return
-                # A successful hosted retry completes the recovery; the
-                # previous provider failure must not suppress this turn's save.
-                recovery_pending = False
-
                 with conversation_lock or contextlib.nullcontext():
                     if not still_current():
                         return
@@ -247,6 +263,14 @@ def respond(interpreter, stream_owner=None):
                         len(interpreter.messages),
                         interpreter.messages[-1].get("content"),
                     ) != transcript_before_llm
+                    # A hosted retry completes recovery only when it produced a
+                    # stored reply or pending code. A stream that yields nothing
+                    # must stay incomplete so the exit handler suppresses save.
+                    if recovery_pending and (
+                        llm_made_progress
+                        or _pending_code_message(interpreter.messages) is not None
+                    ):
+                        recovery_pending = False
 
             except litellm.exceptions.BudgetExceededError:
                 recovery_pending = False
@@ -524,6 +548,8 @@ def respond(interpreter, stream_owner=None):
                         }
 
                 if early_action == "unsupported":
+                    if not launch_is_current(active_messages):
+                        return
                     yield early_message
                     # Let the response continue so it can deal with the unsupported code in another way. Also prevent looping on the same piece of code.
                     if code != last_unsupported_code:
@@ -532,12 +558,16 @@ def respond(interpreter, stream_owner=None):
                     else:
                         break
                 if early_action == "empty":
+                    if not launch_is_current(active_messages):
+                        return
                     yield early_message
                     # Without breaking, the loop re-enters this branch forever because
                     # the code message is still empty.
                     break
 
                 # Yield a message, such that the user can stop code execution if they want to
+                if not launch_is_current(active_messages, code_message):
+                    return
                 try:
                     yield {
                         "role": "computer",
@@ -647,6 +677,8 @@ def respond(interpreter, stream_owner=None):
                         language, code, stream=True
                     )
                 for line in computer_stream:
+                    if not launch_is_current(active_messages):
+                        return
                     yield {"role": "computer", **line}
                     if not launch_is_current(active_messages):
                         return
@@ -697,6 +729,8 @@ def respond(interpreter, stream_owner=None):
 
                 # yield final "active_line" message, as if to say, no more code is running. unhighlight active lines
                 # (is this a good idea? is this our responsibility? i think so — we're saying what line of code is running! ...?)
+                if not launch_is_current(active_messages):
+                    return
                 yield {
                     "role": "computer",
                     "type": "console",
@@ -708,6 +742,8 @@ def respond(interpreter, stream_owner=None):
                 mark_cancelled()
                 break  # It's fine.
             except:
+                if not launch_is_current(active_messages):
+                    return
                 yield {
                     "role": "computer",
                     "type": "console",

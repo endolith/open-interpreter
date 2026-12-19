@@ -76,7 +76,9 @@ def test_handle_reset_starts_a_new_conversation_file(tmp_path):
     one makes the next turn reopen the previous conversation's file in "w"
     mode and destroy it.
     """
-    interpreter = OpenInterpreter(conversation_history_path=str(tmp_path))
+    interpreter = OpenInterpreter(
+        conversation_history_path=str(tmp_path), offline=True
+    )
     interpreter.conversation_history = True
 
     _chat_one_turn(interpreter, "first conversation about apples")
@@ -815,3 +817,39 @@ def test_handle_rename_conversation_survives_interrupt_during_trailing_print(
     interpreter.rename_conversation_file_from_llm_title.assert_called_once_with(
         manual_title="My title"
     )
+
+
+def test_save_message_participates_in_reservation_protocol(tmp_path):
+    """A real interpreter export atomically publishes and releases its reservation."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "saved"}]
+    path = tmp_path / "export.json"
+
+    magic_commands.handle_save_message(interpreter, str(path))
+
+    assert json.loads(path.read_text(encoding="utf-8")) == interpreter.messages
+    assert list(tmp_path.glob("*.reserve")) == []
+    assert list(tmp_path.glob(".tmp-*")) == []
+
+
+def test_save_message_refuses_target_reserved_by_another_writer(tmp_path):
+    """%save_message must not write through a live history reservation."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    path = tmp_path / "shared.json"
+    path.write_text("original", encoding="utf-8")
+    reservation = interpreter._reserve_conversation_path(str(path))
+    assert reservation is not None
+    try:
+        magic_commands.handle_save_message(interpreter, str(path))
+
+        assert path.read_text(encoding="utf-8") == "original"
+        assert os.path.exists(reservation)
+        assert any(
+            "another process" in call.args[0]
+            for call in interpreter.display_message.call_args_list
+        )
+    finally:
+        interpreter._release_conversation_reservation(reservation)

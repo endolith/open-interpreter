@@ -742,3 +742,67 @@ def test_wait_restores_claimed_outcomes_when_join_is_interrupted():
     assert oi._pending_chat_thread is done["thread"]
     assert oi.wait() == reply
     assert worker.calls == 2
+
+
+def test_retired_outcomes_keep_highest_sequence_when_older_finishes_last():
+    """Out-of-order retirements retain the newest launch rather than newest completion."""
+    oi = OpenInterpreter(conversation_history=False, offline=True)
+    newest = {
+        "sequence": _PENDING_CHAT_COMPLETED_OUTCOMES + 1,
+        "accepted": True,
+        "thread": object(),
+        "record": {"result": ["newest"]},
+    }
+    oi._retire_pending_chat_worker(newest)
+    for sequence in range(1, _PENDING_CHAT_COMPLETED_OUTCOMES + 1):
+        oi._retire_pending_chat_worker(
+            {
+                "sequence": sequence,
+                "accepted": True,
+                "thread": object(),
+                "record": {"result": [f"reply {sequence}"]},
+            }
+        )
+
+    assert [entry["sequence"] for entry in oi._pending_chat_accepted_outcomes] == list(
+        range(2, _PENDING_CHAT_COMPLETED_OUTCOMES + 2)
+    )
+
+
+def test_wait_restores_claimed_outcomes_when_final_lock_is_interrupted():
+    """An interrupt while taking the final lock must not discard the selected result."""
+    oi = OpenInterpreter(conversation_history=False, offline=True)
+    oi.responding = False
+    reply = [{"role": "assistant", "type": "message", "content": "kept"}]
+    done = {
+        "sequence": 1,
+        "accepted": True,
+        "thread": object(),
+        "record": {"result": reply},
+    }
+
+    class InterruptSecondLock:
+        def __init__(self, real_lock):
+            self.real_lock = real_lock
+            self.entries = 0
+
+        def __enter__(self):
+            self.entries += 1
+            if self.entries == 2:
+                raise KeyboardInterrupt
+            return self.real_lock.__enter__()
+
+        def __exit__(self, *args):
+            return self.real_lock.__exit__(*args)
+
+    oi._pending_chat_sequence = 1
+    oi._pending_chat_accepted_outcomes = deque(
+        [done], maxlen=_PENDING_CHAT_COMPLETED_OUTCOMES
+    )
+    oi._pending_chat_lock = InterruptSecondLock(oi._pending_chat_lock)
+
+    with pytest.raises(KeyboardInterrupt):
+        oi.wait()
+
+    assert list(oi._pending_chat_accepted_outcomes) == [done]
+    assert oi.wait() == reply

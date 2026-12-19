@@ -280,16 +280,16 @@ class OpenInterpreter:
         # file. reset() and loads clear it so a stream that is still winding
         # down cannot save over the conversation that replaced it.
         self._conversation_owner = None
+        # Reset/load replace this token so a response created for an older
+        # transcript (including an ownerless AsyncInterpreter response) cannot
+        # append its chunks to the replacement conversation.
+        self._conversation_lifecycle = object()
         self._conversation_lock = threading.RLock()
         self._pending_chat_thread = None
         self._pending_chat_record = None
         self._pending_chat_workers = []
-        self._pending_chat_accepted_outcomes = deque(
-            maxlen=_PENDING_CHAT_COMPLETED_OUTCOMES
-        )
-        self._pending_chat_rejected_outcomes = deque(
-            maxlen=_PENDING_CHAT_COMPLETED_OUTCOMES
-        )
+        self._pending_chat_accepted_outcomes = deque()
+        self._pending_chat_rejected_outcomes = deque()
         self._pending_chat_sequence = 0
         self._pending_chat_lock = threading.Lock()
         self._stream_result = threading.local()
@@ -362,24 +362,39 @@ class OpenInterpreter:
         self._pending_chat_thread = None
         self._pending_chat_record = None
 
+    @staticmethod
+    def _bounded_pending_chat_outcomes(entries):
+        """Keep the highest-sequence outcomes regardless of retirement order.
+
+        Completion order is not launch order: a later turn can finish before
+        an older one and would be dropped by a completion-ordered deque. wait()
+        must retain the highest launch sequence it can still deliver.
+        """
+        ordered = sorted(entries, key=lambda entry: entry["sequence"])
+        return deque(ordered[-_PENDING_CHAT_COMPLETED_OUTCOMES:])
+
     def _retire_pending_chat_worker(self, entry):
         """Move a finished non-blocking worker out of the in-flight list."""
         with self._pending_chat_lock:
             if entry in self._pending_chat_workers:
                 self._pending_chat_workers.remove(entry)
             if entry["accepted"]:
-                self._pending_chat_accepted_outcomes.append(entry)
+                attribute = "_pending_chat_accepted_outcomes"
             else:
-                self._pending_chat_rejected_outcomes.append(entry)
+                attribute = "_pending_chat_rejected_outcomes"
+            store = list(getattr(self, attribute))
+            store.append(entry)
+            setattr(self, attribute, self._bounded_pending_chat_outcomes(store))
             self._refresh_pending_chat_fields_locked()
 
     def _restore_pending_chat_outcomes_locked(self, entries):
         """Return claimed completed outcomes to their bounded stores.
 
-        A wait interrupted while joining workers must not consume results it
-        never delivered. Merge by identity so an outcome that retired during
-        the join is not duplicated, keep sequence order, and retain the latest
-        bounded outcomes while preserving the accepted/rejected split.
+        A wait interrupted before selecting an outcome must not consume results
+        it never delivered. Merge by identity so an outcome that retired during
+        the join is not duplicated, keep sequence order, and retain the
+        highest-sequence bounded outcomes while preserving the accepted/rejected
+        split.
         """
         for accepted, attribute in (
             (True, "_pending_chat_accepted_outcomes"),
@@ -390,57 +405,54 @@ class OpenInterpreter:
                 continue
             existing = list(getattr(self, attribute))
             merged = {id(entry): entry for entry in restored + existing}
-            ordered = sorted(merged.values(), key=lambda entry: entry["sequence"])
             setattr(
                 self,
                 attribute,
-                deque(
-                    ordered[-_PENDING_CHAT_COMPLETED_OUTCOMES:],
-                    maxlen=_PENDING_CHAT_COMPLETED_OUTCOMES,
-                ),
+                self._bounded_pending_chat_outcomes(merged.values()),
             )
         self._refresh_pending_chat_fields_locked()
 
     def wait(self):
         # A non-blocking chat returns before its thread claims ownership, so
         # wait must join launched workers instead of observing responding only.
-        with self._pending_chat_lock:
-            cutoff = self._pending_chat_sequence
-            pending_workers = [
-                entry
-                for entry in self._pending_chat_workers
-                if entry["sequence"] <= cutoff
-            ]
-            # Claim already-completed outcomes up to this call's launch cutoff.
-            # Accepted and rejected completions live in separate bounded stores
-            # so rejected launches cannot evict the latest accepted reply, and
-            # a later completion cannot change this wait in progress.
-            joined_outcomes = [
-                entry
-                for entry in self._pending_chat_accepted_outcomes
-                if entry["sequence"] <= cutoff
-            ]
-            joined_outcomes += [
-                entry
-                for entry in self._pending_chat_rejected_outcomes
-                if entry["sequence"] <= cutoff
-            ]
-            self._pending_chat_accepted_outcomes = deque(
-                (
+        claimed_outcomes = []
+        try:
+            with self._pending_chat_lock:
+                cutoff = self._pending_chat_sequence
+                pending_workers = [
+                    entry
+                    for entry in self._pending_chat_workers
+                    if entry["sequence"] <= cutoff
+                ]
+                # Claim already-completed outcomes up to this call's launch
+                # cutoff. A later completion cannot change this wait in
+                # progress.
+                claimed_outcomes.extend(
+                    entry
+                    for entry in self._pending_chat_accepted_outcomes
+                    if entry["sequence"] <= cutoff
+                )
+                claimed_outcomes.extend(
+                    entry
+                    for entry in self._pending_chat_rejected_outcomes
+                    if entry["sequence"] <= cutoff
+                )
+                self._pending_chat_accepted_outcomes = deque(
                     entry
                     for entry in self._pending_chat_accepted_outcomes
                     if entry["sequence"] > cutoff
-                ),
-                maxlen=_PENDING_CHAT_COMPLETED_OUTCOMES,
-            )
-            self._pending_chat_rejected_outcomes = deque(
-                (
+                )
+                self._pending_chat_rejected_outcomes = deque(
                     entry
                     for entry in self._pending_chat_rejected_outcomes
                     if entry["sequence"] > cutoff
-                ),
-                maxlen=_PENDING_CHAT_COMPLETED_OUTCOMES,
-            )
+                )
+        except BaseException:
+            if claimed_outcomes:
+                with self._pending_chat_lock:
+                    self._restore_pending_chat_outcomes_locked(claimed_outcomes)
+            raise
+
         current_thread = threading.current_thread()
         in_flight_joined = []
         try:
@@ -450,65 +462,80 @@ class OpenInterpreter:
                     continue
                 worker.join()
                 in_flight_joined.append(entry)
-        except BaseException:
-            # An interrupt during join must put back the already-completed
-            # outcomes claimed above; they were never delivered to this wait.
             with self._pending_chat_lock:
-                self._restore_pending_chat_outcomes_locked(joined_outcomes)
-            raise
-        with self._pending_chat_lock:
-            joined_ids = {id(entry) for entry in in_flight_joined}
-            self._pending_chat_workers = [
-                entry
-                for entry in self._pending_chat_workers
-                if id(entry) not in joined_ids
-            ]
-            # Joined entries may have retired while wait was joining; remove
-            # those duplicates so the next wait does not consume them again.
-            self._pending_chat_accepted_outcomes = deque(
-                (
+                joined_ids = {id(entry) for entry in in_flight_joined}
+                self._pending_chat_workers = [
+                    entry
+                    for entry in self._pending_chat_workers
+                    if id(entry) not in joined_ids
+                ]
+                # Joined entries may have retired while wait was joining;
+                # remove those duplicates so the next wait does not consume
+                # them again.
+                newly_completed = [
+                    entry
+                    for entry in list(self._pending_chat_accepted_outcomes)
+                    + list(self._pending_chat_rejected_outcomes)
+                    if id(entry) in joined_ids
+                ]
+                self._pending_chat_accepted_outcomes = deque(
                     entry
                     for entry in self._pending_chat_accepted_outcomes
                     if id(entry) not in joined_ids
-                ),
-                maxlen=_PENDING_CHAT_COMPLETED_OUTCOMES,
-            )
-            self._pending_chat_rejected_outcomes = deque(
-                (
+                )
+                self._pending_chat_rejected_outcomes = deque(
                     entry
                     for entry in self._pending_chat_rejected_outcomes
                     if id(entry) not in joined_ids
-                ),
-                maxlen=_PENDING_CHAT_COMPLETED_OUTCOMES,
-            )
-            completed_ids = {id(entry) for entry in joined_outcomes}
-            for entry in in_flight_joined:
-                if id(entry) not in completed_ids:
-                    joined_outcomes.append(entry)
-            joined_outcomes.sort(key=lambda entry: entry["sequence"])
-            self._refresh_pending_chat_fields_locked()
-        if joined_outcomes:
-            accepted = [
-                entry for entry in joined_outcomes if entry["accepted"]
-            ]
-            candidates = accepted or joined_outcomes
-            last = candidates[-1]
-            record = last["record"]
-            if "error" in record:
-                raise record["error"]
-            if "result" in record:
-                # A rejected worker that never acquired ownership can still
-                # carry a result for stream=True; report the selected turn's
-                # outcome instead of polling another stream's responding flag.
-                return record["result"]
+                )
+                completed_ids = {id(entry) for entry in claimed_outcomes}
+                claimed_outcomes.extend(
+                    entry
+                    for entry in newly_completed + in_flight_joined
+                    if id(entry) not in completed_ids
+                )
+                # Update dedupe as entries are added so duplicates among the
+                # new candidates are dropped too.
+                seen = set()
+                claimed_outcomes = [
+                    entry
+                    for entry in claimed_outcomes
+                    if not (id(entry) in seen or seen.add(id(entry)))
+                ]
+                claimed_outcomes.sort(key=lambda entry: entry["sequence"])
+                self._refresh_pending_chat_fields_locked()
+                if claimed_outcomes:
+                    accepted = [
+                        entry
+                        for entry in claimed_outcomes
+                        if entry["accepted"]
+                    ]
+                    candidates = accepted or claimed_outcomes
+                    record = candidates[-1]["record"]
+                else:
+                    record = None
+        except BaseException:
+            # An interrupt during join or final state selection must put back
+            # every outcome claimed above; none was delivered to this wait.
+            if claimed_outcomes:
+                with self._pending_chat_lock:
+                    self._restore_pending_chat_outcomes_locked(claimed_outcomes)
+            raise
+        if record is None:
             while self.responding:
                 time.sleep(0.2)
             return self.messages[self.last_messages_count :]
+        if "error" in record:
+            raise record["error"]
+        if "result" in record:
+            # A rejected worker that never acquired ownership can still carry
+            # a result for stream=True; report the selected turn's outcome
+            # instead of polling another stream's responding flag.
+            return record["result"]
         while self.responding:
             time.sleep(0.2)
-        return self.messages[self.last_messages_count :]
+        return []
 
-    @staticmethod
     def _same_directory(first, second):
         return same_filesystem_path(first, second)
 
@@ -775,11 +802,13 @@ class OpenInterpreter:
     def _conversation_filename_date_segment(filename):
         """Return the trailing date segment, tolerating legacy title separators.
 
-        rpartition keeps the real date suffix when an older filename still has
-        ``__`` inside its opening words or title. New filenames have only the
-        one separator before the date.
+        Only the basename carries the separator; a nested selector can contain
+        directories whose names include ``__``. rpartition keeps the real date
+        suffix when an older filename still has ``__`` inside its opening words
+        or title. New filenames have only the one separator before the date.
         """
-        base = filename[:-5] if filename.endswith(".json") else filename
+        basename = os.path.basename(filename)
+        base = basename[:-5] if basename.endswith(".json") else basename
         _, separator, date_segment = base.rpartition("__")
         if not separator or not date_segment:
             return None
@@ -1070,13 +1099,28 @@ class OpenInterpreter:
             return candidate, reserved
         # Pathological: every numbered sibling is taken. A short mkstemp prefix
         # cannot push the name past the filesystem's per-component limit.
+        # Reserve room for the fixed prefix, random component, and suffixes
+        # before keeping a legacy date segment; an over-long old suffix would
+        # otherwise make the fallback sentinel itself exceed NAME_MAX.
+        fixed_prefix = ".conversation"
+        fixed_suffix = ".json.reserve"
+        max_date_bytes = (
+            name_max - len(fixed_prefix) - 8 - len("__") - len(fixed_suffix)
+        )
+        if max_date_bytes > 0 and len(date_segment.encode("utf-8")) > max_date_bytes:
+            generated_date = datetime.now().strftime("%B_%d_%Y_%H-%M-%S")
+            if len(generated_date.encode("utf-8")) > max_date_bytes:
+                generated_date = generated_date.encode("utf-8")[:max_date_bytes].decode(
+                    "utf-8", "ignore"
+                )
+            date_segment = generated_date
         while True:
             # The random component precedes the date so the resulting name keeps
             # ``__<date>.json`` intact for title eligibility, while the shorter
             # fixed prefix keeps even a 60-byte name budget satisfied.
             fd, reserved = tempfile.mkstemp(
-                prefix=".conversation",
-                suffix=f"__{date_segment}.json.reserve",
+                prefix=fixed_prefix,
+                suffix=f"__{date_segment}{fixed_suffix}",
                 dir=tempfile_directory(reservation_directory),
             )
             reserved = canonical_filesystem_path(reserved)
@@ -1210,7 +1254,12 @@ class OpenInterpreter:
             old_path = filesystem_absolute_path(
                 os.path.join(self.conversation_history_path, source_filename)
             )
-            source_directory = os.path.dirname(old_path)
+            # Pin the directory itself before a title request can suspend. A
+            # later retarget of a history symlink would otherwise make both this
+            # source spelling and the live selector resolve into the new target,
+            # moving a same-named file there instead of the source inode.
+            source_directory = os.path.realpath(os.path.dirname(old_path))
+            old_path = os.path.join(source_directory, os.path.basename(old_path))
             source_identity = self._conversation_file_identity
             source_messages = self.messages
             transcript = None
@@ -1410,7 +1459,8 @@ class OpenInterpreter:
         and the title transcript must come from it rather than from a live list
         a newer stream may already have appended to.
         """
-        source_directory = os.path.dirname(final_path)
+        source_directory = os.path.realpath(os.path.dirname(final_path))
+        final_path = os.path.join(source_directory, os.path.basename(final_path))
         with self._conversation_lock:
             if self.offline or self._conversation_title_upgraded:
                 return
@@ -1886,11 +1936,7 @@ class OpenInterpreter:
                 previous_messages,
             ) = self._begin_conversation_stream(message, stream_owner)
             retired_reservations = []
-            reservation_content = (
-                self._reservation_file_content(reservation_path)
-                if reservation_path is not None
-                else None
-            )
+            reservation_content = None
             completed = False
             save_allowed = True
             response_started = False
@@ -1900,6 +1946,13 @@ class OpenInterpreter:
             saved_messages = None
             respond_iter = None
             try:
+                if reservation_path is not None:
+                    # Reading the sentinel metadata can be interrupted. Keep it
+                    # inside the cleanup scope so a Ctrl-C here releases the
+                    # sentinel and clears only this stream's owner.
+                    reservation_content = self._reservation_file_content(
+                        reservation_path
+                    )
                 # This is where it all happens!
                 try:
                     try:
@@ -2227,7 +2280,10 @@ class OpenInterpreter:
                                     if os.path.exists(tmp_path):
                                         os.unlink(tmp_path)
                                 saved_filename = self.conversation_filename
-                                saved_path = final_path
+                                saved_path = os.path.join(
+                                    os.path.realpath(os.path.dirname(final_path)),
+                                    os.path.basename(final_path),
+                                )
                                 saved_identity = file_identity
                                 saved_messages = list(self.messages)
                             except BaseException:
@@ -2309,12 +2365,20 @@ class OpenInterpreter:
             return False
 
         last_flag_base = None
+        stream_lifecycle = getattr(self, "_conversation_lifecycle", None)
         if stream_owner is None:
             stream_owner = self._conversation_owner
 
         def owns_stream():
-            # Direct callers (tests, async) have no stream owner token; the
-            # real streaming path captures its accepted token when it starts.
+            # Direct callers (tests, async) have no stream owner token; bind
+            # them to the conversation lifecycle instead so a reset/load cannot
+            # let their chunks land in the replacement transcript.
+            if (
+                stream_lifecycle is not None
+                and getattr(self, "_conversation_lifecycle", None)
+                is not stream_lifecycle
+            ):
+                return False
             return stream_owner is None or self._conversation_owner is stream_owner
 
         try:
@@ -2521,6 +2585,7 @@ class OpenInterpreter:
                 # conversation's file with the new conversation.
                 self.conversation_filename = None
                 self._conversation_owner = None
+                self._conversation_lifecycle = object()
                 self.responding = False
                 # The title flag belongs to the conversation whose messages were just
                 # dropped; the next conversation should be eligible for an auto title.

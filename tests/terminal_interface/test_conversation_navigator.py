@@ -443,8 +443,8 @@ def test_conversation_navigator_refreshes_when_opened_file_changed(tmp_path):
     )
 
 
-def test_conversation_navigator_rejects_symlink_selection(tmp_path):
-    """A symlink entry is rejected with a message instead of being resumed."""
+def test_conversation_navigator_omits_symlink_entry(tmp_path):
+    """A symlinked conversation is not offered as a selectable menu entry."""
     conv_dir = tmp_path / "conversations"
     conv_dir.mkdir()
     target = conv_dir / "real__2024.json"
@@ -464,12 +464,10 @@ def test_conversation_navigator_rejects_symlink_selection(tmp_path):
         _conversation_title_upgraded=False,
         _conversation_lock=threading.RLock(),
     )
-    calls = {"n": 0}
+    shown = []
 
-    def prompt(_questions):
-        calls["n"] += 1
-        if calls["n"] == 1:
-            return {"name": "link... (2024)"}
+    def prompt(questions):
+        shown.extend(questions[0].choices)
         return None
 
     with mock.patch(
@@ -483,13 +481,10 @@ def test_conversation_navigator_rejects_symlink_selection(tmp_path):
     ):
         conversation_navigator(interpreter)
 
-    assert calls["n"] == 2
+    assert "link... (2024)" not in shown
+    assert "real... (2024)" in shown
     assert interpreter.messages == []
     interpreter.chat.assert_not_called()
-    assert any(
-        "symbolic link" in call.args[0]
-        for call in interpreter.display_message.call_args_list
-    )
 
 
 def test_conversation_navigator_keeps_selected_directory_after_cwd_change(
@@ -539,15 +534,21 @@ def test_conversation_navigator_keeps_selected_directory_after_cwd_change(
     interpreter.chat.assert_called_once()
 
 
-def test_conversation_navigator_rejects_a_symlink_swapped_after_islink(tmp_path):
-    """O_NOFOLLOW rejects a symlink swapped in between the link check and open."""
+def test_conversation_navigator_rejects_a_symlink_swapped_after_listing(tmp_path):
+    """O_NOFOLLOW rejects a symlink swapped in after the menu listed the file."""
     conv_dir = tmp_path / "conversations"
     conv_dir.mkdir()
     target = conv_dir / "real__2024.json"
     target.write_text(json.dumps([{"role": "user", "type": "message", "content": "hi"}]))
-    link = conv_dir / "test_chat__2024.json"
+    path = conv_dir / "test_chat__2024.json"
+    path.write_text(json.dumps([{"role": "user", "type": "message", "content": "old"}]))
     try:
-        os.symlink(target, link)
+        path.unlink()
+        path.symlink_to(target)
+        path.unlink()
+        path.write_text(
+            json.dumps([{"role": "user", "type": "message", "content": "old"}])
+        )
     except (OSError, NotImplementedError) as exc:
         pytest.skip(f"symlinks unavailable on this platform: {exc}")
     interpreter = SimpleNamespace(
@@ -558,29 +559,19 @@ def test_conversation_navigator_rejects_a_symlink_swapped_after_islink(tmp_path)
         _conversation_title_upgraded=False,
         _conversation_lock=threading.RLock(),
     )
-    real_islink = os.path.islink
-    calls = {"n": 0}
-
-    def report_regular_once(path):
-        calls["n"] += 1
-        if calls["n"] == 1:
-            return False
-        return real_islink(path)
-
     prompts = {"n": 0}
 
     def prompt(_questions):
         prompts["n"] += 1
         if prompts["n"] == 1:
+            path.unlink()
+            path.symlink_to(target)
             return {"name": "test chat... (2024)"}
         return None
 
     with mock.patch(
         "interpreter.terminal_interface.conversation_navigator.get_storage_path",
         return_value=str(conv_dir),
-    ), mock.patch(
-        "interpreter.terminal_interface.conversation_navigator.os.path.islink",
-        side_effect=report_regular_once,
     ), mock.patch(
         "interpreter.terminal_interface.conversation_navigator.inquirer.prompt",
         side_effect=prompt,
@@ -717,3 +708,136 @@ def test_conversation_navigator_closes_fd_when_fdopen_rejected(tmp_path):
 
     assert opened and all(fd in closed for fd in opened)
     interpreter.chat.assert_not_called()
+
+
+@pytest.mark.linux_ci
+def test_conversation_navigator_skips_fifo_entries(tmp_path):
+    """A FIFO is omitted from the menu instead of blocking the conversation list."""
+    conv_dir = tmp_path / "conversations"
+    conv_dir.mkdir()
+    fifo = conv_dir / "pipe__2024.json"
+    os.mkfifo(fifo)
+    interpreter = SimpleNamespace(
+        display_message=mock.Mock(),
+        messages=[],
+        chat=mock.Mock(),
+        conversation_filename=None,
+        _conversation_title_upgraded=False,
+        _conversation_lock=threading.RLock(),
+    )
+    shown = []
+
+    def prompt(questions):
+        shown.extend(questions[0].choices)
+        return None
+
+    with mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.get_storage_path",
+        return_value=str(conv_dir),
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.inquirer.prompt",
+        side_effect=prompt,
+    ):
+        conversation_navigator(interpreter)
+
+    assert "pipe... (2024)" not in shown
+    interpreter.chat.assert_not_called()
+
+
+@pytest.mark.linux_ci
+def test_conversation_navigator_opens_selected_history_nonblocking(tmp_path):
+    """Selected history files are opened with O_NONBLOCK so a swapped FIFO cannot hang."""
+    conv_dir = tmp_path / "conversations"
+    conv_dir.mkdir()
+    path = conv_dir / "chat__2024.json"
+    path.write_text(json.dumps([{"role": "user", "type": "message", "content": "hi"}]))
+    interpreter = SimpleNamespace(
+        display_message=mock.Mock(),
+        messages=[],
+        chat=mock.Mock(),
+        conversation_filename=None,
+        _conversation_title_upgraded=False,
+        _conversation_lock=threading.RLock(),
+    )
+    prompts = {"n": 0}
+    flags_seen = []
+    real_open = os.open
+
+    def tracked_open(selected_path, flags, *args, **kwargs):
+        flags_seen.append(flags)
+        return real_open(selected_path, flags, *args, **kwargs)
+
+    def prompt(_questions):
+        prompts["n"] += 1
+        if prompts["n"] == 1:
+            return {"name": "chat... (2024)"}
+        return None
+
+    with mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.get_storage_path",
+        return_value=str(conv_dir),
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.inquirer.prompt",
+        side_effect=prompt,
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.os.open",
+        side_effect=tracked_open,
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.render_past_conversation"
+    ):
+        conversation_navigator(interpreter)
+
+    assert flags_seen
+    assert all(flags & os.O_NONBLOCK for flags in flags_seen)
+
+
+def test_conversation_navigator_keeps_resolved_directory_across_symlink_repoint(tmp_path):
+    """Retargeting the history symlink during the read must not move the adopted directory."""
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    messages = [{"role": "user", "type": "message", "content": "from first"}]
+    path = first / "chat__2024.json"
+    path.write_text(json.dumps(messages))
+    link = tmp_path / "history"
+    try:
+        link.symlink_to(first, target_is_directory=True)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"directory symlinks unavailable on this platform: {exc}")
+    interpreter = SimpleNamespace(
+        display_message=mock.Mock(),
+        messages=[],
+        chat=mock.Mock(),
+        conversation_history_path=str(link),
+        conversation_filename=None,
+        _conversation_title_upgraded=False,
+        _conversation_lock=threading.RLock(),
+    )
+    real_load = json.load
+
+    def load_then_repoint(handle):
+        loaded = real_load(handle)
+        link.unlink()
+        link.symlink_to(second, target_is_directory=True)
+        return loaded
+
+    with mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.inquirer.prompt",
+        return_value={"name": "chat... (2024)"},
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.render_past_conversation"
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.json.load",
+        side_effect=load_then_repoint,
+    ):
+        conversation_navigator(interpreter)
+
+    assert interpreter.messages == messages
+    assert interpreter.conversation_history_path == str(first.resolve())
+    stat_result = path.stat()
+    assert interpreter._conversation_file_identity == (
+        stat_result.st_dev,
+        stat_result.st_ino,
+    )
+    interpreter.chat.assert_called_once()

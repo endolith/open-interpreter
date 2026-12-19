@@ -558,13 +558,18 @@ def test_respond_quota_error_exits_even_in_loop_mode():
 
     interpreter = _message_interpreter()
     interpreter.loop = True
+    interpreter.messages = [
+        {"role": "assistant", "type": "message", "content": "prior reply"}
+    ]
     calls = {"n": 0}
 
     def run(msgs):
         calls["n"] += 1
-        raise litellm.exceptions.RateLimitError(
-            "You exceeded your current quota", "openai", "gpt-4o"
-        )
+        if calls["n"] == 1:
+            raise litellm.exceptions.RateLimitError(
+                "You exceeded your current quota", "openai", "gpt-4o"
+            )
+        return iter([{"role": "assistant", "type": "message", "content": "retry"}])
 
     interpreter.llm.run = run
     owner = SimpleNamespace(response_cancelled=False, response_failed=False)
@@ -926,10 +931,19 @@ def test_pre_execution_sync_does_not_hold_conversation_lock_during_computer_run(
     lock_states = []
 
     def check_lock():
-        acquired = interpreter._conversation_lock.acquire(blocking=False)
-        if acquired:
-            interpreter._conversation_lock.release()
-        return acquired
+        result = {}
+
+        def probe_from_another_thread():
+            acquired = interpreter._conversation_lock.acquire(blocking=False)
+            result["available"] = acquired
+            if acquired:
+                interpreter._conversation_lock.release()
+
+        thread = threading.Thread(target=probe_from_another_thread)
+        thread.start()
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+        return result["available"]
 
     def to_dict():
         lock_states.append(("to_dict", check_lock()))
@@ -1573,6 +1587,81 @@ def test_hosted_model_recovery_failure_marks_turn_and_does_not_reprompt():
     with mock.patch("builtins.input", return_value="y") as prompt:
         with pytest.raises(RuntimeError, match="hosted retry failed"):
             list(respond(interpreter))
+
+    assert calls["n"] == 2
+    prompt.assert_called_once()
+    assert interpreter.llm.model == "i"
+    assert interpreter._response_failed is True
+    assert interpreter._response_incomplete is True
+
+
+def test_ownerless_respond_rejects_chunk_after_conversation_reset():
+    """A reset lifecycle token prevents an old ownerless chunk from reaching the new turn."""
+    interpreter = _message_interpreter()
+    interpreter._conversation_lifecycle = object()
+    calls = {"n": 0}
+
+    def run(_messages):
+        calls["n"] += 1
+        yield {"role": "assistant", "type": "message", "content": "first"}
+        interpreter._conversation_lifecycle = object()
+        interpreter.messages = [
+            {"role": "user", "type": "message", "content": "replacement"}
+        ]
+        yield {"role": "assistant", "type": "message", "content": "stale"}
+
+    interpreter.llm.run = run
+    generator = respond(interpreter)
+    first = next(generator)
+    assert first["content"] == "first"
+    assert list(generator) == []
+    assert calls["n"] == 1
+
+
+def test_ownerless_respond_and_store_does_not_append_after_reset():
+    """A suspended start marker cannot resume storage into a replacement transcript."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.messages = [
+        {"role": "user", "type": "message", "content": "before"}
+    ]
+
+    def fake_respond(_interpreter, stream_owner=None):
+        yield {"role": "assistant", "type": "message", "content": "stale reply"}
+
+    with mock.patch("interpreter.core.core.respond", fake_respond):
+        stream = interpreter._respond_and_store(stream_owner=None)
+        start = next(stream)
+        assert start.get("start") is True
+        interpreter._conversation_lifecycle = object()
+        replacement = [{"role": "user", "type": "message", "content": "new"}]
+        interpreter.messages = replacement
+
+        assert list(stream) == []
+
+    assert interpreter.messages == replacement
+
+
+def test_hosted_recovery_retry_without_reply_stays_incomplete():
+    """A retry that yields no reply must not be treated as a completed recovery."""
+    interpreter = _message_interpreter()
+    interpreter.offline = False
+    interpreter.llm.model = "gpt-4o"
+    interpreter.loop = True
+    interpreter.loop_breakers = ["done"]
+    interpreter.messages = [
+        {"role": "assistant", "type": "message", "content": "working"}
+    ]
+    calls = {"n": 0}
+
+    def run(_messages):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise Exception("You do not have access to this model")
+        return iter(())
+
+    interpreter.llm.run = run
+    with mock.patch("builtins.input", return_value="y") as prompt:
+        list(respond(interpreter))
 
     assert calls["n"] == 2
     prompt.assert_called_once()
