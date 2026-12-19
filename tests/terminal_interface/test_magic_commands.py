@@ -1117,3 +1117,23 @@ def test_save_message_uses_available_reservation_release_fallback(tmp_path, mode
         assert released == [("owned", reservation, "owner")]
     else:
         assert released == [("plain", reservation)]
+
+
+def test_save_message_closes_temp_fd_when_fdopen_fails(tmp_path):
+    """A failure to wrap the temp fd still closes it and removes the file."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.messages = [{"role": "user", "content": "x"}]
+    path = tmp_path / "out.json"
+    fd_holder = {}
+
+    def fail_fdopen(fd, *args, **kwargs):
+        fd_holder["fd"] = fd
+        raise RuntimeError("fdopen failed")
+
+    with mock.patch.object(magic_commands.os, "fdopen", side_effect=fail_fdopen):
+        with pytest.raises(RuntimeError, match="fdopen failed"):
+            magic_commands.handle_save_message(interpreter, str(path))
+
+    assert list(tmp_path.glob(".tmp-*")) == []
+    with pytest.raises(OSError):
+        os.fstat(fd_holder["fd"])

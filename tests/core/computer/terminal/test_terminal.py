@@ -632,3 +632,102 @@ def test_streaming_python_initialization_runs_outside_lock_and_reset_revokes_run
     assert chunks == []
     assert submitted == []
     runtime.terminate.assert_called_once_with()
+
+
+def test_dispatch_returns_false_after_reset_revokes_run():
+    """A claimed run admission rejects backend dispatch once reset removes it."""
+    terminal = Terminal(computer=_bare_computer())
+    admissions = []
+
+    class CapturingRuntime:
+        def begin_run(self, code, admission):
+            admissions.append(admission)
+            return iter(
+                [{"type": "console", "format": "output", "content": "held"}]
+            )
+
+        def stop(self):
+            pass
+
+        def terminate(self):
+            pass
+
+    terminal._active_languages["fake"] = CapturingRuntime()
+    stream = terminal._streaming_run("fake", "x", display=False)
+    assert stream.send(None)["content"] == "held"
+    admission = admissions[0]
+    called = []
+    terminal.terminate()
+
+    assert admission.dispatch(lambda: called.append(True)) is False
+    assert called == []
+    stream.close()
+
+
+def test_consume_skips_initializations_when_launch_was_discarded():
+    """An abandoned prepared launch never runs its pending initializers."""
+    terminal = Terminal(computer=_bare_computer())
+    initialized = []
+    runtime = SimpleNamespace(
+        run=lambda code: iter(()), stop=mock.Mock(), terminate=mock.Mock()
+    )
+    terminal._active_languages["python"] = runtime
+    stream = terminal._streaming_run(
+        "python",
+        "x",
+        display=False,
+        initializations=[("_has_imported_skills", lambda: initialized.append(True))],
+    )
+    terminal.terminate()
+    assert list(stream) == []
+    assert initialized == []
+
+
+def test_consume_skips_initialization_already_marked_but_runs_main_code():
+    """A flag already set by a racing launch is not initialized twice."""
+    computer = _bare_computer()
+    computer._has_imported_skills = True
+    terminal = Terminal(computer=computer)
+    initialized = []
+
+    def run(code):
+        yield {"type": "console", "format": "output", "content": "ran"}
+
+    terminal._active_languages["python"] = SimpleNamespace(run=run)
+    stream = terminal._streaming_run(
+        "python",
+        "x",
+        display=False,
+        initializations=[("_has_imported_skills", lambda: initialized.append(True))],
+    )
+    assert list(stream) == [{"type": "console", "format": "output", "content": "ran"}]
+    assert initialized == []
+
+
+def test_consume_stops_between_initializations_after_reset():
+    """Reset during one initializer prevents later setup and main dispatch."""
+    computer = _bare_computer()
+    terminal = Terminal(computer=computer)
+    calls = []
+
+    def revoke():
+        calls.append("first")
+        terminal.terminate()
+
+    def second():
+        calls.append("second")
+
+    terminal._active_languages["python"] = SimpleNamespace(
+        run=lambda code: iter(()), stop=mock.Mock(), terminate=mock.Mock()
+    )
+    stream = terminal._streaming_run(
+        "python",
+        "x",
+        display=False,
+        initializations=[
+            ("_has_imported_computer_api", revoke),
+            ("_has_imported_skills", second),
+        ],
+    )
+    assert list(stream) == []
+    assert calls == ["first"]
