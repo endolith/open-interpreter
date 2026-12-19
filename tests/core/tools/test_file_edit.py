@@ -1011,6 +1011,32 @@ class TestDryRunPreviewIsADiff(unittest.TestCase):
             self.assertNotIn("\ufffd", result["output"])
             self.assertIn("preview unavailable", result["output"])
 
+    def test_failed_dry_run_on_non_text_target_reports_preview_unavailable(self):
+        """BSD sed's failure on a binary target is not shown as a preview error.
+
+        GNU sed exits 0 for a target with invalid UTF-8, while BSD/macOS sed
+        exits nonzero with "RE error: illegal byte sequence". Either way there
+        is no text diff to show, so the dry run must report that preview is
+        unavailable rather than presenting the byte-level error as the result.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            target = os.path.join(tmp, "blob.bin")
+            Path(target).write_bytes(b"\xff\xfe\x00\x01not text")
+            result_mock = mock.Mock(
+                returncode=4,
+                stdout=b"",
+                stderr=b"sed: RE error: illegal byte sequence\n",
+            )
+            with mock.patch(
+                "interpreter.core.tools.file_edit.subprocess.run",
+                return_value=result_mock,
+            ):
+                result = dry_run_edit("sed", "s/not/text/", target)
+            self.assertTrue(result["ok"])
+            self.assertIn("preview unavailable", result["output"])
+            self.assertNotIn("illegal byte sequence", result["output"])
+            self.assertNotIn("@@ ", result["output"])
+
     def test_diff_language_is_used_when_the_preview_is_a_diff(self):
         """The fence language must follow the content, not the edit language.
 

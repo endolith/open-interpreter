@@ -896,9 +896,8 @@ def _read_text_for_diff(target):
     """Read the target as text for diffing, or None if it is not decodable.
 
     Binary targets (poke) never reach here, but a file can still hold bytes that
-    are not valid UTF-8, and difflib would either raise or produce mojibake. In
-    that case the caller falls back to showing the tool's raw output, which is
-    no worse than the previous behaviour.
+    are not valid UTF-8, and difflib would either raise or produce mojibake.
+    Callers use None to skip the diff and report that no preview is available.
     """
     try:
         return Path(target).read_text(encoding="utf-8")
@@ -918,7 +917,8 @@ def unified_edit_diff(target, new_text, *, context=3):
     thousand.
 
     Returns None when the content is undecodable or identical to what is
-    already on disk, so the caller can fall back to the raw tool output.
+    already on disk, so the caller can report no changes or an unavailable
+    preview instead.
 
     Comparison is in LF space: line-ending style is managed (and reported)
     separately by the runners, so a CRLF file versus LF tool output must not
@@ -993,6 +993,18 @@ def dry_run_edit(language, code, target):
     def _preview(result, *, append_diff=None, diff_against=None):
         out = _subprocess_text(result)
         ok = result.returncode == 0
+        # A target that is not valid UTF-8 has no text diff to show. On success
+        # the raw output would decode with replacement characters, which looks
+        # like corruption rather than a preview. On failure BSD sed exits
+        # nonzero with "illegal byte sequence" where GNU sed exits zero, but
+        # either way the byte-level error says nothing about a preview. Report
+        # it unavailable; the edit itself is unaffected -- the user still gets
+        # the y/n confirmation.
+        if diff_against is not None and _read_text_for_diff(diff_against) is None:
+            return {
+                "output": f"{language}: preview unavailable ({Path(diff_against).name} is not a text file)",
+                "ok": True,
+            }
         # Prefer the diff; fall through to raw output when it cannot be built.
         #
         # Diff the *unstripped* stdout. _subprocess_text() strips, which would
@@ -1012,17 +1024,8 @@ def dry_run_edit(language, code, target):
             # An empty diff with a decodable target means the edit changed
             # nothing. Say so in one line rather than falling through to the
             # raw output, which is the entire file and hides that fact.
-            if _read_text_for_diff(diff_against) is not None:
-                return {
-                    "output": f"{language}: no changes (result is identical to the current file)",
-                    "ok": True,
-                }
-            # Not text at all. The raw output would decode with replacement
-            # characters, which looks like corruption rather than like a
-            # preview; say the preview is unavailable instead. The edit itself
-            # is unaffected -- the user still gets the y/n confirmation.
             return {
-                "output": f"{language}: preview unavailable ({Path(diff_against).name} is not a text file)",
+                "output": f"{language}: no changes (result is identical to the current file)",
                 "ok": True,
             }
         if not out:
