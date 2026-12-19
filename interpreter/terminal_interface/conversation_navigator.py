@@ -12,7 +12,10 @@ import subprocess
 
 import inquirer
 
-from ..core.utils.filesystem_path import filesystem_absolute_path
+from ..core.utils.filesystem_path import (
+    filesystem_absolute_path,
+    require_traversable_directory,
+)
 from .render_past_conversation import render_past_conversation
 from .utils.local_storage_path import get_storage_path
 
@@ -23,12 +26,16 @@ def conversation_navigator(interpreter):
     # Resolve the history directory itself before listing. The selected
     # directory is then adopted by the interpreter, so retargeting the original
     # symlink during the read cannot make the next save point at another log.
-    conversations_dir = os.path.realpath(
-        filesystem_absolute_path(
-            getattr(interpreter, "conversation_history_path", None)
-            or get_storage_path("conversations")
-        )
+    configured_dir = filesystem_absolute_path(
+        getattr(interpreter, "conversation_history_path", None)
+        or get_storage_path("conversations")
     )
+    try:
+        require_traversable_directory(configured_dir)
+    except FileNotFoundError:
+        print(f"No conversations found in {configured_dir}")
+        return None
+    conversations_dir = os.path.realpath(configured_dir)
 
     interpreter.display_message(
         f"""> Conversations are stored in "`{conversations_dir}`".
@@ -36,11 +43,6 @@ def conversation_navigator(interpreter):
     Select a conversation to resume.
     """
     )
-
-    # Check if conversations directory exists
-    if not os.path.exists(conversations_dir):
-        print(f"No conversations found in {conversations_dir}")
-        return None
 
     listing_retry = False
     while True:
@@ -212,47 +214,84 @@ def conversation_navigator(interpreter):
                 if stat.S_ISLNK(post_read_stat.st_mode):
                     reject_symlink()
                     continue
+                if (
+                    post_read_stat.st_dev,
+                    post_read_stat.st_ino,
+                ) != opened_identity:
+                    interpreter.display_message(
+                        "> That conversation changed after it was listed. "
+                        "Refreshing the list..."
+                    )
+                    continue
+            # Pass the data into render_past_conversation
+            render_past_conversation(messages)
+
+            # Set the interpreter's settings to the loaded messages. An automatic title
+            # request may be checking `conversation_filename` in another thread while
+            # this runs, so replace the conversation's state under the same lock it
+            # takes; otherwise the title request could rename the file this conversation
+            # just adopted, or adopt a name for the conversation being replaced.
+            terminal_lock = getattr(
+                getattr(getattr(interpreter, "computer", None), "terminal", None),
+                "_run_lock",
+                None,
+            )
+            if not hasattr(type(terminal_lock), "__enter__"):
+                terminal_lock = None
+            stale_reason = None
+            with terminal_lock or contextlib.nullcontext():
+                terminal = getattr(getattr(interpreter, "computer", None), "terminal", None)
+                invalidate = getattr(terminal, "invalidate_conversation_runs", None)
+                if not callable(invalidate):
+                    invalidate = getattr(terminal, "invalidate_pending_runs", None)
+                with interpreter._conversation_lock:
+                    # Rendering happens outside the lock, so another session could
+                    # have renamed or replaced the file since the post-read check.
+                    # Revalidate the selected pathname immediately before adopting it.
+                    try:
+                        adoption_stat = os.lstat(selected_path)
+                    except FileNotFoundError:
+                        stale_reason = "moved"
+                    else:
+                        if stat.S_ISLNK(adoption_stat.st_mode):
+                            stale_reason = "symlink"
+                        elif (
+                            not stat.S_ISREG(adoption_stat.st_mode)
+                            or (adoption_stat.st_dev, adoption_stat.st_ino)
+                            != opened_identity
+                        ):
+                            stale_reason = "changed"
+                        else:
+                            if callable(invalidate):
+                                invalidate()
+                            interpreter.messages = messages
+                            interpreter.conversation_history_path = conversations_dir
+                            interpreter.conversation_filename = selected_filename
+                            interpreter._conversation_owner = None
+                            interpreter._conversation_lifecycle = object()
+                            interpreter.responding = False
+                            # Do not run one-shot LLM rename on resumed logs (filename is already chosen on disk).
+                            interpreter._conversation_title_upgraded = True
+                            interpreter._conversation_file_identity = (
+                                selected_stat.st_dev,
+                                selected_stat.st_ino,
+                            )
+
+            if stale_reason is not None:
+                if stale_reason == "symlink":
+                    reject_symlink()
+                else:
+                    action = "moved or renamed" if stale_reason == "moved" else "changed"
+                    interpreter.display_message(
+                        f"> That conversation was {action} while it was being loaded. "
+                        "Refreshing the list..."
+                    )
+                continue
+
             break
         except FileNotFoundError:
             interpreter.display_message(
                 "> That conversation was moved or renamed. Refreshing the list..."
-            )
-
-    # Pass the data into render_past_conversation
-    render_past_conversation(messages)
-
-    # Set the interpreter's settings to the loaded messages. An automatic title
-    # request may be checking `conversation_filename` in another thread while
-    # this runs, so replace the conversation's state under the same lock it
-    # takes; otherwise the title request could rename the file this conversation
-    # just adopted, or adopt a name for the conversation being replaced.
-    terminal_lock = getattr(
-        getattr(getattr(interpreter, "computer", None), "terminal", None),
-        "_run_lock",
-        None,
-    )
-    if not hasattr(type(terminal_lock), "__enter__"):
-        terminal_lock = None
-    with terminal_lock or contextlib.nullcontext():
-        invalidate = getattr(
-            getattr(getattr(interpreter, "computer", None), "terminal", None),
-            "invalidate_pending_runs",
-            None,
-        )
-        if callable(invalidate):
-            invalidate()
-        with interpreter._conversation_lock:
-            interpreter.messages = messages
-            interpreter.conversation_history_path = conversations_dir
-            interpreter.conversation_filename = selected_filename
-            interpreter._conversation_owner = None
-            interpreter._conversation_lifecycle = object()
-            interpreter.responding = False
-            # Do not run one-shot LLM rename on resumed logs (filename is already chosen on disk).
-            interpreter._conversation_title_upgraded = True
-            interpreter._conversation_file_identity = (
-                selected_stat.st_dev,
-                selected_stat.st_ino,
             )
 
     # Start the chat

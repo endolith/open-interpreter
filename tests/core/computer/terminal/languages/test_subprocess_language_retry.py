@@ -10,11 +10,14 @@ That recovery is invisible in normal operation and load-bearing when it triggers
 which is why it had no test.
 """
 
+import os
 import queue
 import threading
 import time
 from types import SimpleNamespace
 from unittest import mock
+
+import pytest
 
 from interpreter.core.computer.terminal.languages.subprocess_language import (
     SubprocessLanguage,
@@ -182,6 +185,9 @@ def test_begin_run_skips_initial_process_when_admission_is_revoked():
     lang = _language()
 
     class RevokedAdmission:
+        def run_if_current(self, callback):
+            return False
+
         def dispatch(self, callback):
             return False
 
@@ -192,21 +198,533 @@ def test_begin_run_skips_initial_process_when_admission_is_revoked():
 def test_begin_run_stops_when_restart_dispatch_is_revoked():
     """A broken pipe stops before restarting when admission has been revoked."""
     lang = _language()
-    decisions = iter([True, False])
+    decisions = iter([True, True, False])
+    broken_writes = []
 
     class RevokeOnRestart:
-        def dispatch(self, callback):
+        def _allow(self, callback):
             if not next(decisions):
                 return False
             callback()
             return True
 
+        def run_if_current(self, callback):
+            return self._allow(callback)
+
+        def dispatch(self, callback):
+            return self._allow(callback)
+
     def install_broken_process():
         stdin = mock.Mock()
-        stdin.write.side_effect = BrokenPipeError("pipe closed")
+
+        def broken_write(data):
+            broken_writes.append(data)
+            raise BrokenPipeError("pipe closed")
+
+        stdin.write.side_effect = broken_write
         lang.process = SimpleNamespace(stdin=stdin, stdout=None, stderr=None)
 
     lang.start_process = mock.Mock(side_effect=install_broken_process)
 
     assert list(lang.begin_run("echo hi", RevokeOnRestart())) == []
     assert lang.start_process.call_count == 1
+    assert broken_writes == ["echo hi\n"]
+
+
+class _Stdin:
+    """Minimal stdin double exposing optional fileno and write bookkeeping."""
+
+    def __init__(self, fileno_value=7, fileno_error=None):
+        self.encoding = "utf-8"
+        self.errors = "replace"
+        self.fileno_value = fileno_value
+        self.fileno_error = fileno_error
+        self.writes = []
+        self.flush_count = 0
+
+    def write(self, data):
+        self.writes.append(data)
+
+    def flush(self):
+        self.flush_count += 1
+
+    def fileno(self):
+        if self.fileno_error is not None:
+            raise self.fileno_error
+        return self.fileno_value
+
+
+def test_dispatch_admitted_uses_dispatch_and_legacy_fallback():
+    """Admission helpers activate via dispatch and support minimal legacy objects."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    lang = _language()
+    events = []
+
+    class Admission:
+        def dispatch(self, callback):
+            events.append("dispatch")
+            callback()
+            return True
+
+    assert lang._dispatch_admitted(Admission(), lambda: events.append("called"))
+    assert events == ["dispatch", "called"]
+
+    class LegacyAdmission:
+        def dispatch(self, callback):
+            events.append("legacy")
+            callback()
+            return True
+
+    assert subprocess_language.SubprocessLanguage._dispatch_admitted(
+        lang, LegacyAdmission(), lambda: events.append("legacy-called"), activate=False
+    )
+    assert events[-2:] == ["legacy", "legacy-called"]
+
+
+def test_write_submission_falls_back_without_a_usable_fileno(monkeypatch):
+    """Submission uses ordinary write/flush when nonblocking descriptors are absent."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    lang = _language()
+    lang.process = SimpleNamespace(stdin=_Stdin())
+    assert lang._write_submission("code", None) is True
+    assert lang.process.stdin.writes == ["code\n"]
+    assert lang.process.stdin.flush_count == 1
+
+    class WithoutFileno:
+        def __init__(self):
+            self.writes = []
+            self.flush_count = 0
+
+        def write(self, data):
+            self.writes.append(data)
+
+        def flush(self):
+            self.flush_count += 1
+
+    lang.process.stdin = WithoutFileno()
+    assert lang._write_submission("code", object()) is True
+    assert lang.process.stdin.writes == ["code\n"]
+
+    lang.process.stdin = _Stdin(fileno_error=ValueError("closed"))
+    assert lang._write_submission("code", SimpleNamespace(is_current=lambda: True)) is True
+    assert lang.process.stdin.writes == ["code\n"]
+
+    monkeypatch.delattr(subprocess_language.os, "set_blocking", raising=False)
+    lang.process.stdin = _Stdin()
+    assert lang._write_submission("code", SimpleNamespace(is_current=lambda: True)) is True
+    assert lang.process.stdin.writes == ["code\n"]
+
+
+def test_write_submission_falls_back_when_blocking_state_probe_fails(monkeypatch):
+    """A get_blocking failure uses the ordinary buffered write path."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    lang = _language()
+    stdin = _Stdin()
+    lang.process = SimpleNamespace(stdin=stdin)
+
+    observed = []
+
+    def observe_get_blocking(fd):
+        observed.append(fd)
+        raise OSError("not supported")
+
+    monkeypatch.setattr(subprocess_language.os, "dup", lambda fd: fd)
+    monkeypatch.setattr(subprocess_language.os, "close", lambda fd: None)
+    monkeypatch.setattr(subprocess_language.os, "get_blocking", observe_get_blocking)
+    assert lang._write_submission("code", SimpleNamespace(is_current=lambda: True)) is True
+    assert observed == [7]
+    assert stdin.writes == ["code\n"]
+
+
+def test_write_submission_handles_partial_blocked_and_interrupted_writes(monkeypatch):
+    """Nonblocking submission polls for room while checking admission ownership."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    lang = _language()
+    stdin = _Stdin()
+    lang.process = SimpleNamespace(stdin=stdin)
+    payload = "echo hi\n".encode()
+    write_outcomes = iter([2, BlockingIOError(), InterruptedError(), len(payload) - 2])
+    write_payloads = []
+    select_calls = []
+    blocking_calls = []
+
+    def fake_write(fd, data):
+        assert fd == 7
+        write_payloads.append(data)
+        outcome = next(write_outcomes)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(subprocess_language.os, "dup", lambda fd: fd)
+    monkeypatch.setattr(subprocess_language.os, "close", lambda fd: None)
+    monkeypatch.setattr(subprocess_language.os, "get_blocking", lambda fd: True)
+    monkeypatch.setattr(
+        subprocess_language.os,
+        "set_blocking",
+        lambda fd, blocking: blocking_calls.append((fd, blocking)),
+    )
+    monkeypatch.setattr(subprocess_language.os, "write", fake_write)
+    monkeypatch.setattr(
+        lang,
+        "_wait_writable",
+        lambda fd, timeout: select_calls.append((fd, timeout)),
+    )
+    admission = SimpleNamespace(is_current=lambda: True)
+    assert lang._write_submission("echo hi", admission) is True
+    assert blocking_calls == [(7, False), (7, True)]
+    assert select_calls == [(7, 0.05)]
+    assert [bytes(data) for data in write_payloads] == [
+        payload,
+        payload[2:],
+        payload[2:],
+        payload[2:],
+    ]
+
+
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="Windows treats a zero-byte pipe write as backpressure and retries",
+)
+def test_write_submission_revocation_and_incomplete_write(monkeypatch):
+    """Stale admission stops writing; zero-byte progress raises an OS error."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    lang = _language()
+    stdin = _Stdin()
+    lang.process = SimpleNamespace(stdin=stdin)
+    blocking_calls = []
+    monkeypatch.setattr(subprocess_language.os, "dup", lambda fd: fd)
+    monkeypatch.setattr(subprocess_language.os, "close", lambda fd: None)
+    monkeypatch.setattr(subprocess_language.os, "get_blocking", lambda fd: True)
+    monkeypatch.setattr(
+        subprocess_language.os,
+        "set_blocking",
+        lambda fd, blocking: blocking_calls.append((fd, blocking)),
+    )
+    monkeypatch.setattr(subprocess_language.os, "write", mock.Mock(return_value=1))
+    assert lang._write_submission("code", SimpleNamespace(is_current=lambda: False)) is False
+    assert blocking_calls == []
+    subprocess_language.os.write.assert_not_called()
+
+    monkeypatch.setattr(subprocess_language.os, "write", mock.Mock(return_value=0))
+    with pytest.raises(OSError, match="Incomplete stdin write"):
+        lang._write_submission("code", SimpleNamespace(is_current=lambda: True))
+    assert blocking_calls == [(7, False), (7, True)]
+
+
+def test_write_submission_ignores_restore_blocking_failure(monkeypatch):
+    """A descriptor restore failure does not discard an accepted submission."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    lang = _language()
+    stdin = _Stdin()
+    lang.process = SimpleNamespace(stdin=stdin)
+    monkeypatch.setattr(subprocess_language.os, "dup", lambda fd: fd)
+    monkeypatch.setattr(subprocess_language.os, "close", lambda fd: None)
+    monkeypatch.setattr(subprocess_language.os, "get_blocking", lambda fd: True)
+    calls = []
+
+    def set_blocking(fd, blocking):
+        calls.append((fd, blocking))
+        if blocking:
+            raise OSError("descriptor closed")
+
+    monkeypatch.setattr(subprocess_language.os, "set_blocking", set_blocking)
+    monkeypatch.setattr(subprocess_language.os, "write", lambda fd, data: len(data))
+    assert lang._write_submission("code", SimpleNamespace(is_current=lambda: True)) is True
+    assert calls == [(7, False), (7, True)]
+
+
+def test_streaming_admission_revocation_skips_submission_and_logs_verbose(monkeypatch):
+    """A revoked dispatch stops before clearing done or writing to stdin."""
+    lang = _with_process(_language())
+    lang.verbose = True
+    events = []
+
+    class Admission:
+        def dispatch(self, callback):
+            events.append("dispatch")
+            return False
+
+    lang.done.set()
+    assert list(lang._stream_processed_code("echo hi", Admission())) == []
+    assert events == ["dispatch"]
+    assert lang.done.is_set()
+
+    class AcceptedAdmission:
+        def dispatch(self, callback):
+            callback()
+            return True
+
+    lang._write_submission = mock.Mock(return_value=False)
+    assert list(lang._stream_processed_code("echo hi", AcceptedAdmission())) == []
+    assert lang._write_submission.call_count == 1
+    assert lang.process.stdin.write.call_count == 0
+
+
+def test_write_submission_pins_pipe_descriptor_and_closes_own_copy(monkeypatch):
+    """Writes use a duplicated descriptor so forgetting/copying cannot hit a reused fd."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    lang = _language()
+    stdin = _Stdin(fileno_value=7)
+    lang.process = SimpleNamespace(stdin=stdin)
+    calls = {"write": [], "close": [], "blocking": []}
+
+    monkeypatch.setattr(subprocess_language.os, "dup", lambda fd: 99)
+    monkeypatch.setattr(
+        subprocess_language.os, "close", lambda fd: calls["close"].append(fd)
+    )
+    monkeypatch.setattr(subprocess_language.os, "get_blocking", lambda fd: True)
+    monkeypatch.setattr(
+        subprocess_language.os,
+        "set_blocking",
+        lambda fd, blocking: calls["blocking"].append((fd, blocking)),
+    )
+
+    def fake_write(fd, data):
+        calls["write"].append((fd, bytes(data)))
+        return len(data)
+
+    monkeypatch.setattr(subprocess_language.os, "write", fake_write)
+    assert lang._write_submission("echo hi", SimpleNamespace(is_current=lambda: True))
+    assert calls["write"] == [(99, b"echo hi\n")]
+    assert calls["blocking"] == [(99, False), (99, True)]
+    assert calls["close"] == [99]
+
+
+def test_write_submission_activates_only_after_bytes_accepted(monkeypatch):
+    """A blocked first write stays revocable and does not activate the launch token."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    lang = _language()
+    lang.done.set()
+    stdin = _Stdin()
+    lang.process = SimpleNamespace(stdin=stdin)
+    events = []
+    outcomes = iter([BlockingIOError(), 2, len("code\n") - 2])
+
+    class Admission:
+        def _is_current_locked(self):
+            return True
+
+        def is_current(self):
+            return True
+
+        def _activate_locked(self):
+            events.append(("activated", lang.done.is_set()))
+
+    def fake_write(fd, data):
+        outcome = next(outcomes)
+        events.append(("write", None if lang.done.is_set() else "cleared"))
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(subprocess_language.os, "dup", lambda fd: 99)
+    monkeypatch.setattr(subprocess_language.os, "close", lambda fd: None)
+    monkeypatch.setattr(subprocess_language.os, "get_blocking", lambda fd: True)
+    monkeypatch.setattr(subprocess_language.os, "set_blocking", lambda fd, b: None)
+    monkeypatch.setattr(subprocess_language.os, "write", fake_write)
+    waits = []
+    monkeypatch.setattr(
+        lang,
+        "_wait_writable",
+        lambda fd, timeout: (
+            waits.append((fd, timeout)),
+            events.append(("wait", lang.done.is_set())),
+        ),
+    )
+
+    assert lang._write_submission(
+        "code", Admission(), clear_done=True
+    ) is True
+    # The attempted blocked write restores done, so the old completed state is
+    # never announced as absent before the new bytes are actually accepted.
+    assert waits == [(99, 0.05)]
+    assert events == [
+        ("write", "cleared"),
+        ("wait", True),
+        ("write", "cleared"),
+        ("activated", False),
+        ("write", "cleared"),
+    ]
+    assert not lang.done.is_set()
+
+
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="Windows waits without select.poll",
+)
+def test_wait_writable_prefers_poll_for_high_descriptors(monkeypatch):
+    """Writable waits use poll() where available instead of fd-limited select()."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    calls = []
+
+    class FakePoller:
+        def register(self, fd, events):
+            calls.append(("register", fd, events))
+
+        def poll(self, timeout):
+            calls.append(("poll", timeout))
+
+    monkeypatch.setattr(subprocess_language.select, "poll", lambda: FakePoller(), raising=False)
+    monkeypatch.setattr(subprocess_language.select, "POLLOUT", 17, raising=False)
+    monkeypatch.setattr(
+        subprocess_language.select,
+        "select",
+        lambda *args: (_ for _ in ()).throw(AssertionError("select must not run")),
+    )
+    subprocess_language.SubprocessLanguage._wait_writable(10000, 0.05)
+    assert calls == [
+        ("register", 10000, 17),
+        ("poll", 50),
+    ]
+
+
+def test_windows_zero_byte_write_waits_and_preserves_done(monkeypatch):
+    """A full Windows pipe reporting zero bytes waits instead of failing or activating."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    lang = _language()
+    lang.done.set()
+    stdin = _Stdin()
+    lang.process = SimpleNamespace(stdin=stdin)
+    payload = b"code\n"
+    writes = []
+    events = []
+
+    class Admission:
+        def _is_current_locked(self):
+            return True
+
+        def _activate_locked(self):
+            events.append(("activated", lang.done.is_set()))
+
+    def fake_write(fd, data):
+        assert lang.done.is_set() is False
+        writes.append((fd, bytes(data), lang.done.is_set()))
+        if len(writes) == 1:
+            return 0
+        return len(payload)
+
+    monkeypatch.setattr(subprocess_language.os, "name", "nt")
+    monkeypatch.setattr(subprocess_language.os, "dup", lambda fd: 99)
+    monkeypatch.setattr(subprocess_language.os, "close", lambda fd: None)
+    monkeypatch.setattr(subprocess_language.os, "get_blocking", lambda fd: True)
+    monkeypatch.setattr(subprocess_language.os, "set_blocking", lambda fd, b: None)
+    monkeypatch.setattr(subprocess_language.os, "write", fake_write)
+    waits = []
+
+    def fake_wait(fd, timeout):
+        waits.append((fd, timeout, lang.done.is_set()))
+
+    monkeypatch.setattr(lang, "_wait_writable", fake_wait)
+
+    assert lang._write_submission("code", Admission(), clear_done=True) is True
+    assert writes == [(99, payload, False), (99, payload, False)]
+    assert waits == [(99, 0.05, True)]
+    assert events == [("activated", False)]
+
+
+def test_buffered_submission_rechecks_owner_before_clearing_done(monkeypatch):
+    """Revocation after admission dispatch prevents buffered writes and done clearing."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    lang = _language()
+    lang.done.set()
+    stdin = _Stdin(fileno_error=ValueError("no fileno"))
+    lang.process = SimpleNamespace(stdin=stdin)
+
+    class RevokedBeforeBuffered:
+        checks = 0
+
+        def _is_current_locked(self):
+            self.checks += 1
+            return self.checks == 1
+
+    admission = RevokedBeforeBuffered()
+    monkeypatch.setattr(
+        subprocess_language.os,
+        "get_blocking",
+        lambda fd: (_ for _ in ()).throw(AssertionError("must not probe fd")),
+    )
+    assert lang._write_submission("code", admission, clear_done=True) is False
+    assert stdin.writes == []
+    assert stdin.flush_count == 0
+    assert lang.done.is_set()
+
+
+def test_buffered_submission_revocation_after_write_raises(monkeypatch):
+    """Buffered bytes cannot activate a launch revoked between write and activation."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    lang = _language()
+    lang.done.set()
+    stdin = _Stdin(fileno_error=ValueError("no fileno"))
+    lang.process = SimpleNamespace(stdin=stdin)
+
+    class RevokedAtActivation:
+        checks = 0
+
+        def _is_current_locked(self):
+            self.checks += 1
+            return self.checks < 3
+
+        def _activate_locked(self):
+            raise AssertionError("revoked owner must not activate")
+
+    monkeypatch.setattr(
+        subprocess_language.os,
+        "get_blocking",
+        lambda fd: (_ for _ in ()).throw(AssertionError("must not probe fd")),
+    )
+    with pytest.raises(OSError, match="launch was revoked"):
+        lang._write_submission("code", RevokedAtActivation(), clear_done=True)
+    assert stdin.writes == ["code\n"]
+    assert stdin.flush_count == 1
+
+
+def test_write_submission_interrupt_after_partial_write_discards_process(monkeypatch):
+    """Ctrl-C after stdin accepted bytes restarts the partially written process."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    lang = _language()
+    stdin = _Stdin()
+    lang.process = SimpleNamespace(stdin=stdin)
+    lang.start_process = mock.Mock()
+    writes = iter([2, KeyboardInterrupt()])
+
+    def fake_write(fd, data):
+        outcome = next(writes)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    class Admission:
+        def _is_current_locked(self):
+            return True
+
+        def is_current(self):
+            return True
+
+        def run_if_current(self, callback):
+            callback()
+            return True
+
+    monkeypatch.setattr(subprocess_language.os, "dup", lambda fd: fd)
+    monkeypatch.setattr(subprocess_language.os, "close", lambda fd: None)
+    monkeypatch.setattr(subprocess_language.os, "get_blocking", lambda fd: True)
+    monkeypatch.setattr(subprocess_language.os, "set_blocking", lambda fd, b: None)
+    monkeypatch.setattr(subprocess_language.os, "write", fake_write)
+
+    with pytest.raises(KeyboardInterrupt):
+        lang._write_submission("long code\n", Admission())
+
+    lang.start_process.assert_called_once_with()

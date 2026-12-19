@@ -7,6 +7,8 @@ import pytest
 from interpreter.core.utils.filesystem_path import (
     canonical_filesystem_path,
     filesystem_absolute_path,
+    require_traversable_directory,
+    tempfile_directory,
 )
 
 
@@ -108,3 +110,38 @@ def test_filesystem_absolute_path_anchors_windows_root_relative_to_current_drive
         result = filesystem_absolute_path(r"\history")
 
     assert result == r"C:\history"
+
+
+def test_require_traversable_directory_rejects_files_and_unsearchable_dirs(tmp_path):
+    """Path checks reject non-directories and directories without search permission."""
+    directory = tmp_path / "dir"
+    directory.mkdir()
+    assert require_traversable_directory(directory).st_mode
+
+    file_path = tmp_path / "file"
+    file_path.write_text("content")
+    with pytest.raises(NotADirectoryError):
+        require_traversable_directory(file_path)
+
+    with mock.patch(
+        "interpreter.core.utils.filesystem_path.os.name", "posix"
+    ), mock.patch(
+        "interpreter.core.utils.filesystem_path.os.access", return_value=False
+    ):
+        with pytest.raises(PermissionError):
+            require_traversable_directory(directory)
+
+
+def test_tempfile_directory_resolves_only_paths_containing_parent_reference(tmp_path):
+    """Paths with a parent segment are resolved while ordinary spellings stay unchanged."""
+    ordinary = str(tmp_path / "plain")
+    assert tempfile_directory(ordinary) == ordinary
+    with_dotdot = str(tmp_path / "sub" / ".." / "data")
+    assert tempfile_directory(with_dotdot) == os.path.realpath(with_dotdot)
+    backslash_spelling = r"folder\..\data"
+    if "\\" in (os.sep, os.altsep or ""):
+        assert tempfile_directory(backslash_spelling) == os.path.realpath(
+            backslash_spelling
+        )
+    else:
+        assert tempfile_directory(backslash_spelling) == backslash_spelling
