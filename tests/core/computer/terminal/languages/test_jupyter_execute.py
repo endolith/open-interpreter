@@ -359,3 +359,19 @@ def test_a_listener_from_a_superseded_generation_stops_consuming(monkeypatch):
     # Running the superseded listener returns at the generation check.
     targets[0]()
     lang.kc.iopub_channel.get_msg.assert_not_called()
+
+
+def test_begin_run_skips_submit_when_admission_is_revoked():
+    """A run whose admission is revoked before execute submits nothing to the kernel."""
+    lang = _language()
+
+    class RevokedAdmission:
+        def is_current(self):
+            return True
+
+        def dispatch(self, callback):
+            return False
+
+    assert list(lang.begin_run("x = 1", RevokedAdmission())) == []
+    lang.kc.execute.assert_not_called()
+    assert not getattr(lang, "listener_thread", None)

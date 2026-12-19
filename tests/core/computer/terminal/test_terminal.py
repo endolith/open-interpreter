@@ -1,3 +1,4 @@
+import threading
 from types import SimpleNamespace
 from unittest import mock
 
@@ -543,3 +544,91 @@ def test_unstarted_stream_throw_revokes_pending_token():
         stream.throw(ValueError("boom"))
 
     assert terminal._pending_run_tokens == {}
+
+
+def test_begin_run_dispatch_is_acknowledged_before_reset_lock_released():
+    """Reset waits for backend dispatch on a claimed run instead of racing it."""
+    terminal = Terminal(computer=_bare_computer())
+    dispatch_started = threading.Event()
+    allow_dispatch = threading.Event()
+    reset_done = threading.Event()
+    events = []
+
+    class SlowRuntime:
+        def begin_run(self, code, admission):
+            def start_backend():
+                events.append("start")
+                dispatch_started.set()
+                assert allow_dispatch.wait(2)
+                events.append("started")
+
+            assert admission.dispatch(start_backend)
+            return iter(())
+
+        def stop(self):
+            pass
+
+        def terminate(self):
+            events.append("terminate")
+
+    terminal._active_languages["fake"] = SlowRuntime()
+    stream = terminal._streaming_run("fake", "x", display=False)
+    worker = threading.Thread(target=lambda: list(stream))
+    worker.start()
+    assert dispatch_started.wait(2)
+
+    def reset():
+        terminal.terminate()
+        reset_done.set()
+
+    reset_thread = threading.Thread(target=reset)
+    reset_thread.start()
+    assert not reset_done.wait(0.1)
+    assert "terminate" not in events
+    allow_dispatch.set()
+    assert reset_done.wait(2)
+    worker.join(2)
+    reset_thread.join(2)
+
+    assert events == ["start", "started", "terminate"]
+
+
+def test_streaming_python_initialization_runs_outside_lock_and_reset_revokes_run():
+    """A blocked skill import cannot hold the reset lock or submit its main run."""
+    computer = _bare_computer(import_skills=True)
+    import_started = threading.Event()
+    allow_import = threading.Event()
+
+    def import_skills():
+        import_started.set()
+        assert allow_import.wait(2)
+
+    computer.skills.import_skills = import_skills
+    terminal = Terminal(computer=computer)
+    submitted = []
+
+    def run(code):
+        submitted.append(code)
+        yield {"type": "console", "format": "output", "content": "ran"}
+
+    runtime = SimpleNamespace(
+        run=run, stop=mock.Mock(), terminate=mock.Mock()
+    )
+    terminal._active_languages["python"] = runtime
+    stream = terminal.run("python", "1+1", stream=True)
+    chunks = []
+    worker = threading.Thread(target=lambda: chunks.extend(stream))
+    worker.start()
+    assert import_started.wait(2)
+
+    reset_thread = threading.Thread(target=terminal.terminate)
+    reset_thread.start()
+    reset_thread.join(2)
+    assert not reset_thread.is_alive()
+    assert terminal._pending_run_tokens == {}
+    allow_import.set()
+    worker.join(2)
+
+    assert chunks == []
+    assert submitted == []
+    runtime.terminate.assert_called_once_with()

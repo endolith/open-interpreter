@@ -168,7 +168,17 @@ import matplotlib.pyplot as plt
         self.terminate()
 
     def run(self, code):
+        return self._run(code, None)
+
+    def begin_run(self, code, admission):
+        return self._run(code, admission)
+
+    def _run(self, code, admission):
+        if admission is not None and not admission.is_current():
+            return
         while not self.kc.is_alive():
+            if admission is not None and not admission.is_current():
+                return
             time.sleep(0.1)
 
         self.last_output_time = time.time()
@@ -206,7 +216,16 @@ import matplotlib.pyplot as plt
                 # cancelled. The interrupt has to reach the handler below.
                 preprocessed_code = code
             message_queue = queue.Queue()
-            self._execute_code(preprocessed_code, message_queue)
+            if admission is None:
+                executed = self._execute_code(preprocessed_code, message_queue)
+            else:
+                executed = self._execute_code(
+                    preprocessed_code, message_queue, admission=admission
+                )
+            if executed is False:
+                return
+            if admission is not None and not admission.is_current():
+                return
             yield from self._capture_output(message_queue)
         except GeneratorExit:
             raise  # gotta pass this up!
@@ -228,7 +247,7 @@ import matplotlib.pyplot as plt
             content = traceback.format_exc()
             yield {"type": "console", "format": "output", "content": content}
 
-    def _execute_code(self, code, message_queue):
+    def _execute_code(self, code, message_queue, admission=None):
         # An earlier run's listener may still be alive if its generator was
         # abandoned before it exited. It reads the same iopub channel, so
         # stop and join it first — otherwise it would steal this run's
@@ -263,19 +282,13 @@ import matplotlib.pyplot as plt
         self._listener_generation = generation
         self._request_submitted = False
         self._listener_started = False
+        request = {}
 
-        # Send the request first so its message id is known before anything
-        # listens. Every iopub message carries the id of the request that
-        # caused it in parent_header, which is the only way to tell this
-        # execution's output from an earlier one's.
-        execution_id = self.kc.execute(code)
-        self._request_submitted = True
-        self._execution_id = execution_id
-
-        def iopub_message_listener(execution_id=execution_id, generation=generation):
-            # Bound as defaults so this listener always filters against the
+        def iopub_message_listener():
+            # Captured per request so this listener always filters against the
             # request id from its own execute call, even if a later run
             # overwrites self._execution_id.
+            execution_id = request["execution_id"]
             max_retries = 100
             while True:
                 if generation != self._listener_generation:
@@ -412,15 +425,30 @@ import matplotlib.pyplot as plt
                 elif msg["msg_type"] in ["display_data", "execute_result"]:
                     message_queue.put(_display_data_chunk(content["data"]))
 
-        self.listener_thread = threading.Thread(target=iopub_message_listener)
-        # self.listener_thread.daemon = True
-        self.listener_thread.start()
-        self._listener_started = True
+        def submit_request():
+            # Send the request first so its message id is known before
+            # anything listens. Starting the listener in the same admission
+            # callback keeps reset from terminating between submit and listen.
+            request["execution_id"] = self.kc.execute(code)
+            self._request_submitted = True
+            self._execution_id = request["execution_id"]
+            self.listener_thread = threading.Thread(
+                target=iopub_message_listener
+            )
+            # self.listener_thread.daemon = True
+            self.listener_thread.start()
+            self._listener_started = True
+
+        if admission is None:
+            submit_request()
+        elif not admission.dispatch(submit_request):
+            return False
 
         if DEBUG_MODE:
             print(
                 "thread is on:", self.listener_thread.is_alive(), self.listener_thread
             )
+        return True
 
     def detect_active_line(self, line):
         if "##active_line" in line:

@@ -53,6 +53,35 @@ def _terminate_live_terminals():
 atexit.register(_terminate_live_terminals)
 
 
+class _RunAdmission:
+    """Atomically verify a run still owns its runtime before backend dispatch."""
+
+    def __init__(self, terminal, language, runtime, run_token):
+        self._terminal = terminal
+        self._language = language
+        self._runtime = runtime
+        self._run_token = run_token
+
+    def _is_current_locked(self):
+        terminal = self._terminal
+        return (
+            terminal._active_languages.get(self._language) is self._runtime
+            and terminal._active_run_tokens.get(self._language) is self._run_token
+        )
+
+    def is_current(self):
+        with self._terminal._run_lock:
+            return self._is_current_locked()
+
+    def dispatch(self, callback):
+        """Run callback under the launch lock only while this run still owns it."""
+        with self._terminal._run_lock:
+            if not self._is_current_locked():
+                return False
+            callback()
+            return True
+
+
 class _PreparedRun:
     """Iterator wrapper that revokes its pending launch token even if never started."""
 
@@ -176,27 +205,13 @@ class Terminal:
             else:
                 return [{"type": "console", "format": "output", "content": f"Failed to install package {package}."}]
 
-        if language == "python":
-            if (
-                self.computer.import_computer_api
-                and not self.computer._has_imported_computer_api
-                and "computer" in code
-                and os.getenv("INTERPRETER_COMPUTER_API", "True") != "False"
-            ):
-                self.computer._has_imported_computer_api = True
-                # Give it access to the computer via Python
-                time.sleep(0.5)
-                self.computer.run(
-                    language="python",
-                    code=import_computer_api_code,
-                    display=self.computer.verbose,
-                )
-
-            if self.computer.import_skills and not self.computer._has_imported_skills:
-                self.computer._has_imported_skills = True
-                self.computer.skills.import_skills()
+        initializations = self._python_initializations(language, code)
 
         if stream == False:
+            for flag_name, _ in initializations:
+                setattr(self.computer, flag_name, True)
+            for _, initialize in initializations:
+                initialize()
             # If stream == False, *pull* from _streaming_run.
             output_messages = []
             for chunk in self._streaming_run(language, code, display=display):
@@ -213,10 +228,44 @@ class Terminal:
             return output_messages
 
         elif stream == True:
-            # If stream == True, replace this with _streaming_run.
+            # Automatic Python setup can block (for example a skill import
+            # waiting on the kernel), so a streaming launch defers it until
+            # consumption can register and recheck the run's reset token.
+            if initializations:
+                return self._streaming_run(
+                    language, code, display=display, initializations=initializations
+                )
             return self._streaming_run(language, code, display=display)
 
-    def _streaming_run(self, language, code, display=False):
+    def _python_initializations(self, language, code):
+        if language != "python":
+            return []
+        initializations = []
+        if (
+            self.computer.import_computer_api
+            and not self.computer._has_imported_computer_api
+            and "computer" in code
+            and os.getenv("INTERPRETER_COMPUTER_API", "True") != "False"
+        ):
+            def import_computer_api():
+                # Give it access to the computer via Python
+                time.sleep(0.5)
+                self.computer.run(
+                    language="python",
+                    code=import_computer_api_code,
+                    display=self.computer.verbose,
+                )
+
+            initializations.append(
+                ("_has_imported_computer_api", import_computer_api)
+            )
+        if self.computer.import_skills and not self.computer._has_imported_skills:
+            initializations.append(
+                ("_has_imported_skills", self.computer.skills.import_skills)
+            )
+        return initializations
+
+    def _streaming_run(self, language, code, display=False, initializations=None):
         with self._run_lock:
             if language not in self._active_languages:
                 # Get the language. Pass in self.computer *if it takes a single argument*
@@ -238,24 +287,64 @@ class Terminal:
                     if not pending:
                         self._pending_run_tokens.pop(language, None)
 
-        def consume():
+        def launch_is_prepared():
             with self._run_lock:
                 pending = self._pending_run_tokens.get(language)
-                launch_valid = (
+                return (
                     pending is not None
                     and pending.get(run_token) is runtime
                     and self._active_languages.get(language) is runtime
                 )
-                if pending is not None:
-                    pending.pop(run_token, None)
-                    if not pending:
-                        self._pending_run_tokens.pop(language, None)
-                if launch_valid:
-                    self._active_run_tokens[language] = run_token
-            if not launch_valid:
-                return
+
+        def consume():
+            claimed = False
             try:
-                for chunk in runtime.run(code):
+                serialized_initializations = []
+                with self._run_lock:
+                    if initializations and not launch_is_prepared():
+                        return
+                    # Mark both automatic initializers before either runs: the
+                    # computer-API import calls back into Terminal.run, and
+                    # must not recurse into the other initializer.
+                    for flag_name, initialize in initializations or ():
+                        if getattr(self.computer, flag_name):
+                            continue
+                        setattr(self.computer, flag_name, True)
+                        serialized_initializations.append(initialize)
+                for initialize in serialized_initializations:
+                    # Initialization can block on the Python runtime. Run it
+                    # outside the lock so reset can still terminate the kernel.
+                    if not launch_is_prepared():
+                        return
+                    initialize()
+
+                with self._run_lock:
+                    pending = self._pending_run_tokens.get(language)
+                    launch_valid = (
+                        pending is not None
+                        and pending.get(run_token) is runtime
+                        and self._active_languages.get(language) is runtime
+                    )
+                    if pending is not None:
+                        pending.pop(run_token, None)
+                        if not pending:
+                            self._pending_run_tokens.pop(language, None)
+                    if launch_valid:
+                        self._active_run_tokens[language] = run_token
+                        claimed = True
+                        admission = _RunAdmission(
+                            self, language, runtime, run_token
+                        )
+                        starter = getattr(runtime, "begin_run", None)
+                        if callable(starter):
+                            runtime_stream = starter(code, admission)
+                        else:
+                            runtime_stream = runtime.run(code)
+                        runtime_iterator = iter(runtime_stream)
+                if not launch_valid:
+                    return
+
+                for chunk in runtime_iterator:
                     # self.format_to_recipient can format some messages as having a certain recipient.
                     # Here we add that to the LMC messages:
                     if chunk["type"] == "console" and chunk.get("format") == "output":
@@ -286,15 +375,19 @@ class Terminal:
                 # Only stop the runtime this run owns. A stale response stream
                 # closing after a replacement started must not interrupt it, and a
                 # reset may already have terminated and removed the runtime.
-                with self._run_lock:
-                    if self._active_run_tokens.get(language) is run_token:
-                        current_runtime = self._active_languages.get(language)
-                        if current_runtime is not None:
-                            current_runtime.stop()
+                if claimed:
+                    with self._run_lock:
+                        if self._active_run_tokens.get(language) is run_token:
+                            current_runtime = self._active_languages.get(language)
+                            if current_runtime is not None:
+                                current_runtime.stop()
             finally:
-                with self._run_lock:
-                    if self._active_run_tokens.get(language) is run_token:
-                        self._active_run_tokens.pop(language, None)
+                if claimed:
+                    with self._run_lock:
+                        if self._active_run_tokens.get(language) is run_token:
+                            self._active_run_tokens.pop(language, None)
+                else:
+                    discard_pending()
 
         return _PreparedRun(consume(), discard_pending)
 
