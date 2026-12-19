@@ -1830,3 +1830,28 @@ def test_auxiliary_title_request_clamps_invalid_configured_cap_locally(capsys):
     assert "Warning" not in capsys.readouterr().out
     assert llm.max_tokens == 5000
     assert captured["params"]["max_tokens"] <= 800
+
+
+def test_auxiliary_title_request_propagates_trim_keyboard_interrupt():
+    """Ctrl-C during fallback prompt trimming is not swallowed as a trim failure."""
+    interp = _interp()
+    llm = Llm(interp)
+    llm._is_loaded = True
+    llm.supports_functions = False
+    llm.supports_vision = False
+    llm.context_window = None
+    llm.max_tokens = None
+    runner = mock.Mock(return_value=iter(()))
+
+    with mock.patch(
+        "interpreter.core.llm.llm.tt.trim", side_effect=KeyboardInterrupt
+    ), mock.patch(
+        "interpreter.core.llm.llm.convert_to_openai_messages",
+        side_effect=lambda msgs, **kwargs: msgs,
+    ), mock.patch(
+        "interpreter.core.llm.llm.run_text_llm", runner
+    ):
+        with pytest.raises(KeyboardInterrupt):
+            _run_title(llm, _MESSAGES)
+
+    runner.assert_not_called()

@@ -796,3 +796,22 @@ def test_handle_rename_conversation_honors_exception_rename_committed():
     magic_commands.handle_rename_conversation(interpreter, "My title")
 
     interpreter.display_message.assert_not_called()
+
+
+def test_handle_rename_conversation_survives_interrupt_during_trailing_print(
+    monkeypatch,
+):
+    """Ctrl-C during the cosmetic newline after a rename does not escape %rename."""
+    interpreter = _interpreter(
+        rename_conversation_file_from_llm_title=mock.Mock()
+    )
+
+    def interrupt_print(*_args, **_kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("builtins.print", interrupt_print)
+    magic_commands.handle_rename_conversation(interpreter, "My title")
+
+    interpreter.rename_conversation_file_from_llm_title.assert_called_once_with(
+        manual_title="My title"
+    )

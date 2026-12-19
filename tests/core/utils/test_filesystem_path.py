@@ -1,7 +1,13 @@
+import os
 from types import SimpleNamespace
 from unittest import mock
 
-from interpreter.core.utils.filesystem_path import filesystem_absolute_path
+import pytest
+
+from interpreter.core.utils.filesystem_path import (
+    canonical_filesystem_path,
+    filesystem_absolute_path,
+)
 
 
 def test_filesystem_absolute_path_resolves_drive_relative_path_at_capture():
@@ -44,3 +50,19 @@ def test_filesystem_absolute_path_keeps_fully_qualified_path_unchanged():
         result = filesystem_absolute_path(r"C:\work\history")
 
     assert result == r"C:\work\history"
+
+
+def test_canonical_filesystem_path_resolves_directory_without_leaf(tmp_path):
+    """A directory path resolves its symlinked spelling when no final name follows."""
+    target = tmp_path / "real"
+    target.mkdir()
+    link = tmp_path / "link"
+    try:
+        os.symlink(target, link, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("directory symlinks unavailable on this platform")
+
+    result = canonical_filesystem_path(str(link) + os.sep)
+
+    assert result == os.path.realpath(str(link) + os.sep)
+    assert result == str(target.resolve())
