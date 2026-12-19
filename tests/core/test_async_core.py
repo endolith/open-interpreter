@@ -663,6 +663,24 @@ class TestAsyncInputLifecycle(TestCase):
 
         self.assertEqual(self.interpreter.messages, [])
 
+    def test_command_removal_preserves_transcript_list_identity(self):
+        """Consuming a command keeps the transcript object active streams guard.
+
+        A pending-code stream compares the live transcript by identity before it
+        executes code. Removing the trailing ``go`` command must mutate that
+        transcript rather than replacing it with a copy.
+        """
+        transcript = self.interpreter.messages
+
+        self._feed(
+            {"role": "user", "type": "command", "start": True},
+            {"type": "command", "content": "stop"},
+            {"type": "command", "end": True},
+        )
+
+        self.assertIs(self.interpreter.messages, transcript)
+        self.assertEqual(transcript, [])
+
     def test_failed_approval_stays_silent_without_an_output_queue(self):
         """A refused go emits nothing and raises nothing when no queue exists.
 

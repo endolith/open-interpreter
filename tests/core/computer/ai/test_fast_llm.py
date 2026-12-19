@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from interpreter import OpenInterpreter
 from interpreter.core.computer.ai.ai import fast_llm
 
 
@@ -47,3 +48,36 @@ def test_fast_llm_propagates_run_exception():
 
     assert llm.interpreter.messages == ["old"]
     assert llm.interpreter.system_message == "old_sys"
+
+
+def test_fast_llm_drains_a_fenced_summary_in_plain_text_mode():
+    """Summaries drain past a fenced block without treating prose as code."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.messages = ["old"]
+    llm = interpreter.llm
+    llm.supports_functions = True
+    llm.supports_vision = False
+    llm._is_loaded = True
+    llm.max_budget = 0
+    llm.execution_instructions = "DO NOT EXECUTE IN A SUMMARY"
+    captured = {}
+
+    def completions(**params):
+        captured.update(params)
+        yield {
+            "choices": [{"delta": {"content": "Intro\n```text\nbody\n```\n"}, "finish_reason": None}]
+        }
+        yield {
+            "choices": [{"delta": {"content": "Conclusion"}, "finish_reason": "stop"}]
+        }
+
+    llm.completions = completions
+    summary = fast_llm(llm, "summarize", "user text")
+
+    assert summary == "Intro\n```text\nbody\n```\nConclusion"
+    assert "tools" not in captured
+    assert all(
+        llm.execution_instructions not in str(message.get("content", ""))
+        for message in captured["messages"]
+    )
+    assert interpreter.messages == ["old"]

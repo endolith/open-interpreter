@@ -3,6 +3,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 import tiktoken
 
+from ...llm.llm import _plain_text_request_context
+
 
 def split_into_chunks(text, tokens, llm, overlap):
     """Split text into token-sized windows that overlap by ``overlap`` tokens.
@@ -101,7 +103,8 @@ def fast_llm(llm, system_message, user_message):
         {"role": "system", "type": "message", "content": system_message},
         {"role": "user", "type": "message", "content": user_message},
     ]
-    response = list(llm.run(messages))
+    with _plain_text_request_context():
+        response = list(llm.run(messages))
     return "".join(
         chunk.get("content") or ""
         for chunk in response

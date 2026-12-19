@@ -699,3 +699,46 @@ def test_wait_keeps_accepted_result_when_rejections_fill_rejected_store():
     ]
     assert oi._conversation_owner is owner
     assert oi.responding is True
+
+
+def test_wait_restores_claimed_outcomes_when_join_is_interrupted():
+    """An interrupt during join must not consume a completed accepted result."""
+    oi = OpenInterpreter(conversation_history=False, offline=True)
+    oi.responding = False
+    reply = [{"role": "assistant", "type": "message", "content": "saved"}]
+
+    class InterruptJoinOnce:
+        def __init__(self):
+            self.calls = 0
+
+        def join(self):
+            self.calls += 1
+            if self.calls == 1:
+                raise KeyboardInterrupt
+
+    worker = InterruptJoinOnce()
+    done = {
+        "sequence": 1,
+        "accepted": True,
+        "thread": object(),
+        "record": {"result": reply},
+    }
+    pending = {
+        "sequence": 2,
+        "accepted": False,
+        "thread": worker,
+        "record": {"result": ["other"]},
+    }
+    oi._pending_chat_sequence = 2
+    oi._pending_chat_accepted_outcomes = deque(
+        [done], maxlen=_PENDING_CHAT_COMPLETED_OUTCOMES
+    )
+    oi._pending_chat_workers = [pending]
+
+    with pytest.raises(KeyboardInterrupt):
+        oi.wait()
+
+    assert list(oi._pending_chat_accepted_outcomes) == [done]
+    assert oi._pending_chat_thread is done["thread"]
+    assert oi.wait() == reply
+    assert worker.calls == 2

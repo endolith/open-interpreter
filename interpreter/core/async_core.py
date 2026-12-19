@@ -163,7 +163,7 @@ class AsyncInterpreter(OpenInterpreter):
             # But first, process any commands.
             if self.messages[-1].get("type") == "command":
                 command = self.messages[-1]["content"]
-                self.messages = self.messages[:-1]
+                self.messages.pop()
 
                 if command == "stop":
                     # Any start flag would have stopped it a moment ago, but to be sure:
@@ -1185,7 +1185,7 @@ def create_router(async_interpreter):
                 if last_message.content == "{START}":
                     if async_interpreter.messages[-1]["content"] == "{START}":
                         # Remove that {START} message that would have just been added
-                        async_interpreter.messages = async_interpreter.messages[:-1]
+                        async_interpreter.messages.pop()
                     last_start_time = time.time()
                     if (
                         async_interpreter.messages
@@ -1206,7 +1206,7 @@ def create_router(async_interpreter):
                 if last_message.content == "{START}":
                     # This just sometimes happens I guess
                     # Remove that {START} message that would have just been added
-                    async_interpreter.messages = async_interpreter.messages[:-1]
+                    async_interpreter.messages.pop()
                     return
 
         async_interpreter.stop_event.set()

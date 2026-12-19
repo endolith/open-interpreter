@@ -452,7 +452,10 @@ def test_conversation_navigator_rejects_symlink_selection(tmp_path):
         json.dumps([{"role": "user", "type": "message", "content": "hi"}])
     )
     link = conv_dir / "link__2024.json"
-    os.symlink(target, link)
+    try:
+        os.symlink(target, link)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"symlinks unavailable on this platform: {exc}")
     interpreter = SimpleNamespace(
         display_message=mock.Mock(),
         messages=[],
@@ -534,3 +537,62 @@ def test_conversation_navigator_keeps_selected_directory_after_cwd_change(
     stat = os.stat(path)
     assert interpreter._conversation_file_identity == (stat.st_dev, stat.st_ino)
     interpreter.chat.assert_called_once()
+
+
+def test_conversation_navigator_rejects_a_symlink_swapped_after_islink(tmp_path):
+    """O_NOFOLLOW rejects a symlink swapped in between the link check and open."""
+    conv_dir = tmp_path / "conversations"
+    conv_dir.mkdir()
+    target = conv_dir / "real__2024.json"
+    target.write_text(json.dumps([{"role": "user", "type": "message", "content": "hi"}]))
+    link = conv_dir / "test_chat__2024.json"
+    try:
+        os.symlink(target, link)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"symlinks unavailable on this platform: {exc}")
+    interpreter = SimpleNamespace(
+        display_message=mock.Mock(),
+        messages=[],
+        chat=mock.Mock(),
+        conversation_filename=None,
+        _conversation_title_upgraded=False,
+        _conversation_lock=threading.RLock(),
+    )
+    real_islink = os.path.islink
+    calls = {"n": 0}
+
+    def report_regular_once(path):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return False
+        return real_islink(path)
+
+    prompts = {"n": 0}
+
+    def prompt(_questions):
+        prompts["n"] += 1
+        if prompts["n"] == 1:
+            return {"name": "test chat... (2024)"}
+        return None
+
+    with mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.get_storage_path",
+        return_value=str(conv_dir),
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.os.path.islink",
+        side_effect=report_regular_once,
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.inquirer.prompt",
+        side_effect=prompt,
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.render_past_conversation"
+    ):
+        conversation_navigator(interpreter)
+
+    assert prompts["n"] == 2
+    assert interpreter.messages == []
+    interpreter.chat.assert_not_called()
+    assert any(
+        "symbolic link" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )

@@ -1413,3 +1413,44 @@ def test_provider_failure_rolls_back_message_with_uncopyable_metadata():
     assert interpreter.messages[-1] is original
     assert original["content"] == "hello"
     assert original["metadata"] is metadata
+
+
+@pytest.mark.parametrize("change", ["owner", "transcript", "message"])
+def test_stale_stream_skips_pending_code_normalization(change):
+    """A reset between pending-code selection and normalization stops mutation."""
+    interpreter = _code_interpreter(language="py", code="x = 1")
+    code = interpreter.messages[0]
+    owner_a = SimpleNamespace(response_cancelled=False, response_failed=False)
+    owner_b = SimpleNamespace(response_cancelled=False, response_failed=False)
+    interpreter._conversation_owner = owner_a
+
+    class ResetOnNormalizationLock:
+        def __init__(self):
+            self.entries = 0
+            self.lock = threading.RLock()
+
+        def __enter__(self):
+            self.entries += 1
+            if self.entries == 3:
+                if change == "owner":
+                    interpreter._conversation_owner = owner_b
+                elif change == "transcript":
+                    interpreter.messages = [code]
+                else:
+                    interpreter.messages[-1] = {
+                        **code,
+                        "content": "replacement",
+                    }
+            self.lock.acquire()
+            return self
+
+        def __exit__(self, *exc_info):
+            self.lock.release()
+
+    interpreter._conversation_lock = ResetOnNormalizationLock()
+    result = list(respond(interpreter))
+
+    assert result == []
+    assert code["format"] == "py"
+    assert code["content"] == "x = 1"
+    assert interpreter._conversation_owner is (owner_b if change == "owner" else owner_a)
