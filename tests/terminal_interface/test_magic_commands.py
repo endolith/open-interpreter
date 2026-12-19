@@ -1005,6 +1005,14 @@ def test_save_message_pins_symlinked_directory_during_dump(tmp_path):
         interpreter.messages
     )
     assert not (dir_b / "export.json").exists()
+    assert any(
+        os.path.realpath(dir_a / "export.json") in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
+    assert not any(
+        os.path.realpath(link / "export.json") in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
     assert list(dir_a.glob("*.reserve")) == []
     assert list(dir_b.glob("*.reserve")) == []
 
@@ -1092,6 +1100,131 @@ def test_save_message_updates_active_identity_only_for_matching_target(tmp_path)
     other = tmp_path / "other.json"
     magic_commands.handle_save_message(interpreter, str(other))
     assert interpreter._conversation_file_identity == new_identity
+
+
+def test_save_message_rejects_untraversable_missing_parent(tmp_path):
+    """%save_message must not let a missing path component collapse away."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "saved"}]
+    path = tmp_path / "missing" / ".." / "export.json"
+    assert not path.parent.exists()
+
+    magic_commands.handle_save_message(interpreter, str(path))
+
+    assert not (tmp_path / "export.json").exists()
+    assert list(tmp_path.glob("*.reserve")) == []
+    assert any(
+        "Could not export messages" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
+
+
+def test_save_message_reconciles_active_identity_if_replace_is_interrupted(tmp_path):
+    """Ctrl-C after os.replace commits still updates the active conversation identity."""
+    name = "chat__January_01_2025_12-00-00.json"
+    active = tmp_path / name
+    active.write_text("[]", encoding="utf-8")
+    interpreter = OpenInterpreter(conversation_history=True, offline=True)
+    interpreter.conversation_history_path = str(tmp_path)
+    interpreter.conversation_filename = name
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "saved"}]
+    old_stat = active.stat()
+    old_identity = (old_stat.st_dev, old_stat.st_ino)
+    real_replace = magic_commands.os.replace
+
+    def replace_then_interrupt(source, destination):
+        real_replace(source, destination)
+        raise KeyboardInterrupt
+
+    with mock.patch.object(
+        magic_commands.os, "replace", side_effect=replace_then_interrupt
+    ):
+        with pytest.raises(KeyboardInterrupt):
+            magic_commands.handle_save_message(interpreter, str(active))
+
+    new_stat = active.stat()
+    new_identity = (new_stat.st_dev, new_stat.st_ino)
+    assert new_identity != old_identity
+    assert interpreter._conversation_file_identity == new_identity
+    assert json.loads(active.read_text(encoding="utf-8")) == interpreter.messages
+    assert list(tmp_path.glob("*.reserve")) == []
+    assert list(tmp_path.glob(".tmp-*")) == []
+
+
+def test_save_message_preserves_acl_of_replaced_target(tmp_path):
+    """An atomic export copies ACL grants from the existing target inode."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "saved"}]
+    path = tmp_path / "export.json"
+    path.write_text("old", encoding="utf-8")
+    calls = []
+
+    def fake_setxattr(target, name, value, *args, **kwargs):
+        calls.append((str(target), name, value))
+
+    with mock.patch.object(
+        magic_commands.os,
+        "listxattr",
+        return_value=["system.posix_acl_access", "user.other"],
+        create=True,
+    ), mock.patch.object(
+        magic_commands.os,
+        "getxattr",
+        side_effect=lambda target, name, **_kwargs: b"acl-bytes"
+        if name == "system.posix_acl_access"
+        else b"user",
+        create=True,
+    ), mock.patch.object(
+        magic_commands.os,
+        "setxattr",
+        side_effect=fake_setxattr,
+        create=True,
+    ):
+        magic_commands.handle_save_message(interpreter, str(path))
+
+    assert calls
+    assert calls[-1][0] != str(path)
+    assert calls[-1][0].startswith(str(path.parent / ".tmp-"))
+    assert calls[-1][1:] == ("system.posix_acl_access", b"acl-bytes")
+    assert json.loads(path.read_text(encoding="utf-8")) == interpreter.messages
+
+
+def test_save_message_refuses_target_whose_acl_cannot_be_preserved(tmp_path):
+    """If named grants cannot be copied, export leaves the target untouched."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    path = tmp_path / "export.json"
+    path.write_text("old", encoding="utf-8")
+
+    with mock.patch.object(
+        magic_commands.os,
+        "listxattr",
+        return_value=["system.posix_acl_access"],
+        create=True,
+    ), mock.patch.object(
+        magic_commands.os,
+        "getxattr",
+        return_value=b"acl-bytes",
+        create=True,
+    ), mock.patch.object(
+        magic_commands.os,
+        "setxattr",
+        side_effect=PermissionError("cannot set ACL"),
+        create=True,
+    ):
+        magic_commands.handle_save_message(interpreter, str(path))
+
+    assert path.read_text(encoding="utf-8") == "old"
+    assert list(tmp_path.glob("*.reserve")) == []
+    assert list(tmp_path.glob(".tmp-*")) == []
+    assert any(
+        "ACL" in call.args[0] and "not overwriting" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
 
 
 @pytest.mark.parametrize("mode", ["owned", "plain", "no-content"])

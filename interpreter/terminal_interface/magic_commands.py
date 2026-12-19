@@ -1,5 +1,6 @@
 import contextlib
 import contextvars
+import errno
 import json
 import os
 import subprocess
@@ -11,6 +12,7 @@ from datetime import datetime
 from ..core.utils.filesystem_path import (
     filesystem_absolute_path,
     replacement_file_mode,
+    require_traversable_directory,
     tempfile_directory,
 )
 from ..core.utils.system_debug_info import system_info
@@ -22,6 +24,45 @@ from .utils.export_to_markdown import export_to_markdown
 _conversation_rename_state = contextvars.ContextVar(
     "conversation_rename_state", default=None
 )
+
+
+def _copy_export_acl(existing_path, temp_path):
+    """Preserve named ACL grants when an export replaces an existing file.
+
+    ``os.replace`` publishes a fresh inode, so copying only mode bits drops
+    POSIX ACL entries. Copy ACL attributes before publication; if an existing
+    ACL cannot be transferred, fail before replacing the target.
+    """
+    listxattr = getattr(os, "listxattr", None)
+    getxattr = getattr(os, "getxattr", None)
+    setxattr = getattr(os, "setxattr", None)
+    if listxattr is None or getxattr is None or setxattr is None:
+        return
+    try:
+        try:
+            names = listxattr(existing_path, follow_symlinks=False)
+        except TypeError:
+            names = listxattr(existing_path)
+    except OSError as exc:
+        if exc.errno in (errno.EINVAL, errno.ENODATA, errno.ENOTSUP):
+            return
+        raise
+    for name in names:
+        if "acl" not in name.lower():
+            continue
+        try:
+            try:
+                value = getxattr(existing_path, name, follow_symlinks=False)
+            except TypeError:
+                value = getxattr(existing_path, name)
+            try:
+                setxattr(temp_path, name, value, follow_symlinks=False)
+            except TypeError:
+                setxattr(temp_path, name, value)
+        except OSError as exc:
+            if exc.errno == errno.ENODATA:
+                continue
+            raise
 
 
 def handle_undo(self, arguments):
@@ -188,9 +229,23 @@ def handle_save_message(self, json_path):
     # temp file and publication to another folder.
     if os.path.islink(export_path):
         export_path = os.path.realpath(export_path)
-    export_directory = os.path.realpath(os.path.dirname(export_path))
+    export_directory = os.path.dirname(export_path)
+    try:
+        require_traversable_directory(export_directory)
+    except OSError as exc:
+        self.display_message(
+            f"> Could not export messages to {export_path}: {exc}"
+        )
+        return
+    export_directory = os.path.realpath(export_directory)
     export_path = os.path.join(export_directory, os.path.basename(export_path))
-    reservation_path = reserve(export_path)
+    try:
+        reservation_path = reserve(export_path)
+    except OSError as exc:
+        self.display_message(
+            f"> Could not export messages to {export_path}: {exc}"
+        )
+        return
     if reservation_path is None:
         self.display_message(
             "> Export target is being written by another process; choose a "
@@ -199,6 +254,8 @@ def handle_save_message(self, json_path):
         return
     reservation_content = None
     temp_path = None
+    staged_identity = None
+    existing_identity = None
     try:
         reservation_content = getattr(reservation_path, "content", None)
         if reservation_content is None:
@@ -220,8 +277,8 @@ def handle_save_message(self, json_path):
                 json.dump(self.messages, f, indent=2)
                 temp_stat = os.fstat(f.fileno())
             file_identity = (temp_stat.st_dev, temp_stat.st_ino)
+            staged_identity = file_identity
             existing_stat = None
-            existing_identity = None
             if os.path.lexists(export_path):
                 existing_stat = os.stat(export_path)
                 existing_identity = (existing_stat.st_dev, existing_stat.st_ino)
@@ -237,11 +294,36 @@ def handle_save_message(self, json_path):
                     )
                 except OSError:
                     pass
-            os.replace(temp_path, export_path)
-            temp_path = None
+                try:
+                    _copy_export_acl(export_path, temp_path)
+                except OSError as exc:
+                    self.display_message(
+                        "> Export target has an ACL that could not be preserved; "
+                        f"not overwriting it: {exc}"
+                    )
+                    return
             adopt = getattr(self, "_adopt_exported_conversation_identity", None)
-            if callable(adopt):
-                adopt(export_path, existing_identity, file_identity)
+            try:
+                os.replace(temp_path, export_path)
+                temp_path = None
+                if callable(adopt):
+                    adopt(export_path, existing_identity, file_identity)
+            except BaseException:
+                # Ctrl-C can land after replace committed but before adoption.
+                # Reconcile while the destination reservation is still held,
+                # only if the staged inode is actually the destination.
+                if staged_identity is not None and callable(adopt):
+                    try:
+                        destination_stat = os.stat(export_path)
+                    except OSError:
+                        pass
+                    else:
+                        if (
+                            destination_stat.st_dev,
+                            destination_stat.st_ino,
+                        ) == staged_identity:
+                            adopt(export_path, existing_identity, staged_identity)
+                raise
         finally:
             if temp_path is not None and os.path.exists(temp_path):
                 try:
@@ -265,7 +347,7 @@ def handle_save_message(self, json_path):
                 release(reservation_path)
 
     self.display_message(
-        f"> messages json export to {os.path.abspath(json_path)}"
+        f"> messages json export to {export_path}"
     )
 
 
