@@ -25,7 +25,7 @@ def capture_text_params(monkeypatch):
 def stub_openrouter_entry(monkeypatch):
     """Stub the OpenRouter model-metadata lookup and reset per-process warning state.
 
-    _openrouter_model_entry normally hits https://openrouter.ai/api/v1/models,
+    openrouter_model_entry normally hits https://openrouter.ai/api/v1/models,
     which would make these tests slow and network-dependent. Returns a controller
     so each test can set the entry it needs (e.g. reasoning.mandatory for the
     GLM-style endpoints that reject reasoning disabling).
@@ -33,13 +33,12 @@ def stub_openrouter_entry(monkeypatch):
 
     state = {"entry": None}
 
-    def fake_entry(self, model):
+    def fake_entry(model):
         if not model.lower().startswith("openrouter/"):
             return None
         return state["entry"]
 
-    monkeypatch.setattr(llm_mod.Llm, "_openrouter_model_entry", fake_entry)
-    monkeypatch.setattr(llm_mod, "_openrouter_model_entries", {})
+    monkeypatch.setattr(llm_mod, "openrouter_model_entry", fake_entry)
     monkeypatch.setattr(llm_mod, "_warned_effort_without_reasoning", set())
     return state
 

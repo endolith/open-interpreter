@@ -58,6 +58,99 @@ def test_temperature_none_omitted_from_llm_api():
     assert "temperature" not in params
 
 
+def test_openrouter_omits_temperature_when_catalog_omits_it(monkeypatch):
+    """An endpoint whose supported_parameters exclude temperature must not receive it.
+
+    Mistral 5 Nano has no endpoint supporting temperature; with
+    provider.require_parameters enabled, sending the default 0 filters out
+    every endpoint and fails the whole request.
+    """
+    monkeypatch.setattr(
+        "interpreter.core.llm.llm.openrouter_model_entry",
+        lambda model: {
+            "id": "mistralai/mistral-5-nano",
+            "supported_parameters": ["max_tokens", "top_p"],
+        },
+    )
+    llm = Llm(_interp())
+    llm._is_loaded = True
+    llm.model = "openrouter/mistralai/mistral-5-nano"
+    llm.supports_functions = True
+    llm.supports_vision = False
+    llm.context_window = 128000
+    llm.max_tokens = 100
+
+    params = _run_capture(
+        llm,
+        [
+            {"role": "system", "type": "message", "content": "s"},
+            {"role": "user", "type": "message", "content": "hi"},
+        ],
+    )["params"]
+
+    assert "temperature" not in params
+    assert params["provider"]["require_parameters"] is True
+
+
+def test_openrouter_keeps_temperature_when_catalog_lists_it(monkeypatch):
+    """A catalog that lists temperature keeps forwarding the configured value."""
+    monkeypatch.setattr(
+        "interpreter.core.llm.llm.openrouter_model_entry",
+        lambda model: {
+            "id": "mistralai/mistral-5-nano",
+            "supported_parameters": ["max_tokens", "temperature"],
+        },
+    )
+    llm = Llm(_interp())
+    llm._is_loaded = True
+    llm.model = "openrouter/mistralai/mistral-5-nano"
+    llm.supports_functions = True
+    llm.supports_vision = False
+    llm.temperature = 0.5
+
+    params = _run_capture(llm, _MESSAGES)["params"]
+
+    assert params["temperature"] == 0.5
+
+
+def test_openrouter_keeps_temperature_when_catalog_metadata_is_missing(monkeypatch):
+    """An entry without supported_parameters leaves the configured temperature alone."""
+    monkeypatch.setattr(
+        "interpreter.core.llm.llm.openrouter_model_entry",
+        lambda model: {"id": "mistralai/mistral-5-nano"},
+    )
+    llm = Llm(_interp())
+    llm._is_loaded = True
+    llm.model = "openrouter/mistralai/mistral-5-nano"
+    llm.supports_functions = True
+    llm.supports_vision = False
+    llm.temperature = 0.5
+
+    params = _run_capture(llm, _MESSAGES)["params"]
+
+    assert params["temperature"] == 0.5
+
+
+def test_openrouter_keeps_temperature_when_catalog_is_unavailable(monkeypatch):
+    """A catalog fetch failure must not change the request's temperature."""
+    from interpreter.core.llm.providers import OpenRouterCatalogError
+
+    def fail(model):
+        raise OpenRouterCatalogError("catalog down")
+
+    monkeypatch.setattr("interpreter.core.llm.llm.openrouter_model_entry", fail)
+    llm = Llm(_interp())
+    llm._is_loaded = True
+    llm.model = "openrouter/mistralai/mistral-5-nano"
+    llm.supports_functions = True
+    llm.supports_vision = False
+    llm.temperature = 0.5
+
+    params = _run_capture(llm, _MESSAGES)["params"]
+
+    assert params["temperature"] == 0.5
+
+
 def test_suppress_debug_filter_blocks_cost_map_messages():
     """SuppressDebugFilter hides LiteLLM cost-map debug noise from logs."""
     filt = SuppressDebugFilter()
@@ -224,8 +317,11 @@ def test_run_includes_optional_llm_params():
     assert params["temperature"] == 0.5
 
 
-def test_run_sends_reasoning_effort_to_openrouter():
+def test_run_sends_reasoning_effort_to_openrouter(monkeypatch):
     """reasoning_effort reaches the API, including OpenRouter's extra_body shape."""
+    monkeypatch.setattr(
+        "interpreter.core.llm.llm.openrouter_model_entry", lambda model: None
+    )
     llm = Llm(_interp())
     llm._is_loaded = True
     llm.model = "openrouter/~deepseek/deepseek-flash-latest"

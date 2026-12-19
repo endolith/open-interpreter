@@ -6,6 +6,12 @@ from interpreter.core.llm import llm as llm_module
 from interpreter.core.llm import providers
 
 
+@pytest.fixture(autouse=True)
+def _stub_catalog_for_run_tests(monkeypatch):
+    """Keep run() tests from fetching the live catalog for temperature support."""
+    monkeypatch.setattr(llm_module, "openrouter_model_entry", lambda model: None)
+
+
 def test_litellm_positive_short_circuits_catalog(monkeypatch):
     """A model litellm already knows must not trigger a catalog fetch."""
     monkeypatch.setattr(llm_module.litellm, "supports_vision", lambda model: True)

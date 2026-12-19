@@ -65,6 +65,25 @@ def _supports_vision(model: str) -> bool | None:
     return False
 
 
+def _openrouter_supports_parameter(model: str, parameter: str) -> bool | None:
+    """Whether OpenRouter's catalog lists a request parameter for the model.
+
+    Returns None when the model is not an OpenRouter one, the catalog lacks a
+    supported_parameters list, or the catalog is unavailable. Callers decide
+    whether unknown metadata should keep the parameter.
+    """
+    try:
+        entry = openrouter_model_entry(model)
+    except OpenRouterCatalogError:
+        return None
+    if entry is None:
+        return None
+    supported = entry.get("supported_parameters")
+    if not isinstance(supported, list):
+        return None
+    return parameter in supported
+
+
 # Appended to the system message in tool-calling mode. Tool names, parameters, languages,
 # and execution modes live only in request.tools JSON — not duplicated here.
 _TOOL_CALLING_INSTRUCTIONS = (
@@ -107,11 +126,6 @@ class ModelNotFoundError(Exception):
 class AccessDeniedError(Exception):
     """Raised when access to a model is denied"""
     pass
-
-# Cache of OpenRouter /api/v1/models entries keyed by model slug. Reasoning
-# contract and modalities are fetched at most once per process; the list rarely
-# changes within a session and a network round-trip per probe is wasteful.
-_openrouter_model_entries = {}
 
 # OpenCode Go serves its catalog over three different wire formats, and a model
 # sent to the wrong one is not necessarily rejected -- the gateway can answer
@@ -919,7 +933,14 @@ Continuing...
             params["extra_headers"] = headers
         if self.max_tokens:
             params["max_tokens"] = self.max_tokens
-        if self.temperature is not None:
+        # OpenRouter rejects the whole request when require_parameters is on
+        # and the endpoint does not support temperature (Mistral 5 Nano).
+        # Omit it only when the catalog explicitly says it is unsupported;
+        # unknown metadata preserves the configured behavior.
+        if (
+            self.temperature is not None
+            and _openrouter_supports_parameter(model, "temperature") is not False
+        ):
             params["temperature"] = self.temperature
 
         if auxiliary_title_request:
@@ -1062,55 +1083,6 @@ Continuing...
         if self._is_opencode_go:
             headers.setdefault("x-opencode-session", self.interpreter.conversation_id)
         return headers or None
-
-    def _openrouter_model_entry(self, model):
-        """
-        Fetch the OpenRouter /api/v1/models entry for an openrouter model.
-
-        OpenRouter proxies any provider's models, so LiteLLM's registry often
-        doesn't list new ones (e.g. openrouter/qwen/qwen3.7-plus). OpenRouter's
-        model list is authoritative for input modalities, so this cached fetch
-        backs the vision probe. Returns the entry dict, or None if the model is
-        not openrouter/ or the list can't be fetched.
-        """
-        if not model.lower().startswith("openrouter/"):
-            return None
-        slug = model.split("openrouter/", 1)[-1]
-        if slug in _openrouter_model_entries:
-            return _openrouter_model_entries[slug]
-        try:
-            response = requests.get(
-                "https://openrouter.ai/api/v1/models",
-                headers={
-                    "HTTP-Referer": os.environ.get("OR_SITE_URL", ""),
-                    "X-Title": os.environ.get("OR_APP_NAME", "Open Interpreter"),
-                },
-                timeout=10,
-            )
-            response.raise_for_status()
-            for entry in response.json().get("data", []):
-                if entry.get("id") == slug:
-                    _openrouter_model_entries[slug] = entry
-                    return entry
-        except Exception as e:
-            if self.interpreter.verbose:
-                print(f"Could not fetch OpenRouter model entry: {e}")
-        _openrouter_model_entries[slug] = None
-        return None
-
-    def _openrouter_supports_vision(self, model):
-        """
-        Returns True if an openrouter model accepts image input.
-
-        Consulted when LiteLLM's registry can't confirm vision support, since the
-        registry often lags provider releases. Falls back to False if the model
-        list can't be fetched.
-        """
-        entry = self._openrouter_model_entry(model)
-        if entry is None:
-            return False
-        modalities = (entry.get("architecture") or {}).get("input_modalities") or []
-        return "image" in modalities
 
     def load(self):
         if self._is_loaded:
