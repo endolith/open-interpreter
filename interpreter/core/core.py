@@ -1778,7 +1778,9 @@ class OpenInterpreter:
                             allocated_candidate,
                         ) = self._allocate_conversation_filename()
                         reserved_path = (
-                            allocated_path if reservation_path is not None else None
+                            canonical_filesystem_path(allocated_path)
+                            if reservation_path is not None
+                            else None
                         )
 
                     if (
@@ -1801,7 +1803,7 @@ class OpenInterpreter:
                                     "Conversation file is reserved by another "
                                     "writer; not overwriting it."
                                 )
-                            reserved_path = protected_path
+                            reserved_path = canonical_filesystem_path(protected_path)
                 self._mark_pending_chat_accepted()
                 return (
                     reservation_path,
@@ -1950,7 +1952,7 @@ class OpenInterpreter:
                                 allocated_candidate,
                             ) = self._allocate_conversation_filename()
                             reserved_path = (
-                                allocated_path
+                                canonical_filesystem_path(allocated_path)
                                 if reservation_path is not None
                                 else None
                             )
@@ -2016,7 +2018,9 @@ class OpenInterpreter:
                                     if reservation_path is None:
                                         path_reserved_elsewhere = True
                                     else:
-                                        reserved_path = final_path
+                                        reserved_path = canonical_filesystem_path(
+                                            final_path
+                                        )
                                         reservation_content = (
                                             self._reservation_file_content(
                                                 reservation_path
@@ -2085,7 +2089,7 @@ class OpenInterpreter:
                                         )
                                     )
                                     final_path = reserved_destination
-                                    reserved_path = final_path
+                                    reserved_path = canonical_filesystem_path(final_path)
                                     on_disk = None
                                     if (
                                         original_reservation

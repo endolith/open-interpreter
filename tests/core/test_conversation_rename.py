@@ -5349,3 +5349,53 @@ def test_hosted_model_recovery_loop_turn_is_saved(tmp_path):
         "working",
         "Recovered done",
     ]
+
+
+def test_streaming_save_re_reserves_when_symlinked_history_retargets(
+    tmp_path, monkeypatch
+):
+    """A symlink repoint during a suspended stream claims the new destination."""
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    link = tmp_path / "history"
+    try:
+        os.symlink(dir_a, link, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("directory symlinks unavailable on this platform")
+
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(link)
+    oi.display_message = lambda _message: None
+
+    def reply():
+        yield {"role": "assistant", "type": "message", "content": "reply"}
+
+    oi._respond_and_store = reply
+    stream = oi._streaming_chat(message="hello", display=False)
+    assert next(stream)["content"] == "reply"
+    name = oi.conversation_filename
+    assert name is not None
+    original_sentinel = dir_a / (name + ".reserve")
+    assert original_sentinel.is_file()
+
+    link.unlink()
+    os.symlink(dir_b, link, target_is_directory=True)
+    seen = {}
+    real_replace = os.replace
+
+    def replace_then_check(source, destination):
+        if os.path.basename(source).startswith(".tmp-"):
+            seen["a_sentinel"] = os.path.lexists(original_sentinel)
+            seen["b_sentinel"] = os.path.lexists(dir_b / (name + ".reserve"))
+        return real_replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", replace_then_check)
+    list(stream)
+
+    assert (dir_b / name).is_file()
+    assert not (dir_a / name).exists()
+    assert seen == {"a_sentinel": False, "b_sentinel": True}
+    assert list(dir_a.glob("*.reserve")) == []
+    assert list(dir_b.glob("*.reserve")) == []
