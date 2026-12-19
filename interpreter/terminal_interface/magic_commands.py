@@ -3,6 +3,7 @@ import contextvars
 import errno
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -26,30 +27,67 @@ _conversation_rename_state = contextvars.ContextVar(
 )
 
 
+def _export_acl_names(path):
+    """Return extended ACL attribute names present on a filesystem entry."""
+    listxattr = getattr(os, "listxattr", None)
+    if listxattr is None:
+        return []
+    try:
+        try:
+            names = listxattr(path, follow_symlinks=False)
+        except TypeError:
+            names = listxattr(path)
+    except OSError as exc:
+        if exc.errno in (errno.EINVAL, errno.ENODATA, errno.ENOTSUP):
+            return []
+        raise
+    return [name for name in names if "acl" in name.lower()]
+
+
+def _remove_export_acl(path):
+    """Remove inherited ACL attributes from a newly staged export inode."""
+    removexattr = getattr(os, "removexattr", None)
+    if removexattr is None:
+        return
+    for name in _export_acl_names(path):
+        try:
+            try:
+                removexattr(path, name, follow_symlinks=False)
+            except TypeError:
+                removexattr(path, name)
+        except OSError as exc:
+            if exc.errno in (errno.ENODATA, errno.EINVAL):
+                continue
+            raise
+
+
 def _copy_export_acl(existing_path, temp_path):
     """Preserve named ACL grants when an export replaces an existing file.
 
     ``os.replace`` publishes a fresh inode, so copying only mode bits drops
-    POSIX ACL entries. Copy ACL attributes before publication; if an existing
-    ACL cannot be transferred, fail before replacing the target.
+    POSIX ACL entries. An ACL names users and groups against the inode's
+    owners, so refuse to transfer it when the staged inode has different
+    ownership. Copy ACL attributes before publication; if an existing ACL
+    cannot be transferred, fail before replacing the target.
     """
-    listxattr = getattr(os, "listxattr", None)
+    names = _export_acl_names(existing_path)
     getxattr = getattr(os, "getxattr", None)
     setxattr = getattr(os, "setxattr", None)
-    if listxattr is None or getxattr is None or setxattr is None:
+    if not names or getxattr is None or setxattr is None:
         return
-    try:
-        try:
-            names = listxattr(existing_path, follow_symlinks=False)
-        except TypeError:
-            names = listxattr(existing_path)
-    except OSError as exc:
-        if exc.errno in (errno.EINVAL, errno.ENODATA, errno.ENOTSUP):
-            return
-        raise
+    existing_stat = os.stat(existing_path)
+    temp_stat = os.stat(temp_path)
+    if (
+        getattr(existing_stat, "st_uid", None)
+        != getattr(temp_stat, "st_uid", None)
+        or getattr(existing_stat, "st_gid", None)
+        != getattr(temp_stat, "st_gid", None)
+    ):
+        raise OSError(
+            "Export target ACL belongs to different file ownership; cannot "
+            "transfer it to the staged file"
+        )
     for name in names:
-        if "acl" not in name.lower():
-            continue
         try:
             try:
                 value = getxattr(existing_path, name, follow_symlinks=False)
@@ -63,6 +101,93 @@ def _copy_export_acl(existing_path, temp_path):
             if exc.errno == errno.ENODATA:
                 continue
             raise
+
+
+def _copy_windows_export_dacl(existing_path, temp_path):
+    """Preserve a Windows destination DACL on the staged replacement file."""
+    if os.name != "nt":
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    pointer = ctypes.POINTER(ctypes.c_void_p)
+    advapi32.GetNamedSecurityInfoW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        pointer,
+        pointer,
+        pointer,
+        pointer,
+        pointer,
+    ]
+    advapi32.GetNamedSecurityInfoW.restype = wintypes.DWORD
+    advapi32.GetSecurityDescriptorControl.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    advapi32.GetSecurityDescriptorControl.restype = wintypes.BOOL
+    advapi32.SetNamedSecurityInfoW.argtypes = [
+        wintypes.LPWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    advapi32.SetNamedSecurityInfoW.restype = wintypes.DWORD
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+
+    owner = ctypes.c_void_p()
+    group = ctypes.c_void_p()
+    dacl = ctypes.c_void_p()
+    sacl = ctypes.c_void_p()
+    descriptor = ctypes.c_void_p()
+    dacl_security_information = 0x00000004
+    protected_dacl = 0x80000000
+    unprotected_dacl = 0x20000000
+    error = advapi32.GetNamedSecurityInfoW(
+        str(existing_path),
+        1,  # SE_FILE_OBJECT
+        dacl_security_information,
+        ctypes.byref(owner),
+        ctypes.byref(group),
+        ctypes.byref(dacl),
+        ctypes.byref(sacl),
+        ctypes.byref(descriptor),
+    )
+    if error:
+        raise ctypes.WinError(error)
+    try:
+        control = wintypes.DWORD()
+        revision = wintypes.DWORD()
+        if not advapi32.GetSecurityDescriptorControl(
+            descriptor, ctypes.byref(control), ctypes.byref(revision)
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        security_information = dacl_security_information | (
+            protected_dacl
+            if control.value & 0x1000  # SE_DACL_PROTECTED
+            else unprotected_dacl
+        )
+        error = advapi32.SetNamedSecurityInfoW(
+            str(temp_path),
+            1,
+            security_information,
+            None,
+            None,
+            dacl,
+            None,
+        )
+        if error:
+            raise ctypes.WinError(error)
+    finally:
+        kernel32.LocalFree(descriptor)
 
 
 def handle_undo(self, arguments):
@@ -228,7 +353,22 @@ def handle_save_message(self, json_path):
     # then pin the target's parent so a repointed directory cannot move the
     # temp file and publication to another folder.
     if os.path.islink(export_path):
-        export_path = os.path.realpath(export_path)
+        try:
+            link_target = os.readlink(export_path)
+            if not os.path.isabs(link_target):
+                link_target = os.path.join(
+                    os.path.dirname(export_path), link_target
+                )
+            require_traversable_directory(
+                os.path.dirname(filesystem_absolute_path(link_target))
+                or os.curdir
+            )
+        except OSError as exc:
+            self.display_message(
+                f"> Could not export messages to {export_path}: {exc}"
+            )
+            return
+        export_path = os.path.realpath(link_target)
     export_directory = os.path.dirname(export_path)
     try:
         require_traversable_directory(export_directory)
@@ -239,24 +379,27 @@ def handle_save_message(self, json_path):
         return
     export_directory = os.path.realpath(export_directory)
     export_path = os.path.join(export_directory, os.path.basename(export_path))
-    try:
-        reservation_path = reserve(export_path)
-    except OSError as exc:
-        self.display_message(
-            f"> Could not export messages to {export_path}: {exc}"
-        )
-        return
-    if reservation_path is None:
-        self.display_message(
-            "> Export target is being written by another process; choose a "
-            "different path."
-        )
-        return
+    reserve_export = getattr(self, "_reserve_export_path", reserve)
+    reservation_path = None
     reservation_content = None
     temp_path = None
     staged_identity = None
     existing_identity = None
+    release_unresolved = False
     try:
+        try:
+            reservation_path = reserve_export(export_path)
+        except OSError as exc:
+            self.display_message(
+                f"> Could not export messages to {export_path}: {exc}"
+            )
+            return
+        if reservation_path is None:
+            self.display_message(
+                "> Export target is being written by another process; choose a "
+                "different path."
+            )
+            return
         reservation_content = getattr(reservation_path, "content", None)
         if reservation_content is None:
             reservation_content = getattr(
@@ -281,6 +424,11 @@ def handle_save_message(self, json_path):
             existing_stat = None
             if os.path.lexists(export_path):
                 existing_stat = os.stat(export_path)
+                if not stat.S_ISREG(existing_stat.st_mode):
+                    self.display_message(
+                        "> Export target is not a regular file; not overwriting it."
+                    )
+                    return
                 existing_identity = (existing_stat.st_dev, existing_stat.st_ino)
                 if os.name != "nt" and not os.access(export_path, os.W_OK):
                     self.display_message(
@@ -288,18 +436,20 @@ def handle_save_message(self, json_path):
                     )
                     return
                 try:
+                    existing_acl_names = _export_acl_names(export_path)
+                    if not existing_acl_names:
+                        _remove_export_acl(temp_path)
                     os.chmod(
                         temp_path,
                         replacement_file_mode(existing_stat, temp_stat),
                     )
-                except OSError:
-                    pass
-                try:
-                    _copy_export_acl(export_path, temp_path)
+                    if existing_acl_names:
+                        _copy_export_acl(export_path, temp_path)
+                    _copy_windows_export_dacl(export_path, temp_path)
                 except OSError as exc:
                     self.display_message(
-                        "> Export target has an ACL that could not be preserved; "
-                        f"not overwriting it: {exc}"
+                        "> Export target permissions or ACL could not be "
+                        f"preserved; not overwriting it: {exc}"
                     )
                     return
             adopt = getattr(self, "_adopt_exported_conversation_identity", None)
@@ -331,24 +481,50 @@ def handle_save_message(self, json_path):
                 except OSError:
                     pass
     finally:
-        if reservation_content is not None:
-            owned_release = getattr(
-                self, "_release_owned_conversation_reservation", None
-            )
-            if callable(owned_release):
-                owned_release(reservation_path, reservation_content)
+        if reservation_path is not None:
+            if reservation_content is not None:
+                owned_release = getattr(
+                    self, "_release_owned_conversation_reservation", None
+                )
+                if callable(owned_release):
+                    try:
+                        released = owned_release(
+                            reservation_path, reservation_content
+                        )
+                    except OSError:
+                        released = False
+                    if released is False:
+                        try:
+                            released = owned_release(
+                                reservation_path, reservation_content
+                            )
+                        except OSError:
+                            released = False
+                    release_unresolved = released is False
+                else:
+                    release = getattr(
+                        self, "_release_conversation_reservation", None
+                    )
+                    if callable(release):
+                        release_unresolved = (
+                            release(reservation_path) is not None
+                        )
             else:
                 release = getattr(self, "_release_conversation_reservation", None)
                 if callable(release):
-                    release(reservation_path)
-        else:
-            release = getattr(self, "_release_conversation_reservation", None)
-            if callable(release):
-                release(reservation_path)
+                    release_unresolved = (
+                        release(reservation_path) is not None
+                    )
 
-    self.display_message(
-        f"> messages json export to {export_path}"
-    )
+    if release_unresolved:
+        self.display_message(
+            f"> Exported messages to {export_path}, but reservation cleanup is "
+            f"unresolved: {reservation_path}"
+        )
+    else:
+        self.display_message(
+            f"> messages json export to {export_path}"
+        )
 
 
 def handle_load_message(self, json_path):

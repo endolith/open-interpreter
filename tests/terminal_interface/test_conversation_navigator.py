@@ -213,23 +213,12 @@ def test_open_folder_windows():
     reason="Windows denies replacing a file that is open, so this race cannot be simulated",
 )
 def test_conversation_navigator_records_the_identity_of_the_file_it_read(tmp_path):
-    """Identity must come from the opened handle, not the path after loading.
-
-    Another process can replace the JSON while it is being read. Taking the
-    identity from the path afterwards would record the replacement file, and
-    the next save would then write over the conversation that just landed
-    there.
-
-    Windows refuses to replace a file that is still open, so the swap in the
-    middle of the read cannot happen there and the test is skipped; the
-    handle-derived identity is exercised by the normal load test instead.
-    """
+    """A regular file that replaces the selection during the read causes a refresh."""
     conv_dir = tmp_path / "conversations"
     conv_dir.mkdir()
     path = conv_dir / "test_chat__2024.json"
     messages = [{"role": "user", "type": "message", "content": "hi"}]
     path.write_text(json.dumps(messages))
-    read_stat = os.stat(path)
 
     interpreter = SimpleNamespace(
         display_message=mock.Mock(),
@@ -239,7 +228,7 @@ def test_conversation_navigator_records_the_identity_of_the_file_it_read(tmp_pat
         _conversation_title_upgraded=False,
         _conversation_lock=threading.RLock(),
     )
-
+    prompts = iter([{"name": "test chat... (2024)"}, None])
     real_load = json.load
 
     def load_then_replace(handle):
@@ -252,28 +241,22 @@ def test_conversation_navigator_records_the_identity_of_the_file_it_read(tmp_pat
     with mock.patch(
         "interpreter.terminal_interface.conversation_navigator.get_storage_path",
         return_value=str(conv_dir),
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.inquirer.prompt",
+        side_effect=lambda _questions: next(prompts),
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.render_past_conversation"
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.json.load",
+        side_effect=load_then_replace,
     ):
-        with mock.patch(
-            "interpreter.terminal_interface.conversation_navigator.inquirer.prompt",
-            return_value={"name": "test chat... (2024)"},
-        ):
-            with mock.patch(
-                "interpreter.terminal_interface.conversation_navigator.render_past_conversation"
-            ):
-                with mock.patch(
-                    "interpreter.terminal_interface.conversation_navigator.json.load",
-                    side_effect=load_then_replace,
-                ):
-                    conversation_navigator(interpreter)
+        conversation_navigator(interpreter)
 
-    current = os.stat(path)
-    assert interpreter._conversation_file_identity == (
-        read_stat.st_dev,
-        read_stat.st_ino,
-    )
-    assert interpreter._conversation_file_identity != (
-        current.st_dev,
-        current.st_ino,
+    interpreter.chat.assert_not_called()
+    assert interpreter.messages == []
+    assert any(
+        "changed after it was listed" in call.args[0]
+        for call in interpreter.display_message.call_args_list
     )
 
 
@@ -1138,6 +1121,12 @@ def test_conversation_navigator_rejects_symlink_inserted_during_read(tmp_path):
     interpreter = _navigator_interpreter()
     prompts = iter([{"name": "chat... (2024)"}, None])
     real_load = json.load
+    probe = conv_dir / "symlink-probe"
+    try:
+        probe.symlink_to(other)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unavailable on this platform")
+    probe.unlink()
 
     def load_then_symlink(handle):
         loaded = real_load(handle)
@@ -1198,6 +1187,8 @@ def test_conversation_navigator_refreshes_when_file_vanishes_during_read(tmp_pat
 
 def test_conversation_navigator_refreshes_when_file_removed_after_read(tmp_path):
     """A rename after the open handle was read must refresh, not adopt the old name."""
+    if os.name == "nt":
+        pytest.skip("Windows refuses to unlink a file while the read handle is open")
     conv_dir = tmp_path / "conversations"
     conv_dir.mkdir()
     path = conv_dir / "chat__2024.json"
