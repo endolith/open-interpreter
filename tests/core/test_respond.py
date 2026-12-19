@@ -1454,3 +1454,128 @@ def test_stale_stream_skips_pending_code_normalization(change):
     assert code["format"] == "py"
     assert code["content"] == "x = 1"
     assert interpreter._conversation_owner is (owner_b if change == "owner" else owner_a)
+
+
+def test_provider_failure_rollback_preserves_transport_commands_in_place():
+    """Rollback drops partial provider output but keeps an in-flight command queued."""
+    interpreter = _message_interpreter()
+    previous = {
+        "role": "assistant",
+        "type": "message",
+        "content": "previous reply",
+    }
+    interpreter.messages = [previous]
+    command = {"role": "user", "type": "command", "content": "stop"}
+
+    def run(messages):
+        messages[-1]["content"] = "partial reply"
+        interpreter.messages.append(command)
+        raise RuntimeError("provider failed")
+
+    interpreter.llm.run = run
+    with pytest.raises(RuntimeError, match="provider failed"):
+        list(respond(interpreter))
+
+    assert interpreter.messages[0] is previous
+    assert interpreter.messages[0]["content"] == "previous reply"
+    assert len(interpreter.messages) == 2
+    assert interpreter.messages[1] is command
+
+
+@pytest.mark.parametrize("changed", ["transcript", "pending_code"])
+def test_ownerless_launch_stops_if_transcript_changes_after_confirmation(changed):
+    """An ownerless response does not execute after its transcript or pending code is replaced."""
+    interpreter = _code_interpreter(code="1+1")
+    ran = []
+
+    class SwitchingComputer(SimpleNamespace):
+        def __setattr__(self, name, value):
+            if name == "emit_images" and getattr(self, "_armed", False):
+                if changed == "transcript":
+                    interpreter.messages = [dict(interpreter.messages[-1])]
+                else:
+                    interpreter.messages[-1] = dict(interpreter.messages[-1])
+            super().__setattr__(name, value)
+
+    original_computer = interpreter.computer
+    switched = SwitchingComputer(**original_computer.__dict__)
+    switched._armed = False
+    interpreter.computer = switched
+
+    def run(lang, code_to_run, **run_kwargs):
+        ran.append((lang, code_to_run))
+        yield {"type": "console", "format": "output", "content": "42"}
+
+    switched.run = run
+    generator = respond(interpreter)
+    assert next(generator)["type"] == "confirmation"
+    switched._armed = True
+    assert list(generator) == []
+    assert ran == []
+
+
+def test_ownerless_post_execution_sync_does_not_load_snapshot_after_transcript_replaced():
+    """An ownerless response skips applying the post-run sync after the transcript is replaced."""
+    import json
+
+    interpreter = _code_interpreter(code="1+1")
+    interpreter.sync_computer = True
+    interpreter._conversation_lock = threading.RLock()
+    loaded = []
+
+    def run(lang, code_to_run, **run_kwargs):
+        if run_kwargs.get("stream"):
+            return iter(
+                [{"type": "console", "format": "output", "content": "42"}]
+            )
+        if "computer.load_dict" in code_to_run:
+            return iter(())
+        interpreter.messages = [
+            {"role": "assistant", "type": "message", "content": "replacement"}
+        ]
+        return [
+            {
+                "type": "console",
+                "format": "output",
+                "content": json.dumps({"loaded": True}),
+            }
+        ]
+
+    interpreter.computer.run = run
+    interpreter.computer.load_dict = loaded.append
+    generator = respond(interpreter)
+    assert next(generator)["type"] == "confirmation"
+    chunks = list(generator)
+
+    assert loaded == []
+    assert any(chunk.get("content") == "42" for chunk in chunks)
+
+
+def test_hosted_model_recovery_failure_marks_turn_and_does_not_reprompt():
+    """A failed hosted retry records terminal failure without offering the same prompt again."""
+    interpreter = _message_interpreter()
+    interpreter.offline = False
+    interpreter.llm.model = "gpt-4o"
+    interpreter.loop = True
+    interpreter.loop_breakers = ["done"]
+    interpreter.messages = [
+        {"role": "assistant", "type": "message", "content": "working"}
+    ]
+    calls = {"n": 0}
+
+    def run(_messages):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise Exception("You do not have access to this model")
+        raise RuntimeError("hosted retry failed")
+
+    interpreter.llm.run = run
+    with mock.patch("builtins.input", return_value="y") as prompt:
+        with pytest.raises(RuntimeError, match="hosted retry failed"):
+            list(respond(interpreter))
+
+    assert calls["n"] == 2
+    prompt.assert_called_once()
+    assert interpreter.llm.model == "i"
+    assert interpreter._response_failed is True
+    assert interpreter._response_incomplete is True

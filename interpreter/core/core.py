@@ -29,6 +29,7 @@ from .default_system_message import default_system_message
 from .llm.llm import Llm, _auxiliary_title_request_context
 from .respond import respond
 from .utils.filesystem_path import (
+    canonical_filesystem_path,
     filesystem_absolute_path,
     same_filesystem_path,
     tempfile_directory,
@@ -950,7 +951,12 @@ class OpenInterpreter:
         titling drops it, because None means "collision" and would send them
         down a different path than a genuinely unusable name.
         """
-        reservation_path = self._conversation_reservation_path(path)
+        # Resolve the parent now while the path's spelling still describes
+        # the directory we are creating the sentinel in. Release sites use
+        # this captured path even if a selector later changes.
+        reservation_path = canonical_filesystem_path(
+            self._conversation_reservation_path(path)
+        )
         while True:
             try:
                 fd = os.open(reservation_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
@@ -1003,6 +1009,11 @@ class OpenInterpreter:
         """
         stem = final_path[: -len(".json")]
         reservation_directory = os.path.dirname(final_path)
+        date_segment = self._conversation_filename_date_segment(
+            os.path.basename(final_path)
+        )
+        if date_segment is None:
+            date_segment = datetime.now().strftime("%B_%d_%Y_%H-%M-%S")
         name_max = self._conversation_filename_byte_budget()
         for index in range(2, 102):
             candidate = f"{stem}_{index}.json"
@@ -1034,11 +1045,15 @@ class OpenInterpreter:
         # Pathological: every numbered sibling is taken. A short mkstemp prefix
         # cannot push the name past the filesystem's per-component limit.
         while True:
+            # The random component precedes the date so the resulting name keeps
+            # ``__<date>.json`` intact for title eligibility, while the shorter
+            # fixed prefix keeps even a 60-byte name budget satisfied.
             fd, reserved = tempfile.mkstemp(
-                prefix=".conversation_",
-                suffix=".json.reserve",
+                prefix=".conversation",
+                suffix=f"__{date_segment}.json.reserve",
                 dir=tempfile_directory(reservation_directory),
             )
+            reserved = canonical_filesystem_path(reserved)
             try:
                 self._write_reservation_metadata(fd)
             except BaseException:
@@ -1046,7 +1061,9 @@ class OpenInterpreter:
                 self._release_conversation_reservation(reserved)
                 raise
             os.close(fd)
-            candidate_path = reserved[: -len(".reserve")]
+            candidate_path = os.path.join(
+                reservation_directory, os.path.basename(reserved)[: -len(".reserve")]
+            )
             if os.path.lexists(candidate_path):
                 self._release_conversation_reservation(reserved)
                 continue
@@ -1671,6 +1688,7 @@ class OpenInterpreter:
                 suffix=".json.reserve",
                 dir=tempfile_directory(history_directory),
             )
+            reservation_path = canonical_filesystem_path(reservation_path)
             try:
                 self._write_reservation_metadata(fd)
             except BaseException:
@@ -1678,8 +1696,8 @@ class OpenInterpreter:
                 self._release_conversation_reservation(reservation_path)
                 raise
             os.close(fd)
-            candidate_path = reservation_path[: -len(".reserve")]
-            candidate = os.path.basename(candidate_path)
+            candidate = os.path.basename(reservation_path)[: -len(".reserve")]
+            candidate_path = os.path.join(history_directory, candidate)
             if os.path.lexists(candidate_path):
                 self._release_conversation_reservation(reservation_path)
                 continue
@@ -1840,6 +1858,11 @@ class OpenInterpreter:
                 previous_messages,
             ) = self._begin_conversation_stream(message, stream_owner)
             retired_reservations = []
+            reservation_content = (
+                self._reservation_file_content(reservation_path)
+                if reservation_path is not None
+                else None
+            )
             completed = False
             save_allowed = True
             response_started = False
@@ -1931,6 +1954,11 @@ class OpenInterpreter:
                                 if reservation_path is not None
                                 else None
                             )
+                            reservation_content = (
+                                self._reservation_file_content(reservation_path)
+                                if reservation_path is not None
+                                else None
+                            )
                         if (
                             owns_conversation
                             and persist_turn
@@ -1960,8 +1988,11 @@ class OpenInterpreter:
                                     reserved_path, final_path
                                 )
                             ):
-                                self._release_conversation_reservation(reservation_path)
+                                self._release_owned_conversation_reservation(
+                                    reservation_path, reservation_content
+                                )
                                 reservation_path = None
+                                reservation_content = None
                                 reserved_path = None
                             # Established conversations reserve their own path
                             # during the write so a concurrent rename cannot
@@ -1986,6 +2017,11 @@ class OpenInterpreter:
                                         path_reserved_elsewhere = True
                                     else:
                                         reserved_path = final_path
+                                        reservation_content = (
+                                            self._reservation_file_content(
+                                                reservation_path
+                                            )
+                                        )
                             # Re-read the destination while holding its
                             # reservation: another protocol-aware writer may
                             # have moved our original away and placed a
@@ -2023,13 +2059,16 @@ class OpenInterpreter:
                                         reserved_destination
                                     )
                                     original_reservation = reservation_path
-                                    original_content = (
-                                        self._reservation_file_content(
-                                            original_reservation
+                                    original_content = reservation_content
+                                    if (
+                                        original_reservation
+                                        and original_content is None
+                                    ):
+                                        original_content = (
+                                            self._reservation_file_content(
+                                                original_reservation
+                                            )
                                         )
-                                        if original_reservation
-                                        else None
-                                    )
                                     # Only adopt the name once the JSON lands
                                     # below: a failed save must leave the
                                     # conversation pointing at the file it
@@ -2040,6 +2079,11 @@ class OpenInterpreter:
                                     # old sentinel's release cannot leak it;
                                     # keep the old sentinel in cleanup as well.
                                     reservation_path = replacement_reservation
+                                    reservation_content = (
+                                        self._reservation_file_content(
+                                            reservation_path
+                                        )
+                                    )
                                     final_path = reserved_destination
                                     reserved_path = final_path
                                     on_disk = None
@@ -2053,8 +2097,8 @@ class OpenInterpreter:
                                                 original_content,
                                             )
                                         )
-                                    self._release_conversation_reservation(
-                                        original_reservation
+                                    self._release_owned_conversation_reservation(
+                                        original_reservation, original_content
                                     )
                             committed = False
                             try:
@@ -2181,7 +2225,12 @@ class OpenInterpreter:
                     # before the save ran, or the name stays refused. Owner
                     # cleanup must still run if that release is interrupted.
                     try:
-                        self._release_conversation_reservation(reservation_path)
+                        if reservation_content is not None:
+                            self._release_owned_conversation_reservation(
+                                reservation_path, reservation_content
+                            )
+                        else:
+                            self._release_conversation_reservation(reservation_path)
                     finally:
                         try:
                             for (

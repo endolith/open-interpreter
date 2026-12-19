@@ -152,8 +152,19 @@ def conversation_navigator(interpreter):
                 continue
             raise
         try:
-            with os.fdopen(fd, "r") as f:
-                selected_stat = os.fstat(f.fileno())
+            selected_stat = os.fstat(fd)
+            if not stat.S_ISREG(selected_stat.st_mode):
+                os.close(fd)
+                interpreter.display_message(
+                    "> That conversation is not a regular file. Refreshing the list..."
+                )
+                continue
+            try:
+                f = os.fdopen(fd, "r")
+            except BaseException:
+                os.close(fd)
+                raise
+            with f:
                 opened_identity = (
                     selected_stat.st_dev,
                     selected_stat.st_ino,

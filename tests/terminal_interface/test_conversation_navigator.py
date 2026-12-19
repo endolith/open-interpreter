@@ -596,3 +596,124 @@ def test_conversation_navigator_rejects_a_symlink_swapped_after_islink(tmp_path)
         "symbolic link" in call.args[0]
         for call in interpreter.display_message.call_args_list
     )
+
+
+@pytest.mark.linux_ci
+def test_conversation_navigator_refreshes_nonregular_selection(tmp_path):
+    """A selected non-regular entry closes its descriptor and refreshes the menu."""
+    import stat
+
+    conv_dir = tmp_path / "conversations"
+    conv_dir.mkdir()
+    path = conv_dir / "folder__2024.json"
+    path.write_text("[]", encoding="utf-8")
+    interpreter = SimpleNamespace(
+        display_message=mock.Mock(),
+        messages=[],
+        chat=mock.Mock(),
+        conversation_filename=None,
+        _conversation_title_upgraded=False,
+        _conversation_lock=threading.RLock(),
+    )
+    prompts = {"n": 0}
+    opened = []
+    closed = []
+    real_open = os.open
+    real_close = os.close
+
+    def tracked_open(*args, **kwargs):
+        fd = real_open(*args, **kwargs)
+        opened.append(fd)
+        return fd
+
+    def tracked_close(fd):
+        closed.append(fd)
+        return real_close(fd)
+
+    def prompt(_questions):
+        prompts["n"] += 1
+        if prompts["n"] == 1:
+            return {"name": "folder... (2024)"}
+        return None
+
+    with mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.get_storage_path",
+        return_value=str(conv_dir),
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.inquirer.prompt",
+        side_effect=prompt,
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.os.fstat",
+        return_value=SimpleNamespace(st_mode=stat.S_IFDIR),
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.os.open",
+        side_effect=tracked_open,
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.os.close",
+        side_effect=tracked_close,
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.os.fdopen"
+    ) as fdopen, mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.render_past_conversation"
+    ):
+        conversation_navigator(interpreter)
+
+    assert prompts["n"] == 2
+    fdopen.assert_not_called()
+    assert opened and all(fd in closed for fd in opened)
+    interpreter.chat.assert_not_called()
+    assert any(
+        "not a regular file" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
+
+
+def test_conversation_navigator_closes_fd_when_fdopen_rejected(tmp_path):
+    """A descriptor is closed when os.fdopen rejects the selected regular file."""
+    conv_dir = tmp_path / "conversations"
+    conv_dir.mkdir()
+    path = conv_dir / "broken__2024.json"
+    path.write_text("[]", encoding="utf-8")
+    interpreter = SimpleNamespace(
+        display_message=mock.Mock(),
+        messages=[],
+        chat=mock.Mock(),
+        conversation_filename=None,
+        _conversation_title_upgraded=False,
+        _conversation_lock=threading.RLock(),
+    )
+    opened = []
+    closed = []
+    real_open = os.open
+    real_close = os.close
+
+    def tracked_open(*args, **kwargs):
+        fd = real_open(*args, **kwargs)
+        opened.append(fd)
+        return fd
+
+    def tracked_close(fd):
+        closed.append(fd)
+        return real_close(fd)
+
+    with mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.get_storage_path",
+        return_value=str(conv_dir),
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.inquirer.prompt",
+        return_value={"name": "broken... (2024)"},
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.os.open",
+        side_effect=tracked_open,
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.os.close",
+        side_effect=tracked_close,
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.os.fdopen",
+        side_effect=OSError("cannot wrap descriptor"),
+    ):
+        with pytest.raises(OSError, match="cannot wrap descriptor"):
+            conversation_navigator(interpreter)
+
+    assert opened and all(fd in closed for fd in opened)
+    interpreter.chat.assert_not_called()

@@ -3157,3 +3157,55 @@ class TestConfirmationDigestValues(TestCase):
             confirmation_digest({"format": "", "content": ""}),
         )
 
+
+
+def test_provider_failure_keeps_stop_command_for_end_frame():
+    """A stop command received during a failed provider run is still dispatched by the next end frame."""
+    import asyncio
+
+    interpreter = AsyncInterpreter()
+    interpreter.auto_run = True
+    interpreter.conversation_history = False
+    interpreter.offline = True
+    interpreter.output_queue = mock.MagicMock()
+    interpreter.output_queue.sync_q = mock.MagicMock()
+
+    def feed(*chunks):
+        async def run():
+            for chunk in chunks:
+                await interpreter.input(chunk)
+
+        asyncio.run(run())
+
+    def provider(_messages):
+        yield {
+            "role": "assistant",
+            "type": "message",
+            "content": "partial reply",
+        }
+        feed({"role": "user", "type": "command", "start": True})
+        feed({"type": "command", "content": "stop"})
+        raise RuntimeError("provider failed")
+
+    interpreter.llm.run = provider
+    feed({"role": "user", "type": "message", "start": True})
+    feed({"type": "message", "content": "hello"})
+    feed({"type": "message", "end": True})
+    interpreter.respond_thread.join(timeout=5)
+    assert not interpreter.respond_thread.is_alive()
+
+    assert interpreter.stop_event.is_set() is False
+    assert interpreter.messages[-1]["type"] == "command"
+    assert interpreter.messages[-1]["content"] == "stop"
+    assert "partial reply" not in repr(interpreter.messages)
+    errors = [
+        call.args[0].get("content", "")
+        for call in interpreter.output_queue.sync_q.put.call_args_list
+        if call.args[0].get("type") == "error"
+    ]
+    assert errors and "provider failed" in errors[0]
+
+    feed({"type": "command", "end": True})
+
+    assert interpreter.stop_event.is_set() is True
+    assert all(message.get("type") != "command" for message in interpreter.messages)

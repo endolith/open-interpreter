@@ -1748,6 +1748,10 @@ def test_ollama_title_warmup_skip_is_not_reported_loaded_and_can_retry():
     show_response.json.return_value = {
         "model_info": {"llama3.context_length": 26}
     }
+    retry_show_response = mock.Mock()
+    retry_show_response.json.return_value = {
+        "model_info": {"llama3.context_length": 8192}
+    }
 
     with mock.patch(
         "interpreter.core.llm.llm.requests.get", return_value=tags_response
@@ -1760,12 +1764,10 @@ def test_ollama_title_warmup_skip_is_not_reported_loaded_and_can_retry():
         llm.load(auxiliary_title_request=True, announce=False)
 
     assert llm._is_loaded is False
-    assert llm.context_window == 26
-    assert llm.max_tokens == 5
+    assert llm.context_window is None
+    assert llm.max_tokens is None
     interp.display_message.assert_not_called()
 
-    llm.context_window = 8192
-    llm.max_tokens = 1638
     dispatched = []
 
     def fake_run_text(llm_obj, params):
@@ -1775,7 +1777,7 @@ def test_ollama_title_warmup_skip_is_not_reported_loaded_and_can_retry():
     with mock.patch(
         "interpreter.core.llm.llm.requests.get", return_value=tags_response
     ), mock.patch(
-        "interpreter.core.llm.llm.requests.post", return_value=show_response
+        "interpreter.core.llm.llm.requests.post", return_value=retry_show_response
     ), mock.patch(
         "interpreter.core.llm.llm.convert_to_openai_messages",
         side_effect=lambda msgs, **kwargs: msgs,
@@ -1785,6 +1787,8 @@ def test_ollama_title_warmup_skip_is_not_reported_loaded_and_can_retry():
         llm.load(auxiliary_title_request=True, announce=False)
 
     assert llm._is_loaded is True
+    assert llm.context_window == 8192
+    assert llm.max_tokens == 1638
     assert len(dispatched) == 1
     assert dispatched[0]["max_tokens"] == 1
 

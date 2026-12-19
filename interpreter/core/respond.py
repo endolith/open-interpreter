@@ -79,6 +79,21 @@ def respond(interpreter, stream_owner=None):
         with conversation_lock or contextlib.nullcontext():
             return still_current()
 
+    def launch_is_current(transcript, pending=None):
+        """Check ownership and the captured transcript under the conversation lock.
+
+        An ownerless response (for example one driven directly by AsyncInterpreter)
+        has no token for ``still_current()`` to compare. Comparing the live
+        transcript identity and, before execution, the pending code message keeps
+        a reset between confirmation and launch from running in the replacement.
+        """
+        with conversation_lock or contextlib.nullcontext():
+            if not still_current() or interpreter.messages is not transcript:
+                return False
+            if pending is not None and _pending_code_message(transcript) is not pending:
+                return False
+            return True
+
     def discard_incomplete_response(
         start_index, previous_last_message=None, transcript=None
     ):
@@ -106,8 +121,21 @@ def respond(interpreter, stream_owner=None):
                 else:
                     transcript[index] = snapshot
             if len(transcript) > start_index:
+                # Transport commands (for example a client's ``stop``) can be
+                # accumulated while the provider request is in flight. They
+                # are not output owned by the failed request, so keep them
+                # available for AsyncInterpreter.input() to dispatch while
+                # dropping the request's partial reply.
+                preserved_commands = [
+                    message
+                    for message in transcript[start_index:]
+                    if isinstance(message, dict)
+                    and message.get("type") == "command"
+                ]
                 del transcript[start_index:]
+                transcript.extend(preserved_commands)
 
+    recovery_pending = False
     while True:
         if not still_current():
             return
@@ -208,6 +236,9 @@ def respond(interpreter, stream_owner=None):
                     yield {"role": "assistant", **chunk}
                     if not still_current():
                         return
+                # A successful hosted retry completes the recovery; the
+                # previous provider failure must not suppress this turn's save.
+                recovery_pending = False
 
                 with conversation_lock or contextlib.nullcontext():
                     if not still_current():
@@ -218,6 +249,7 @@ def respond(interpreter, stream_owner=None):
                     ) != transcript_before_llm
 
             except litellm.exceptions.BudgetExceededError:
+                recovery_pending = False
                 mark_failed()
                 mark_incomplete()
                 discard_incomplete_response(
@@ -242,6 +274,7 @@ def respond(interpreter, stream_owner=None):
                     # A reset/replacement superseded this response while the
                     # provider was failing. Do not show model-access prompts or
                     # apply choices to the replacement conversation.
+                    recovery_pending = False
                     mark_failed()
                     mark_incomplete()
                     discard_incomplete_response(
@@ -254,6 +287,7 @@ def respond(interpreter, stream_owner=None):
                     and ("exceeded" in error_message or
                          "insufficient_quota" in error_message)
                 ):
+                    recovery_pending = False
                     mark_cancelled()
                     mark_incomplete()
                     discard_incomplete_response(
@@ -269,11 +303,8 @@ def respond(interpreter, stream_owner=None):
                     )
                     break
 
-                # Every non-quota provider failure is a failed turn: discard
-                # partial output before prompting or re-raising so a later
-                # successful turn cannot persist it.
-                mark_failed()
-                mark_incomplete()
+                # Discard the failed attempt's partial output before prompting
+                # or re-raising so a later successful turn cannot persist it.
                 discard_incomplete_response(
                     llm_response_start, previous_last_message, active_messages
                 )
@@ -283,6 +314,8 @@ def respond(interpreter, stream_owner=None):
                     and ("auth" in error_message or
                          "api key" in error_message)
                 ):
+                    mark_failed()
+                    mark_incomplete()
                     # Provide extra information on how to change API keys, if
                     # we encounter that error (Many people writing GitHub
                     # issues were struggling with this)
@@ -292,7 +325,9 @@ def respond(interpreter, stream_owner=None):
                     )
 
                 elif (
-                    interpreter.offline == False and "not have access" in error_message
+                    not recovery_pending
+                    and interpreter.offline == False
+                    and "not have access" in error_message
                 ):
                     # Check for invalid model in error message and then fallback.
                     if (
@@ -312,19 +347,32 @@ def respond(interpreter, stream_owner=None):
 
                     if response.strip().lower() == "y":
                         with conversation_lock or contextlib.nullcontext():
-                            if not still_current():
+                            if (
+                                not still_current()
+                                or interpreter.messages is not active_messages
+                            ):
                                 return
                             interpreter.llm.model = "i"
+                        # The hosted retry needs a successful reply before this
+                        # turn counts as saved; defer the terminal failure flags
+                        # until we know whether recovery succeeds.
+                        recovery_pending = True
                         interpreter.display_message(f"> Model set to `i`")
                         interpreter.display_message(
                             "***Note:*** *Conversations with this model will be used to train our open-source model.*\n"
                         )
 
                     else:
+                        mark_failed()
+                        mark_incomplete()
                         raise
                 elif interpreter.offline and not interpreter.os:
+                    mark_failed()
+                    mark_incomplete()
                     raise
                 else:
+                    mark_failed()
+                    mark_incomplete()
                     raise
 
         ### RUN CODE (if it's there) ###
@@ -567,7 +615,7 @@ def respond(interpreter, stream_owner=None):
                         # takes this same terminal lock before clearing the
                         # conversation owner.
                         with terminal_lock or contextlib.nullcontext():
-                            if not current_under_lock():
+                            if not launch_is_current(active_messages, code_message):
                                 return
                             computer_dict = interpreter.computer.to_dict()
                             if "_hashes" in computer_dict:
@@ -575,11 +623,11 @@ def respond(interpreter, stream_owner=None):
                             if "system_message" in computer_dict:
                                 computer_dict.pop("system_message")
                             computer_json = json.dumps(computer_dict)
-                            if not current_under_lock():
+                            if not launch_is_current(active_messages, code_message):
                                 return
                             sync_code = f"""import json\ncomputer.load_dict(json.loads('''{computer_json}'''))"""
                             interpreter.computer.run("python", sync_code)
-                        if not current_under_lock():
+                        if not launch_is_current(active_messages, code_message):
                             return
                 except Exception as e:
                     if interpreter.debug:
@@ -590,9 +638,8 @@ def respond(interpreter, stream_owner=None):
                 ## ↓ CODE IS RUN HERE
 
                 with terminal_lock or contextlib.nullcontext():
-                    with conversation_lock or contextlib.nullcontext():
-                        if not still_current():
-                            return
+                    if not launch_is_current(active_messages, code_message):
+                        return
                     # Terminal.run claims its run token synchronously for a
                     # streaming run; do not hold the conversation lock across
                     # the call, which could block reset during execution.
@@ -601,12 +648,12 @@ def respond(interpreter, stream_owner=None):
                     )
                 for line in computer_stream:
                     yield {"role": "computer", **line}
-                    if not still_current():
+                    if not launch_is_current(active_messages):
                         return
 
                 ## ↑ CODE IS RUN HERE
 
-                if not current_under_lock():
+                if not launch_is_current(active_messages):
                     return
 
                 # sync up your computer with the interpreter's computer
@@ -618,7 +665,7 @@ def respond(interpreter, stream_owner=None):
                         # locks in the same order, so it cannot clear ownership
                         # between the check and applying the snapshot.
                         with terminal_lock or contextlib.nullcontext():
-                            if not current_under_lock():
+                            if not launch_is_current(active_messages):
                                 return
                             result = interpreter.computer.run(
                                 "python",
@@ -634,7 +681,10 @@ def respond(interpreter, stream_owner=None):
                             )
                             result = result[-1]["content"]
                             with conversation_lock or contextlib.nullcontext():
-                                if not still_current():
+                                if (
+                                    not still_current()
+                                    or interpreter.messages is not active_messages
+                                ):
                                     return
                                 interpreter.computer.load_dict(
                                     json.loads(result.strip('"').strip("'"))
@@ -723,4 +773,7 @@ def respond(interpreter, stream_owner=None):
             # Doesn't want to run code. We're done!
             break
 
+    if recovery_pending:
+        mark_failed()
+        mark_incomplete()
     return

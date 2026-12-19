@@ -17,6 +17,14 @@ def filesystem_absolute_path(path):
     path = os.fspath(path)
     if os.path.isabs(path):
         return path
+    drive, tail = os.path.splitdrive(path)
+    if drive:
+        # A drive-relative path such as ``D:history`` is resolved against the
+        # current directory of drive D, not against the process working
+        # directory. Capture that base now so a later cwd change cannot move
+        # the conversation; keep ``tail`` unresolved for the OS to interpret.
+        drive_cwd = os.path.abspath(drive + os.curdir)
+        return os.path.join(drive_cwd, tail)
     return os.path.join(os.getcwd(), path)
 
 

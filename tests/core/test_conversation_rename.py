@@ -1367,7 +1367,7 @@ def test_replacement_name_falls_back_when_numbering_exceeds_the_budget(tmp_path)
     destination, reservation = replacement
     filename = os.path.basename(destination)
     try:
-        assert filename.startswith(".conversation_")
+        assert filename.startswith(".conversation")
         assert len((filename + ".reserve").encode("utf-8")) <= 60
         assert os.path.basename(reservation) == filename + ".reserve"
     finally:
@@ -1395,7 +1395,7 @@ def test_replacement_name_falls_back_when_reserving_raises(tmp_path):
     destination, reservation = replacement
     filename = os.path.basename(destination)
     try:
-        assert filename.startswith(".conversation_")
+        assert filename.startswith(".conversation")
     finally:
         oi._release_conversation_reservation(reservation)
 
@@ -5194,3 +5194,158 @@ def test_save_preserves_link_dotdot_filesystem_resolution(tmp_path):
     saved = real / "history" / oi.conversation_filename
     assert saved.is_file()
     assert not (tmp_path / "history").exists()
+
+
+@pytest.mark.parametrize(
+    ("original_name", "expected_date"),
+    [
+        (
+            "Chat__March_04_2024_05-06-07.json",
+            "March_04_2024_05-06-07",
+        ),
+        (
+            "Chat.json",
+            "January_01_2025_12-00-00",
+        ),
+    ],
+)
+def test_replacement_fallback_keeps_title_date_segment(
+    tmp_path, original_name, expected_date
+):
+    """The mkstemp replacement fallback keeps or derives a title-eligible date segment."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    final_path = str(tmp_path / original_name)
+    clock = mock.Mock()
+    clock.now.return_value = datetime(2025, 1, 1, 12, 0, 0)
+
+    with mock.patch.object(
+        oi, "_conversation_filename_byte_budget", return_value=10
+    ), mock.patch("interpreter.core.core.datetime", clock):
+        destination, reservation = oi._reserve_replacement_conversation(final_path)
+
+    try:
+        basename = os.path.basename(destination)
+        assert basename.startswith(".conversation")
+        assert oi._conversation_filename_date_segment(basename) == expected_date
+        assert os.path.exists(reservation)
+    finally:
+        oi._release_conversation_reservation(reservation)
+
+
+def test_reservation_release_uses_canonical_path_after_history_repoint(tmp_path):
+    """A reservation created through a symlink is released in its original directory."""
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    link = tmp_path / "history"
+    try:
+        os.symlink(first, link, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("directory symlinks unavailable on this platform")
+
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    reservation = oi._reserve_conversation_path(str(link / "chat.json"))
+    assert reservation is not None
+    original_sentinel = first / "chat.json.reserve"
+    assert os.path.lexists(original_sentinel)
+
+    link.unlink()
+    os.symlink(second, link, target_is_directory=True)
+    new_writer_sentinel = second / "chat.json.reserve"
+    new_writer_sentinel.write_text("new writer", encoding="utf-8")
+
+    oi._release_conversation_reservation(reservation)
+
+    assert not os.path.lexists(original_sentinel)
+    assert new_writer_sentinel.read_text(encoding="utf-8") == "new writer"
+
+
+def test_retarget_release_interrupted_after_unlink_keeps_new_writer_sentinel(
+    tmp_path,
+):
+    """Ctrl-C after retarget cleanup unlinks the old sentinel must not remove its replacement."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+    initial_name = "initial__January_01_2025_12-00-00.json"
+    target_name = "target__January_01_2025_12-00-00.json"
+    oi.conversation_filename = initial_name
+    real_begin = oi._begin_conversation_stream
+
+    def raced_begin(message, stream_owner):
+        result = real_begin(message, stream_owner)
+        oi.conversation_filename = target_name
+        return result
+
+    real_release = oi._release_conversation_reservation
+    calls = {"n": 0}
+
+    def interrupt_after_unlink(path):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            Path(path).unlink()
+            Path(path).write_text("new writer", encoding="utf-8")
+            raise KeyboardInterrupt
+        return real_release(path)
+
+    with mock.patch.object(
+        oi, "_begin_conversation_stream", side_effect=raced_begin
+    ), mock.patch.object(
+        oi,
+        "_release_conversation_reservation",
+        side_effect=interrupt_after_unlink,
+    ), mock.patch(
+        "interpreter.core.core.respond",
+        lambda *args, **kwargs: iter(
+            [{"role": "assistant", "type": "message", "content": "reply"}]
+        ),
+    ):
+        with pytest.raises(KeyboardInterrupt):
+            list(oi._streaming_chat(message="hello", display=False))
+
+    initial_sentinel = tmp_path / "initial__January_01_2025_12-00-00.json.reserve"
+    assert initial_sentinel.read_text(encoding="utf-8") == "new writer"
+    assert not (tmp_path / target_name).exists()
+
+
+def test_hosted_model_recovery_loop_turn_is_saved(tmp_path):
+    """A loop-mode turn saved after a successful hosted-model retry is not marked failed."""
+    oi = OpenInterpreter(conversation_history=True, offline=False)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+    oi.loop = True
+    oi.loop_message = "continue"
+    oi.loop_breakers = ["Recovered done"]
+    earlier = {"role": "assistant", "type": "message", "content": "working"}
+    oi.messages = [earlier]
+    calls = {"n": 0}
+
+    def run(_messages):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise Exception("You do not have access to this model")
+        assert oi.llm.model == "i"
+        oi.messages.append(
+            {"role": "assistant", "type": "message", "content": "Recovered done"}
+        )
+        return iter(())
+
+    oi.llm.run = run
+    with mock.patch("builtins.input", return_value="y"):
+        list(oi._streaming_chat(message=[earlier], display=False))
+
+    assert calls["n"] == 2
+    assert oi.conversation_filename is not None
+    saved = json.loads(
+        (tmp_path / oi.conversation_filename).read_text(encoding="utf-8")
+    )
+    assert [
+        message["content"]
+        for message in saved
+        if message.get("content", "").strip()
+    ] == [
+        "working",
+        "Recovered done",
+    ]

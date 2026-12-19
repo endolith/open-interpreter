@@ -602,6 +602,8 @@ Continuing...
             self.model = self.model + ":latest"
 
         self._is_loaded = True
+        previous_context_window = self.context_window
+        previous_max_tokens = self.max_tokens
         try:
             if self.model.startswith("ollama/"):
                 model_name = self.model.replace("ollama/", "")
@@ -692,8 +694,11 @@ Continuing...
                     # The warm-up request was skipped (for example, the
                     # one-token prompt budget was zero). The model is not
                     # loaded yet, so a later call can retry after the context
-                    # window is corrected.
+                    # window is corrected. Do not leave discovered limits
+                    # cached from this unsuccessful startup.
                     self._is_loaded = False
+                    self.context_window = previous_context_window
+                    self.max_tokens = previous_max_tokens
                     return
 
                 if announce:
@@ -714,6 +719,11 @@ Continuing...
                     pass
         except BaseException:
             self._is_loaded = False
+            if self.model.startswith("ollama/"):
+                # Limits probed before a failed Ollama startup are provisional;
+                # restore the caller's settings so a retry probes fresh values.
+                self.context_window = previous_context_window
+                self.max_tokens = previous_max_tokens
             raise
 
 
