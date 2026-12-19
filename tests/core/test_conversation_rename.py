@@ -5138,3 +5138,57 @@ def test_nested_conversation_filename_saves_repeatedly_without_duplication(tmp_p
         "second",
         "reply",
     ]
+
+
+def test_nested_conversation_selector_gets_an_auto_title_and_records_parent(tmp_path):
+    """A history + sub/file selector is eligible and keeps its actual parent."""
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    name = "untitled__January_01_2025_12-00-00.json"
+    path = sub / name
+    path.write_text(json.dumps([]), encoding="utf-8")
+    oi = OpenInterpreter(conversation_history=True, offline=False)
+    oi.conversation_history_path = str(tmp_path)
+    oi.conversation_filename = os.path.join("sub", name)
+    oi.display_message = lambda _message: None
+    oi.messages = [
+        {"role": "user", "type": "message", "content": "First"},
+        {"role": "assistant", "type": "message", "content": "One"},
+        {"role": "user", "type": "message", "content": "Second"},
+    ]
+
+    with mock.patch.object(
+        oi, "_run_llm_for_conversation_title_slug", return_value="Fresh_title"
+    ):
+        oi._maybe_upgrade_conversation_title(str(path))
+
+    new_name = "Fresh_title__January_01_2025_12-00-00.json"
+    assert oi.conversation_filename == new_name
+    assert oi.conversation_history_path == str(sub)
+    assert (sub / new_name).is_file()
+    assert not path.exists()
+    assert oi._conversation_title_upgraded is True
+
+
+def test_save_preserves_link_dotdot_filesystem_resolution(tmp_path):
+    """link/../history resolves through the symlink target, not lexically."""
+    real = tmp_path / "real"
+    (real / "child").mkdir(parents=True)
+    (real / "history").mkdir()
+    try:
+        os.symlink(real / "child", tmp_path / "link")
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"symlinks unavailable on this platform: {exc}")
+    configured = os.path.join(str(tmp_path), "link", "..", "history")
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = configured
+    oi.display_message = lambda _message: None
+    oi._respond_and_store = lambda: iter(
+        [{"role": "assistant", "type": "message", "content": "reply"}]
+    )
+
+    list(oi._streaming_chat(message="hello", display=False))
+
+    saved = real / "history" / oi.conversation_filename
+    assert saved.is_file()
+    assert not (tmp_path / "history").exists()

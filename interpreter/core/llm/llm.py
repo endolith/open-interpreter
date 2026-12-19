@@ -45,6 +45,7 @@ OLLAMA_TITLE_PULL_TIMEOUT = 300
 # an embedding that forwards caller keyword arguments must not be able to
 # switch ordinary conversation messages onto the auxiliary converter path.
 _AUXILIARY_REQUEST = contextvars.ContextVar("oi_auxiliary_title_request", default=None)
+_PLAIN_TEXT_REQUEST = contextvars.ContextVar("oi_plain_text_request", default=False)
 
 
 @contextlib.contextmanager
@@ -54,6 +55,16 @@ def _auxiliary_title_request_context(announce=True):
         yield
     finally:
         _AUXILIARY_REQUEST.reset(token)
+
+
+@contextlib.contextmanager
+def _plain_text_request_context():
+    """Keep an internal text-only request on the non-executing text stream."""
+    token = _PLAIN_TEXT_REQUEST.set(True)
+    try:
+        yield
+    finally:
+        _PLAIN_TEXT_REQUEST.reset(token)
 
 
 class SuppressDebugFilter(logging.Filter):
@@ -152,6 +163,7 @@ class Llm:
         """
         auxiliary_context = _AUXILIARY_REQUEST.get()
         auxiliary_title_request = auxiliary_context is not None
+        plain_text_request = _PLAIN_TEXT_REQUEST.get()
         announce = (
             auxiliary_context.get("announce", True)
             if auxiliary_context is not None
@@ -221,7 +233,9 @@ class Llm:
         # Detect function support. Title requests always use the text runner,
         # so they neither need this probe nor should cache a keyboard interrupt
         # as an unsupported function model.
-        if self.supports_functions == None and not auxiliary_title_request:
+        if self.supports_functions == None and not (
+            auxiliary_title_request or plain_text_request
+        ):
             try:
                 if litellm.supports_function_calling(model):
                     self.supports_functions = True
@@ -233,7 +247,7 @@ class Llm:
         # Title requests carry only text, so they must not resolve (or cache)
         # vision support: an unreachable OpenRouter catalog must not block a
         # title completion that would otherwise succeed.
-        if auxiliary_title_request:
+        if auxiliary_title_request or plain_text_request:
             vision_for_run = False
         else:
             # Resolve before touching messages so an unresolved model fails
@@ -531,6 +545,12 @@ Continuing...
             # fence). Plain streaming maps ``delta.content`` directly to messages for
             # ``%rename`` / auto-title only.
             params["conversation_title_plain_stream"] = True
+        elif plain_text_request:
+            # Summaries are independent text completions: do not inject code
+            # execution instructions, and drain the completion without letting
+            # the fence parser stop at the first closing ``` block.
+            params["skip_execution_instructions"] = True
+            params["conversation_title_plain_stream"] = True
 
         # Set some params directly on LiteLLM
         if self.max_budget:
@@ -538,7 +558,11 @@ Continuing...
         if self.interpreter.verbose:
             litellm.set_verbose = True
 
-        if self.supports_functions and not auxiliary_title_request:
+        if (
+            self.supports_functions
+            and not auxiliary_title_request
+            and not plain_text_request
+        ):
             yield from run_tool_calling_llm(self, params)
         else:
             yield from run_text_llm(self, params)

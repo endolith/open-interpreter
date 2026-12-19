@@ -28,6 +28,11 @@ from .computer.computer import Computer
 from .default_system_message import default_system_message
 from .llm.llm import Llm, _auxiliary_title_request_context
 from .respond import respond
+from .utils.filesystem_path import (
+    filesystem_absolute_path,
+    same_filesystem_path,
+    tempfile_directory,
+)
 from .utils.telemetry import send_telemetry
 from .utils.truncate_output import truncate_output
 
@@ -367,6 +372,34 @@ class OpenInterpreter:
                 self._pending_chat_rejected_outcomes.append(entry)
             self._refresh_pending_chat_fields_locked()
 
+    def _restore_pending_chat_outcomes_locked(self, entries):
+        """Return claimed completed outcomes to their bounded stores.
+
+        A wait interrupted while joining workers must not consume results it
+        never delivered. Merge by identity so an outcome that retired during
+        the join is not duplicated, keep sequence order, and retain the latest
+        bounded outcomes while preserving the accepted/rejected split.
+        """
+        for accepted, attribute in (
+            (True, "_pending_chat_accepted_outcomes"),
+            (False, "_pending_chat_rejected_outcomes"),
+        ):
+            restored = [entry for entry in entries if entry["accepted"] is accepted]
+            if not restored:
+                continue
+            existing = list(getattr(self, attribute))
+            merged = {id(entry): entry for entry in restored + existing}
+            ordered = sorted(merged.values(), key=lambda entry: entry["sequence"])
+            setattr(
+                self,
+                attribute,
+                deque(
+                    ordered[-_PENDING_CHAT_COMPLETED_OUTCOMES:],
+                    maxlen=_PENDING_CHAT_COMPLETED_OUTCOMES,
+                ),
+            )
+        self._refresh_pending_chat_fields_locked()
+
     def wait(self):
         # A non-blocking chat returns before its thread claims ownership, so
         # wait must join launched workers instead of observing responding only.
@@ -409,12 +442,19 @@ class OpenInterpreter:
             )
         current_thread = threading.current_thread()
         in_flight_joined = []
-        for entry in pending_workers:
-            worker = entry["thread"]
-            if worker is current_thread:
-                continue
-            worker.join()
-            in_flight_joined.append(entry)
+        try:
+            for entry in pending_workers:
+                worker = entry["thread"]
+                if worker is current_thread:
+                    continue
+                worker.join()
+                in_flight_joined.append(entry)
+        except BaseException:
+            # An interrupt during join must put back the already-completed
+            # outcomes claimed above; they were never delivered to this wait.
+            with self._pending_chat_lock:
+                self._restore_pending_chat_outcomes_locked(joined_outcomes)
+            raise
         with self._pending_chat_lock:
             joined_ids = {id(entry) for entry in in_flight_joined}
             self._pending_chat_workers = [
@@ -469,9 +509,7 @@ class OpenInterpreter:
 
     @staticmethod
     def _same_directory(first, second):
-        return os.path.normcase(os.path.abspath(first)) == os.path.normcase(
-            os.path.abspath(second)
-        )
+        return same_filesystem_path(first, second)
 
     @property
     def max_output(self):
@@ -631,17 +669,27 @@ class OpenInterpreter:
         applied twice). Otherwise adopt the file's parent directory and store
         its basename, normalizing the directory to the exact committed path.
         """
-        committed = os.path.abspath(committed_path)
+        committed = filesystem_absolute_path(committed_path)
         basename = os.path.basename(committed)
-        current_path = os.path.abspath(
+        current_path = filesystem_absolute_path(
             os.path.join(self.conversation_history_path, filename)
         )
         if (
             filename != basename
-            and os.path.normcase(current_path) == os.path.normcase(committed)
+            and same_filesystem_path(current_path, committed)
         ):
             return filename, None
         return basename, os.path.dirname(committed)
+
+    def _active_conversation_path(self):
+        """Return the currently configured conversation path, preserving symlinks."""
+        if not self.conversation_filename:
+            return None
+        return filesystem_absolute_path(
+            os.path.join(
+                self.conversation_history_path, self.conversation_filename
+            )
+        )
 
     @staticmethod
     def _conversation_file_identity_at(path):
@@ -989,7 +1037,7 @@ class OpenInterpreter:
             fd, reserved = tempfile.mkstemp(
                 prefix=".conversation_",
                 suffix=".json.reserve",
-                dir=reservation_directory,
+                dir=tempfile_directory(reservation_directory),
             )
             try:
                 self._write_reservation_metadata(fd)
@@ -1116,8 +1164,10 @@ class OpenInterpreter:
             # input together. A reset or new stream between these reads could
             # otherwise mix two conversations into one move.
             source_filename = self.conversation_filename
-            source_directory = os.path.abspath(self.conversation_history_path)
-            old_path = os.path.join(source_directory, source_filename)
+            old_path = filesystem_absolute_path(
+                os.path.join(self.conversation_history_path, source_filename)
+            )
+            source_directory = os.path.dirname(old_path)
             source_identity = self._conversation_file_identity
             source_messages = self.messages
             transcript = None
@@ -1214,21 +1264,16 @@ class OpenInterpreter:
                 # Holding the source sentinel also keeps protocol-aware saves
                 # from replacing the source between this check and os.replace.
                 with self._conversation_lock:
+                    active_path = self._active_conversation_path()
                     if (
                         self.conversation_filename != source_filename
+                        or active_path is None
+                        or not same_filesystem_path(active_path, old_path)
                         or self.messages is not source_messages
                     ):
                         self.display_message(
                             "> The conversation changed while its title was "
                             "generated; not renaming."
-                        )
-                        return False
-                    if not self._same_directory(
-                        self.conversation_history_path, source_directory
-                    ):
-                        self.display_message(
-                            "> The conversation history directory changed while "
-                            "its title was generated; not renaming."
                         )
                         return False
                     current_identity = self._conversation_file_identity_at(old_path)
@@ -1256,7 +1301,9 @@ class OpenInterpreter:
                             )
                             return False
                         self._set_conversation_filename(
-                            new_filename, current_identity
+                            new_filename,
+                            current_identity,
+                            directory=source_directory,
                         )
                         committed = True
                         if rename_state is not None:
@@ -1274,7 +1321,9 @@ class OpenInterpreter:
                             )
                             if moved_identity == source_identity:
                                 self._set_conversation_filename(
-                                    new_filename, moved_identity
+                                    new_filename,
+                                    moved_identity,
+                                    directory=source_directory,
                                 )
                                 committed = True
                         if committed:
@@ -1327,8 +1376,13 @@ class OpenInterpreter:
             ):
                 return
             # A concurrent load or rename may have pointed this interpreter at
-            # another file while the save was finishing.
-            if self.conversation_filename != os.path.basename(final_path):
+            # another file while the save was finishing. Compare the full
+            # resolved path, not just the basename, so a nested selector pair
+            # such as history + sub/chat.json still matches its committed file.
+            active_path = self._active_conversation_path()
+            if active_path is None or not same_filesystem_path(
+                active_path, final_path
+            ):
                 return
             # If a newer turn already claimed the interpreter before this
             # handoff began, let that turn's save handle the title instead of
@@ -1417,10 +1471,9 @@ class OpenInterpreter:
                     with self._conversation_lock:
                         if os.path.lexists(new_path):
                             continue
-                        if self.conversation_filename != os.path.basename(final_path):
-                            return
-                        if not self._same_directory(
-                            self.conversation_history_path, source_directory
+                        active_path = self._active_conversation_path()
+                        if active_path is None or not same_filesystem_path(
+                            active_path, final_path
                         ):
                             return
                         if self.messages is not source_messages:
@@ -1440,7 +1493,9 @@ class OpenInterpreter:
                             except OSError:
                                 return
                             self._set_conversation_filename(
-                                new_filename, current_identity
+                                new_filename,
+                                current_identity,
+                                directory=source_directory,
                             )
                             committed = True
                         except BaseException as exc:
@@ -1455,7 +1510,9 @@ class OpenInterpreter:
                                 )
                                 if moved_identity == current_identity:
                                     self._set_conversation_filename(
-                                        new_filename, moved_identity
+                                        new_filename,
+                                        moved_identity,
+                                        directory=source_directory,
                                     )
                                     committed = True
                             if isinstance(exc, KeyboardInterrupt):
@@ -1576,7 +1633,7 @@ class OpenInterpreter:
         the sentinel, independent of later selector changes.
         """
         first_few_words = self._conversation_filename_opening_words()
-        history_directory = os.path.abspath(self.conversation_history_path)
+        history_directory = filesystem_absolute_path(self.conversation_history_path)
         date = datetime.now().strftime("%B_%d_%Y_%H-%M-%S")
         # Reserve the name before streaming. Two conversations started in the
         # same second with the same opening words would otherwise pick one
@@ -1612,7 +1669,7 @@ class OpenInterpreter:
             fd, reservation_path = tempfile.mkstemp(
                 prefix=f".{first_few_words}__{date}_",
                 suffix=".json.reserve",
-                dir=history_directory,
+                dir=tempfile_directory(history_directory),
             )
             try:
                 self._write_reservation_metadata(fd)
@@ -1711,7 +1768,7 @@ class OpenInterpreter:
                         and self.conversation_filename
                         and self._conversation_file_identity is None
                     ):
-                        protected_path = os.path.abspath(
+                        protected_path = filesystem_absolute_path(
                             os.path.join(
                                 self.conversation_history_path,
                                 self.conversation_filename,
@@ -1881,7 +1938,7 @@ class OpenInterpreter:
                             and self.conversation_filename
                         ):
                             selected_filename = self.conversation_filename
-                            final_path = os.path.abspath(
+                            final_path = filesystem_absolute_path(
                                 os.path.join(
                                     self.conversation_history_path,
                                     selected_filename,
@@ -1899,8 +1956,9 @@ class OpenInterpreter:
                             # will actually publish to.
                             if reservation_path is not None and (
                                 reserved_path is None
-                                or os.path.normcase(os.path.abspath(reserved_path))
-                                != os.path.normcase(os.path.abspath(final_path))
+                                or not same_filesystem_path(
+                                    reserved_path, final_path
+                                )
                             ):
                                 self._release_conversation_reservation(reservation_path)
                                 reservation_path = None
@@ -2003,7 +2061,9 @@ class OpenInterpreter:
                                 fd, tmp_path = tempfile.mkstemp(
                                     prefix=".tmp-",
                                     suffix=".tmp",
-                                    dir=os.path.dirname(final_path),
+                                    dir=tempfile_directory(
+                                        os.path.dirname(final_path)
+                                    ),
                                 )
                                 try:
                                     with os.fdopen(

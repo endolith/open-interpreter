@@ -329,140 +329,162 @@ def respond(interpreter, stream_owner=None):
 
         ### RUN CODE (if it's there) ###
 
-        code_message = _pending_code_message(interpreter.messages)
+        code_message = None
+        with conversation_lock or contextlib.nullcontext():
+            if (
+                not still_current()
+                or interpreter.messages is not active_messages
+            ):
+                return
+            code_message = _pending_code_message(active_messages)
         if code_message is not None:
             if interpreter.verbose:
                 print("Running code:", code_message)
 
             try:
-                # What language/code do you want to run?
-                language = code_message["format"].lower().strip()
-                code = code_message["content"]
+                # Check ownership, the transcript, and the selected pending
+                # message together before normalization mutates it.
+                early_action = None
+                early_message = None
+                with conversation_lock or contextlib.nullcontext():
+                    if (
+                        not still_current()
+                        or interpreter.messages is not active_messages
+                        or _pending_code_message(active_messages) is not code_message
+                    ):
+                        return
+                    # What language/code do you want to run?
+                    language = code_message["format"].lower().strip()
+                    code = code_message["content"]
 
-                if code.startswith("`\n"):
-                    code = code[2:].strip()
-                    if interpreter.verbose:
-                        print("Removing `\n")
-                    code_message["content"] = code  # So the LLM can see it.
+                    if code.startswith("`\n"):
+                        code = code[2:].strip()
+                        if interpreter.verbose:
+                            print("Removing `\n")
+                        code_message["content"] = code  # So the LLM can see it.
 
-                # A common hallucination
-                if code.startswith("functions.execute("):
-                    edited_code = code.replace("functions.execute(", "").rstrip(")")
-                    try:
-                        code_dict = json.loads(edited_code)
-                        language = code_dict.get("language", language)
-                        code = code_dict.get("code", code)
-                        code_message[
-                            "content"
-                        ] = code  # So the LLM can see it.
-                        code_message[
-                            "format"
-                        ] = language  # So the LLM can see it.
-                    except:
-                        pass
-
-                # print(code)
-                # print("---")
-                # time.sleep(2)
-
-                if code.strip().endswith("executeexecute"):
-                    code = code.replace("executeexecute", "")
-                    try:
-                        code_message[
-                            "content"
-                        ] = code  # So the LLM can see it.
-                    except:
-                        pass
-
-                if code.replace("\n", "").replace(" ", "").startswith('{"language":'):
-                    try:
-                        code_dict = json.loads(code)
-                        if set(code_dict.keys()) == {"language", "code"}:
-                            language = code_dict["language"]
-                            code = code_dict["code"]
+                    # A common hallucination
+                    if code.startswith("functions.execute("):
+                        edited_code = code.replace("functions.execute(", "").rstrip(")")
+                        try:
+                            code_dict = json.loads(edited_code)
+                            language = code_dict.get("language", language)
+                            code = code_dict.get("code", code)
                             code_message[
                                 "content"
                             ] = code  # So the LLM can see it.
                             code_message[
                                 "format"
                             ] = language  # So the LLM can see it.
-                    except:
-                        pass
+                        except:
+                            pass
 
-                if code.replace("\n", "").replace(" ", "").startswith("{language:"):
-                    try:
-                        code = code.replace("language: ", '"language": ').replace(
-                            "code: ", '"code": '
+                    # print(code)
+                    # print("---")
+                    # time.sleep(2)
+
+                    if code.strip().endswith("executeexecute"):
+                        code = code.replace("executeexecute", "")
+                        try:
+                            code_message[
+                                "content"
+                            ] = code  # So the LLM can see it.
+                        except:
+                            pass
+
+                    if code.replace("\n", "").replace(" ", "").startswith('{"language":'):
+                        try:
+                            code_dict = json.loads(code)
+                            if set(code_dict.keys()) == {"language", "code"}:
+                                language = code_dict["language"]
+                                code = code_dict["code"]
+                                code_message[
+                                    "content"
+                                ] = code  # So the LLM can see it.
+                                code_message[
+                                    "format"
+                                ] = language  # So the LLM can see it.
+                        except:
+                            pass
+
+                    if code.replace("\n", "").replace(" ", "").startswith("{language:"):
+                        try:
+                            code = code.replace("language: ", '"language": ').replace(
+                                "code: ", '"code": '
+                            )
+                            code_dict = json.loads(code)
+                            if set(code_dict.keys()) == {"language", "code"}:
+                                language = code_dict["language"]
+                                code = code_dict["code"]
+                                code_message[
+                                    "content"
+                                ] = code  # So the LLM can see it.
+                                code_message[
+                                    "format"
+                                ] = language  # So the LLM can see it.
+                        except:
+                            pass
+
+                    # Normalize aliases ("bash" -> "shell", "py" -> "python") after
+                    # the wrapped-code extraction above, which can replace the
+                    # language again (`{"language": "py", ...}`). This must run
+                    # before the python-only fix-ups below so aliased blocks share
+                    # one process and hit them (#323). Via get_language (rather
+                    # than Terminal.canonical_language) so stubbed terminals in
+                    # tests keep working.
+                    lang_class = interpreter.computer.terminal.get_language(language)
+                    if lang_class is not None:
+                        language = lang_class.name.lower()
+                        code_message["format"] = language
+
+                    if (
+                        language == "text"
+                        or language == "markdown"
+                        or language == "plaintext"
+                    ):
+                        # It does this sometimes just to take notes. Let it, it's useful.
+                        # In the future we should probably not detect this behavior as code at all.
+                        real_content = code_message["content"]
+                        code_message.clear()
+                        code_message.update(
+                            {
+                                "role": "assistant",
+                                "type": "message",
+                                "content": f"```\n{real_content}\n```",
+                            }
                         )
-                        code_dict = json.loads(code)
-                        if set(code_dict.keys()) == {"language", "code"}:
-                            language = code_dict["language"]
-                            code = code_dict["code"]
-                            code_message[
-                                "content"
-                            ] = code  # So the LLM can see it.
-                            code_message[
-                                "format"
-                            ] = language  # So the LLM can see it.
-                    except:
-                        pass
+                        continue
 
-                # Normalize aliases ("bash" -> "shell", "py" -> "python") after
-                # the wrapped-code extraction above, which can replace the
-                # language again (`{"language": "py", ...}`). This must run
-                # before the python-only fix-ups below so aliased blocks share
-                # one process and hit them (#323). Via get_language (rather
-                # than Terminal.canonical_language) so stubbed terminals in
-                # tests keep working.
-                lang_class = interpreter.computer.terminal.get_language(language)
-                if lang_class is not None:
-                    language = lang_class.name.lower()
-                    code_message["format"] = language
-
-                if (
-                    language == "text"
-                    or language == "markdown"
-                    or language == "plaintext"
-                ):
-                    # It does this sometimes just to take notes. Let it, it's useful.
-                    # In the future we should probably not detect this behavior as code at all.
-                    real_content = code_message["content"]
-                    code_message.clear()
-                    code_message.update(
-                        {
-                            "role": "assistant",
-                            "type": "message",
-                            "content": f"```\n{real_content}\n```",
+                    # Is this language enabled/supported?
+                    if interpreter.computer.terminal.get_language(language) is None:
+                        output = f"`{language}` disabled or not supported."
+                        early_action = "unsupported"
+                        early_message = {
+                            "role": "computer",
+                            "type": "console",
+                            "format": "output",
+                            "content": output,
                         }
-                    )
-                    continue
+                    # Is there any code at all?
+                    elif code.strip() == "":
+                        early_action = "empty"
+                        early_message = {
+                            "role": "computer",
+                            "type": "console",
+                            "format": "output",
+                            "content": "Code block was empty. Please try again, be sure to write code before executing.",
+                        }
 
-                # Is this language enabled/supported?
-                if interpreter.computer.terminal.get_language(language) is None:
-                    output = f"`{language}` disabled or not supported."
-
-                    yield {
-                        "role": "computer",
-                        "type": "console",
-                        "format": "output",
-                        "content": output,
-                    }
-
+                if early_action == "unsupported":
+                    yield early_message
                     # Let the response continue so it can deal with the unsupported code in another way. Also prevent looping on the same piece of code.
                     if code != last_unsupported_code:
                         last_unsupported_code = code
                         continue
                     else:
                         break
-
-                # Is there any code at all?
-                if code.strip() == "":
-                    yield {
-                        "role": "computer",
-                        "type": "console",
-                        "format": "output",
-                        "content": "Code block was empty. Please try again, be sure to write code before executing.",
-                    }
+                if early_action == "empty":
+                    yield early_message
                     # Without breaking, the loop re-enters this branch forever because
                     # the code message is still empty.
                     break
@@ -484,13 +506,17 @@ def respond(interpreter, stream_owner=None):
                     # We need to tell python what we (the generator) should do if they exit
                     break
 
-                if not still_current():
-                    return
-
-                # They may have edited the code! Grab it again
-                code = [m for m in interpreter.messages if m["type"] == "code"][-1][
-                    "content"
-                ]
+                with conversation_lock or contextlib.nullcontext():
+                    if (
+                        not still_current()
+                        or interpreter.messages is not active_messages
+                        or _pending_code_message(active_messages) is not code_message
+                    ):
+                        return
+                    # They may have edited the code! Grab it again
+                    code = [
+                        m for m in active_messages if m["type"] == "code"
+                    ][-1]["content"]
 
                 # don't let it import computer — we handle that!
                 if interpreter.computer.import_computer_api and language == "python":

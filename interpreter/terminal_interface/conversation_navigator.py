@@ -3,13 +3,16 @@ This file handles conversations.
 """
 
 import contextlib
+import errno
 import json
 import os
 import platform
+import stat
 import subprocess
 
 import inquirer
 
+from ..core.utils.filesystem_path import filesystem_absolute_path
 from .render_past_conversation import render_past_conversation
 from .utils.local_storage_path import get_storage_path
 
@@ -17,7 +20,7 @@ from .utils.local_storage_path import get_storage_path
 def conversation_navigator(interpreter):
     import time
 
-    conversations_dir = os.path.abspath(
+    conversations_dir = filesystem_absolute_path(
         getattr(interpreter, "conversation_history_path", None)
         or get_storage_path("conversations")
     )
@@ -119,16 +122,37 @@ def conversation_navigator(interpreter):
         # identity of the file actually read is what the next save must compare
         # against.
         selected_path = os.path.join(conversations_dir, selected_filename)
-        if os.path.islink(selected_path):
+
+        def reject_symlink():
             interpreter.display_message(
                 "> That conversation is a symbolic link (symlink) and cannot "
                 "be resumed. Resume its target path instead. Refreshing the "
                 "list..."
             )
+
+        if os.path.islink(selected_path):
+            reject_symlink()
             continue
         listed_identity = json_file_identities.get(selected_filename)
+        # Opening with O_NOFOLLOW prevents a swap to a symlink after the check
+        # above from following the link into another file. Where the platform
+        # cannot supply it, the lstat checks below still reject a symlink or a
+        # directory entry that no longer matches the opened handle.
+        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
         try:
-            with open(selected_path, "r") as f:
+            fd = os.open(selected_path, open_flags)
+        except OSError as exc:
+            if os.path.islink(selected_path) or exc.errno == errno.ELOOP:
+                reject_symlink()
+                continue
+            if isinstance(exc, FileNotFoundError):
+                interpreter.display_message(
+                    "> That conversation was moved or renamed. Refreshing the list..."
+                )
+                continue
+            raise
+        try:
+            with os.fdopen(fd, "r") as f:
                 selected_stat = os.fstat(f.fileno())
                 opened_identity = (
                     selected_stat.st_dev,
@@ -140,7 +164,23 @@ def conversation_navigator(interpreter):
                         "Refreshing the list..."
                     )
                     continue
+                entry_stat = os.lstat(selected_path)
+                if stat.S_ISLNK(entry_stat.st_mode):
+                    reject_symlink()
+                    continue
+                if (entry_stat.st_dev, entry_stat.st_ino) != opened_identity:
+                    interpreter.display_message(
+                        "> That conversation changed after it was listed. "
+                        "Refreshing the list..."
+                    )
+                    continue
                 messages = json.load(f)
+                # A swap to a symlink during the read is still rejected; a
+                # regular replacement during the read is caught by the next
+                # save through the opened handle's recorded identity.
+                if os.path.islink(selected_path):
+                    reject_symlink()
+                    continue
             break
         except FileNotFoundError:
             interpreter.display_message(
