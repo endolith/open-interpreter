@@ -239,6 +239,7 @@ class OpenInterpreter:
         self._conversation_lock = threading.RLock()
         self._pending_chat_thread = None
         self._pending_chat_record = None
+        self._pending_chat_workers = []
         self._pending_chat_lock = threading.Lock()
         self._stream_result = threading.local()
         self.conversation_history_path = conversation_history_path
@@ -278,25 +279,71 @@ class OpenInterpreter:
         """
         self = local_setup(self)
 
+    def _mark_pending_chat_accepted(self):
+        """Record that the current worker thread acquired conversation ownership.
+
+        A worker rejected before this point must not replace an earlier pending
+        worker that can still be waited on.
+        """
+        current_thread = threading.current_thread()
+        with self._pending_chat_lock:
+            for entry in self._pending_chat_workers:
+                if entry["thread"] is current_thread:
+                    entry["accepted"] = True
+                    self._pending_chat_thread = current_thread
+                    self._pending_chat_record = entry["record"]
+                    break
+
+    def _refresh_pending_chat_fields_locked(self):
+        accepted = [
+            entry for entry in self._pending_chat_workers if entry["accepted"]
+        ]
+        if accepted:
+            latest = accepted[-1]
+            self._pending_chat_thread = latest["thread"]
+            self._pending_chat_record = latest["record"]
+        else:
+            self._pending_chat_thread = None
+            self._pending_chat_record = None
+
     def wait(self):
         # A non-blocking chat returns before its thread claims ownership, so
-        # wait must join that thread instead of observing responding only.
+        # wait must join launched workers instead of observing responding only.
         with self._pending_chat_lock:
-            pending_thread = self._pending_chat_thread
-            pending_record = self._pending_chat_record
-        pending_result = None
-        has_pending_result = False
-        if pending_thread is not None and pending_thread is not threading.current_thread():
-            pending_thread.join()
-            if pending_record is not None:
-                has_pending_result = "result" in pending_record
-                pending_result = pending_record.get("result")
+            pending_workers = list(self._pending_chat_workers)
+        joined = []
+        current_thread = threading.current_thread()
+        for entry in pending_workers:
+            worker = entry["thread"]
+            if worker is current_thread:
+                continue
+            worker.join()
+            joined.append(entry)
+        if joined:
             with self._pending_chat_lock:
-                if self._pending_chat_thread is pending_thread:
-                    self._pending_chat_thread = None
-                    self._pending_chat_record = None
-        if has_pending_result:
-            return pending_result
+                self._pending_chat_workers = [
+                    entry
+                    for entry in self._pending_chat_workers
+                    if entry not in joined
+                ]
+                self._refresh_pending_chat_fields_locked()
+            accepted = [entry for entry in joined if entry["accepted"]]
+            candidates = accepted or joined
+            last = candidates[-1]
+            record = last["record"]
+            if "error" in record:
+                raise record["error"]
+            if accepted:
+                if "result" in record:
+                    return record["result"]
+            elif "result" in record and not accepted:
+                # A worker rejected before acquiring ownership has no turn
+                # result; report its failure instead of polling the shared
+                # responding flag owned by another stream.
+                return record["result"]
+            while self.responding:
+                time.sleep(0.2)
+            return self.messages[self.last_messages_count :]
         while self.responding:
             time.sleep(0.2)
         return self.messages[self.last_messages_count :]
@@ -429,7 +476,7 @@ class OpenInterpreter:
         self._set_conversation_filename(value)
 
     def _set_conversation_filename(
-        self, value, identity=_CONVERSATION_IDENTITY_UNSET
+        self, value, identity=_CONVERSATION_IDENTITY_UNSET, directory=None
     ):
         """Set the conversation file and its recorded identity.
 
@@ -438,9 +485,13 @@ class OpenInterpreter:
         see a different file if another process replaced it in between, which
         would make the next save overwrite that conversation. Omitting
         ``identity`` re-stats ``value`` for callers that only assign a name.
+        ``directory`` records the directory the file was actually committed
+        to when it differs from the live history-path setting.
         """
         with self._conversation_lock:
             self._conversation_filename = value
+            if directory is not None:
+                self.conversation_history_path = directory
             if identity is not _CONVERSATION_IDENTITY_UNSET:
                 self._conversation_file_identity = identity
                 return
@@ -480,8 +531,13 @@ class OpenInterpreter:
                 first_few_words = "_".join(first_few_words_list[:-1])
             else:
                 first_few_words = content[:15]
-            for char in '<>:"/\\|?*!\n\x00':
+            for char in '<>:"/\\|?*!':
                 first_few_words = first_few_words.replace(char, "")
+            first_few_words = "".join(
+                char
+                for char in first_few_words
+                if ord(char) >= 32 and ord(char) != 127
+            )
             while "__" in first_few_words:
                 first_few_words = first_few_words.replace("__", "_")
             first_few_words = first_few_words.strip("_-")
@@ -1281,22 +1337,31 @@ class OpenInterpreter:
 
             if not blocking:
                 pending_record = {}
+                pending_entry = {
+                    "thread": None,
+                    "record": pending_record,
+                    "accepted": False,
+                }
 
                 def run_chat():
-                    pending_record["result"] = self.chat(
-                        message, display, stream, True
-                    )
+                    try:
+                        pending_record["result"] = self.chat(
+                            message, display, stream, True
+                        )
+                    except BaseException as exc:
+                        pending_record["error"] = exc
+                        raise
 
                 chat_thread = threading.Thread(target=run_chat)
+                pending_entry["thread"] = chat_thread
                 with self._pending_chat_lock:
-                    self._pending_chat_thread = chat_thread
-                    self._pending_chat_record = pending_record
+                    self._pending_chat_workers.append(pending_entry)
                     try:
                         chat_thread.start()
                     except BaseException:
-                        if self._pending_chat_thread is chat_thread:
-                            self._pending_chat_thread = None
-                            self._pending_chat_record = None
+                        if pending_entry in self._pending_chat_workers:
+                            self._pending_chat_workers.remove(pending_entry)
+                        self._refresh_pending_chat_fields_locked()
                         raise
                 return
 
@@ -1342,6 +1407,7 @@ class OpenInterpreter:
         the sentinel, independent of later selector changes.
         """
         first_few_words = self._conversation_filename_opening_words()
+        history_directory = os.path.abspath(self.conversation_history_path)
         date = datetime.now().strftime("%B_%d_%Y_%H-%M-%S")
         # Reserve the name before streaming. Two conversations started in the
         # same second with the same opening words would otherwise pick one
@@ -1355,7 +1421,7 @@ class OpenInterpreter:
                 else f"{first_few_words}_{attempt}"
             )
             candidate = "__".join([name_prefix, date]) + ".json"
-            candidate_path = os.path.join(self.conversation_history_path, candidate)
+            candidate_path = os.path.join(history_directory, candidate)
             if os.path.lexists(candidate_path):
                 continue
             # Reserve with a non-.json sentinel: an empty .json here would
@@ -1377,7 +1443,7 @@ class OpenInterpreter:
             fd, reservation_path = tempfile.mkstemp(
                 prefix=f".{first_few_words}__{date}_",
                 suffix=".json.reserve",
-                dir=self.conversation_history_path,
+                dir=history_directory,
             )
             try:
                 self._write_reservation_metadata(fd)
@@ -1476,9 +1542,11 @@ class OpenInterpreter:
                         and self.conversation_filename
                         and self._conversation_file_identity is None
                     ):
-                        protected_path = os.path.join(
-                            self.conversation_history_path,
-                            self.conversation_filename,
+                        protected_path = os.path.abspath(
+                            os.path.join(
+                                self.conversation_history_path,
+                                self.conversation_filename,
+                            )
                         )
                         if not os.path.lexists(protected_path):
                             reservation_path = self._reserve_conversation_path(
@@ -1490,6 +1558,7 @@ class OpenInterpreter:
                                     "writer; not overwriting it."
                                 )
                             reserved_path = protected_path
+                self._mark_pending_chat_accepted()
                 return (
                     reservation_path,
                     reserved_path,
@@ -1642,9 +1711,11 @@ class OpenInterpreter:
                             and self.conversation_filename
                         ):
                             selected_filename = self.conversation_filename
-                            final_path = os.path.join(
-                                self.conversation_history_path,
-                                selected_filename,
+                            final_path = os.path.abspath(
+                                os.path.join(
+                                    self.conversation_history_path,
+                                    selected_filename,
+                                )
                             )
                             if os.path.islink(final_path):
                                 raise OSError(
@@ -1788,7 +1859,9 @@ class OpenInterpreter:
                                     try:
                                         os.replace(tmp_path, final_path)
                                         self._set_conversation_filename(
-                                            target_filename, file_identity
+                                            target_filename,
+                                            file_identity,
+                                            directory=os.path.dirname(final_path),
                                         )
                                         committed = True
                                     except BaseException as exc:
@@ -1805,7 +1878,9 @@ class OpenInterpreter:
                                             == file_identity
                                         ):
                                             self._set_conversation_filename(
-                                                target_filename, file_identity
+                                                target_filename,
+                                                file_identity,
+                                                directory=os.path.dirname(final_path),
                                             )
                                             committed = True
                                         if isinstance(exc, KeyboardInterrupt):

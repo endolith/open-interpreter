@@ -1258,3 +1258,51 @@ def test_post_execution_sync_applies_snapshot_atomically_against_reset():
     assert errors == []
     assert reset_done.is_set()
     assert interpreter._conversation_owner is None
+
+
+def test_respond_stale_model_access_error_skips_prompt_and_model_change():
+    """A superseded response must not handle a model-access error in the replacement."""
+    interpreter = _message_interpreter()
+    interpreter.offline = False
+    interpreter.llm.model = "gpt-4o"
+    owner_a = SimpleNamespace(response_cancelled=False, response_failed=False)
+    owner_b = SimpleNamespace(response_cancelled=False, response_failed=False)
+    interpreter._conversation_owner = owner_a
+
+    def run(_msgs):
+        interpreter._conversation_owner = owner_b
+        raise Exception("You do not have access to this model")
+
+    interpreter.llm.run = run
+    with mock.patch("builtins.input") as prompt:
+        assert list(respond(interpreter)) == []
+
+    prompt.assert_not_called()
+    assert interpreter.llm.model == "gpt-4o"
+
+
+def test_respond_model_access_prompt_rechecks_owner_before_applying_answer():
+    """Consent given after a reset must not change the replacement conversation's model."""
+    interpreter = _message_interpreter()
+    interpreter.offline = False
+    interpreter.llm.model = "gpt-4o"
+    owner_a = SimpleNamespace(response_cancelled=False, response_failed=False)
+    owner_b = SimpleNamespace(response_cancelled=False, response_failed=False)
+    interpreter._conversation_owner = owner_a
+
+    def run(_msgs):
+        raise Exception("You do not have access to this model")
+
+    def answer():
+        interpreter._conversation_owner = owner_b
+        return "y"
+
+    interpreter.llm.run = run
+    with mock.patch("builtins.input", side_effect=answer):
+        assert list(respond(interpreter)) == []
+
+    assert interpreter.llm.model == "gpt-4o"
+    assert not any(
+        "Model set to `i`" in str(call.args[0])
+        for call in interpreter.display_message.call_args_list
+    )

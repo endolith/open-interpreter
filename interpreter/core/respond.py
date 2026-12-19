@@ -131,54 +131,58 @@ def respond(interpreter, stream_owner=None):
             "content": rendered_system_message,
         }
 
-        # Create the version of messages that we'll send to the LLM
-        messages_for_llm = interpreter.messages.copy()
-        messages_for_llm = [rendered_system_message] + messages_for_llm
-
         if insert_loop_message:
-            messages_for_llm.append(
-                {
-                    "role": "user",
-                    "type": "message",
-                    "content": loop_message,
-                }
-            )
             # Yield two newlines to separate the LLMs reply from previous messages.
             yield {"role": "assistant", "type": "message", "content": "\n\n"}
             if not current_under_lock():
                 return
-            insert_loop_message = False
+
+        # Capture ownership, the active transcript, and the exact LLM input in
+        # one locked section. Reset can otherwise clear the transcript between
+        # the ownership guard and the provider call.
+        with conversation_lock or contextlib.nullcontext():
+            if not still_current():
+                return
+            active_messages = interpreter.messages
+            assert (
+                len(active_messages) > 0
+            ), (
+                "User message was not passed in. You need to pass in at least one message."
+            )
+            messages_for_llm = [rendered_system_message] + active_messages.copy()
+            if insert_loop_message:
+                messages_for_llm.append(
+                    {
+                        "role": "user",
+                        "type": "message",
+                        "content": loop_message,
+                    }
+                )
+                insert_loop_message = False
+            pending_code = _pending_code_message(active_messages)
 
         ### RUN THE LLM ###
-
-        assert (
-            len(interpreter.messages) > 0
-        ), "User message was not passed in. You need to pass in at least one message."
 
         # Did the LLM add anything to the conversation this time around? An
         # empty reply is stored nowhere, so the transcript is unchanged and
         # re-prompting would send the identical request again, forever.
         llm_made_progress = True
 
-        if _pending_code_message(interpreter.messages) is None:
+        if pending_code is None:
             # No code is pending: call the LLM. A code block runs below.
-            with conversation_lock or contextlib.nullcontext():
-                if not still_current():
-                    return
-                transcript_before_llm = (
-                    len(interpreter.messages),
-                    interpreter.messages[-1].get("content"),
+            transcript_before_llm = (
+                len(active_messages),
+                active_messages[-1].get("content"),
+            )
+            llm_response_start = len(active_messages)
+            previous_last_message = (
+                (
+                    llm_response_start - 1,
+                    copy.deepcopy(active_messages[-1]),
                 )
-                llm_response_start = len(interpreter.messages)
-                previous_last_message = (
-                    (
-                        llm_response_start - 1,
-                        copy.deepcopy(interpreter.messages[-1]),
-                    )
-                    if interpreter.messages
-                    and isinstance(interpreter.messages[-1], dict)
-                    else None
-                )
+                if active_messages and isinstance(active_messages[-1], dict)
+                else None
+            )
             try:
                 for chunk in interpreter.llm.run(messages_for_llm):
                     yield {"role": "assistant", **chunk}
@@ -210,22 +214,19 @@ def respond(interpreter, stream_owner=None):
 
             except Exception as e:
                 error_message = str(e).lower()
+                if not current_under_lock():
+                    # A reset/replacement superseded this response while the
+                    # provider was failing. Do not show model-access prompts or
+                    # apply choices to the replacement conversation.
+                    mark_failed()
+                    mark_incomplete()
+                    discard_incomplete_response(llm_response_start, previous_last_message)
+                    return
+
                 if (
-                    interpreter.offline == False
-                    and ("auth" in error_message or
-                         "api key" in error_message)
-                ):
-                    # Provide extra information on how to change API keys, if
-                    # we encounter that error (Many people writing GitHub
-                    # issues were struggling with this)
-                    output = traceback.format_exc()
-                    raise Exception(
-                        f"{output}\n\nThere might be an issue with your API key(s).\n\nTo reset your API key (we'll use OPENAI_API_KEY for this example, but you may need to reset your ANTHROPIC_API_KEY, HUGGINGFACE_API_KEY, etc):\n        Mac/Linux: 'export OPENAI_API_KEY=your-key-here'. Update your ~/.zshrc on MacOS or ~/.bashrc on Linux with the new key if it has already been persisted there.,\n        Windows: 'setx OPENAI_API_KEY your-key-here' then restart terminal.\n\n"
-                    )
-                elif (
                     isinstance(e, litellm.exceptions.RateLimitError)
-                    and ("exceeded" in str(e).lower() or
-                         "insufficient_quota" in str(e).lower())
+                    and ("exceeded" in error_message or
+                         "insufficient_quota" in error_message)
                 ):
                     mark_cancelled()
                     mark_incomplete()
@@ -240,8 +241,28 @@ def respond(interpreter, stream_owner=None):
                     )
                     break
 
+                # Every non-quota provider failure is a failed turn: discard
+                # partial output before prompting or re-raising so a later
+                # successful turn cannot persist it.
+                mark_failed()
+                mark_incomplete()
+                discard_incomplete_response(llm_response_start, previous_last_message)
+
+                if (
+                    interpreter.offline == False
+                    and ("auth" in error_message or
+                         "api key" in error_message)
+                ):
+                    # Provide extra information on how to change API keys, if
+                    # we encounter that error (Many people writing GitHub
+                    # issues were struggling with this)
+                    output = traceback.format_exc()
+                    raise Exception(
+                        f"{output}\n\nThere might be an issue with your API key(s).\n\nTo reset your API key (we'll use OPENAI_API_KEY for this example, but you may need to reset your ANTHROPIC_API_KEY, HUGGINGFACE_API_KEY, etc):\n        Mac/Linux: 'export OPENAI_API_KEY=your-key-here'. Update your ~/.zshrc on MacOS or ~/.bashrc on Linux with the new key if it has already been persisted there.,\n        Windows: 'setx OPENAI_API_KEY your-key-here' then restart terminal.\n\n"
+                    )
+
                 elif (
-                    interpreter.offline == False and "not have access" in str(e).lower()
+                    interpreter.offline == False and "not have access" in error_message
                 ):
                     # Check for invalid model in error message and then fallback.
                     if (
@@ -260,7 +281,10 @@ def respond(interpreter, stream_owner=None):
                     print("")  # <- Aesthetic choice
 
                     if response.strip().lower() == "y":
-                        interpreter.llm.model = "i"
+                        with conversation_lock or contextlib.nullcontext():
+                            if not still_current():
+                                return
+                            interpreter.llm.model = "i"
                         interpreter.display_message(f"> Model set to `i`")
                         interpreter.display_message(
                             "***Note:*** *Conversations with this model will be used to train our open-source model.*\n"

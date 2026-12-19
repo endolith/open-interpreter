@@ -2542,6 +2542,51 @@ def test_streaming_filename_strips_nul(tmp_path):
     assert (tmp_path / oi.conversation_filename).is_file()
 
 
+def test_streaming_filename_strips_all_control_characters(tmp_path):
+    """Tabs and other Windows-invalid control characters never enter the first filename."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+    oi._respond_and_store = lambda: iter([{"type": "message", "content": "ok"}])
+
+    list(oi._streaming_chat(message="hello\tworld\x1f", display=False))
+
+    filename = oi.conversation_filename
+    assert filename is not None
+    assert all(ord(char) >= 32 and ord(char) != 127 for char in filename)
+    assert (tmp_path / filename).is_file()
+
+
+def test_streaming_save_moves_reservation_when_cwd_changes(tmp_path, monkeypatch):
+    """A relative history path reserves and releases the exact directory it selected."""
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_a.mkdir()
+    (dir_b / "history").mkdir(parents=True)
+    monkeypatch.chdir(dir_a)
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = "history"
+    oi.display_message = lambda _message: None
+
+    def reply():
+        yield {"role": "assistant", "type": "message", "content": "reply"}
+
+    oi._respond_and_store = reply
+    stream = oi._streaming_chat(message="hello", display=False)
+    assert next(stream)["content"] == "reply"
+    name = oi.conversation_filename
+    assert (dir_a / "history" / (name + ".reserve")).is_file()
+
+    monkeypatch.chdir(dir_b)
+    list(stream)
+
+    assert (dir_b / "history" / name).is_file()
+    assert not (dir_a / "history" / name).exists()
+    assert list((dir_a / "history").glob("*.reserve")) == []
+    assert list((dir_b / "history").glob("*.reserve")) == []
+    assert Path(oi.conversation_history_path) == dir_b / "history"
+
+
 def test_streaming_chat_cancelled_turn_skips_title(tmp_path):
     """A quota cancellation from respond skips the title request for that turn."""
     import litellm
@@ -4542,6 +4587,7 @@ def test_replacement_recovery_uses_captured_destination_after_retarget(tmp_path)
     sibling = dir_a / oi.conversation_filename
     assert sibling.is_file()
     assert oi.conversation_filename.endswith("_2.json")
+    assert oi.conversation_history_path == str(dir_a)
     assert json.loads(sibling.read_text(encoding="utf-8")) == [
         {"role": "user", "type": "message", "content": "hello"},
         {"role": "assistant", "type": "message", "content": "new reply"},
@@ -4549,6 +4595,16 @@ def test_replacement_recovery_uses_captured_destination_after_retarget(tmp_path)
     assert json.loads(old_path.read_text(encoding="utf-8")) == outside
     assert not (dir_b / oi.conversation_filename).exists()
     assert list(dir_a.glob("*.reserve")) == []
+
+    assert oi.rename_conversation_file_from_llm_title(manual_title="Recovered title")
+    renamed = dir_a / oi.conversation_filename
+    assert renamed.name.startswith("Recovered_title__")
+    assert renamed.is_file()
+    assert not sibling.exists()
+    assert json.loads(renamed.read_text(encoding="utf-8")) == [
+        {"role": "user", "type": "message", "content": "hello"},
+        {"role": "assistant", "type": "message", "content": "new reply"},
+    ]
 
 
 def test_allocation_fallback_keeps_reservation_beside_captured_sentinel(tmp_path):
@@ -4817,3 +4873,42 @@ def test_interrupted_reservation_cleanup_preserves_successor_owner(tmp_path):
         stream.close()
 
     assert oi._conversation_owner is successor
+
+
+def test_generic_provider_failure_rolls_back_partial_reply_before_next_turn(tmp_path):
+    """A later successful turn must not save the generic provider failure's partial reply."""
+    name = "existing__January_01_2025_12-00-00.json"
+    path = tmp_path / name
+    old_snapshot = [{"role": "user", "type": "message", "content": "old"}]
+    path.write_text(json.dumps({"messages": old_snapshot}), encoding="utf-8")
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.conversation_filename = name
+    oi.messages = list(old_snapshot)
+    oi.display_message = lambda _message: None
+
+    def failed_run(_messages):
+        yield {"type": "message", "content": "partial reply"}
+        raise RuntimeError("provider connection lost")
+
+    oi.llm.run = failed_run
+    with pytest.raises(RuntimeError, match="provider connection lost"):
+        list(oi._streaming_chat(message="first failed", display=False))
+
+    assert json.loads(path.read_text(encoding="utf-8")) == {"messages": old_snapshot}
+    assert not any(
+        message.get("content") == "partial reply" for message in oi.messages
+    )
+
+    oi.llm.run = lambda _messages: iter(
+        [{"type": "message", "content": "successful reply"}]
+    )
+    list(oi._streaming_chat(message="second", display=False))
+
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert [m["content"] for m in saved] == [
+        "old",
+        "first failed",
+        "second",
+        "successful reply",
+    ]

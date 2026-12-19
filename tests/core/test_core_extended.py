@@ -7,6 +7,7 @@ chunk assembly logic.
 
 import json
 import os
+import threading
 from unittest import mock
 
 import pytest
@@ -488,3 +489,67 @@ def test_wait_ignores_nonblocking_thread_that_failed_to_start():
             interpreter.chat(message="hello", blocking=False)
     assert interpreter._pending_chat_thread is None
     assert interpreter.wait() == []
+
+
+def test_wait_reraises_rejected_nonblocking_worker_instead_of_polling_successor():
+    """A rejected worker error reaches wait() without polling another stream."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    owner = object()
+    interpreter._conversation_owner = owner
+    interpreter.responding = True
+
+    interpreter.chat(message="hello", display=False, blocking=False)
+    with pytest.raises(RuntimeError, match="already streaming"):
+        interpreter.wait()
+
+    assert interpreter._conversation_owner is owner
+    assert interpreter.responding is True
+
+
+def test_rejected_nonblocking_worker_keeps_accepted_worker_for_wait():
+    """A rejected second worker must not hide the accepted worker wait() must join."""
+    oi = OpenInterpreter(conversation_history=False, offline=True)
+    oi.display_message = lambda _message: None
+    started = threading.Event()
+    allow = threading.Event()
+    wait_done = threading.Event()
+    waited = {}
+
+    def fake_respond(_interpreter, stream_owner=None):
+        started.set()
+        assert allow.wait(5)
+        yield {"role": "assistant", "type": "message", "content": "from A"}
+
+    def run_wait():
+        try:
+            waited["value"] = oi.wait()
+        except BaseException as exc:
+            waited["error"] = exc
+        finally:
+            wait_done.set()
+
+    with mock.patch("interpreter.core.core.respond", fake_respond):
+        oi.chat(message="A", display=False, blocking=False)
+        assert started.wait(5)
+        oi.chat(message="B", display=False, blocking=False)
+        with oi._pending_chat_lock:
+            rejected = oi._pending_chat_workers[-1]
+        rejected["thread"].join(5)
+        assert rejected["accepted"] is False
+        assert rejected["record"].get("error") is not None
+        assert oi._pending_chat_thread is not rejected["thread"]
+
+        waiter = threading.Thread(target=run_wait)
+        waiter.start()
+        try:
+            assert not wait_done.wait(0.2)
+            allow.set()
+            waiter.join(5)
+        finally:
+            allow.set()
+            waiter.join(5)
+
+    assert "error" not in waited, waited.get("error")
+    assert waited["value"] == [
+        {"role": "assistant", "type": "message", "content": "from A"}
+    ]
