@@ -40,7 +40,7 @@ class Java(SubprocessLanguage):
     def _run(self, code, admission):
         workdir = None
 
-        def start_process(cmd):
+        def start_process(cmd, *, activate=False):
             if admission is None:
                 return subprocess.Popen(
                     cmd,
@@ -58,7 +58,12 @@ class Java(SubprocessLanguage):
                     text=True
                 )
 
-            if not admission.dispatch(spawn):
+            admitted = (
+                admission.dispatch(spawn)
+                if activate
+                else admission.run_if_current(spawn)
+            )
+            if not admitted:
                 return None
             return started["process"]
 
@@ -88,7 +93,7 @@ class Java(SubprocessLanguage):
 
             if admission is None:
                 stage_source()
-            elif not admission.dispatch(stage_source):
+            elif not admission.run_if_current(stage_source):
                 return
             workdir = staged["workdir"]
             source_path = staged["source"]
@@ -110,9 +115,12 @@ class Java(SubprocessLanguage):
                 }
                 return
 
-            # Run the compiled Java code
+            # Run the compiled Java code. Only this launch activates the run
+            # token; staging and compilation stay revocable until the JVM starts.
+            existing_classpath = os.environ.get("CLASSPATH") or os.curdir
+            classpath = os.pathsep.join([workdir.name, existing_classpath])
             run_process = start_process(
-                ["java", "-cp", workdir.name, class_name]
+                ["java", "-cp", classpath, class_name], activate=True
             )
             if run_process is None:
                 return

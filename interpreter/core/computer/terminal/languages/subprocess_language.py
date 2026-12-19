@@ -1,6 +1,7 @@
 import os
 import queue
 import re
+import select
 import subprocess
 import threading
 import time
@@ -90,7 +91,7 @@ class SubprocessLanguage(BaseLanguage):
         try:
             code = self.preprocess_code(code)
             if not self.process and not self._dispatch_admitted(
-                admission, self.start_process
+                admission, self.start_process, activate=False
             ):
                 return iter(())
         except BaseException:
@@ -109,11 +110,67 @@ class SubprocessLanguage(BaseLanguage):
 
         return lazy_stream()
 
-    def _dispatch_admitted(self, admission, callback):
+    def _dispatch_admitted(self, admission, callback, *, activate=True):
         if admission is None:
             callback()
             return True
+        if activate:
+            return admission.dispatch(callback)
+        run_if_current = getattr(admission, "run_if_current", None)
+        if run_if_current is not None:
+            return run_if_current(callback)
         return admission.dispatch(callback)
+
+    def _write_submission(self, code, admission):
+        """Write a block without holding the launch lock on a full stdin pipe."""
+        stdin = self.process.stdin
+        data = code + "\n"
+        if admission is None or not hasattr(stdin, "fileno"):
+            stdin.write(data)
+            stdin.flush()
+            return True
+        try:
+            fd = stdin.fileno()
+        except (AttributeError, OSError, ValueError):
+            fd = None
+        if not isinstance(fd, int) or not hasattr(os, "set_blocking"):
+            stdin.write(data)
+            stdin.flush()
+            return True
+        encoding = getattr(stdin, "encoding", None) or "utf-8"
+        errors = getattr(stdin, "errors", None) or "replace"
+        payload = data.encode(encoding, errors)
+        try:
+            was_blocking = os.get_blocking(fd)
+            os.set_blocking(fd, False)
+        except (AttributeError, OSError):
+            stdin.write(data)
+            stdin.flush()
+            return True
+        try:
+            offset = 0
+            while offset < len(payload):
+                is_current = getattr(admission, "is_current", None)
+                if is_current is not None and not is_current():
+                    return False
+                try:
+                    written = os.write(fd, payload[offset:])
+                except BlockingIOError:
+                    # Wait briefly for room, but keep checking ownership so a
+                    # reset revokes the submission instead of waiting forever.
+                    select.select([], [fd], [], 0.05)
+                    continue
+                except InterruptedError:
+                    continue
+                if written <= 0:
+                    raise OSError("Incomplete stdin write")
+                offset += written
+            return True
+        finally:
+            try:
+                os.set_blocking(fd, was_blocking)
+            except OSError:
+                pass
 
     def _stream_processed_code(self, code, admission):
         # WARNING: Do not add a wall-clock timeout to this method.
@@ -128,21 +185,19 @@ class SubprocessLanguage(BaseLanguage):
             if self.verbose:
                 print(f"(after processing) Running processed code:\n{code}\n---")
 
-            self.done.clear()
-
             try:
                 if admission is None:
+                    self.done.clear()
                     self.process.stdin.write(code + "\n")
                     self.process.stdin.flush()
                 else:
-                    # Writing into the runtime is the backend dispatch for an
-                    # existing process, so it carries the same ownership check
-                    # as spawning a replacement process below.
-                    def write_code():
-                        self.process.stdin.write(code + "\n")
-                        self.process.stdin.flush()
-
-                    if not admission.dispatch(write_code):
+                    # Activation belongs to the submission itself. Keep the run
+                    # pending while an idle process starts so a reset can still
+                    # revoke this block before it sends input.
+                    if not admission.dispatch(lambda: None):
+                        return
+                    self.done.clear()
+                    if not self._write_submission(code, admission):
                         return
                 break
             except Exception:
@@ -156,7 +211,9 @@ class SubprocessLanguage(BaseLanguage):
                         "content": f"{traceback.format_exc()}\nRetrying... ({retry_count}/{max_retries})\nRestarting process.",
                     }
 
-                if not self._dispatch_admitted(admission, self.start_process):
+                if not self._dispatch_admitted(
+                    admission, self.start_process, activate=False
+                ):
                     return
 
                 retry_count += 1
