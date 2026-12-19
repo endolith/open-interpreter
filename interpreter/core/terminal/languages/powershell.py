@@ -45,7 +45,7 @@ class PowerShell(CwdTrackingMixin, SubprocessLanguage):
         return self._insert_cwd_marker(code, end_marker)
 
     def _cwd_marker_echo(self):
-        return '\nWrite-Output "##oi_cwd##$($PWD.Path)"'
+        return '\nWrite-Output "' + self._cwd_marker + '$($PWD.Path)"'
 
     def _exit_marker_echo(self):
         # $LASTEXITCODE is only written by native commands and survives across
