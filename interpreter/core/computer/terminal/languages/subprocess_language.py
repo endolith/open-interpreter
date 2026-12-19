@@ -1,6 +1,8 @@
+import contextlib
 import os
 import queue
 import re
+import select
 import subprocess
 import threading
 import time
@@ -22,6 +24,8 @@ class SubprocessLanguage(BaseLanguage):
         # Kept so run() can wait for them to drain the pipes when the process
         # dies without printing the end-of-execution marker.
         self.stream_threads = []
+        # Serialize writers sharing one stdin pipe and its blocking mode.
+        self._stdin_write_lock = threading.Lock()
 
     def detect_active_line(self, line):
         return None
@@ -90,7 +94,7 @@ class SubprocessLanguage(BaseLanguage):
         try:
             code = self.preprocess_code(code)
             if not self.process and not self._dispatch_admitted(
-                admission, self.start_process
+                admission, self.start_process, activate=False
             ):
                 return iter(())
         except BaseException:
@@ -109,11 +113,181 @@ class SubprocessLanguage(BaseLanguage):
 
         return lazy_stream()
 
-    def _dispatch_admitted(self, admission, callback):
+    def _dispatch_admitted(self, admission, callback, *, activate=True):
         if admission is None:
             callback()
             return True
+        if activate:
+            return admission.dispatch(callback)
+        run_if_current = getattr(admission, "run_if_current", None)
+        if run_if_current is not None:
+            return run_if_current(callback)
         return admission.dispatch(callback)
+
+    def _admission_lock(self, admission):
+        terminal = getattr(admission, "_terminal", None)
+        lock = getattr(terminal, "_run_lock", None)
+        return lock if lock is not None else contextlib.nullcontext()
+
+    def _admitted_locked(self, admission, callback):
+        """Run callback under the lifecycle lock while admission still owns it.
+
+        Returns (None, None) for legacy test doubles with no ownership check,
+        (False, None) when revoked, and (True, callback_result) when admitted.
+        """
+        has_locked_check = hasattr(admission, "_is_current_locked")
+        is_current = getattr(admission, "is_current", None)
+        if not has_locked_check and not callable(is_current):
+            return None, None
+        with self._admission_lock(admission):
+            if has_locked_check:
+                if not admission._is_current_locked():
+                    return False, None
+            elif not is_current():
+                return False, None
+            return True, callback()
+
+    @staticmethod
+    def _wait_writable(fd, timeout):
+        poll_factory = getattr(select, "poll", None)
+        if poll_factory is not None:
+            poller = poll_factory()
+            poller.register(fd, getattr(select, "POLLOUT", 1))
+            poller.poll(max(1, int(timeout * 1000)))
+        else:
+            select.select([], [fd], [], timeout)
+
+    def _write_submission(self, code, admission, *, clear_done=False):
+        """Write a block without holding the launch lock on a full stdin pipe."""
+        data = code + "\n"
+        if admission is None:
+            if clear_done:
+                self.done.clear()
+            self.process.stdin.write(data)
+            self.process.stdin.flush()
+            return True
+        write_lock = getattr(self, "_stdin_write_lock", None)
+        if write_lock is None:
+            write_lock = threading.Lock()
+            self._stdin_write_lock = write_lock
+        with write_lock:
+            holder = {}
+
+            def acquire_writer_handle():
+                stdin = getattr(self.process, "stdin", None)
+                holder["stdin"] = stdin
+                if stdin is None or not hasattr(stdin, "fileno"):
+                    return
+                if not hasattr(os, "set_blocking"):
+                    return
+                try:
+                    fd = stdin.fileno()
+                except (AttributeError, OSError, ValueError):
+                    return
+                if not isinstance(fd, int):
+                    return
+                try:
+                    # Pin the pipe with our own descriptor under the lifecycle
+                    # lock, so reset cannot close/reuse the integer we write to.
+                    holder["fd"] = os.dup(fd)
+                except OSError:
+                    return
+
+            admitted, _ = self._admitted_locked(admission, acquire_writer_handle)
+            if admitted is False:
+                return False
+            stdin = holder.get("stdin", getattr(self.process, "stdin", None))
+            if stdin is None:
+                raise OSError("stdin is not available")
+
+            def buffered_submission():
+                if clear_done:
+                    self.done.clear()
+                stdin.write(data)
+                stdin.flush()
+                return True
+
+            if admitted is None:
+                # Legacy admission doubles may expose only dispatch().
+                dispatch = getattr(admission, "dispatch", None)
+                if callable(dispatch):
+                    return dispatch(buffered_submission)
+                if callable(getattr(admission, "is_current", None)):
+                    if not admission.is_current():
+                        return False
+                    return buffered_submission()
+                return buffered_submission()
+
+            owned_fd = holder.get("fd")
+            if owned_fd is not None:
+                try:
+                    was_blocking = os.get_blocking(owned_fd)
+                    os.set_blocking(owned_fd, False)
+                except (AttributeError, OSError):
+                    try:
+                        os.close(owned_fd)
+                    except OSError:
+                        pass
+                    owned_fd = None
+            if owned_fd is None:
+                return buffered_submission()
+
+            try:
+                encoding = getattr(stdin, "encoding", None) or "utf-8"
+                errors = getattr(stdin, "errors", None) or "replace"
+                payload = memoryview(data.encode(encoding, errors))
+                offset = 0
+
+                def write_once():
+                    previous_done = None
+                    if offset == 0 and clear_done:
+                        previous_done = self.done.is_set()
+                        self.done.clear()
+                    try:
+                        written = os.write(owned_fd, payload[offset:])
+                    except BaseException:
+                        if offset == 0 and clear_done and previous_done:
+                            self.done.set()
+                        raise
+                    if written <= 0:
+                        if offset == 0 and clear_done and previous_done:
+                            self.done.set()
+                        raise OSError("Incomplete stdin write")
+                    if offset == 0:
+                        # The pipe accepted bytes: this submission is now
+                        # active and owns cancellation of the new command.
+                        activate_locked = getattr(
+                            admission, "_activate_locked", None
+                        )
+                        if activate_locked is not None:
+                            activate_locked()
+                    return written
+
+                while offset < len(payload):
+                    try:
+                        admitted, accepted = self._admitted_locked(
+                            admission, write_once
+                        )
+                    except BlockingIOError:
+                        # Wait outside the lifecycle lock, then recheck ownership
+                        # before attempting another write.
+                        self._wait_writable(owned_fd, 0.05)
+                        continue
+                    except InterruptedError:
+                        continue
+                    if not admitted:
+                        return False
+                    offset += accepted
+                return True
+            finally:
+                try:
+                    os.set_blocking(owned_fd, was_blocking)
+                except OSError:
+                    pass
+                try:
+                    os.close(owned_fd)
+                except OSError:
+                    pass
 
     def _stream_processed_code(self, code, admission):
         # WARNING: Do not add a wall-clock timeout to this method.
@@ -128,21 +302,17 @@ class SubprocessLanguage(BaseLanguage):
             if self.verbose:
                 print(f"(after processing) Running processed code:\n{code}\n---")
 
-            self.done.clear()
-
             try:
                 if admission is None:
+                    self.done.clear()
                     self.process.stdin.write(code + "\n")
                     self.process.stdin.flush()
                 else:
-                    # Writing into the runtime is the backend dispatch for an
-                    # existing process, so it carries the same ownership check
-                    # as spawning a replacement process below.
-                    def write_code():
-                        self.process.stdin.write(code + "\n")
-                        self.process.stdin.flush()
-
-                    if not admission.dispatch(write_code):
+                    # Activation belongs to the first accepted bytes, not to
+                    # starting an idle process or announcing a blocked write.
+                    if not self._write_submission(
+                        code, admission, clear_done=True
+                    ):
                         return
                 break
             except Exception:
@@ -156,7 +326,9 @@ class SubprocessLanguage(BaseLanguage):
                         "content": f"{traceback.format_exc()}\nRetrying... ({retry_count}/{max_retries})\nRestarting process.",
                     }
 
-                if not self._dispatch_admitted(admission, self.start_process):
+                if not self._dispatch_admitted(
+                    admission, self.start_process, activate=False
+                ):
                     return
 
                 retry_count += 1

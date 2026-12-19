@@ -295,16 +295,18 @@ def test_execute_code_dispatches_javascript():
     ]
 
 
-def test_execute_code_interrupts_when_finish_flag_set():
-    """_execute_code() listener interrupts the kernel immediately when finish_flag is already set."""
-    lang = _scripted_language([])
+def test_execute_code_clears_stale_finish_flag_before_submission():
+    """A fresh request owns its completion flag instead of interrupting on a stale stop."""
+    lang = _scripted_language(
+        [_iopub_msg("status", execution_state="idle")]
+    )
     lang.finish_flag = True
     interrupted = []
     lang.km.interrupt_kernel = lambda: interrupted.append(True)
-    lang.kc.iopub_channel.get_msg = lambda timeout=0.05: (_ for _ in ()).throw(queue.Empty())
     lang._execute_code("x", SimpleNamespace(put=lambda *a: None))
     lang.listener_thread.join(timeout=5)
-    assert interrupted == [True]
+    assert not lang.listener_thread.is_alive()
+    assert interrupted == []
 
 
 def test_capture_output_yields_queued_items_then_stops():
