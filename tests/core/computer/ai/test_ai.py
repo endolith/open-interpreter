@@ -19,12 +19,16 @@ def test_fast_llm_uses_an_independent_transcript_without_swapping_state():
 
     def run(messages):
         seen["messages"] = messages
-        return iter(
-            [
-                {"type": "message", "content": "ans"},
-                {"type": "message", "content": "wer"},
-            ]
+        seen["state_during_run"] = (
+            interpreter.messages,
+            interpreter.system_message,
         )
+        yield {"type": "message", "content": "ans"}
+        seen["state_while_consumed"] = (
+            interpreter.messages,
+            interpreter.system_message,
+        )
+        yield {"type": "message", "content": "wer"}
 
     interpreter = SimpleNamespace(messages=["old"], system_message="old_sys")
     llm = SimpleNamespace(interpreter=interpreter, run=run)
@@ -36,6 +40,8 @@ def test_fast_llm_uses_an_independent_transcript_without_swapping_state():
         {"role": "system", "type": "message", "content": "sys"},
         {"role": "user", "type": "message", "content": "user"},
     ]
+    assert seen["state_during_run"] == (["old"], "old_sys")
+    assert seen["state_while_consumed"] == (["old"], "old_sys")
     assert interpreter.messages == ["old"]
     assert interpreter.system_message == "old_sys"
 
@@ -525,3 +531,26 @@ def test_ai_warm_up_ollama_reports_dispatch_status_without_content():
 
     computer.interpreter.llm.run = empty_run
     assert ai._warm_up_ollama(auxiliary_title_request=True) is True
+
+
+@pytest.mark.parametrize("shape", ["direct", "generator"])
+def test_fast_llm_fails_when_request_was_not_dispatched(shape):
+    """An explicit False dispatch result raises instead of returning empty."""
+    if shape == "direct":
+        llm = SimpleNamespace(
+            interpreter=SimpleNamespace(messages=[], custom_instructions=""),
+            run=lambda messages: False,
+        )
+    else:
+        def stopped_run(messages):
+            if False:
+                yield {"type": "message", "content": "never"}
+            return False
+
+        llm = SimpleNamespace(
+            interpreter=SimpleNamespace(messages=[], custom_instructions=""),
+            run=stopped_run,
+        )
+
+    with pytest.raises(RuntimeError, match="not dispatched"):
+        fast_llm(llm, "sys", "user")

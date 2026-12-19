@@ -295,16 +295,18 @@ def test_execute_code_dispatches_javascript():
     ]
 
 
-def test_execute_code_interrupts_when_finish_flag_set():
-    """_execute_code() listener interrupts the kernel immediately when finish_flag is already set."""
-    lang = _scripted_language([])
+def test_execute_code_clears_stale_finish_flag_before_submission():
+    """A fresh request owns its completion flag instead of interrupting on a stale stop."""
+    lang = _scripted_language(
+        [_iopub_msg("status", execution_state="idle")]
+    )
     lang.finish_flag = True
     interrupted = []
     lang.km.interrupt_kernel = lambda: interrupted.append(True)
-    lang.kc.iopub_channel.get_msg = lambda timeout=0.05: (_ for _ in ()).throw(queue.Empty())
     lang._execute_code("x", SimpleNamespace(put=lambda *a: None))
     lang.listener_thread.join(timeout=5)
-    assert interrupted == [True]
+    assert not lang.listener_thread.is_alive()
+    assert interrupted == []
 
 
 def test_capture_output_yields_queued_items_then_stops():
@@ -736,3 +738,67 @@ def test_add_active_line_prints_does_not_swallow_ctrl_c():
             add_active_line_prints("x = 1")
 
     assert calls["count"] == 1
+
+
+def test_stop_during_preprocessing_survives_request_submission():
+    """A stop during preprocessing is not erased when the kernel request is submitted."""
+    lang = _scripted_language(
+        [_iopub_msg("status", execution_state="idle")]
+    )
+    lang._stop_epoch = 0
+    seen = []
+
+    def stop_while_preprocessing(code):
+        lang.stop()
+        return code
+
+    def record_execute(code):
+        seen.append(lang.finish_flag)
+        return "req"
+
+    lang.preprocess_code = stop_while_preprocessing
+    lang.kc.is_alive = lambda: True
+    lang.kc.execute = record_execute
+    lang._capture_output = lambda _queue: iter(())
+
+    list(lang._run("x", None))
+    lang.listener_thread.join(timeout=5)
+
+    assert seen == [True]
+    assert lang.finish_flag is True
+    assert lang._stop_epoch == 1
+
+
+def test_admitted_stop_during_preprocessing_survives_submission():
+    """An admitted run keeps a preprocessing stop through its guarded submission."""
+    lang = _scripted_language(
+        [_iopub_msg("status", execution_state="idle")]
+    )
+    lang._stop_epoch = 0
+    seen = []
+
+    class Admission:
+        def is_current(self):
+            return True
+
+        def dispatch(self, callback):
+            return bool(callback())
+
+    def stop_while_preprocessing(code):
+        lang.stop()
+        return code
+
+    def record_execute(code):
+        seen.append(lang.finish_flag)
+        return "req"
+
+    lang.preprocess_code = stop_while_preprocessing
+    lang.kc.is_alive = lambda: True
+    lang.kc.execute = record_execute
+    lang._capture_output = lambda _queue: iter(())
+
+    list(lang._run("x", Admission()))
+    lang.listener_thread.join(timeout=5)
+
+    assert seen == [True]
+    assert lang.finish_flag is True
