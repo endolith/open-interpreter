@@ -188,3 +188,10 @@ def test_max_output_chars_of_one_is_rejected():
     with pytest.raises(ValueError, match="positive integer"):
         truncate_output("", max_output_chars=0)
 
+
+
+def test_one_char_limit_keeps_only_the_first_character():
+    """A one-character limit does not duplicate the whole string as its tail."""
+    result = truncate_output("abc", max_output_chars=1)
+
+    assert result.endswith("\n[...]\n")

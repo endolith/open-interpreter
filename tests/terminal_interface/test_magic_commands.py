@@ -1,13 +1,16 @@
 import json
+import os
+import threading
 from types import SimpleNamespace
 from unittest import mock
 
 import pytest
 import sys
+from concurrent.futures import Future
 
 from interpreter import OpenInterpreter
 from interpreter.terminal_interface import magic_commands
-from tests.helpers import TEST_LLM_MODEL
+from tests.helpers import ObservingRLock, TEST_LLM_MODEL
 
 
 def _interpreter(**kwargs):
@@ -21,6 +24,9 @@ def _interpreter(**kwargs):
         "llm": SimpleNamespace(model=TEST_LLM_MODEL),
         "display_message": mock.Mock(),
         "reset": mock.Mock(),
+        # Real conversations share this lock with the automatic title upgrade,
+        # which can run in a background thread.
+        "_conversation_lock": threading.RLock(),
     }
     base.update(kwargs)
     return SimpleNamespace(**base)
@@ -70,7 +76,9 @@ def test_handle_reset_starts_a_new_conversation_file(tmp_path):
     one makes the next turn reopen the previous conversation's file in "w"
     mode and destroy it.
     """
-    interpreter = OpenInterpreter(conversation_history_path=str(tmp_path))
+    interpreter = OpenInterpreter(
+        conversation_history_path=str(tmp_path), offline=True
+    )
     interpreter.conversation_history = True
 
     _chat_one_turn(interpreter, "first conversation about apples")
@@ -92,7 +100,9 @@ def test_handle_load_message_starts_a_new_conversation_file(tmp_path):
     The loaded messages are a different conversation, so keeping the old name
     would autosave them over the conversation that was open.
     """
-    interpreter = OpenInterpreter(conversation_history_path=str(tmp_path))
+    interpreter = OpenInterpreter(
+        conversation_history_path=str(tmp_path), offline=True
+    )
     interpreter.conversation_history = True
 
     _chat_one_turn(interpreter, "first conversation about apples")
@@ -109,6 +119,118 @@ def test_handle_load_message_starts_a_new_conversation_file(tmp_path):
     assert interpreter.conversation_filename != first_filename
     with open(tmp_path / first_filename) as f:
         assert json.load(f)[0]["content"] == "first conversation about apples"
+
+
+def test_handle_load_message_waits_for_an_auto_title_rename(tmp_path):
+    """%load_message must not hand the old file's new name to the loaded conversation.
+
+    An automatic title request checks `conversation_filename` and moves the
+    file while holding `_conversation_lock`. If a load could replace the
+    conversation between that check and the move, the loaded messages would
+    inherit the renamed file and the next save would overwrite the conversation
+    the user just left.
+    """
+    interpreter = OpenInterpreter(
+        conversation_history_path=str(tmp_path), conversation_history=False
+    )
+    interpreter.offline = False
+    interpreter.display_message = mock.Mock()
+    observing_lock = ObservingRLock()
+    interpreter._conversation_lock = observing_lock
+    filename = "untitled__January_01_2025_12-00-00.json"
+    final_path = tmp_path / filename
+    final_path.write_text("[]", encoding="utf-8")
+    interpreter.conversation_filename = filename
+    interpreter.messages = [
+        {"role": "user", "type": "message", "content": "First"},
+        {"role": "assistant", "type": "message", "content": "One"},
+        {"role": "user", "type": "message", "content": "Second"},
+    ]
+
+    loaded_messages = [{"role": "user", "type": "message", "content": "loaded talk"}]
+    loaded = tmp_path / "loaded.json"
+    loaded.write_text(json.dumps(loaded_messages), encoding="utf-8")
+
+    replace_started = threading.Event()
+    allow_replace = threading.Event()
+    real_replace = os.replace
+
+    def blocking_replace(src, dst, *args, **kwargs):
+        # The title upgrade has already confirmed the file belongs to this
+        # conversation; hold it here so a load can try to interleave.
+        replace_started.set()
+        assert allow_replace.wait(5)
+        return real_replace(src, dst, *args, **kwargs)
+
+    upgrade_done = Future()
+    load_done = Future()
+
+    def run_upgrade():
+        try:
+            interpreter._maybe_upgrade_conversation_title(str(final_path))
+            upgrade_done.set_result(None)
+        except BaseException as exc:
+            upgrade_done.set_exception(exc)
+
+    def run_load():
+        try:
+            magic_commands.handle_load_message(interpreter, str(loaded))
+            load_done.set_result(None)
+        except BaseException as exc:
+            load_done.set_exception(exc)
+
+    upgrade = threading.Thread(target=run_upgrade)
+    load = threading.Thread(target=run_load)
+
+    with mock.patch.object(
+        interpreter, "_run_llm_for_conversation_title_slug", return_value="Fresh_title"
+    ), mock.patch("interpreter.core.core.os.replace", side_effect=blocking_replace):
+        try:
+            upgrade.start()
+            assert replace_started.wait(5)
+            load.start()
+            # Observe the load's attempted acquisition instead of a timeout.
+            assert observing_lock.attempted.wait(5)
+            # The load takes the same lock, so it cannot land before the rename.
+            assert load.is_alive()
+        finally:
+            allow_replace.set()
+        upgrade.join(5)
+        load.join(5)
+
+    upgrade_done.result(timeout=1)
+    load_done.result(timeout=1)
+    assert not upgrade.is_alive()
+    assert not load.is_alive()
+    renamed_path = tmp_path / "Fresh_title__January_01_2025_12-00-00.json"
+    assert renamed_path.is_file()
+    assert not final_path.exists()
+    assert interpreter.messages == loaded_messages
+    assert interpreter.conversation_filename is None
+
+
+def test_handle_reset_allows_the_next_conversation_to_be_titled():
+    """%reset clears the one-attempt title flag with the old messages."""
+    interpreter = OpenInterpreter(conversation_history=False)
+    interpreter._conversation_title_upgraded = True
+
+    magic_commands.handle_reset(interpreter, "")
+
+    assert interpreter._conversation_title_upgraded is False
+
+
+def test_handle_load_message_allows_the_loaded_conversation_to_be_titled(tmp_path):
+    """%load_message clears the title flag because it starts a new conversation."""
+    loaded = tmp_path / "loaded.json"
+    loaded.write_text("[]", encoding="utf-8")
+    interpreter = _interpreter(
+        conversation_filename="old.json",
+        _conversation_title_upgraded=True,
+    )
+
+    magic_commands.handle_load_message(interpreter, str(loaded))
+
+    assert interpreter._conversation_title_upgraded is False
 
 
 def test_handle_verbose_toggles_flag():
@@ -272,6 +394,16 @@ def test_handle_magic_command_debug_redirects_to_verbose():
             magic_commands.handle_magic_command(interpreter, "%debug true")
     sleep.assert_called_once_with(1.5)
     handle_verbose.assert_called_once_with(interpreter, "true")
+
+
+def test_handle_magic_command_splits_on_tab_whitespace():
+    """A tab between %rename and its title is command whitespace, not title text."""
+    interpreter = _interpreter()
+    with mock.patch.object(
+        magic_commands, "handle_rename_conversation"
+    ) as handle_rename:
+        magic_commands.handle_magic_command(interpreter, "%rename\tMy title")
+    handle_rename.assert_called_once_with(interpreter, "My title")
 
 
 def test_handle_magic_command_unknown_invokes_default():
@@ -584,3 +716,424 @@ def test_jupyter_handles_assistant_markdown_and_default_language(tmp_path):
     cells = captured["nb"]["cells"]
     assert cells[0] == {"cell_type": "markdown", "source": "assistant note"}
     assert cells[1].metadata == {"language": "python"}
+
+
+def test_handle_rename_conversation_routes_manual_and_generated_titles():
+    """%rename passes a title through, or asks the model for a full-transcript title."""
+    interpreter = _interpreter(
+        rename_conversation_file_from_llm_title=mock.Mock()
+    )
+
+    magic_commands.handle_rename_conversation(interpreter, " My title ")
+    interpreter.rename_conversation_file_from_llm_title.assert_called_once_with(
+        manual_title="My title"
+    )
+
+    interpreter.rename_conversation_file_from_llm_title.reset_mock()
+    magic_commands.handle_rename_conversation(interpreter, "   ")
+    interpreter.rename_conversation_file_from_llm_title.assert_called_once_with(
+        use_full_transcript=True
+    )
+
+
+@pytest.mark.parametrize(
+    "arguments, expected_kwargs",
+    [
+        ("", {"use_full_transcript": True}),
+        (" My title ", {"manual_title": "My title"}),
+    ],
+)
+def test_handle_rename_conversation_survives_a_keyboard_interrupt(
+    arguments, expected_kwargs
+):
+    """Ctrl-C during title generation returns to the prompt, not exits.
+
+    %rename may wait on a model request; the magic-command handler catches
+    only Exception, so without this boundary KeyboardInterrupt would tear
+    down the terminal session and terminate the computer.
+    """
+    interpreter = _interpreter(
+        rename_conversation_file_from_llm_title=mock.Mock(
+            side_effect=KeyboardInterrupt
+        )
+    )
+
+    magic_commands.handle_rename_conversation(interpreter, arguments)
+
+    interpreter.rename_conversation_file_from_llm_title.assert_called_once_with(
+        **expected_kwargs
+    )
+    interpreter.display_message.assert_called_once_with("> Rename cancelled.")
+
+
+def test_handle_rename_conversation_does_not_cancel_after_commit():
+    """An interrupt after this invocation committed the rename is not a cancel."""
+
+    def commit_then_interrupt(**_kwargs):
+        state = magic_commands._conversation_rename_state.get()
+        state["committed"] = True
+        raise KeyboardInterrupt
+
+    interpreter = _interpreter()
+    interpreter.rename_conversation_file_from_llm_title = mock.Mock(
+        side_effect=commit_then_interrupt
+    )
+
+    magic_commands.handle_rename_conversation(interpreter, "My title")
+
+    interpreter.display_message.assert_not_called()
+
+
+def test_handle_rename_conversation_honors_exception_rename_committed():
+    """An interrupt carrying rename_committed=True is not reported as cancelled."""
+
+    def committed_then_interrupt(**_kwargs):
+        exc = KeyboardInterrupt()
+        exc.rename_committed = True
+        raise exc
+
+    interpreter = _interpreter()
+    interpreter.rename_conversation_file_from_llm_title = mock.Mock(
+        side_effect=committed_then_interrupt
+    )
+
+    magic_commands.handle_rename_conversation(interpreter, "My title")
+
+    interpreter.display_message.assert_not_called()
+
+
+def test_handle_rename_conversation_survives_interrupt_during_trailing_print(
+    monkeypatch,
+):
+    """Ctrl-C during the cosmetic newline after a rename does not escape %rename."""
+    interpreter = _interpreter(
+        rename_conversation_file_from_llm_title=mock.Mock()
+    )
+
+    def interrupt_print(*_args, **_kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("builtins.print", interrupt_print)
+    magic_commands.handle_rename_conversation(interpreter, "My title")
+
+    interpreter.rename_conversation_file_from_llm_title.assert_called_once_with(
+        manual_title="My title"
+    )
+
+
+def test_save_message_participates_in_reservation_protocol(tmp_path):
+    """A real interpreter export atomically publishes and releases its reservation."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "saved"}]
+    path = tmp_path / "export.json"
+
+    magic_commands.handle_save_message(interpreter, str(path))
+
+    assert json.loads(path.read_text(encoding="utf-8")) == interpreter.messages
+    assert list(tmp_path.glob("*.reserve")) == []
+    assert list(tmp_path.glob(".tmp-*")) == []
+
+
+def test_save_message_refuses_target_reserved_by_another_writer(tmp_path):
+    """%save_message must not write through a live history reservation."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    path = tmp_path / "shared.json"
+    path.write_text("original", encoding="utf-8")
+    reservation = interpreter._reserve_conversation_path(str(path))
+    assert reservation is not None
+    try:
+        magic_commands.handle_save_message(interpreter, str(path))
+
+        assert path.read_text(encoding="utf-8") == "original"
+        assert os.path.exists(reservation)
+        assert any(
+            "another process" in call.args[0]
+            for call in interpreter.display_message.call_args_list
+        )
+    finally:
+        interpreter._release_conversation_reservation(reservation)
+
+
+def test_save_message_preserves_existing_mode_and_ignores_chmod_failure(tmp_path):
+    """Exporting over an existing file keeps its mode where chmod works and still publishes if it fails."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "first"}]
+    path = tmp_path / "export.json"
+    path.write_text("old", encoding="utf-8")
+    path.chmod(0o640)
+
+    magic_commands.handle_save_message(interpreter, str(path))
+
+    if os.name != "nt":
+        assert path.stat().st_mode & 0o777 == 0o640
+    assert json.loads(path.read_text(encoding="utf-8")) == interpreter.messages
+
+    interpreter.messages = [{"role": "user", "type": "message", "content": "second"}]
+    with mock.patch.object(magic_commands.os, "chmod", side_effect=OSError("no chmod")):
+        magic_commands.handle_save_message(interpreter, str(path))
+
+    assert json.loads(path.read_text(encoding="utf-8")) == interpreter.messages
+
+
+def test_save_message_ignores_temp_unlink_failure_after_replace_error(tmp_path):
+    """A failed atomic replace still clears its reservation when temp cleanup also fails."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "saved"}]
+    path = tmp_path / "export.json"
+
+    real_unlink = os.unlink
+
+    def fail_temp_unlink(target, *args, **kwargs):
+        if os.path.basename(str(target)).startswith(".tmp-"):
+            raise OSError("unlink failed")
+        return real_unlink(target, *args, **kwargs)
+
+    with mock.patch.object(
+        magic_commands.os, "replace", side_effect=OSError("replace failed")
+    ), mock.patch.object(magic_commands.os, "unlink", side_effect=fail_temp_unlink):
+        with pytest.raises(OSError, match="replace failed"):
+            magic_commands.handle_save_message(interpreter, str(path))
+
+    assert not path.exists()
+    assert list(tmp_path.glob("*.reserve")) == []
+
+
+def test_save_message_releases_reservation_if_content_read_is_interrupted(tmp_path):
+    """Cleanup starts before reservation metadata is read, so Ctrl-C cannot leak it."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.conversation_history_path = str(tmp_path)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "saved"}]
+    real_reserve = interpreter._reserve_conversation_path
+    captured = {}
+
+    def reserve_as_plain_path(path):
+        reserved = real_reserve(path)
+        captured["reservation"] = str(reserved)
+        return str(reserved)
+
+    with mock.patch.object(
+        interpreter, "_reserve_conversation_path", side_effect=reserve_as_plain_path
+    ), mock.patch.object(
+        interpreter, "_reservation_file_content", side_effect=KeyboardInterrupt
+    ):
+        with pytest.raises(KeyboardInterrupt):
+            magic_commands.handle_save_message(
+                interpreter, str(tmp_path / "export.json")
+            )
+
+    assert not os.path.exists(captured["reservation"])
+
+
+def test_save_message_releases_reservation_if_temp_cleanup_is_interrupted(tmp_path):
+    """Ctrl-C while removing a failed temp file still releases the reservation."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.conversation_history_path = str(tmp_path)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "saved"}]
+    path = tmp_path / "export.json"
+    real_unlink = os.unlink
+
+    def interrupt_temp_cleanup(target, *args, **kwargs):
+        if os.path.basename(str(target)).startswith(".tmp-"):
+            raise KeyboardInterrupt
+        return real_unlink(target, *args, **kwargs)
+
+    with mock.patch.object(
+        magic_commands.os, "replace", side_effect=OSError("replace failed")
+    ), mock.patch.object(
+        magic_commands.os, "unlink", side_effect=interrupt_temp_cleanup
+    ):
+        with pytest.raises(KeyboardInterrupt):
+            magic_commands.handle_save_message(interpreter, str(path))
+
+    assert list(tmp_path.glob("*.reserve")) == []
+
+
+def test_save_message_follows_leaf_symlink_without_replacing_alias(tmp_path):
+    """Exporting through a leaf symlink updates its target and keeps the alias."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    target = tmp_path / "target.json"
+    target.write_text("old", encoding="utf-8")
+    alias = tmp_path / "alias.json"
+    try:
+        alias.symlink_to(target)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"symlinks unavailable on this platform: {exc}")
+
+    magic_commands.handle_save_message(interpreter, str(alias))
+
+    assert alias.is_symlink()
+    assert json.loads(target.read_text(encoding="utf-8")) == interpreter.messages
+    assert list(tmp_path.glob("*.reserve")) == []
+
+
+def test_save_message_pins_symlinked_directory_during_dump(tmp_path):
+    """Repointing the export directory during dump cannot move publication."""
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    link = tmp_path / "out"
+    try:
+        link.symlink_to(dir_a, target_is_directory=True)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"directory symlinks unavailable on this platform: {exc}")
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "saved"}]
+    real_dump = json.dump
+
+    def retarget_during_dump(value, handle, *args, **kwargs):
+        link.unlink()
+        link.symlink_to(dir_b, target_is_directory=True)
+        return real_dump(value, handle, *args, **kwargs)
+
+    with mock.patch.object(
+        magic_commands.json, "dump", side_effect=retarget_during_dump
+    ):
+        magic_commands.handle_save_message(interpreter, str(link / "export.json"))
+
+    assert json.loads((dir_a / "export.json").read_text(encoding="utf-8")) == (
+        interpreter.messages
+    )
+    assert not (dir_b / "export.json").exists()
+    assert list(dir_a.glob("*.reserve")) == []
+    assert list(dir_b.glob("*.reserve")) == []
+
+
+def test_save_message_refuses_read_only_destination(tmp_path):
+    """%save_message must not replace a read-only target on POSIX."""
+    if os.name == "nt":
+        pytest.skip("POSIX mode bits do not describe read-only targets on Windows")
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    path = tmp_path / "readonly.json"
+    path.write_text("old", encoding="utf-8")
+    path.chmod(0o444)
+    real_access = os.access
+    real_replace = os.replace
+
+    def deny_target(candidate, mode):
+        if os.path.abspath(str(candidate)) == os.path.abspath(str(path)):
+            return False
+        return real_access(candidate, mode)
+
+    try:
+        with mock.patch.object(
+            magic_commands.os, "access", side_effect=deny_target
+        ), mock.patch.object(
+            magic_commands.os, "replace", wraps=real_replace
+        ) as replace:
+            magic_commands.handle_save_message(interpreter, str(path))
+
+        assert path.read_text(encoding="utf-8") == "old"
+        replace.assert_not_called()
+        assert any(
+            "read-only" in call.args[0]
+            for call in interpreter.display_message.call_args_list
+        )
+        assert list(tmp_path.glob("*.reserve")) == []
+        assert list(tmp_path.glob(".tmp-*")) == []
+    finally:
+        path.chmod(0o644)
+
+
+def test_save_message_partial_dump_failure_preserves_existing_target(tmp_path):
+    """A failed JSON dump leaves the previous export intact and removes its temp file."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    path = tmp_path / "export.json"
+    path.write_text("old", encoding="utf-8")
+
+    def write_partial(_value, handle, *_args, **_kwargs):
+        handle.write('{"partial":')
+        raise RuntimeError("disk full")
+
+    with mock.patch.object(magic_commands.json, "dump", side_effect=write_partial):
+        with pytest.raises(RuntimeError, match="disk full"):
+            magic_commands.handle_save_message(interpreter, str(path))
+
+    assert path.read_text(encoding="utf-8") == "old"
+    assert list(tmp_path.glob(".tmp-*")) == []
+    assert list(tmp_path.glob("*.reserve")) == []
+
+
+def test_save_message_updates_active_identity_only_for_matching_target(tmp_path):
+    """Exporting over the active conversation updates its identity; unrelated exports do not."""
+    name = "chat__January_01_2025_12-00-00.json"
+    active = tmp_path / name
+    active.write_text("[]", encoding="utf-8")
+    interpreter = OpenInterpreter(conversation_history=True, offline=True)
+    interpreter.conversation_history_path = str(tmp_path)
+    interpreter.conversation_filename = name
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "saved"}]
+    old_stat = active.stat()
+    old_identity = (old_stat.st_dev, old_stat.st_ino)
+    assert interpreter._conversation_file_identity == old_identity
+
+    magic_commands.handle_save_message(interpreter, str(active))
+
+    new_stat = active.stat()
+    new_identity = (new_stat.st_dev, new_stat.st_ino)
+    assert new_identity != old_identity
+    assert interpreter._conversation_file_identity == new_identity
+
+    other = tmp_path / "other.json"
+    magic_commands.handle_save_message(interpreter, str(other))
+    assert interpreter._conversation_file_identity == new_identity
+
+
+@pytest.mark.parametrize("mode", ["owned", "plain", "no-content"])
+def test_save_message_uses_available_reservation_release_fallback(tmp_path, mode):
+    """Export release falls back between owned-content, plain, and empty reservation protocols."""
+    released = []
+    reservation = str(tmp_path / "fake.reserve")
+    interpreter = SimpleNamespace(
+        messages=[{"role": "user", "type": "message", "content": "saved"}],
+        display_message=mock.Mock(),
+        _reservation_file_content=lambda _path: None if mode == "no-content" else "owner",
+        _reserve_conversation_path=lambda _path: reservation,
+        _release_conversation_reservation=lambda path: released.append(("plain", path)),
+    )
+    if mode != "plain":
+        interpreter._release_owned_conversation_reservation = (
+            lambda path, content: released.append(("owned", path, content))
+        )
+
+    magic_commands.handle_save_message(interpreter, str(tmp_path / "export.json"))
+
+    if mode == "owned":
+        assert released == [("owned", reservation, "owner")]
+    else:
+        assert released == [("plain", reservation)]
+
+
+def test_save_message_closes_temp_fd_when_fdopen_fails(tmp_path):
+    """A failure to wrap the temp fd still closes it and removes the file."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.messages = [{"role": "user", "content": "x"}]
+    path = tmp_path / "out.json"
+    fd_holder = {}
+
+    def fail_fdopen(fd, *args, **kwargs):
+        fd_holder["fd"] = fd
+        raise RuntimeError("fdopen failed")
+
+    with mock.patch.object(magic_commands.os, "fdopen", side_effect=fail_fdopen):
+        with pytest.raises(RuntimeError, match="fdopen failed"):
+            magic_commands.handle_save_message(interpreter, str(path))
+
+    assert list(tmp_path.glob(".tmp-*")) == []
+    with pytest.raises(OSError):
+        os.fstat(fd_holder["fd"])

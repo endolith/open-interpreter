@@ -1010,3 +1010,18 @@ def test_console_output_non_string_content_is_coerced_without_function_calling(i
     )
     assert result[0]["content"] == "Output:\n42"
     assert messages[0]["content"] == 42
+
+
+def test_auxiliary_messages_skip_the_user_template(interpreter):
+    """Auxiliary input (title transcripts) must reach the provider unwrapped.
+
+    The profile template asks for a code snippet; a title request that went
+    through it could be answered with code instead of a title.
+    """
+    messages = [{"role": "user", "type": "message", "content": "Give a title"}]
+
+    result = convert_to_openai_messages(
+        messages, interpreter=interpreter, auxiliary=True
+    )
+
+    assert result == [{"role": "user", "content": "Give a title"}]

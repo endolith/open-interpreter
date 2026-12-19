@@ -663,6 +663,24 @@ class TestAsyncInputLifecycle(TestCase):
 
         self.assertEqual(self.interpreter.messages, [])
 
+    def test_command_removal_preserves_transcript_list_identity(self):
+        """Consuming a command keeps the transcript object active streams guard.
+
+        A pending-code stream compares the live transcript by identity before it
+        executes code. Removing the trailing ``go`` command must mutate that
+        transcript rather than replacing it with a copy.
+        """
+        transcript = self.interpreter.messages
+
+        self._feed(
+            {"role": "user", "type": "command", "start": True},
+            {"type": "command", "content": "stop"},
+            {"type": "command", "end": True},
+        )
+
+        self.assertIs(self.interpreter.messages, transcript)
+        self.assertEqual(transcript, [])
+
     def test_failed_approval_stays_silent_without_an_output_queue(self):
         """A refused go emits nothing and raises nothing when no queue exists.
 
@@ -3139,3 +3157,55 @@ class TestConfirmationDigestValues(TestCase):
             confirmation_digest({"format": "", "content": ""}),
         )
 
+
+
+def test_provider_failure_keeps_stop_command_for_end_frame():
+    """A stop command received during a failed provider run is still dispatched by the next end frame."""
+    import asyncio
+
+    interpreter = AsyncInterpreter()
+    interpreter.auto_run = True
+    interpreter.conversation_history = False
+    interpreter.offline = True
+    interpreter.output_queue = mock.MagicMock()
+    interpreter.output_queue.sync_q = mock.MagicMock()
+
+    def feed(*chunks):
+        async def run():
+            for chunk in chunks:
+                await interpreter.input(chunk)
+
+        asyncio.run(run())
+
+    def provider(_messages):
+        yield {
+            "role": "assistant",
+            "type": "message",
+            "content": "partial reply",
+        }
+        feed({"role": "user", "type": "command", "start": True})
+        feed({"type": "command", "content": "stop"})
+        raise RuntimeError("provider failed")
+
+    interpreter.llm.run = provider
+    feed({"role": "user", "type": "message", "start": True})
+    feed({"type": "message", "content": "hello"})
+    feed({"type": "message", "end": True})
+    interpreter.respond_thread.join(timeout=5)
+    assert not interpreter.respond_thread.is_alive()
+
+    assert interpreter.stop_event.is_set() is False
+    assert interpreter.messages[-1]["type"] == "command"
+    assert interpreter.messages[-1]["content"] == "stop"
+    assert "partial reply" not in repr(interpreter.messages)
+    errors = [
+        call.args[0].get("content", "")
+        for call in interpreter.output_queue.sync_q.put.call_args_list
+        if call.args[0].get("type") == "error"
+    ]
+    assert errors and "provider failed" in errors[0]
+
+    feed({"type": "command", "end": True})
+
+    assert interpreter.stop_event.is_set() is True
+    assert all(message.get("type") != "command" for message in interpreter.messages)

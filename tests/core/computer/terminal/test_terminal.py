@@ -1,3 +1,4 @@
+import threading
 from types import SimpleNamespace
 from unittest import mock
 
@@ -287,12 +288,74 @@ def test_streaming_run_close_stops_languages():
         yield {"type": "console", "format": "output", "content": "x"}
         yield {"type": "console", "format": "output", "content": "y"}
 
-    terminal._active_languages["fake"] = SimpleNamespace(run=hanging_run)
+    language = SimpleNamespace(run=hanging_run, stop=mock.Mock())
+    terminal._active_languages["fake"] = language
     stream = terminal._streaming_run("fake", "x", display=False)
     assert next(stream)["content"] == "x"
-    with mock.patch.object(terminal, "stop") as stop:
-        stream.close()
-    stop.assert_called_once_with()
+    stream.close()
+    language.stop.assert_called_once_with()
+
+
+def test_stale_streaming_run_close_does_not_stop_replacement_run():
+    """A superseded run closing must not interrupt the newer run of the language."""
+    terminal = Terminal(computer=_bare_computer())
+
+    def hanging_run(code):
+        yield {"type": "console", "format": "output", "content": "x"}
+        yield {"type": "console", "format": "output", "content": "y"}
+
+    language = SimpleNamespace(run=hanging_run, stop=mock.Mock())
+    terminal._active_languages["fake"] = language
+    stream_a = terminal._streaming_run("fake", "a", display=False)
+    assert next(stream_a)["content"] == "x"
+    stream_b = terminal._streaming_run("fake", "b", display=False)
+    assert next(stream_b)["content"] == "x"
+
+    stream_a.close()
+    language.stop.assert_not_called()
+
+    stream_b.close()
+    language.stop.assert_called_once_with()
+
+
+def test_stream_close_after_terminate_tolerates_removed_runtime():
+    """A stream closed after terminate() neither KeyErrors nor stops a removed language."""
+    terminal = Terminal(computer=_bare_computer())
+
+    def hanging_run(code):
+        yield {"type": "console", "format": "output", "content": "x"}
+        yield {"type": "console", "format": "output", "content": "y"}
+
+    language = SimpleNamespace(
+        run=hanging_run, stop=mock.Mock(), terminate=mock.Mock()
+    )
+    terminal._active_languages["fake"] = language
+    stream = terminal._streaming_run("fake", "x", display=False)
+    assert next(stream)["content"] == "x"
+
+    terminal.terminate()
+    assert "fake" not in terminal._active_run_tokens
+    stream.close()
+    language.stop.assert_not_called()
+    language.terminate.assert_called_once_with()
+
+
+def test_stream_close_tolerates_runtime_removed_without_token_cleanup():
+    """Even a stale token is harmless if the runtime disappeared from the mapping."""
+    terminal = Terminal(computer=_bare_computer())
+
+    def hanging_run(code):
+        yield {"type": "console", "format": "output", "content": "x"}
+        yield {"type": "console", "format": "output", "content": "y"}
+
+    language = SimpleNamespace(run=hanging_run, stop=mock.Mock())
+    terminal._active_languages["fake"] = language
+    stream = terminal._streaming_run("fake", "x", display=False)
+    assert next(stream)["content"] == "x"
+
+    terminal._active_languages.pop("fake")
+    stream.close()
+    language.stop.assert_not_called()
 
 
 def test_terminate_skips_none_languages_and_clears():
@@ -334,3 +397,337 @@ def test_apt_install_shortcut_ignores_compound_commands(code):
 
     sudo_install.assert_not_called()
     assert seen == [("shell", code)]
+
+
+def test_terminate_interrupt_preserves_runtime_and_run_token():
+    """An interrupted terminate leaves the runtime stoppable by its own stream."""
+    terminal = Terminal(computer=_bare_computer())
+
+    def hanging_run(code):
+        yield {"type": "console", "format": "output", "content": "x"}
+        yield {"type": "console", "format": "output", "content": "y"}
+
+    language = SimpleNamespace(
+        run=hanging_run,
+        stop=mock.Mock(),
+        terminate=mock.Mock(side_effect=KeyboardInterrupt),
+    )
+    terminal._active_languages["fake"] = language
+    stream = terminal._streaming_run("fake", "x", display=False)
+    assert next(stream)["content"] == "x"
+
+    with pytest.raises(KeyboardInterrupt):
+        terminal.terminate()
+
+    assert terminal._active_languages["fake"] is language
+    assert "fake" in terminal._active_run_tokens
+    stream.close()
+    language.stop.assert_called_once_with()
+    assert terminal._active_run_tokens == {}
+
+
+def test_unstarted_stream_close_revokes_pending_token_and_keeps_active_run():
+    """Preparing then closing a successor must not disturb an active run's ownership."""
+    terminal = Terminal(computer=_bare_computer())
+
+    def hanging_run(code):
+        yield {"type": "console", "format": "output", "content": "x"}
+        yield {"type": "console", "format": "output", "content": "y"}
+
+    language = SimpleNamespace(run=hanging_run, stop=mock.Mock())
+    terminal._active_languages["fake"] = language
+    stream_a = terminal._streaming_run("fake", "a", display=False)
+    assert next(stream_a)["content"] == "x"
+    stream_b = terminal._streaming_run("fake", "b", display=False)
+    assert terminal._pending_run_tokens
+    stream_b.close()
+    assert terminal._pending_run_tokens == {}
+    stream_a.close()
+    language.stop.assert_called_once_with()
+
+
+def test_reset_invalidates_prepared_stream_before_consumption():
+    """A stream prepared before reset must not launch a runtime afterward."""
+    terminal = Terminal(computer=_bare_computer())
+    called = []
+
+    def ever_run(code):
+        called.append(code)
+        yield {"type": "console", "format": "output", "content": "x"}
+
+    language = SimpleNamespace(run=ever_run, stop=mock.Mock(), terminate=mock.Mock())
+    terminal._active_languages["fake"] = language
+    stream = terminal._streaming_run("fake", "x", display=False)
+
+    terminal.terminate()
+
+    assert list(stream) == []
+    assert called == []
+    assert terminal._pending_run_tokens == {}
+    assert terminal._active_run_tokens == {}
+
+
+def test_prepared_stream_invalidated_when_runtime_identity_is_replaced():
+    """Consumption checks runtime identity, so a different runtime cannot be launched."""
+    terminal = Terminal(computer=_bare_computer())
+    old_called = []
+    new_called = []
+
+    def old_run(code):
+        old_called.append(code)
+        yield {"type": "console", "format": "output", "content": "old"}
+
+    def new_run(code):
+        new_called.append(code)
+        yield {"type": "console", "format": "output", "content": "new"}
+
+    old_runtime = SimpleNamespace(run=old_run, stop=mock.Mock())
+    new_runtime = SimpleNamespace(run=new_run, stop=mock.Mock())
+    terminal._active_languages["fake"] = old_runtime
+    stream = terminal._streaming_run("fake", "x", display=False)
+    terminal._active_languages["fake"] = new_runtime
+
+    assert list(stream) == []
+    assert old_called == []
+    assert new_called == []
+    assert terminal._pending_run_tokens == {}
+
+
+def test_prepared_stream_wrapper_forwards_send_throw_and_close():
+    """The prepared-stream wrapper exposes iterator protocol operations and cleanup."""
+    terminal = Terminal(computer=_bare_computer())
+    stopped = []
+
+    def streaming(code):
+        yield {"type": "console", "format": "output", "content": "a"}
+        yield {"type": "console", "format": "output", "content": "b"}
+
+    language = SimpleNamespace(
+        run=streaming, stop=lambda: stopped.append(True)
+    )
+    terminal._active_languages["fake"] = language
+    stream = terminal._streaming_run("fake", "x", display=False)
+
+    assert stream.send(None)["content"] == "a"
+    with pytest.raises(ValueError, match="boom"):
+        stream.throw(ValueError("boom"))
+    stream.close()
+
+
+def test_stop_stops_every_registered_language():
+    """Terminal.stop() explicitly stops each active runtime."""
+    terminal = Terminal(computer=_bare_computer())
+    stops = []
+    first = SimpleNamespace(stop=lambda: stops.append("first"))
+    second = SimpleNamespace(stop=lambda: stops.append("second"))
+    terminal._active_languages["first"] = first
+    terminal._active_languages["second"] = second
+
+    terminal.stop()
+
+    assert stops == ["first", "second"]
+
+
+def test_unstarted_stream_throw_revokes_pending_token():
+    """Throwing into an unstarted prepared stream must revoke its pending launch token."""
+    terminal = Terminal(computer=_bare_computer())
+
+    def ever_run(code):
+        yield {"type": "console", "format": "output", "content": "x"}
+
+    language = SimpleNamespace(run=ever_run, stop=mock.Mock())
+    terminal._active_languages["fake"] = language
+    stream = terminal._streaming_run("fake", "x", display=False)
+    assert terminal._pending_run_tokens
+
+    with pytest.raises(ValueError, match="boom"):
+        stream.throw(ValueError("boom"))
+
+    assert terminal._pending_run_tokens == {}
+
+
+def test_begin_run_dispatch_is_acknowledged_before_reset_lock_released():
+    """Reset waits for backend dispatch on a claimed run instead of racing it."""
+    terminal = Terminal(computer=_bare_computer())
+    dispatch_started = threading.Event()
+    allow_dispatch = threading.Event()
+    reset_done = threading.Event()
+    events = []
+
+    class SlowRuntime:
+        def begin_run(self, code, admission):
+            def start_backend():
+                events.append("start")
+                dispatch_started.set()
+                assert allow_dispatch.wait(2)
+                events.append("started")
+
+            assert admission.dispatch(start_backend)
+            return iter(())
+
+        def stop(self):
+            pass
+
+        def terminate(self):
+            events.append("terminate")
+
+    terminal._active_languages["fake"] = SlowRuntime()
+    stream = terminal._streaming_run("fake", "x", display=False)
+    worker = threading.Thread(target=lambda: list(stream))
+    worker.start()
+    assert dispatch_started.wait(2)
+
+    def reset():
+        terminal.terminate()
+        reset_done.set()
+
+    reset_thread = threading.Thread(target=reset)
+    reset_thread.start()
+    assert not reset_done.wait(0.1)
+    assert "terminate" not in events
+    allow_dispatch.set()
+    assert reset_done.wait(2)
+    worker.join(2)
+    reset_thread.join(2)
+
+    assert events == ["start", "started", "terminate"]
+
+
+def test_streaming_python_initialization_runs_outside_lock_and_reset_revokes_run():
+    """A blocked skill import cannot hold the reset lock or submit its main run."""
+    computer = _bare_computer(import_skills=True)
+    import_started = threading.Event()
+    allow_import = threading.Event()
+
+    def import_skills():
+        import_started.set()
+        assert allow_import.wait(2)
+
+    computer.skills.import_skills = import_skills
+    terminal = Terminal(computer=computer)
+    submitted = []
+
+    def run(code):
+        submitted.append(code)
+        yield {"type": "console", "format": "output", "content": "ran"}
+
+    runtime = SimpleNamespace(
+        run=run, stop=mock.Mock(), terminate=mock.Mock()
+    )
+    terminal._active_languages["python"] = runtime
+    stream = terminal.run("python", "1+1", stream=True)
+    chunks = []
+    worker = threading.Thread(target=lambda: chunks.extend(stream))
+    worker.start()
+    assert import_started.wait(2)
+
+    reset_thread = threading.Thread(target=terminal.terminate)
+    reset_thread.start()
+    reset_thread.join(2)
+    assert not reset_thread.is_alive()
+    assert terminal._pending_run_tokens == {}
+    allow_import.set()
+    worker.join(2)
+
+    assert chunks == []
+    assert submitted == []
+    runtime.terminate.assert_called_once_with()
+
+
+def test_dispatch_returns_false_after_reset_revokes_run():
+    """A claimed run admission rejects backend dispatch once reset removes it."""
+    terminal = Terminal(computer=_bare_computer())
+    admissions = []
+
+    class CapturingRuntime:
+        def begin_run(self, code, admission):
+            admissions.append(admission)
+            return iter(
+                [{"type": "console", "format": "output", "content": "held"}]
+            )
+
+        def stop(self):
+            pass
+
+        def terminate(self):
+            pass
+
+    terminal._active_languages["fake"] = CapturingRuntime()
+    stream = terminal._streaming_run("fake", "x", display=False)
+    assert stream.send(None)["content"] == "held"
+    admission = admissions[0]
+    called = []
+    terminal.terminate()
+
+    assert admission.dispatch(lambda: called.append(True)) is False
+    assert called == []
+    stream.close()
+
+
+def test_consume_skips_initializations_when_launch_was_discarded():
+    """An abandoned prepared launch never runs its pending initializers."""
+    terminal = Terminal(computer=_bare_computer())
+    initialized = []
+    runtime = SimpleNamespace(
+        run=lambda code: iter(()), stop=mock.Mock(), terminate=mock.Mock()
+    )
+    terminal._active_languages["python"] = runtime
+    stream = terminal._streaming_run(
+        "python",
+        "x",
+        display=False,
+        initializations=[("_has_imported_skills", lambda: initialized.append(True))],
+    )
+    terminal.terminate()
+    assert list(stream) == []
+    assert initialized == []
+
+
+def test_consume_skips_initialization_already_marked_but_runs_main_code():
+    """A flag already set by a racing launch is not initialized twice."""
+    computer = _bare_computer()
+    computer._has_imported_skills = True
+    terminal = Terminal(computer=computer)
+    initialized = []
+
+    def run(code):
+        yield {"type": "console", "format": "output", "content": "ran"}
+
+    terminal._active_languages["python"] = SimpleNamespace(run=run)
+    stream = terminal._streaming_run(
+        "python",
+        "x",
+        display=False,
+        initializations=[("_has_imported_skills", lambda: initialized.append(True))],
+    )
+    assert list(stream) == [{"type": "console", "format": "output", "content": "ran"}]
+    assert initialized == []
+
+
+def test_consume_stops_between_initializations_after_reset():
+    """Reset during one initializer prevents later setup and main dispatch."""
+    computer = _bare_computer()
+    terminal = Terminal(computer=computer)
+    calls = []
+
+    def revoke():
+        calls.append("first")
+        terminal.terminate()
+
+    def second():
+        calls.append("second")
+
+    terminal._active_languages["python"] = SimpleNamespace(
+        run=lambda code: iter(()), stop=mock.Mock(), terminate=mock.Mock()
+    )
+    stream = terminal._streaming_run(
+        "python",
+        "x",
+        display=False,
+        initializations=[
+            ("_has_imported_computer_api", revoke),
+            ("_has_imported_skills", second),
+        ],
+    )
+    assert list(stream) == []
+    assert calls == ["first"]

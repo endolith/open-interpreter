@@ -31,8 +31,37 @@ class Java(SubprocessLanguage):
         return "##end_of_execution##" in line
 
     def run(self, code):
+        return self._run(code, None)
+
+    def begin_run(self, code, admission):
+        return self._run(code, admission)
+
+    def _run(self, code, admission):
         file_name = None
         class_file = None
+
+        def start_process(cmd):
+            if admission is None:
+                return subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True
+                )
+            started = {}
+
+            def spawn():
+                started["process"] = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True
+                )
+
+            if not admission.dispatch(spawn):
+                return None
+            return started["process"]
+
         try:
             # Extract the class name from the code
             match = re.search(r'class\s+(\w+)', code)
@@ -52,12 +81,9 @@ class Java(SubprocessLanguage):
                 file.write(code)
 
             # Compile the Java code
-            compile_process = subprocess.Popen(
-                ["javac", file_name],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True
-            )
+            compile_process = start_process(["javac", file_name])
+            if compile_process is None:
+                return
 
             stdout, stderr = compile_process.communicate()
 
@@ -70,12 +96,9 @@ class Java(SubprocessLanguage):
                 return
 
             # Run the compiled Java code
-            run_process = subprocess.Popen(
-                ["java", class_name],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True
-            )
+            run_process = start_process(["java", class_name])
+            if run_process is None:
+                return
 
             stdout_thread = threading.Thread(
                 target=self.handle_stream_output,

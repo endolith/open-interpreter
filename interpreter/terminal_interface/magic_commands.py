@@ -1,13 +1,27 @@
+import contextlib
+import contextvars
 import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime
 
+from ..core.utils.filesystem_path import (
+    filesystem_absolute_path,
+    replacement_file_mode,
+    tempfile_directory,
+)
 from ..core.utils.system_debug_info import system_info
 from .utils.count_tokens import count_messages_tokens
 from .utils.export_to_markdown import export_to_markdown
+
+# Per-invocation rename outcome for KeyboardInterrupt handling without a shared
+# interpreter-wide flag that a concurrent rename could overwrite.
+_conversation_rename_state = contextvars.ContextVar(
+    "conversation_rename_state", default=None
+)
 
 
 def handle_undo(self, arguments):
@@ -60,6 +74,7 @@ def handle_help(self, arguments):
         "%info": "Show system and interpreter information",
         "%jupyter": "Export the conversation to a Jupyter notebook file",
         "%markdown [path]": "Export the conversation to a specified Markdown path. If no path is provided, it will be saved to the Downloads folder with a generated conversation name.",
+        "%rename [title]": "Rename the saved conversation JSON on disk. With no title, the model generates one from the available transcript (using the same filtering as automatic titling, but it can include more of the conversation: up to 250,000 characters versus 12,000 for automatic titling). With text, that title is sanitized into a filename and may be shortened to fit the filesystem limit.",
     }
 
     base_message = ["> **Available Commands:**\n\n"]
@@ -154,10 +169,104 @@ def handle_save_message(self, json_path):
         json_path = "messages.json"
     if not json_path.endswith(".json"):
         json_path += ".json"
-    with open(json_path, "w") as f:
-        json.dump(self.messages, f, indent=2)
 
-    self.display_message(f"> messages json export to {os.path.abspath(json_path)}")
+    reserve = getattr(self, "_reserve_conversation_path", None)
+    if not callable(reserve):
+        # Lightweight interpreter stubs used by embedders/tests predate the
+        # history publication protocol; keep the plain export working.
+        with open(json_path, "w") as f:
+            json.dump(self.messages, f, indent=2)
+        self.display_message(
+            f"> messages json export to {os.path.abspath(json_path)}"
+        )
+        return
+
+    export_path = filesystem_absolute_path(json_path)
+    # The former in-place open("w") followed an existing leaf symlink and
+    # updated its target. Keep that contract instead of replacing the alias,
+    # then pin the target's parent so a repointed directory cannot move the
+    # temp file and publication to another folder.
+    if os.path.islink(export_path):
+        export_path = os.path.realpath(export_path)
+    export_directory = os.path.realpath(os.path.dirname(export_path))
+    export_path = os.path.join(export_directory, os.path.basename(export_path))
+    reservation_path = reserve(export_path)
+    if reservation_path is None:
+        self.display_message(
+            "> Export target is being written by another process; choose a "
+            "different path."
+        )
+        return
+    reservation_content = None
+    temp_path = None
+    try:
+        reservation_content = getattr(reservation_path, "content", None)
+        if reservation_content is None:
+            reservation_content = getattr(
+                self, "_reservation_file_content", lambda _path: None
+            )(reservation_path)
+        try:
+            fd, temp_path = tempfile.mkstemp(
+                prefix=".tmp-",
+                suffix=".tmp",
+                dir=tempfile_directory(export_directory),
+            )
+            try:
+                file_obj = os.fdopen(fd, "w", encoding="utf-8")
+            except BaseException:
+                os.close(fd)
+                raise
+            with file_obj as f:
+                json.dump(self.messages, f, indent=2)
+                temp_stat = os.fstat(f.fileno())
+            file_identity = (temp_stat.st_dev, temp_stat.st_ino)
+            existing_stat = None
+            existing_identity = None
+            if os.path.lexists(export_path):
+                existing_stat = os.stat(export_path)
+                existing_identity = (existing_stat.st_dev, existing_stat.st_ino)
+                if os.name != "nt" and not os.access(export_path, os.W_OK):
+                    self.display_message(
+                        "> Export target is read-only; not overwriting it."
+                    )
+                    return
+                try:
+                    os.chmod(
+                        temp_path,
+                        replacement_file_mode(existing_stat, temp_stat),
+                    )
+                except OSError:
+                    pass
+            os.replace(temp_path, export_path)
+            temp_path = None
+            adopt = getattr(self, "_adopt_exported_conversation_identity", None)
+            if callable(adopt):
+                adopt(export_path, existing_identity, file_identity)
+        finally:
+            if temp_path is not None and os.path.exists(temp_path):
+                try:
+                    os.unlink(temp_path)
+                except OSError:
+                    pass
+    finally:
+        if reservation_content is not None:
+            owned_release = getattr(
+                self, "_release_owned_conversation_reservation", None
+            )
+            if callable(owned_release):
+                owned_release(reservation_path, reservation_content)
+            else:
+                release = getattr(self, "_release_conversation_reservation", None)
+                if callable(release):
+                    release(reservation_path)
+        else:
+            release = getattr(self, "_release_conversation_reservation", None)
+            if callable(release):
+                release(reservation_path)
+
+    self.display_message(
+        f"> messages json export to {os.path.abspath(json_path)}"
+    )
 
 
 def handle_load_message(self, json_path):
@@ -166,12 +275,39 @@ def handle_load_message(self, json_path):
     if not json_path.endswith(".json"):
         json_path += ".json"
     with open(json_path, "r") as f:
-        self.messages = json.load(f)
-    # The loaded messages are a different conversation from the one that was
-    # open, and the autosave name belongs to that one. Drop it with the
-    # messages it named, as `reset()` does, or the next turn writes the loaded
-    # conversation over the one we left.
-    self.conversation_filename = None
+        messages = json.load(f)
+    # An automatic title request may be checking `conversation_filename` in
+    # another thread. Replace the conversation's state under the same lock so
+    # the title request cannot hand the old file's new name to this
+    # conversation.
+    terminal_lock = getattr(
+        getattr(getattr(self, "computer", None), "terminal", None),
+        "_run_lock",
+        None,
+    )
+    if not hasattr(type(terminal_lock), "__enter__"):
+        terminal_lock = None
+    with terminal_lock or contextlib.nullcontext():
+        invalidate = getattr(
+            getattr(getattr(self, "computer", None), "terminal", None),
+            "invalidate_pending_runs",
+            None,
+        )
+        if callable(invalidate):
+            invalidate()
+        with self._conversation_lock:
+            self.messages = messages
+            # The loaded messages are a different conversation from the one that was
+            # open, and the autosave name belongs to that one. Drop it with the
+            # messages it named, as `reset()` does, or the next turn writes the loaded
+            # conversation over the one we left.
+            self.conversation_filename = None
+            self._conversation_owner = None
+            self._conversation_lifecycle = object()
+            self.responding = False
+            # The loaded messages are a new conversation for title purposes too, so
+            # the old conversation's one-attempt flag must not suppress its title.
+            self._conversation_title_upgraded = False
 
     self.display_message(f"> messages json loaded from {os.path.abspath(json_path)}")
 
@@ -307,6 +443,35 @@ def jupyter(self, arguments):
     )
 
 
+def handle_rename_conversation(self, arguments):
+    title = arguments.strip()
+    rename_state = {"committed": False}
+    token = _conversation_rename_state.set(rename_state)
+    try:
+        if title:
+            self.rename_conversation_file_from_llm_title(manual_title=title)
+        else:
+            self.rename_conversation_file_from_llm_title(use_full_transcript=True)
+    except KeyboardInterrupt as exc:
+        # A cancel while waiting for title generation returns to the prompt
+        # instead of tearing down the session. Once this invocation reports that
+        # the move committed, an interrupt during the final message is not a
+        # cancel.
+        committed = rename_state["committed"] or getattr(
+            exc, "rename_committed", False
+        )
+        if not committed:
+            self.display_message("> Rename cancelled.")
+    finally:
+        _conversation_rename_state.reset(token)
+    try:
+        print("")
+    except KeyboardInterrupt:
+        # The rename has already been reported; do not let an interrupt in the
+        # trailing cosmetic write escape the command boundary.
+        pass
+
+
 def markdown(self, export_path: str):
     # If it's an empty conversations
     if len(self.messages) == 0:
@@ -351,11 +516,13 @@ def handle_magic_command(self, user_input):
         "info": handle_info,
         "jupyter": jupyter,
         "markdown": markdown,
+        "rename": handle_rename_conversation,
     }
 
     user_input = user_input[1:].strip()  # Capture the part after the `%`
-    command = user_input.split(" ")[0]
-    arguments = user_input[len(command) :].strip()
+    parts = user_input.split(None, 1)
+    command = parts[0] if parts else ""
+    arguments = parts[1].strip() if len(parts) > 1 else ""
 
     if command == "debug":
         print(

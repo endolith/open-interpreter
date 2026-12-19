@@ -9,6 +9,7 @@ import os
 import platform
 import shutil
 import sys
+import threading
 import types
 
 import pytest
@@ -289,3 +290,30 @@ def end_test_conversations(state) -> None:
         _remove_test_conversations(_test_interpreters, before, history_dir)
     finally:
         del _test_interpreters[already_tracked:]
+
+
+class ObservingRLock:
+    """RLock wrapper that records when another thread tries to acquire it."""
+
+    def __init__(self):
+        self._lock = threading.RLock()
+        self.attempted = threading.Event()
+        self._depth = 0
+        self._owner = None
+
+    def __enter__(self):
+        thread_id = threading.get_ident()
+        if self._depth and self._owner != thread_id:
+            self.attempted.set()
+        self._lock.acquire()
+        if self._depth == 0:
+            self._owner = thread_id
+        self._depth += 1
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self._depth -= 1
+        if self._depth == 0:
+            self._owner = None
+        self._lock.release()
+        return False

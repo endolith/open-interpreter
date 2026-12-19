@@ -114,3 +114,45 @@ def test_java_detect_active_line():
     java = Java()
     assert java.detect_active_line("##active_line2##") == 2
     assert java.detect_active_line("plain") is None
+
+
+def test_java_begin_run_rejects_revoked_compile_dispatch(tmp_path, monkeypatch):
+    """Java.begin_run returns without compiling when admission denies dispatch."""
+    monkeypatch.chdir(tmp_path)
+    java = Java()
+
+    class RevokedAdmission:
+        def dispatch(self, callback):
+            return False
+
+    assert list(java.begin_run(_VALID_CLASS, RevokedAdmission())) == []
+    assert not (tmp_path / "Hello.java").exists()
+
+
+def test_java_begin_run_rejects_revoked_run_dispatch(tmp_path, monkeypatch):
+    """Java.begin_run cleans up without starting java when run dispatch is revoked."""
+    monkeypatch.chdir(tmp_path)
+    java = Java()
+    compile_proc = mock.Mock()
+    compile_proc.communicate.return_value = ("", "")
+    compile_proc.returncode = 0
+
+    class RevokeAfterCompile:
+        calls = 0
+
+        def dispatch(self, callback):
+            self.calls += 1
+            if self.calls > 1:
+                return False
+            callback()
+            return True
+
+    with mock.patch(
+        "interpreter.core.computer.terminal.languages.java.subprocess.Popen",
+        return_value=compile_proc,
+    ) as popen:
+        assert list(java.begin_run(_VALID_CLASS, RevokeAfterCompile())) == []
+
+    assert popen.call_count == 1
+    assert not (tmp_path / "Hello.java").exists()
+    assert not (tmp_path / "Hello.class").exists()

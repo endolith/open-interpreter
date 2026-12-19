@@ -175,3 +175,38 @@ def test_a_preprocessing_failure_is_reported_and_stops_the_run():
     assert chunks[0]["format"] == "output"
     assert "preprocess exploded" in chunks[0]["content"]
     lang.process.stdin.write.assert_not_called()
+
+
+def test_begin_run_skips_initial_process_when_admission_is_revoked():
+    """A revoked launch never asks SubprocessLanguage to spawn its process."""
+    lang = _language()
+
+    class RevokedAdmission:
+        def dispatch(self, callback):
+            return False
+
+    assert list(lang.begin_run("echo hi", RevokedAdmission())) == []
+    lang.start_process.assert_not_called()
+
+
+def test_begin_run_stops_when_restart_dispatch_is_revoked():
+    """A broken pipe stops before restarting when admission has been revoked."""
+    lang = _language()
+    decisions = iter([True, False])
+
+    class RevokeOnRestart:
+        def dispatch(self, callback):
+            if not next(decisions):
+                return False
+            callback()
+            return True
+
+    def install_broken_process():
+        stdin = mock.Mock()
+        stdin.write.side_effect = BrokenPipeError("pipe closed")
+        lang.process = SimpleNamespace(stdin=stdin, stdout=None, stderr=None)
+
+    lang.start_process = mock.Mock(side_effect=install_broken_process)
+
+    assert list(lang.begin_run("echo hi", RevokeOnRestart())) == []
+    assert lang.start_process.call_count == 1

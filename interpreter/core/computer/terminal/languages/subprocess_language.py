@@ -80,7 +80,39 @@ class SubprocessLanguage(BaseLanguage):
         for thread in self.stream_threads:
             thread.start()
 
+    def begin_run(self, code, admission):
+        """Start a run only while Terminal's launch lock still owns this runtime.
+
+        The initial process dispatch happens before Terminal releases its reset
+        lock, so reset either sees and terminates the process or rejects this
+        run instead of leaving a stale consumer able to spawn one afterward.
+        """
+        try:
+            code = self.preprocess_code(code)
+            if not self.process and not self._dispatch_admitted(
+                admission, self.start_process
+            ):
+                return iter(())
+        except BaseException:
+            return iter((
+                {
+                    "type": "console",
+                    "format": "output",
+                    "content": traceback.format_exc(),
+                },
+            ))
+        return self._stream_processed_code(code, admission)
+
     def run(self, code):
+        return self.begin_run(code, None)
+
+    def _dispatch_admitted(self, admission, callback):
+        if admission is None:
+            callback()
+            return True
+        return admission.dispatch(callback)
+
+    def _stream_processed_code(self, code, admission):
         # WARNING: Do not add a wall-clock timeout to this method.
         # Long-running shell jobs (btrfs scrub, model downloads, training)
         # are valid use cases that can take hours or days.
@@ -88,19 +120,6 @@ class SubprocessLanguage(BaseLanguage):
 
         retry_count = 0
         max_retries = 3
-
-        # Setup
-        try:
-            code = self.preprocess_code(code)
-            if not self.process:
-                self.start_process()
-        except:
-            yield {
-                "type": "console",
-                "format": "output",
-                "content": traceback.format_exc(),
-            }
-            return
 
         while retry_count <= max_retries:
             if self.verbose:
@@ -123,7 +142,8 @@ class SubprocessLanguage(BaseLanguage):
                         "content": f"{traceback.format_exc()}\nRetrying... ({retry_count}/{max_retries})\nRestarting process.",
                     }
 
-                self.start_process()
+                if not self._dispatch_admitted(admission, self.start_process):
+                    return
 
                 retry_count += 1
                 if retry_count > max_retries:

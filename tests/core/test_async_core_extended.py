@@ -96,6 +96,51 @@ def test_accumulate_appends_bytes_to_bytes_content():
     assert async_i.messages[-1]["content"] == b"\x00\x01"
 
 
+def test_input_serializes_transcript_mutations_under_conversation_lock():
+    """Command-frame accumulation and pop hold the provider rollback lock."""
+
+    class TrackingLock:
+        def __init__(self):
+            self.depth = 0
+            self.entries = 0
+
+        def __enter__(self):
+            self.depth += 1
+            self.entries += 1
+            return self
+
+        def __exit__(self, *_exc):
+            self.depth -= 1
+            return False
+
+    class TrackingMessages(list):
+        def append(self, value):
+            assert lock.depth > 0
+            return super().append(value)
+
+        def pop(self, *args):
+            assert lock.depth > 0
+            return super().pop(*args)
+
+    lock = TrackingLock()
+    async_i = AsyncInterpreter(offline=True)
+    async_i._conversation_lock = lock
+    async_i.messages = TrackingMessages()
+
+    asyncio.run(async_i.input({"role": "user", "type": "message", "start": True}))
+    asyncio.run(
+        async_i.input({"role": "user", "type": "message", "content": "hello"})
+    )
+    async_i.messages = TrackingMessages(
+        [{"role": "user", "type": "command", "content": "stop"}]
+    )
+    asyncio.run(async_i.input({"role": "user", "type": "command", "end": True}))
+
+    assert lock.entries >= 3
+    assert async_i.messages == []
+    assert async_i.stop_event.is_set()
+
+
 def test_respond_emits_error_message_when_generator_raises():
     """respond() must surface generator exceptions as an error chunk on the output queue."""
     async_i = AsyncInterpreter()
@@ -114,6 +159,30 @@ def test_respond_emits_error_message_when_generator_raises():
     ]
     assert len(error_chunks) == 1
     assert "kaboom" in error_chunks[0]["content"]
+
+
+def test_respond_does_not_retry_after_reset_supersedes_worker():
+    """Provider rollback cancellation after a reset must not nudge or retry."""
+    async_i = AsyncInterpreter(offline=True)
+    mock_q = mock.MagicMock()
+    async_i.output_queue = mock.MagicMock(sync_q=mock_q)
+    async_i.auto_run = True
+    async_i.messages = []
+    calls = {"n": 0}
+
+    def reset_during_response(**_kwargs):
+        calls["n"] += 1
+        async_i._conversation_lifecycle = object()
+        return iter(())
+
+    with mock.patch.object(
+        async_i, "_respond_and_store", side_effect=reset_during_response
+    ), mock.patch("interpreter.core.async_core.time.sleep"):
+        async_i.respond()
+
+    assert calls["n"] == 1
+    assert async_i.messages == []
+    assert mock_q.put.call_args_list == []
 
 
 def test_respond_retries_when_generator_is_empty():

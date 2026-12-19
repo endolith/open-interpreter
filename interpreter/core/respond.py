@@ -1,4 +1,5 @@
 import json
+import contextlib
 import os
 import re
 import time
@@ -32,7 +33,12 @@ def _pending_code_message(messages):
     return None
 
 
-def respond(interpreter):
+_CONVERSATION_LIFECYCLE_UNSET = object()
+
+
+def respond(
+    interpreter, stream_owner=None, conversation_lifecycle=_CONVERSATION_LIFECYCLE_UNSET
+):
     """
     Yields chunks.
     Responds until it decides not to run any more code or say anything else.
@@ -40,8 +46,124 @@ def respond(interpreter):
 
     last_unsupported_code = ""
     insert_loop_message = False
+    if stream_owner is None:
+        stream_owner = getattr(interpreter, "_conversation_owner", None)
+    if conversation_lifecycle is _CONVERSATION_LIFECYCLE_UNSET:
+        conversation_lifecycle = getattr(interpreter, "_conversation_lifecycle", None)
 
+    def still_current():
+        # A response stream that was reset/replaced must not run code or mutate
+        # the replacement conversation when its generator is resumed. Ownerless
+        # responses (AsyncInterpreter) bind to the lifecycle token because they
+        # have no stream-owner identity to compare.
+        if (
+            conversation_lifecycle is not None
+            and getattr(interpreter, "_conversation_lifecycle", None)
+            is not conversation_lifecycle
+        ):
+            return False
+        return (
+            stream_owner is None
+            or getattr(interpreter, "_conversation_owner", None) is stream_owner
+        )
+
+    def mark_cancelled():
+        if stream_owner is not None and hasattr(stream_owner, "response_cancelled"):
+            stream_owner.response_cancelled = True
+        elif stream_owner is None:
+            interpreter._response_cancelled = True
+
+    def mark_failed():
+        if stream_owner is not None and hasattr(stream_owner, "response_failed"):
+            stream_owner.response_failed = True
+        elif stream_owner is None:
+            interpreter._response_failed = True
+
+    def mark_incomplete():
+        if stream_owner is not None:
+            try:
+                stream_owner.response_incomplete = True
+            except AttributeError:
+                pass
+        else:
+            interpreter._response_incomplete = True
+
+    conversation_lock = getattr(interpreter, "_conversation_lock", None)
+
+    def current_under_lock():
+        with conversation_lock or contextlib.nullcontext():
+            return still_current()
+
+    def lifecycle_current():
+        return (
+            conversation_lifecycle is None
+            or getattr(interpreter, "_conversation_lifecycle", None)
+            is conversation_lifecycle
+        )
+
+    def launch_is_current(transcript, pending=None):
+        """Check ownership and the captured transcript under the conversation lock.
+
+        An ownerless response (for example one driven directly by AsyncInterpreter)
+        has no token for ``still_current()`` to compare. Comparing the live
+        transcript identity and, before execution, the pending code message keeps
+        a reset between confirmation and launch from running in the replacement.
+        """
+        with conversation_lock or contextlib.nullcontext():
+            if not still_current() or interpreter.messages is not transcript:
+                return False
+            if pending is not None and _pending_code_message(transcript) is not pending:
+                return False
+            return True
+
+    def discard_incomplete_response(
+        start_index, previous_last_message=None, transcript=None
+    ):
+        with conversation_lock or contextlib.nullcontext():
+            if not still_current():
+                return
+            if transcript is None:
+                transcript = interpreter.messages
+            if interpreter.messages is not transcript:
+                return
+            if previous_last_message is not None:
+                index, original_message, snapshot = previous_last_message
+                if (
+                    index >= len(transcript)
+                    or transcript[index] is not original_message
+                ):
+                    return
+                current = transcript[index]
+                if isinstance(current, dict) and isinstance(snapshot, dict):
+                    # Restore in place so the submitted message keeps its
+                    # identity for core's failed-turn removal, and an earlier
+                    # assistant message remains the same object.
+                    current.clear()
+                    current.update(snapshot)
+                else:
+                    transcript[index] = snapshot
+            if len(transcript) > start_index:
+                # Transport commands (for example a client's ``stop``) and
+                # user submissions can arrive while the provider request is
+                # in flight. They are not output owned by the failed
+                # request, so keep them available for AsyncInterpreter.input()
+                # to dispatch while dropping the request's partial reply.
+                preserved_commands = [
+                    message
+                    for message in transcript[start_index:]
+                    if isinstance(message, dict)
+                    and (
+                        message.get("type") == "command"
+                        or message.get("role") == "user"
+                    )
+                ]
+                del transcript[start_index:]
+                transcript.extend(preserved_commands)
+
+    recovery_pending = False
     while True:
+        if not still_current():
+            return
         ## RENDER SYSTEM MESSAGE ##
 
         system_message = interpreter.system_message
@@ -79,49 +201,97 @@ def respond(interpreter):
             "content": rendered_system_message,
         }
 
-        # Create the version of messages that we'll send to the LLM
-        messages_for_llm = interpreter.messages.copy()
-        messages_for_llm = [rendered_system_message] + messages_for_llm
-
         if insert_loop_message:
-            messages_for_llm.append(
-                {
-                    "role": "user",
-                    "type": "message",
-                    "content": loop_message,
-                }
-            )
             # Yield two newlines to separate the LLMs reply from previous messages.
+            if not current_under_lock():
+                return
             yield {"role": "assistant", "type": "message", "content": "\n\n"}
-            insert_loop_message = False
+            if not current_under_lock():
+                return
+
+        # Capture ownership, the active transcript, and the exact LLM input in
+        # one locked section. Reset can otherwise clear the transcript between
+        # the ownership guard and the provider call.
+        with conversation_lock or contextlib.nullcontext():
+            if not still_current():
+                return
+            active_messages = interpreter.messages
+            assert (
+                len(active_messages) > 0
+            ), (
+                "User message was not passed in. You need to pass in at least one message."
+            )
+            messages_for_llm = [rendered_system_message] + active_messages.copy()
+            if insert_loop_message:
+                messages_for_llm.append(
+                    {
+                        "role": "user",
+                        "type": "message",
+                        "content": loop_message,
+                    }
+                )
+                insert_loop_message = False
+            pending_code = _pending_code_message(active_messages)
 
         ### RUN THE LLM ###
-
-        assert (
-            len(interpreter.messages) > 0
-        ), "User message was not passed in. You need to pass in at least one message."
 
         # Did the LLM add anything to the conversation this time around? An
         # empty reply is stored nowhere, so the transcript is unchanged and
         # re-prompting would send the identical request again, forever.
         llm_made_progress = True
 
-        if _pending_code_message(interpreter.messages) is None:
+        if pending_code is None:
             # No code is pending: call the LLM. A code block runs below.
             transcript_before_llm = (
-                len(interpreter.messages),
-                interpreter.messages[-1].get("content"),
+                len(active_messages),
+                active_messages[-1].get("content"),
+            )
+            llm_response_start = len(active_messages)
+            previous_last_message = (
+                (
+                    llm_response_start - 1,
+                    active_messages[-1],
+                    # Shallow snapshot: streaming only replaces text/reasoning
+                    # keys, and unrelated metadata may hold uncopyable objects.
+                    dict(active_messages[-1]),
+                )
+                if active_messages
+                and isinstance(active_messages[-1], dict)
+                and active_messages[-1].get("role") == "assistant"
+                else None
             )
             try:
                 for chunk in interpreter.llm.run(messages_for_llm):
+                    if not lifecycle_current():
+                        return
                     yield {"role": "assistant", **chunk}
-
-                llm_made_progress = (
-                    len(interpreter.messages),
-                    interpreter.messages[-1].get("content"),
-                ) != transcript_before_llm
+                    if not still_current():
+                        return
+                with conversation_lock or contextlib.nullcontext():
+                    if not still_current():
+                        return
+                    llm_made_progress = (
+                        len(interpreter.messages),
+                        interpreter.messages[-1].get("content"),
+                    ) != transcript_before_llm
+                    # A hosted retry completes recovery only when it produced a
+                    # stored reply or pending code. A stream that yields nothing
+                    # must stay incomplete so the exit handler suppresses save.
+                    if recovery_pending and (
+                        llm_made_progress
+                        or _pending_code_message(interpreter.messages) is not None
+                    ):
+                        recovery_pending = False
 
             except litellm.exceptions.BudgetExceededError:
+                recovery_pending = False
+                mark_failed()
+                mark_incomplete()
+                discard_incomplete_response(
+                    llm_response_start, previous_last_message, active_messages
+                )
+                if not current_under_lock():
+                    return
                 interpreter.display_message(
                     f"""> Max budget exceeded
 
@@ -135,23 +305,29 @@ def respond(interpreter):
 
             except Exception as e:
                 error_message = str(e).lower()
-                if (
-                    interpreter.offline == False
-                    and ("auth" in error_message or
-                         "api key" in error_message)
-                ):
-                    # Provide extra information on how to change API keys, if
-                    # we encounter that error (Many people writing GitHub
-                    # issues were struggling with this)
-                    output = traceback.format_exc()
-                    raise Exception(
-                        f"{output}\n\nThere might be an issue with your API key(s).\n\nTo reset your API key (we'll use OPENAI_API_KEY for this example, but you may need to reset your ANTHROPIC_API_KEY, HUGGINGFACE_API_KEY, etc):\n        Mac/Linux: 'export OPENAI_API_KEY=your-key-here'. Update your ~/.zshrc on MacOS or ~/.bashrc on Linux with the new key if it has already been persisted there.,\n        Windows: 'setx OPENAI_API_KEY your-key-here' then restart terminal.\n\n"
+                if not current_under_lock():
+                    # A reset/replacement superseded this response while the
+                    # provider was failing. Do not show model-access prompts or
+                    # apply choices to the replacement conversation.
+                    recovery_pending = False
+                    mark_failed()
+                    mark_incomplete()
+                    discard_incomplete_response(
+                        llm_response_start, previous_last_message, active_messages
                     )
-                elif (
+                    return
+
+                if (
                     isinstance(e, litellm.exceptions.RateLimitError)
-                    and ("exceeded" in str(e).lower() or
-                         "insufficient_quota" in str(e).lower())
+                    and ("exceeded" in error_message or
+                         "insufficient_quota" in error_message)
                 ):
+                    recovery_pending = False
+                    mark_cancelled()
+                    mark_incomplete()
+                    discard_incomplete_response(
+                        llm_response_start, previous_last_message, active_messages
+                    )
                     display_markdown_message(
                         f""" > You ran out of current quota for OpenAI's API, please check your plan and billing details. You can either wait for the quota to reset or upgrade your plan.
 
@@ -160,9 +336,33 @@ def respond(interpreter):
                         You can also use `interpreter --max_budget [higher USD amount]` to set a budget for your sessions.
                         """
                     )
+                    break
+
+                # Discard the failed attempt's partial output before prompting
+                # or re-raising so a later successful turn cannot persist it.
+                discard_incomplete_response(
+                    llm_response_start, previous_last_message, active_messages
+                )
+
+                if (
+                    interpreter.offline == False
+                    and ("auth" in error_message or
+                         "api key" in error_message)
+                ):
+                    mark_failed()
+                    mark_incomplete()
+                    # Provide extra information on how to change API keys, if
+                    # we encounter that error (Many people writing GitHub
+                    # issues were struggling with this)
+                    output = traceback.format_exc()
+                    raise Exception(
+                        f"{output}\n\nThere might be an issue with your API key(s).\n\nTo reset your API key (we'll use OPENAI_API_KEY for this example, but you may need to reset your ANTHROPIC_API_KEY, HUGGINGFACE_API_KEY, etc):\n        Mac/Linux: 'export OPENAI_API_KEY=your-key-here'. Update your ~/.zshrc on MacOS or ~/.bashrc on Linux with the new key if it has already been persisted there.,\n        Windows: 'setx OPENAI_API_KEY your-key-here' then restart terminal.\n\n"
+                    )
 
                 elif (
-                    interpreter.offline == False and "not have access" in str(e).lower()
+                    not recovery_pending
+                    and interpreter.offline == False
+                    and "not have access" in error_message
                 ):
                     # Check for invalid model in error message and then fallback.
                     if (
@@ -181,160 +381,204 @@ def respond(interpreter):
                     print("")  # <- Aesthetic choice
 
                     if response.strip().lower() == "y":
-                        interpreter.llm.model = "i"
+                        with conversation_lock or contextlib.nullcontext():
+                            if (
+                                not still_current()
+                                or interpreter.messages is not active_messages
+                            ):
+                                return
+                            interpreter.llm.model = "i"
+                        # The hosted retry needs a successful reply before this
+                        # turn counts as saved; defer the terminal failure flags
+                        # until we know whether recovery succeeds.
+                        recovery_pending = True
                         interpreter.display_message(f"> Model set to `i`")
                         interpreter.display_message(
                             "***Note:*** *Conversations with this model will be used to train our open-source model.*\n"
                         )
 
                     else:
+                        mark_failed()
+                        mark_incomplete()
                         raise
                 elif interpreter.offline and not interpreter.os:
+                    mark_failed()
+                    mark_incomplete()
                     raise
                 else:
+                    mark_failed()
+                    mark_incomplete()
                     raise
 
         ### RUN CODE (if it's there) ###
 
-        code_message = _pending_code_message(interpreter.messages)
+        code_message = None
+        with conversation_lock or contextlib.nullcontext():
+            if (
+                not still_current()
+                or interpreter.messages is not active_messages
+            ):
+                return
+            code_message = _pending_code_message(active_messages)
         if code_message is not None:
             if interpreter.verbose:
                 print("Running code:", code_message)
 
             try:
-                # What language/code do you want to run?
-                language = code_message["format"].lower().strip()
-                code = code_message["content"]
+                # Check ownership, the transcript, and the selected pending
+                # message together before normalization mutates it.
+                early_action = None
+                early_message = None
+                with conversation_lock or contextlib.nullcontext():
+                    if (
+                        not still_current()
+                        or interpreter.messages is not active_messages
+                        or _pending_code_message(active_messages) is not code_message
+                    ):
+                        return
+                    # What language/code do you want to run?
+                    language = code_message["format"].lower().strip()
+                    code = code_message["content"]
 
-                if code.startswith("`\n"):
-                    code = code[2:].strip()
-                    if interpreter.verbose:
-                        print("Removing `\n")
-                    code_message["content"] = code  # So the LLM can see it.
+                    if code.startswith("`\n"):
+                        code = code[2:].strip()
+                        if interpreter.verbose:
+                            print("Removing `\n")
+                        code_message["content"] = code  # So the LLM can see it.
 
-                # A common hallucination
-                if code.startswith("functions.execute("):
-                    edited_code = code.replace("functions.execute(", "").rstrip(")")
-                    try:
-                        code_dict = json.loads(edited_code)
-                        language = code_dict.get("language", language)
-                        code = code_dict.get("code", code)
-                        code_message[
-                            "content"
-                        ] = code  # So the LLM can see it.
-                        code_message[
-                            "format"
-                        ] = language  # So the LLM can see it.
-                    except:
-                        pass
-
-                # print(code)
-                # print("---")
-                # time.sleep(2)
-
-                if code.strip().endswith("executeexecute"):
-                    code = code.replace("executeexecute", "")
-                    try:
-                        code_message[
-                            "content"
-                        ] = code  # So the LLM can see it.
-                    except:
-                        pass
-
-                if code.replace("\n", "").replace(" ", "").startswith('{"language":'):
-                    try:
-                        code_dict = json.loads(code)
-                        if set(code_dict.keys()) == {"language", "code"}:
-                            language = code_dict["language"]
-                            code = code_dict["code"]
+                    # A common hallucination
+                    if code.startswith("functions.execute("):
+                        edited_code = code.replace("functions.execute(", "").rstrip(")")
+                        try:
+                            code_dict = json.loads(edited_code)
+                            language = code_dict.get("language", language)
+                            code = code_dict.get("code", code)
                             code_message[
                                 "content"
                             ] = code  # So the LLM can see it.
                             code_message[
                                 "format"
                             ] = language  # So the LLM can see it.
-                    except:
-                        pass
+                        except:
+                            pass
 
-                if code.replace("\n", "").replace(" ", "").startswith("{language:"):
-                    try:
-                        code = code.replace("language: ", '"language": ').replace(
-                            "code: ", '"code": '
+                    # print(code)
+                    # print("---")
+                    # time.sleep(2)
+
+                    if code.strip().endswith("executeexecute"):
+                        code = code.replace("executeexecute", "")
+                        try:
+                            code_message[
+                                "content"
+                            ] = code  # So the LLM can see it.
+                        except:
+                            pass
+
+                    if code.replace("\n", "").replace(" ", "").startswith('{"language":'):
+                        try:
+                            code_dict = json.loads(code)
+                            if set(code_dict.keys()) == {"language", "code"}:
+                                language = code_dict["language"]
+                                code = code_dict["code"]
+                                code_message[
+                                    "content"
+                                ] = code  # So the LLM can see it.
+                                code_message[
+                                    "format"
+                                ] = language  # So the LLM can see it.
+                        except:
+                            pass
+
+                    if code.replace("\n", "").replace(" ", "").startswith("{language:"):
+                        try:
+                            code = code.replace("language: ", '"language": ').replace(
+                                "code: ", '"code": '
+                            )
+                            code_dict = json.loads(code)
+                            if set(code_dict.keys()) == {"language", "code"}:
+                                language = code_dict["language"]
+                                code = code_dict["code"]
+                                code_message[
+                                    "content"
+                                ] = code  # So the LLM can see it.
+                                code_message[
+                                    "format"
+                                ] = language  # So the LLM can see it.
+                        except:
+                            pass
+
+                    # Normalize aliases ("bash" -> "shell", "py" -> "python") after
+                    # the wrapped-code extraction above, which can replace the
+                    # language again (`{"language": "py", ...}`). This must run
+                    # before the python-only fix-ups below so aliased blocks share
+                    # one process and hit them (#323). Via get_language (rather
+                    # than Terminal.canonical_language) so stubbed terminals in
+                    # tests keep working.
+                    lang_class = interpreter.computer.terminal.get_language(language)
+                    if lang_class is not None:
+                        language = lang_class.name.lower()
+                        code_message["format"] = language
+
+                    if (
+                        language == "text"
+                        or language == "markdown"
+                        or language == "plaintext"
+                    ):
+                        # It does this sometimes just to take notes. Let it, it's useful.
+                        # In the future we should probably not detect this behavior as code at all.
+                        real_content = code_message["content"]
+                        code_message.clear()
+                        code_message.update(
+                            {
+                                "role": "assistant",
+                                "type": "message",
+                                "content": f"```\n{real_content}\n```",
+                            }
                         )
-                        code_dict = json.loads(code)
-                        if set(code_dict.keys()) == {"language", "code"}:
-                            language = code_dict["language"]
-                            code = code_dict["code"]
-                            code_message[
-                                "content"
-                            ] = code  # So the LLM can see it.
-                            code_message[
-                                "format"
-                            ] = language  # So the LLM can see it.
-                    except:
-                        pass
+                        continue
 
-                # Normalize aliases ("bash" -> "shell", "py" -> "python") after
-                # the wrapped-code extraction above, which can replace the
-                # language again (`{"language": "py", ...}`). This must run
-                # before the python-only fix-ups below so aliased blocks share
-                # one process and hit them (#323). Via get_language (rather
-                # than Terminal.canonical_language) so stubbed terminals in
-                # tests keep working.
-                lang_class = interpreter.computer.terminal.get_language(language)
-                if lang_class is not None:
-                    language = lang_class.name.lower()
-                    code_message["format"] = language
-
-                if (
-                    language == "text"
-                    or language == "markdown"
-                    or language == "plaintext"
-                ):
-                    # It does this sometimes just to take notes. Let it, it's useful.
-                    # In the future we should probably not detect this behavior as code at all.
-                    real_content = code_message["content"]
-                    code_message.clear()
-                    code_message.update(
-                        {
-                            "role": "assistant",
-                            "type": "message",
-                            "content": f"```\n{real_content}\n```",
+                    # Is this language enabled/supported?
+                    if interpreter.computer.terminal.get_language(language) is None:
+                        output = f"`{language}` disabled or not supported."
+                        early_action = "unsupported"
+                        early_message = {
+                            "role": "computer",
+                            "type": "console",
+                            "format": "output",
+                            "content": output,
                         }
-                    )
-                    continue
+                    # Is there any code at all?
+                    elif code.strip() == "":
+                        early_action = "empty"
+                        early_message = {
+                            "role": "computer",
+                            "type": "console",
+                            "format": "output",
+                            "content": "Code block was empty. Please try again, be sure to write code before executing.",
+                        }
 
-                # Is this language enabled/supported?
-                if interpreter.computer.terminal.get_language(language) is None:
-                    output = f"`{language}` disabled or not supported."
-
-                    yield {
-                        "role": "computer",
-                        "type": "console",
-                        "format": "output",
-                        "content": output,
-                    }
-
+                if early_action == "unsupported":
+                    if not launch_is_current(active_messages):
+                        return
+                    yield early_message
                     # Let the response continue so it can deal with the unsupported code in another way. Also prevent looping on the same piece of code.
                     if code != last_unsupported_code:
                         last_unsupported_code = code
                         continue
                     else:
                         break
-
-                # Is there any code at all?
-                if code.strip() == "":
-                    yield {
-                        "role": "computer",
-                        "type": "console",
-                        "format": "output",
-                        "content": "Code block was empty. Please try again, be sure to write code before executing.",
-                    }
+                if early_action == "empty":
+                    if not launch_is_current(active_messages):
+                        return
+                    yield early_message
                     # Without breaking, the loop re-enters this branch forever because
                     # the code message is still empty.
                     break
 
                 # Yield a message, such that the user can stop code execution if they want to
+                if not launch_is_current(active_messages, code_message):
+                    return
                 try:
                     yield {
                         "role": "computer",
@@ -351,10 +595,17 @@ def respond(interpreter):
                     # We need to tell python what we (the generator) should do if they exit
                     break
 
-                # They may have edited the code! Grab it again
-                code = [m for m in interpreter.messages if m["type"] == "code"][-1][
-                    "content"
-                ]
+                with conversation_lock or contextlib.nullcontext():
+                    if (
+                        not still_current()
+                        or interpreter.messages is not active_messages
+                        or _pending_code_message(active_messages) is not code_message
+                    ):
+                        return
+                    # They may have edited the code! Grab it again
+                    code = [
+                        m for m in active_messages if m["type"] == "code"
+                    ][-1]["content"]
 
                 # don't let it import computer — we handle that!
                 if interpreter.computer.import_computer_api and language == "python":
@@ -389,17 +640,36 @@ def respond(interpreter):
                 interpreter.computer.emit_images = interpreter.llm.supports_vision
                 interpreter.computer.max_output = interpreter.max_output
 
+                terminal_lock = getattr(
+                    getattr(interpreter.computer, "terminal", None),
+                    "_run_lock",
+                    None,
+                )
+                if not hasattr(type(terminal_lock), "__enter__"):
+                    terminal_lock = None
+
                 # sync up the interpreter's computer with your computer
                 try:
                     if interpreter.sync_computer and language == "python":
-                        computer_dict = interpreter.computer.to_dict()
-                        if "_hashes" in computer_dict:
-                            computer_dict.pop("_hashes")
-                        if "system_message" in computer_dict:
-                            computer_dict.pop("system_message")
-                        computer_json = json.dumps(computer_dict)
-                        sync_code = f"""import json\ncomputer.load_dict(json.loads('''{computer_json}'''))"""
-                        interpreter.computer.run("python", sync_code)
+                        # Keep reset from revoking ownership between the check
+                        # and the launch of the blocking sync request. Reset
+                        # takes this same terminal lock before clearing the
+                        # conversation owner.
+                        with terminal_lock or contextlib.nullcontext():
+                            if not launch_is_current(active_messages, code_message):
+                                return
+                            computer_dict = interpreter.computer.to_dict()
+                            if "_hashes" in computer_dict:
+                                computer_dict.pop("_hashes")
+                            if "system_message" in computer_dict:
+                                computer_dict.pop("system_message")
+                            computer_json = json.dumps(computer_dict)
+                            if not launch_is_current(active_messages, code_message):
+                                return
+                            sync_code = f"""import json\ncomputer.load_dict(json.loads('''{computer_json}'''))"""
+                            interpreter.computer.run("python", sync_code)
+                        if not launch_is_current(active_messages, code_message):
+                            return
                 except Exception as e:
                     if interpreter.debug:
                         raise
@@ -408,31 +678,60 @@ def respond(interpreter):
 
                 ## ↓ CODE IS RUN HERE
 
-                for line in interpreter.computer.run(language, code, stream=True):
+                with terminal_lock or contextlib.nullcontext():
+                    if not launch_is_current(active_messages, code_message):
+                        return
+                    # Terminal.run claims its run token synchronously for a
+                    # streaming run; do not hold the conversation lock across
+                    # the call, which could block reset during execution.
+                    computer_stream = interpreter.computer.run(
+                        language, code, stream=True
+                    )
+                for line in computer_stream:
+                    if not launch_is_current(active_messages):
+                        return
                     yield {"role": "computer", **line}
+                    if not launch_is_current(active_messages):
+                        return
 
                 ## ↑ CODE IS RUN HERE
+
+                if not launch_is_current(active_messages):
+                    return
 
                 # sync up your computer with the interpreter's computer
                 try:
                     if interpreter.sync_computer and language == "python":
-                        # sync up the interpreter's computer with your computer
-                        result = interpreter.computer.run(
-                            "python",
-                            """
-                            import json
-                            computer_dict = computer.to_dict()
-                            if '_hashes' in computer_dict:
-                                computer_dict.pop('_hashes')
-                            if "system_message" in computer_dict:
-                                computer_dict.pop("system_message")
-                            print(json.dumps(computer_dict))
-                            """,
-                        )
-                        result = result[-1]["content"]
-                        interpreter.computer.load_dict(
-                            json.loads(result.strip('"').strip("'"))
-                        )
+                        # Hold the terminal launch lock across the blocking
+                        # request, then the conversation lock across the final
+                        # ownership check and load_dict(). Reset takes those
+                        # locks in the same order, so it cannot clear ownership
+                        # between the check and applying the snapshot.
+                        with terminal_lock or contextlib.nullcontext():
+                            if not launch_is_current(active_messages):
+                                return
+                            result = interpreter.computer.run(
+                                "python",
+                                """
+                                import json
+                                computer_dict = computer.to_dict()
+                                if '_hashes' in computer_dict:
+                                    computer_dict.pop('_hashes')
+                                if "system_message" in computer_dict:
+                                    computer_dict.pop("system_message")
+                                print(json.dumps(computer_dict))
+                                """,
+                            )
+                            result = result[-1]["content"]
+                            with conversation_lock or contextlib.nullcontext():
+                                if (
+                                    not still_current()
+                                    or interpreter.messages is not active_messages
+                                ):
+                                    return
+                                interpreter.computer.load_dict(
+                                    json.loads(result.strip('"').strip("'"))
+                                )
                 except Exception as e:
                     if interpreter.debug:
                         raise
@@ -441,6 +740,8 @@ def respond(interpreter):
 
                 # yield final "active_line" message, as if to say, no more code is running. unhighlight active lines
                 # (is this a good idea? is this our responsibility? i think so — we're saying what line of code is running! ...?)
+                if not launch_is_current(active_messages):
+                    return
                 yield {
                     "role": "computer",
                     "type": "console",
@@ -449,8 +750,11 @@ def respond(interpreter):
                 }
 
             except KeyboardInterrupt:
+                mark_cancelled()
                 break  # It's fine.
             except:
+                if not launch_is_current(active_messages):
+                    return
                 yield {
                     "role": "computer",
                     "type": "console",
@@ -470,37 +774,44 @@ def respond(interpreter):
                 )
             loop_breakers = interpreter.loop_breakers
 
-            if (
-                interpreter.loop
-                and llm_made_progress
-                and interpreter.messages
-                and interpreter.messages[-1].get("role", "") == "assistant"
-                and not any(
-                    task_status in interpreter.messages[-1].get("content", "")
-                    for task_status in loop_breakers
+            conversation_lock = getattr(interpreter, "_conversation_lock", None)
+            with conversation_lock or contextlib.nullcontext():
+                if not still_current():
+                    return
+                loop_ready = bool(
+                    interpreter.loop
+                    and llm_made_progress
+                    and interpreter.messages
+                    and interpreter.messages[-1].get("role", "") == "assistant"
+                    and not any(
+                        task_status in interpreter.messages[-1].get("content", "")
+                        for task_status in loop_breakers
+                    )
                 )
-            ):
-                # Remove past loop_message messages
-                interpreter.messages = [
-                    message
-                    for message in interpreter.messages
-                    if message.get("content", "") != loop_message
-                ]
-                # Combine adjacent assistant messages, so hopefully it learns to just keep going!
-                combined_messages = []
-                for message in interpreter.messages:
-                    if (
-                        combined_messages
-                        and message["role"] == "assistant"
-                        and combined_messages[-1]["role"] == "assistant"
-                        and message["type"] == "message"
-                        and combined_messages[-1]["type"] == "message"
-                    ):
-                        combined_messages[-1]["content"] += "\n" + message["content"]
-                    else:
-                        combined_messages.append(message)
-                interpreter.messages = combined_messages
-
+                if loop_ready:
+                    # Remove past loop_message messages
+                    interpreter.messages = [
+                        message
+                        for message in interpreter.messages
+                        if message.get("content", "") != loop_message
+                    ]
+                    # Combine adjacent assistant messages, so hopefully it learns to just keep going!
+                    combined_messages = []
+                    for message in interpreter.messages:
+                        if (
+                            combined_messages
+                            and message["role"] == "assistant"
+                            and combined_messages[-1]["role"] == "assistant"
+                            and message["type"] == "message"
+                            and combined_messages[-1]["type"] == "message"
+                        ):
+                            combined_messages[-1]["content"] += (
+                                "\n" + message["content"]
+                            )
+                        else:
+                            combined_messages.append(message)
+                    interpreter.messages = combined_messages
+            if loop_ready:
                 # Send model the loop_message:
                 insert_loop_message = True
 
@@ -509,4 +820,7 @@ def respond(interpreter):
             # Doesn't want to run code. We're done!
             break
 
+    if recovery_pending:
+        mark_failed()
+        mark_incomplete()
     return

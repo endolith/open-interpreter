@@ -359,3 +359,65 @@ def test_a_listener_from_a_superseded_generation_stops_consuming(monkeypatch):
     # Running the superseded listener returns at the generation check.
     targets[0]()
     lang.kc.iopub_channel.get_msg.assert_not_called()
+
+
+def test_begin_run_skips_submit_when_admission_is_revoked():
+    """A run whose admission is revoked before execute submits nothing to the kernel."""
+    lang = _language()
+
+    class RevokedAdmission:
+        def is_current(self):
+            return True
+
+        def dispatch(self, callback):
+            return False
+
+    assert list(lang.begin_run("x = 1", RevokedAdmission())) == []
+    lang.kc.execute.assert_not_called()
+    assert not getattr(lang, "listener_thread", None)
+
+
+def test_begin_run_returns_if_admission_is_revoked_before_kernel_ready(monkeypatch):
+    """A waiting Jupyter launch abandons the run once reset revokes admission."""
+    lang = _language()
+
+    class NeverCurrent:
+        def is_current(self):
+            return False
+
+        def dispatch(self, callback):
+            raise AssertionError("revoked admission must not dispatch")
+
+    assert list(lang.begin_run("x = 1", NeverCurrent())) == []
+
+    lang.kc.is_alive = lambda: False
+    states = iter([True, True, False])
+
+    class RevokedWhileWaiting(NeverCurrent):
+        def is_current(self):
+            return next(states)
+
+    monkeypatch.setattr(
+        "interpreter.core.computer.terminal.languages.jupyter_language.time.sleep",
+        lambda _seconds: None,
+    )
+    assert list(lang.begin_run("x = 1", RevokedWhileWaiting())) == []
+
+
+def test_begin_run_rechecks_admission_after_execute_submission():
+    """Reset landing after execute submits prevents output capture from starting."""
+    lang = _language()
+    states = iter([True, False])
+
+    class RevokeAfterSubmit:
+        def is_current(self):
+            return next(states)
+
+        def dispatch(self, callback):
+            callback()
+            return True
+
+    lang.preprocess_code = lambda code: code
+    lang._execute_code = mock.Mock(return_value=True)
+
+    assert list(lang.begin_run("x = 1", RevokeAfterSubmit())) == []
