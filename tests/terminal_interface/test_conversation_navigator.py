@@ -1,5 +1,7 @@
+import errno
 import json
 import os
+import stat
 import sys
 import threading
 from types import SimpleNamespace
@@ -841,3 +843,184 @@ def test_conversation_navigator_keeps_resolved_directory_across_symlink_repoint(
         stat_result.st_ino,
     )
     interpreter.chat.assert_called_once()
+
+
+
+def _navigator_interpreter():
+    """Build the minimal interpreter double used by navigator loading tests."""
+    return SimpleNamespace(
+        display_message=mock.Mock(),
+        messages=[],
+        chat=mock.Mock(),
+        conversation_filename=None,
+        _conversation_title_upgraded=False,
+        _conversation_lock=threading.RLock(),
+    )
+
+
+def test_conversation_navigator_propagates_unexpected_open_error(tmp_path):
+    """An unexpected open failure is re-raised instead of being treated as a missing file."""
+    conv_dir = tmp_path / "conversations"
+    conv_dir.mkdir()
+    (conv_dir / "chat__2024.json").write_text(
+        json.dumps([{"role": "user", "type": "message", "content": "hi"}])
+    )
+    interpreter = _navigator_interpreter()
+
+    with mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.get_storage_path",
+        return_value=str(conv_dir),
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.inquirer.prompt",
+        return_value={"name": "chat... (2024)"},
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.os.open",
+        side_effect=PermissionError(errno.EACCES, "denied"),
+    ):
+        with pytest.raises(PermissionError):
+            conversation_navigator(interpreter)
+
+
+def test_conversation_navigator_rejects_symlink_swap_at_open(tmp_path):
+    """An ELOOP from O_NOFOLLOW rejects the symlink and refreshes the list."""
+    conv_dir = tmp_path / "conversations"
+    conv_dir.mkdir()
+    (conv_dir / "chat__2024.json").write_text(
+        json.dumps([{"role": "user", "type": "message", "content": "hi"}])
+    )
+    interpreter = _navigator_interpreter()
+    prompts = iter([{"name": "chat... (2024)"}, None])
+
+    with mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.get_storage_path",
+        return_value=str(conv_dir),
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.inquirer.prompt",
+        side_effect=lambda _questions: next(prompts),
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.os.open",
+        side_effect=OSError(errno.ELOOP, "too many links"),
+    ):
+        conversation_navigator(interpreter)
+
+    assert any(
+        "symbolic link" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
+    interpreter.chat.assert_not_called()
+
+
+@pytest.mark.parametrize("replacement", ["symlink", "different-file"])
+def test_conversation_navigator_rechecks_listed_entry_after_open(tmp_path, replacement):
+    """Replacing the opened path before post-open lstat is rejected before parsing."""
+    conv_dir = tmp_path / "conversations"
+    conv_dir.mkdir()
+    path = conv_dir / "chat__2024.json"
+    path.write_text(json.dumps([{"role": "user", "type": "message", "content": "hi"}]))
+    interpreter = _navigator_interpreter()
+    prompts = iter([{"name": "chat... (2024)"}, None])
+    real_lstat = os.lstat
+    selected_lstat_calls = {"n": 0}
+
+    def fake_lstat(candidate):
+        if candidate == str(path):
+            selected_lstat_calls["n"] += 1
+            if selected_lstat_calls["n"] > 1:
+                actual = real_lstat(candidate)
+                if replacement == "symlink":
+                    return SimpleNamespace(st_mode=stat.S_IFLNK, st_dev=0, st_ino=0)
+                return SimpleNamespace(
+                    st_mode=actual.st_mode,
+                    st_dev=actual.st_dev + 1,
+                    st_ino=actual.st_ino,
+                )
+        return real_lstat(candidate)
+
+    with mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.get_storage_path",
+        return_value=str(conv_dir),
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.inquirer.prompt",
+        side_effect=lambda _questions: next(prompts),
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.os.lstat",
+        side_effect=fake_lstat,
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.render_past_conversation"
+    ):
+        conversation_navigator(interpreter)
+
+    assert interpreter.display_message.called
+    interpreter.chat.assert_not_called()
+
+
+def test_conversation_navigator_rejects_symlink_inserted_during_read(tmp_path):
+    """A symlink substituted while the JSON is read is rejected before adoption."""
+    if os.name == "nt":
+        pytest.skip("POSIX allows replacing an open file; Windows denies it")
+    conv_dir = tmp_path / "conversations"
+    conv_dir.mkdir()
+    path = conv_dir / "chat__2024.json"
+    other = tmp_path / "other.json"
+    path.write_text(json.dumps([{"role": "user", "type": "message", "content": "hi"}]))
+    other.write_text("[]")
+    interpreter = _navigator_interpreter()
+    prompts = iter([{"name": "chat... (2024)"}, None])
+    real_load = json.load
+
+    def load_then_symlink(handle):
+        loaded = real_load(handle)
+        path.unlink()
+        path.symlink_to(other)
+        return loaded
+
+    with mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.get_storage_path",
+        return_value=str(conv_dir),
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.inquirer.prompt",
+        side_effect=lambda _questions: next(prompts),
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.json.load",
+        side_effect=load_then_symlink,
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.render_past_conversation"
+    ):
+        conversation_navigator(interpreter)
+
+    assert any(
+        "symbolic link" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
+    interpreter.chat.assert_not_called()
+
+
+def test_conversation_navigator_refreshes_when_file_vanishes_during_read(tmp_path):
+    """A FileNotFoundError during reading refreshes the menu instead of adopting stale data."""
+    conv_dir = tmp_path / "conversations"
+    conv_dir.mkdir()
+    (conv_dir / "chat__2024.json").write_text(
+        json.dumps([{"role": "user", "type": "message", "content": "hi"}])
+    )
+    interpreter = _navigator_interpreter()
+    prompts = iter([{"name": "chat... (2024)"}, None])
+
+    with mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.get_storage_path",
+        return_value=str(conv_dir),
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.inquirer.prompt",
+        side_effect=lambda _questions: next(prompts),
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.json.load",
+        side_effect=FileNotFoundError("vanished"),
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.render_past_conversation"
+    ):
+        conversation_navigator(interpreter)
+
+    assert any(
+        "moved or renamed" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
+    interpreter.chat.assert_not_called()

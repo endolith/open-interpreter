@@ -853,3 +853,74 @@ def test_save_message_refuses_target_reserved_by_another_writer(tmp_path):
         )
     finally:
         interpreter._release_conversation_reservation(reservation)
+
+
+def test_save_message_preserves_existing_mode_and_ignores_chmod_failure(tmp_path):
+    """Exporting over an existing file keeps its mode where chmod works and still publishes if it fails."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "first"}]
+    path = tmp_path / "export.json"
+    path.write_text("old", encoding="utf-8")
+    path.chmod(0o640)
+
+    magic_commands.handle_save_message(interpreter, str(path))
+
+    if os.name != "nt":
+        assert path.stat().st_mode & 0o777 == 0o640
+    assert json.loads(path.read_text(encoding="utf-8")) == interpreter.messages
+
+    interpreter.messages = [{"role": "user", "type": "message", "content": "second"}]
+    with mock.patch.object(magic_commands.os, "chmod", side_effect=OSError("no chmod")):
+        magic_commands.handle_save_message(interpreter, str(path))
+
+    assert json.loads(path.read_text(encoding="utf-8")) == interpreter.messages
+
+
+def test_save_message_ignores_temp_unlink_failure_after_replace_error(tmp_path):
+    """A failed atomic replace still clears its reservation when temp cleanup also fails."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "saved"}]
+    path = tmp_path / "export.json"
+
+    real_unlink = os.unlink
+
+    def fail_temp_unlink(target, *args, **kwargs):
+        if ".tmp-" in str(target):
+            raise OSError("unlink failed")
+        return real_unlink(target, *args, **kwargs)
+
+    with mock.patch.object(
+        magic_commands.os, "replace", side_effect=OSError("replace failed")
+    ), mock.patch.object(magic_commands.os, "unlink", side_effect=fail_temp_unlink):
+        with pytest.raises(OSError, match="replace failed"):
+            magic_commands.handle_save_message(interpreter, str(path))
+
+    assert not path.exists()
+    assert list(tmp_path.glob("*.reserve")) == []
+
+
+@pytest.mark.parametrize("mode", ["owned", "plain", "no-content"])
+def test_save_message_uses_available_reservation_release_fallback(tmp_path, mode):
+    """Export release falls back between owned-content, plain, and empty reservation protocols."""
+    released = []
+    reservation = str(tmp_path / "fake.reserve")
+    interpreter = SimpleNamespace(
+        messages=[{"role": "user", "type": "message", "content": "saved"}],
+        display_message=mock.Mock(),
+        _reservation_file_content=lambda _path: None if mode == "no-content" else "owner",
+        _reserve_conversation_path=lambda _path: reservation,
+        _release_conversation_reservation=lambda path: released.append(("plain", path)),
+    )
+    if mode != "plain":
+        interpreter._release_owned_conversation_reservation = (
+            lambda path, content: released.append(("owned", path, content))
+        )
+
+    magic_commands.handle_save_message(interpreter, str(tmp_path / "export.json"))
+
+    if mode == "owned":
+        assert released == [("owned", reservation, "owner")]
+    else:
+        assert released == [("plain", reservation)]

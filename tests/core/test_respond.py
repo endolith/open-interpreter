@@ -1668,3 +1668,148 @@ def test_hosted_recovery_retry_without_reply_stays_incomplete():
     assert interpreter.llm.model == "i"
     assert interpreter._response_failed is True
     assert interpreter._response_incomplete is True
+
+
+def test_verbose_backtick_fence_prefix_is_stripped_before_confirmation(capsys):
+    """A leading fenced newline on code content is removed even in verbose mode."""
+    interpreter = _code_interpreter(code="`\nprint(1)")
+    interpreter.verbose = True
+    generator = respond(interpreter)
+    chunk = next(generator)
+    generator.close()
+
+    assert chunk["type"] == "confirmation"
+    assert interpreter.messages[0]["content"] == "print(1)"
+    assert "Removing `\n" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "functions.execute({not valid json)",
+        '{"language": "python", broken}',
+        "{language: python, broken}",
+    ],
+)
+def test_malformed_wrapped_code_still_reaches_confirmation(code):
+    """Malformed wrapper payloads leave the original code in place for execution."""
+    interpreter = _code_interpreter(code=code)
+    generator = respond(interpreter)
+    chunk = next(generator)
+    generator.close()
+
+    assert chunk["type"] == "confirmation"
+    assert interpreter.messages[0]["content"] == code
+
+
+def test_empty_code_block_yields_notice_and_stops():
+    """A whitespace-only code block yields one empty-code notice and breaks the loop."""
+    interpreter = _code_interpreter(code="   ")
+    chunks = list(respond(interpreter))
+
+    assert len(chunks) == 1
+    assert chunks[0]["role"] == "computer"
+    assert "Code block was empty" in chunks[0]["content"]
+
+
+def test_respond_stops_before_confirmation_if_owner_changes_during_normalization():
+    """Ownership lost while normalizing a code block prevents confirmation and execution."""
+    interpreter = _code_interpreter(code="1+1")
+    owner_a = SimpleNamespace(response_cancelled=False, response_failed=False)
+    owner_b = SimpleNamespace(response_cancelled=False, response_failed=False)
+    interpreter._conversation_owner = owner_a
+    ran = []
+
+    class SwitchingLanguage(FakeLanguage):
+        @property
+        def name(self):
+            interpreter._conversation_owner = owner_b
+            return "python"
+
+    interpreter.computer.terminal = SimpleNamespace(
+        languages=[SwitchingLanguage()],
+        get_language=lambda lang: SwitchingLanguage() if lang == "python" else None,
+    )
+    interpreter.computer.run = lambda *args, **kwargs: ran.append(args) or iter(())
+
+    assert list(respond(interpreter)) == []
+    assert ran == []
+
+
+def test_respond_stops_between_computer_chunks_after_owner_change():
+    """A stale stream does not forward a second computer chunk after losing ownership."""
+    interpreter = _code_interpreter(code="1+1")
+    owner_a = SimpleNamespace(response_cancelled=False, response_failed=False)
+    owner_b = SimpleNamespace(response_cancelled=False, response_failed=False)
+    interpreter._conversation_owner = owner_a
+
+    def run(_language, _code, **_kwargs):
+        yield {"type": "console", "format": "output", "content": "first"}
+        interpreter._conversation_owner = owner_b
+        yield {"type": "console", "format": "output", "content": "stale"}
+
+    interpreter.computer.run = run
+    chunks = list(respond(interpreter))
+
+    assert [chunk.get("content") for chunk in chunks if chunk.get("role") == "computer"] == [
+        {"type": "code", "format": "python", "content": "1+1"},
+        "first",
+    ]
+
+
+def test_respond_drops_traceback_chunk_when_execution_fails_after_owner_change():
+    """An execution failure after ownership changed returns without yielding a traceback."""
+    interpreter = _code_interpreter(code="1+1")
+    owner_a = SimpleNamespace(response_cancelled=False, response_failed=False)
+    owner_b = SimpleNamespace(response_cancelled=False, response_failed=False)
+    interpreter._conversation_owner = owner_a
+
+    def run(_language, _code, **_kwargs):
+        interpreter._conversation_owner = owner_b
+        raise RuntimeError("boom")
+        yield  # pragma: no cover - keeps this a generator
+
+    interpreter.computer.run = run
+    chunks = list(respond(interpreter))
+
+    assert len(chunks) == 1
+    assert chunks[0]["type"] == "confirmation"
+
+
+def test_respond_survives_owner_without_incomplete_flag_attribute():
+    """An owner object that cannot record response_incomplete does not mask a budget stop."""
+    import litellm
+
+    class SlottedOwner:
+        __slots__ = ("response_cancelled", "response_failed")
+
+        def __init__(self):
+            self.response_cancelled = False
+            self.response_failed = False
+
+    interpreter = _message_interpreter()
+    owner = SlottedOwner()
+    interpreter._conversation_owner = owner
+    interpreter.llm.max_budget = 5
+    interpreter.llm.run = lambda _messages: (_ for _ in ()).throw(
+        litellm.exceptions.BudgetExceededError(current_cost=0, max_budget=5)
+    )
+
+    list(respond(interpreter))
+
+    assert owner.response_failed is True
+
+
+def test_respond_rejects_chunk_when_lifecycle_changes_after_yield():
+    """An ownerless stream exits at its post-yield ownership check after a reset."""
+    interpreter = _message_interpreter()
+    interpreter._conversation_lifecycle = object()
+    interpreter.llm.run = lambda _messages: iter(
+        [{"type": "message", "content": "first"}]
+    )
+    generator = respond(interpreter)
+    assert next(generator)["content"] == "first"
+
+    interpreter._conversation_lifecycle = object()
+
+    assert list(generator) == []
