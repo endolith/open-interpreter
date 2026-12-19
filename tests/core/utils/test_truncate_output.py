@@ -190,8 +190,9 @@ def test_max_output_chars_of_one_is_rejected():
 
 
 
-def test_one_char_limit_keeps_only_the_first_character():
-    """A one-character limit does not duplicate the whole string as its tail."""
+def test_one_char_limit_allocates_zero_characters_to_each_end():
+    """A limit of one allocates no retained head or tail, only the separator."""
     result = truncate_output("abc", max_output_chars=1)
 
-    assert result.endswith("\n[...]\n")
+    assert result.split("smaller steps.\n\n", 1)[1] == "\n[...]\n"
+    assert "abc" not in result

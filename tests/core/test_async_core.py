@@ -3046,7 +3046,11 @@ class TestAsyncInputCommandGaps(TestCase):
         self.assertEqual(kwargs["target"], self.interpreter.respond)
         self.assertEqual(
             kwargs["args"],
-            (None, getattr(self.interpreter, "_conversation_lifecycle", None)),
+            (
+                None,
+                getattr(self.interpreter, "_conversation_lifecycle", None),
+                self.interpreter.output_queue,
+            ),
         )
         thread_cls.return_value.start.assert_called_once_with()
 

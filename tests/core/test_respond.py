@@ -6,7 +6,11 @@ from unittest import mock
 import pytest
 
 from interpreter import OpenInterpreter
-from interpreter.core.respond import _pending_code_message, respond
+from interpreter.core.respond import (
+    ResponseWriteTracker,
+    _pending_code_message,
+    respond,
+)
 from tests.helpers import ObservingRLock
 
 
@@ -1908,3 +1912,162 @@ def test_provider_failure_removes_partial_reply_after_command_pop_shifts_transcr
 
     assert interpreter.messages == [user]
     assert interpreter.messages[0] is user
+
+@pytest.mark.parametrize("stop_at", ["output", "active_line"])
+def test_closing_respond_at_execution_output_propagates_generator_exit(stop_at):
+    """Closing on script output or final active_line propagates GeneratorExit cleanly."""
+    interpreter = _code_interpreter()
+    generator = respond(interpreter)
+    for chunk in generator:
+        if stop_at == "output" and chunk.get("content") == "42":
+            break
+        if stop_at == "active_line" and chunk.get("format") == "active_line":
+            break
+    generator.close()
+
+def test_provider_failure_preserves_overlapping_response_reply():
+    """Rollback removes only the failed attempt's stored output."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    user = {"role": "user", "type": "message", "content": "shared prompt"}
+    overlapping_reply = {
+        "role": "assistant",
+        "type": "message",
+        "content": "another response's reply",
+    }
+    interpreter.messages = [user]
+
+    def run(_messages):
+        yield {"type": "message", "content": "failed partial"}
+        interpreter.messages.append(overlapping_reply)
+        raise RuntimeError("provider failed after overlap")
+        yield
+
+    interpreter.llm.run = run
+    with pytest.raises(RuntimeError, match="provider failed after overlap"):
+        list(interpreter._respond_and_store())
+
+    assert interpreter.messages == [user, overlapping_reply]
+    assert interpreter.messages[0] is user
+    assert interpreter.messages[1] is overlapping_reply
+
+
+def test_pending_code_message_ignores_trailing_reasoning_and_non_code_messages():
+    """Only a code block, possibly followed by reasoning-only text, is pending."""
+    assert _pending_code_message([]) is None
+    code = {"role": "assistant", "type": "code", "content": "1+1"}
+    reasoning = {
+        "role": "assistant",
+        "type": "message",
+        "content": "",
+        "reasoning_content": "thinking",
+    }
+    assert _pending_code_message([code, reasoning]) is code
+    assert _pending_code_message([{"role": "user", "type": "message", "content": "hi"}]) is None
+
+
+def test_response_write_tracker_restores_only_its_own_mutations():
+    """Rollback snapshots modified messages and removes only attempt-created ones."""
+    tracker = ResponseWriteTracker()
+    original = {"role": "assistant", "type": "message", "content": "before"}
+    tracker.message_modified(original)
+    original["content"] = "partial"
+    tracker.message_modified(original)
+    assert len(tracker._originals) == 1
+
+    opaque = object()
+    tracker.message_modified(opaque)
+    created = {"role": "assistant", "type": "message", "content": "new"}
+    tracker.message_created(created)
+    tracker.message_modified(created)
+
+    transcript = [original, opaque, created]
+    tracker.undo(transcript)
+
+    assert original == {
+        "role": "assistant",
+        "type": "message",
+        "content": "before",
+    }
+    assert transcript == [original, opaque]
+
+
+def test_response_write_tracker_does_not_restore_opaque_snapshot():
+    """Non-dict originals are left untouched by shallow rollback."""
+    tracker = ResponseWriteTracker()
+    message = "opaque"
+    tracker.message_modified(message)
+    transcript = [message]
+    tracker.undo(transcript)
+    assert transcript == [message]
+
+
+def test_response_write_tracker_preserves_interleaved_overlapping_append():
+    """Undo removes only the tracked slice even when another writer extends it."""
+    message = {"role": "assistant", "type": "message", "content": "B1"}
+    transcript = [message]
+    tracker = ResponseWriteTracker()
+    tracker.message_appended(message, "content", len(message["content"]), "A2")
+    message["content"] += "A2"
+    message["content"] += "B2"
+    assert message["content"] == "B1A2B2"
+
+    tracker.undo(transcript)
+
+    assert message["content"] == "B1B2"
+    assert transcript == [message]
+
+
+def test_response_write_tracker_commit_protects_completed_request_output():
+    """A request committed before the next provider call is not rolled back later."""
+    user = {"role": "user", "type": "message", "content": "hi"}
+    completed = {"role": "assistant", "type": "message", "content": "code"}
+    next_reply = {"role": "assistant", "type": "message", "content": "partial"}
+    transcript = [user, completed]
+    tracker = ResponseWriteTracker()
+    tracker.message_appended(next_reply, "content", 0, "partial")
+    transcript.append(next_reply)
+    tracker.commit_request()
+
+    tracker.undo(transcript)
+
+    assert transcript == [user, completed, {"role": "assistant", "type": "message", "content": "partial"}]
+
+
+def test_provider_failure_after_completed_execution_keeps_code_and_output():
+    """Per-request journaling preserves completed code/output when the next provider fails."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.auto_run = True
+    interpreter.messages = [
+        {"role": "user", "type": "message", "content": "run it"},
+        {"role": "assistant", "type": "code", "format": "python", "content": "1+1"},
+    ]
+    calls = {"n": 0}
+
+    def run(messages):
+        calls["n"] += 1
+        yield {"type": "message", "content": "partial continuation"}
+        raise RuntimeError("provider request failed after completed execution")
+        yield
+
+    def computer_run(lang, code_to_run, **kwargs):
+        yield {"type": "console", "format": "output", "content": "42"}
+
+    interpreter.computer.run = computer_run
+    interpreter.llm.run = run
+    with pytest.raises(
+        RuntimeError, match="provider request failed after completed execution"
+    ):
+        list(interpreter._respond_and_store())
+
+    assert calls["n"] == 1
+    assert interpreter.messages[0]["content"] == "run it"
+    assert interpreter.messages[1]["content"] == "1+1"
+    assert any(
+        message.get("role") == "computer"
+        and message.get("content") == "42"
+        for message in interpreter.messages
+    )
+    assert not any(
+        message.get("content") == "partial continuation"
+        for message in interpreter.messages
+    )

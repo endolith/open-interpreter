@@ -28,6 +28,7 @@ from ..terminal_interface.utils.oi_dir import oi_dir
 from .computer.computer import Computer
 from .default_system_message import default_system_message
 from .llm.llm import Llm, _auxiliary_title_request_context
+from .respond import ResponseWriteTracker as _ResponseWriteTracker
 from .respond import respond
 from .utils.filesystem_path import (
     canonical_filesystem_path,
@@ -74,6 +75,15 @@ _CONVERSATION_IDENTITY_UNSET = object()
 _RESPOND_LIFECYCLE_UNSET = object()
 
 
+class _ConversationResponseBusy(RuntimeError):
+    """A non-blocking chat lost the race to an already active stream."""
+
+
+_reservation_purpose = contextvars.ContextVar(
+    "conversation_reservation_purpose", default="conversation"
+)
+
+
 class _ReservedConversationPath(str):
     """A reservation path carrying the metadata bytes written when acquired.
 
@@ -82,11 +92,12 @@ class _ReservedConversationPath(str):
     file later, when permissions may already prevent reading it.
     """
 
-    __slots__ = ("content",)
+    __slots__ = ("content", "destination")
 
-    def __new__(cls, path, content):
+    def __new__(cls, path, content, destination=None):
         instance = super().__new__(cls, path)
         instance.content = content
+        instance.destination = destination
         return instance
 
 
@@ -747,14 +758,22 @@ class OpenInterpreter:
         current_path = filesystem_absolute_path(
             os.path.join(self.conversation_history_path, filename)
         )
-        if same_filesystem_path(current_path, committed) and (
-            filename != basename or os.path.isabs(self.conversation_history_path)
+        if (
+            os.path.isabs(self.conversation_history_path)
+            and same_filesystem_path(current_path, committed)
         ):
             # Keep an absolute directory spelling (including a history symlink)
-            # when it still resolves to the file just committed. A later
-            # retarget then invalidates the active path as before; relative
-            # spellings are normalized because a chdir would move them.
-            return filename, None
+            # when its original parent spelling is traversable and still
+            # resolves to the file just committed. Otherwise normalize to the
+            # committed parent/basename pair.
+            try:
+                require_traversable_directory(
+                    os.path.dirname(current_path) or os.curdir
+                )
+            except OSError:
+                pass
+            else:
+                return filename, None
         return basename, os.path.dirname(committed)
 
     def _active_conversation_path(self):
@@ -1064,11 +1083,12 @@ class OpenInterpreter:
         # the directory we are creating the sentinel in. Release sites use
         # this captured path even if a selector later changes.
         absolute_path = filesystem_absolute_path(path)
-        require_traversable_directory(
-            os.path.dirname(absolute_path) or os.curdir
-        )
+        parent = os.path.dirname(absolute_path) or os.curdir
+        require_traversable_directory(parent)
+        pinned_parent = os.path.realpath(parent)
+        destination = os.path.join(pinned_parent, os.path.basename(absolute_path))
         reservation_path = canonical_filesystem_path(
-            self._conversation_reservation_path(path)
+            self._conversation_reservation_path(destination)
         )
         while True:
             try:
@@ -1105,7 +1125,28 @@ class OpenInterpreter:
             except OSError:
                 pass
             raise
-        return _ReservedConversationPath(reservation_path, content)
+        return _ReservedConversationPath(reservation_path, content, destination)
+
+    def _reserve_export_path(self, path):
+        """Acquire a reservation marked as a standard JSON export."""
+        token = _reservation_purpose.set("export")
+        try:
+            return self._reserve_conversation_path(path)
+        finally:
+            _reservation_purpose.reset(token)
+
+    def _reservation_purpose_at(self, path):
+        """Read the recorded purpose of a reservation beside a pinned path."""
+        reservation_path = canonical_filesystem_path(
+            self._conversation_reservation_path(path)
+        )
+        raw = self._reservation_file_content(reservation_path)
+        if not raw:
+            return None
+        try:
+            return json.loads(raw.decode("utf-8")).get("purpose")
+        except (UnicodeDecodeError, json.JSONDecodeError, AttributeError):
+            return None
 
     @staticmethod
     def _write_reservation_metadata(fd):
@@ -1115,6 +1156,7 @@ class OpenInterpreter:
             "host": socket.gethostname(),
             "created": psutil.Process(os.getpid()).create_time(),
             "reservation_id": uuid.uuid4().hex,
+            "purpose": _reservation_purpose.get(),
         }
         data = json.dumps(metadata).encode("utf-8")
         offset = 0
@@ -1124,6 +1166,28 @@ class OpenInterpreter:
                 raise OSError("Incomplete reservation metadata write")
             offset += written
         return data
+
+    def _finish_fallback_reservation(self, fd, reservation_path):
+        """Secure a mkstemp fallback sentinel and verify its readable metadata."""
+        try:
+            try:
+                if hasattr(os, "fchmod"):
+                    os.fchmod(fd, 0o600)
+                content = self._write_reservation_metadata(fd)
+            finally:
+                os.close(fd)
+            with open(reservation_path, "rb") as check:
+                if check.read(1024) != content:
+                    raise OSError(
+                        "Conversation reservation metadata is not readable after creation"
+                    )
+        except BaseException:
+            try:
+                os.unlink(reservation_path)
+            except OSError:
+                pass
+            raise
+        return content
 
     def _reserve_replacement_conversation(self, final_path):
         """Reserve a sibling name for a conversation whose file was replaced.
@@ -1165,9 +1229,13 @@ class OpenInterpreter:
             if reserved is None:
                 continue
             if os.path.lexists(candidate):
-                self._release_conversation_reservation(reserved)
+                content = getattr(reserved, "content", None)
+                if content is not None:
+                    self._release_owned_conversation_reservation(reserved, content)
+                else:
+                    self._release_conversation_reservation(reserved)
                 continue
-            return candidate, reserved
+            return getattr(reserved, "destination", candidate), reserved
         # Pathological: every numbered sibling is taken. A short mkstemp prefix
         # cannot push the name past the filesystem's per-component limit.
         # Reserve room for the fixed prefix, random component, and suffixes
@@ -1195,20 +1263,14 @@ class OpenInterpreter:
                 dir=tempfile_directory(reservation_directory),
             )
             reserved = canonical_filesystem_path(reserved)
-            try:
-                try:
-                    content = self._write_reservation_metadata(fd)
-                finally:
-                    os.close(fd)
-            except BaseException:
-                self._release_conversation_reservation(reserved)
-                raise
-            reserved = _ReservedConversationPath(reserved, content)
+            content = self._finish_fallback_reservation(fd, reserved)
             candidate_path = os.path.join(
-                reservation_directory, os.path.basename(reserved)[: -len(".reserve")]
+                os.path.dirname(reserved),
+                os.path.basename(reserved)[: -len(".reserve")],
             )
+            reserved = _ReservedConversationPath(reserved, content, candidate_path)
             if os.path.lexists(candidate_path):
-                self._release_conversation_reservation(reserved)
+                self._release_owned_conversation_reservation(reserved, content)
                 continue
             return candidate_path, reserved
 
@@ -1268,7 +1330,167 @@ class OpenInterpreter:
             logger.warning(
                 "Conversation save left its reservation in place: %s", error
             )
-        return error is None
+            return False
+        if getattr(self, "_deferred_conversation_saves", None):
+            self._flush_deferred_conversation_saves()
+        return True
+
+    def _deferred_conversation_save_key(self, path):
+        """Stable key for a pending autosave deferred behind an export."""
+        return os.path.normcase(canonical_filesystem_path(path))
+
+    def _queue_deferred_conversation_save(
+        self, path, filename, messages, *, completed, lifecycle
+    ):
+        """Remember a completed turn to replay once an export releases its path."""
+        pending = getattr(self, "_deferred_conversation_saves", None)
+        if pending is None:
+            pending = {}
+            self._deferred_conversation_saves = pending
+        pending[self._deferred_conversation_save_key(path)] = (
+            path,
+            filename,
+            messages,
+            completed,
+            lifecycle,
+        )
+
+    def _flush_deferred_conversation_saves(self):
+        """Replay pending autosaves whose export reservation has been released."""
+        pending = getattr(self, "_deferred_conversation_saves", None)
+        if not pending:
+            return
+        for key in list(pending):
+            self._flush_deferred_conversation_save(key)
+
+    def _flush_deferred_conversation_save(self, key):
+        """Persist one deferred snapshot to the same file after an export ends."""
+        pending = getattr(self, "_deferred_conversation_saves", None)
+        if not pending or key not in pending:
+            return
+        saved = None
+        with self._conversation_lock:
+            item = pending.get(key)
+            if item is None:
+                return
+            path, filename, messages, completed, lifecycle = item
+            if self._conversation_owner is not None:
+                return
+            if (
+                lifecycle is not getattr(self, "_conversation_lifecycle", None)
+                or not self.conversation_history
+                or not self.conversation_filename
+            ):
+                pending.pop(key, None)
+                return
+            active_path = self._active_conversation_path()
+            if active_path is None or not same_filesystem_path(active_path, path):
+                pending.pop(key, None)
+                return
+            try:
+                parent = os.path.dirname(filesystem_absolute_path(path))
+                require_traversable_directory(parent)
+            except OSError as exc:
+                pending.pop(key, None)
+                self.display_message(
+                    f"> Could not save the latest conversation turn: {exc}"
+                )
+                return
+            final_path = os.path.join(
+                os.path.realpath(parent), os.path.basename(path)
+            )
+            if os.path.islink(final_path):
+                pending.pop(key, None)
+                self.display_message(
+                    "> Could not save the latest conversation turn: destination "
+                    "became a symlink."
+                )
+                return
+            reservation_path = self._reserve_conversation_path(final_path)
+            if reservation_path is None:
+                # Another writer still owns the path. Leave the snapshot queued
+                # so its release can replay it again.
+                return
+            reservation_content = self._reservation_content_after_acquire(
+                reservation_path
+            )
+            try:
+                maybe_path = getattr(reservation_path, "destination", None)
+                if maybe_path:
+                    final_path = maybe_path
+                on_disk = self._conversation_file_identity_at(final_path)
+                if (
+                    on_disk is not None
+                    and self._conversation_file_identity is not None
+                    and on_disk != self._conversation_file_identity
+                ):
+                    pending.pop(key, None)
+                    self.display_message(
+                        "> Could not save the latest conversation turn: the "
+                        "conversation file changed on disk."
+                    )
+                    return
+                pending.pop(key, None)
+                fd, tmp_path = tempfile.mkstemp(
+                    prefix=".tmp-",
+                    suffix=".tmp",
+                    dir=tempfile_directory(os.path.dirname(final_path)),
+                )
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as file:
+                        json.dump(messages, file)
+                        file_stat = os.fstat(file.fileno())
+                    new_identity = (file_stat.st_dev, file_stat.st_ino)
+                    if on_disk is not None and os.path.lexists(final_path):
+                        try:
+                            permission_fd = os.open(final_path, os.O_WRONLY)
+                            try:
+                                existing_stat = os.fstat(permission_fd)
+                            finally:
+                                os.close(permission_fd)
+                            os.chmod(
+                                tmp_path,
+                                _conversation_replacement_mode(
+                                    existing_stat, file_stat
+                                ),
+                            )
+                        except OSError:
+                            pass
+                    os.replace(tmp_path, final_path)
+                    tmp_path = None
+                    (
+                        committed_filename,
+                        committed_directory,
+                    ) = self._conversation_commit_selectors(
+                        filename, final_path
+                    )
+                    self._set_conversation_filename(
+                        committed_filename,
+                        new_identity,
+                        directory=committed_directory,
+                    )
+                    saved = (final_path, new_identity, messages, completed)
+                finally:
+                    if tmp_path is not None and os.path.exists(tmp_path):
+                        try:
+                            os.unlink(tmp_path)
+                        except OSError:
+                            pass
+            finally:
+                if reservation_content is not None:
+                    self._release_owned_conversation_reservation(
+                        reservation_path, reservation_content
+                    )
+                else:
+                    self._release_conversation_reservation(reservation_path)
+        if saved is not None:
+            final_path, new_identity, saved_messages, completed = saved
+            if completed:
+                self._maybe_upgrade_conversation_title(
+                    final_path,
+                    source_identity=new_identity,
+                    saved_messages=saved_messages,
+                )
 
     def _run_llm_for_conversation_title_slug(self, transcript, announce=False):
         """Ask the model for a title slug; only %rename announces it.
@@ -1344,6 +1566,13 @@ class OpenInterpreter:
             old_path = filesystem_absolute_path(
                 os.path.join(self.conversation_history_path, source_filename)
             )
+            try:
+                require_traversable_directory(
+                    os.path.dirname(old_path) or os.curdir
+                )
+            except OSError as e:
+                self.display_message(f"> Could not rename conversation file: {e}")
+                return False
             # Pin the directory itself before a title request can suspend. A
             # later retarget of a history symlink would otherwise make both this
             # source spelling and the live selector resolve into the new target,
@@ -1451,6 +1680,25 @@ class OpenInterpreter:
                 # Holding the source sentinel also keeps protocol-aware saves
                 # from replacing the source between this check and os.replace.
                 with self._conversation_lock:
+                    live_filename = self.conversation_filename
+                    if live_filename is not None:
+                        try:
+                            require_traversable_directory(
+                                os.path.dirname(
+                                    filesystem_absolute_path(
+                                        os.path.join(
+                                            self.conversation_history_path,
+                                            live_filename,
+                                        )
+                                    )
+                                )
+                                or os.curdir
+                            )
+                        except OSError as e:
+                            self.display_message(
+                                f"> Could not rename conversation file: {e}"
+                            )
+                            return False
                     active_path = self._active_conversation_path()
                     if (
                         self.conversation_filename != source_filename
@@ -1556,6 +1804,12 @@ class OpenInterpreter:
         and the title transcript must come from it rather than from a live list
         a newer stream may already have appended to.
         """
+        try:
+            require_traversable_directory(
+                os.path.dirname(filesystem_absolute_path(final_path)) or os.curdir
+            )
+        except OSError:
+            return
         source_directory = os.path.realpath(os.path.dirname(final_path))
         final_path = os.path.join(source_directory, os.path.basename(final_path))
         with self._conversation_lock:
@@ -1661,6 +1915,23 @@ class OpenInterpreter:
                     # before moving it. The source sentinel keeps another save from
                     # replacing the checked inode before os.replace.
                     with self._conversation_lock:
+                        live_filename = self.conversation_filename
+                        if live_filename is None:
+                            return
+                        try:
+                            require_traversable_directory(
+                                os.path.dirname(
+                                    filesystem_absolute_path(
+                                        os.path.join(
+                                            self.conversation_history_path,
+                                            live_filename,
+                                        )
+                                    )
+                                )
+                                or os.curdir
+                            )
+                        except OSError:
+                            return
                         if os.path.lexists(new_path):
                             continue
                         active_path = self._active_conversation_path()
@@ -1764,6 +2035,10 @@ class OpenInterpreter:
                         pending_record["result"] = self.chat(
                             message, display, stream, True
                         )
+                    except _ConversationResponseBusy as exc:
+                        pending_record["error"] = exc
+                        if pending_entry["accepted"]:
+                            raise
                     except BaseException as exc:
                         pending_record["error"] = exc
                         raise
@@ -1858,11 +2133,14 @@ class OpenInterpreter:
                     reservation_path, reservation_content
                 )
                 continue
-            self.conversation_filename = candidate
+            self._set_conversation_filename(candidate, None)
+            reserved_destination = getattr(
+                reservation_path, "destination", None
+            ) or canonical_filesystem_path(candidate_path)
             return (
                 reservation_path,
                 reservation_content,
-                candidate_path,
+                reserved_destination,
                 True,
                 candidate,
             )
@@ -1877,25 +2155,22 @@ class OpenInterpreter:
                 dir=tempfile_directory(history_directory),
             )
             reservation_path = canonical_filesystem_path(reservation_path)
-            try:
-                try:
-                    reservation_content = self._write_reservation_metadata(fd)
-                finally:
-                    os.close(fd)
-            except BaseException:
-                self._release_conversation_reservation(reservation_path)
-                raise
-            reservation_path = _ReservedConversationPath(
-                reservation_path, reservation_content
+            reservation_content = self._finish_fallback_reservation(
+                fd, reservation_path
             )
             candidate = os.path.basename(reservation_path)[: -len(".reserve")]
-            candidate_path = os.path.join(history_directory, candidate)
+            candidate_path = os.path.join(
+                os.path.dirname(reservation_path), candidate
+            )
+            reservation_path = _ReservedConversationPath(
+                reservation_path, reservation_content, candidate_path
+            )
             if os.path.lexists(candidate_path):
                 self._release_owned_conversation_reservation(
                     reservation_path, reservation_content
                 )
                 continue
-            self.conversation_filename = candidate
+            self._set_conversation_filename(candidate, None)
             return (
                 reservation_path,
                 reservation_content,
@@ -1921,7 +2196,7 @@ class OpenInterpreter:
         allocated_candidate = None
         with self._conversation_lock:
             if self._conversation_owner is not None:
-                raise RuntimeError(
+                raise _ConversationResponseBusy(
                     "A response is already streaming for this interpreter."
                 )
             self._conversation_owner = stream_owner
@@ -1980,9 +2255,7 @@ class OpenInterpreter:
                             allocated_candidate,
                         ) = self._allocate_conversation_filename()
                         reserved_path = (
-                            canonical_filesystem_path(allocated_path)
-                            if reservation_path is not None
-                            else None
+                            allocated_path if reservation_path is not None else None
                         )
 
                     if (
@@ -2008,7 +2281,9 @@ class OpenInterpreter:
                             reservation_content = self._reservation_content_after_acquire(
                                 reservation_path
                             )
-                            reserved_path = canonical_filesystem_path(protected_path)
+                            reserved_path = getattr(
+                                reservation_path, "destination", None
+                            ) or canonical_filesystem_path(protected_path)
                 self._mark_pending_chat_accepted()
                 return (
                     reservation_path,
@@ -2160,9 +2435,7 @@ class OpenInterpreter:
                                 allocated_candidate,
                             ) = self._allocate_conversation_filename()
                             reserved_path = (
-                                canonical_filesystem_path(allocated_path)
-                                if reservation_path is not None
-                                else None
+                                allocated_path if reservation_path is not None else None
                             )
                         if (
                             owns_conversation
@@ -2223,6 +2496,7 @@ class OpenInterpreter:
                             # rename or save owns the path: save under a free
                             # sibling instead of overwriting it.
                             path_reserved_elsewhere = False
+                            defer_export_save = False
                             on_disk = self._conversation_file_identity_at(final_path)
                             if reservation_path is None:
                                 try:
@@ -2236,172 +2510,182 @@ class OpenInterpreter:
                                     raise
                                 else:
                                     if reservation_path is None:
-                                        path_reserved_elsewhere = True
+                                        if (
+                                            on_disk
+                                            == self._conversation_file_identity
+                                            and self._reservation_purpose_at(
+                                                final_path
+                                            )
+                                            == "export"
+                                        ):
+                                            # A standard export replaces this
+                                            # same file and updates our identity
+                                            # under the lock. Saving to a sibling
+                                            # here would permanently retarget the
+                                            # live conversation after a transient
+                                            # export; keep the original path and
+                                            # replay this turn after the export
+                                            # releases the reservation.
+                                            defer_export_save = True
+                                            self._queue_deferred_conversation_save(
+                                                final_path,
+                                                selected_filename,
+                                                list(self.messages),
+                                                completed=completed,
+                                                lifecycle=self._conversation_lifecycle,
+                                            )
+                                        else:
+                                            path_reserved_elsewhere = True
                                     else:
-                                        reserved_path = canonical_filesystem_path(
-                                            final_path
+                                        reserved_path = getattr(
+                                            reservation_path, "destination", None
                                         )
+                                        if reserved_path is not None:
+                                            final_path = reserved_path
+                                        else:
+                                            reserved_path = final_path
                                         reservation_content = (
                                             self._reservation_content_after_acquire(
                                                 reservation_path
                                             )
                                         )
-                            # Re-read the destination while holding its
-                            # reservation: another protocol-aware writer may
-                            # have moved our original away and placed a
-                            # different conversation at this path before the
-                            # reservation was acquired.
-                            if not path_reserved_elsewhere:
-                                on_disk = self._conversation_file_identity_at(
-                                    final_path
-                                )
-                            # A name allocated by this call is only committed once
-                            # the JSON lands on disk. If the save fails, forget it:
-                            # the reservation is released below, so a retry must
-                            # allocate (and reserve) a fresh name instead of
-                            # replacing whichever conversation takes the freed one.
-                            first_save = allocated_filename and on_disk is None
-                            replacement_filename = None
-                            if path_reserved_elsewhere or (
-                                not first_save
-                                and on_disk != self._conversation_file_identity
-                            ):
-                                # Another process replaced this conversation's
-                                # file while it was open (or a retargeted stream
-                                # found its destination reserved). Writing over
-                                # it would destroy that conversation, so continue
-                                # under a free sibling name.
-                                replacement = self._reserve_replacement_conversation(
-                                    final_path
-                                )
-                                if replacement is not None:
-                                    (
-                                        reserved_destination,
-                                        replacement_reservation,
-                                    ) = replacement
-                                    replacement_filename = os.path.basename(
-                                        reserved_destination
+                            if not defer_export_save:
+                                # Re-read the destination while holding its
+                                # reservation: another protocol-aware writer may
+                                # have moved our original away and placed a
+                                # different conversation at this path before the
+                                # reservation was acquired.
+                                if not path_reserved_elsewhere:
+                                    on_disk = self._conversation_file_identity_at(
+                                        final_path
                                     )
-                                    original_reservation = reservation_path
-                                    original_content = reservation_content
-                                    if (
-                                        original_reservation
-                                        and original_content is None
-                                    ):
-                                        original_content = (
-                                            self._reservation_file_content(
-                                                original_reservation
-                                            )
-                                        )
-                                    # Only adopt the name once the JSON lands
-                                    # below: a failed save must leave the
-                                    # conversation pointing at the file it
-                                    # still has, so the next save re-detects
-                                    # the takeover instead of writing a new
-                                    # file under the sibling name. Register
-                                    # the replacement first so interrupting the
-                                    # old sentinel's release cannot leak it;
-                                    # keep the old sentinel in cleanup as well.
-                                    reservation_path = replacement_reservation
-                                    reservation_content = (
-                                        self._reservation_content_after_acquire(
-                                            reservation_path
-                                        )
+                                # A name allocated by this call is only committed once
+                                # the JSON lands on disk. If the save fails, forget it:
+                                # the reservation is released below, so a retry must
+                                # allocate (and reserve) a fresh name instead of
+                                # replacing whichever conversation takes the freed one.
+                                first_save = allocated_filename and on_disk is None
+                                replacement_filename = None
+                                if path_reserved_elsewhere or (
+                                    not first_save
+                                    and on_disk != self._conversation_file_identity
+                                ):
+                                    # Another process replaced this conversation's
+                                    # file while it was open (or a retargeted stream
+                                    # found its destination reserved). Writing over
+                                    # it would destroy that conversation, so continue
+                                    # under a free sibling name.
+                                    replacement = self._reserve_replacement_conversation(
+                                        final_path
                                     )
-                                    final_path = reserved_destination
-                                    reserved_path = canonical_filesystem_path(final_path)
-                                    on_disk = None
-                                    if (
-                                        original_reservation
-                                        and original_content is not None
-                                    ):
-                                        retired_reservations.append(
-                                            (
-                                                original_reservation,
-                                                original_content,
-                                            )
-                                        )
-                                    self._release_owned_conversation_reservation(
-                                        original_reservation, original_content
-                                    )
-                            committed = False
-                            try:
-                                fd, tmp_path = tempfile.mkstemp(
-                                    prefix=".tmp-",
-                                    suffix=".tmp",
-                                    dir=tempfile_directory(
-                                        os.path.dirname(final_path)
-                                    ),
-                                )
-                                try:
-                                    with os.fdopen(
-                                        fd, "w", encoding="utf-8"
-                                    ) as f:
-                                        json.dump(self.messages, f)
-                                        file_stat = os.fstat(f.fileno())
-                                    file_identity = (
-                                        file_stat.st_dev,
-                                        file_stat.st_ino,
-                                    )
-                                    target_filename = (
-                                        replacement_filename
-                                        if replacement_filename is not None
-                                        else selected_filename
-                                    )
-                                    if os.path.lexists(final_path):
-                                        # Match the plain open(..., "w")
-                                        # contract: replacing a directory
-                                        # entry must not bypass write access
-                                        # to the existing conversation file,
-                                        # and preserve its mode on the new
-                                        # inode.
-                                        permission_fd = os.open(
-                                            final_path, os.O_WRONLY
-                                        )
-                                        try:
-                                            existing_stat = os.fstat(permission_fd)
-                                        finally:
-                                            os.close(permission_fd)
-                                        permission_mode = (
-                                            _conversation_replacement_mode(
-                                                existing_stat, file_stat
-                                            )
-                                        )
-                                        try:
-                                            os.chmod(tmp_path, permission_mode)
-                                        except OSError:
-                                            # Some filesystems (notably some
-                                            # Windows mounts) cannot represent
-                                            # POSIX mode bits; keep the save
-                                            # working after the write probe.
-                                            pass
-                                    try:
-                                        os.replace(tmp_path, final_path)
+                                    if replacement is not None:
                                         (
-                                            committed_filename,
-                                            committed_directory,
-                                        ) = self._conversation_commit_selectors(
-                                            target_filename, final_path
+                                            reserved_destination,
+                                            replacement_reservation,
+                                        ) = replacement
+                                        replacement_filename = os.path.basename(
+                                            reserved_destination
                                         )
-                                        self._set_conversation_filename(
-                                            committed_filename,
-                                            file_identity,
-                                            directory=committed_directory,
-                                        )
-                                        committed = True
-                                    except BaseException as exc:
-                                        # Ctrl-C can land after os.replace
-                                        # published the snapshot but before
-                                        # in-memory state was updated. Reconcile
-                                        # while the reservation is still held.
+                                        original_reservation = reservation_path
+                                        original_content = reservation_content
                                         if (
-                                            not committed
-                                            and not os.path.lexists(tmp_path)
-                                            and self._conversation_file_identity_at(
-                                                final_path
-                                            )
-                                            == file_identity
+                                            original_reservation
+                                            and original_content is None
                                         ):
+                                            original_content = (
+                                                self._reservation_file_content(
+                                                    original_reservation
+                                                )
+                                            )
+                                        # Only adopt the name once the JSON lands
+                                        # below: a failed save must leave the
+                                        # conversation pointing at the file it
+                                        # still has, so the next save re-detects
+                                        # the takeover instead of writing a new
+                                        # file under the sibling name. Register
+                                        # the replacement first so interrupting the
+                                        # old sentinel's release cannot leak it;
+                                        # keep the old sentinel in cleanup as well.
+                                        reservation_path = replacement_reservation
+                                        reservation_content = (
+                                            self._reservation_content_after_acquire(
+                                                reservation_path
+                                            )
+                                        )
+                                        pinned_destination = getattr(
+                                            reservation_path, "destination", None
+                                        )
+                                        if pinned_destination is not None:
+                                            reserved_destination = pinned_destination
+                                        final_path = reserved_destination
+                                        reserved_path = reserved_destination
+                                        on_disk = None
+                                        if (
+                                            original_reservation
+                                            and original_content is not None
+                                        ):
+                                            retired_reservations.append(
+                                                (
+                                                    original_reservation,
+                                                    original_content,
+                                                )
+                                            )
+                                        self._release_owned_conversation_reservation(
+                                            original_reservation, original_content
+                                        )
+                                committed = False
+                                try:
+                                    fd, tmp_path = tempfile.mkstemp(
+                                        prefix=".tmp-",
+                                        suffix=".tmp",
+                                        dir=tempfile_directory(
+                                            os.path.dirname(final_path)
+                                        ),
+                                    )
+                                    try:
+                                        with os.fdopen(
+                                            fd, "w", encoding="utf-8"
+                                        ) as f:
+                                            json.dump(self.messages, f)
+                                            file_stat = os.fstat(f.fileno())
+                                        file_identity = (
+                                            file_stat.st_dev,
+                                            file_stat.st_ino,
+                                        )
+                                        target_filename = (
+                                            replacement_filename
+                                            if replacement_filename is not None
+                                            else selected_filename
+                                        )
+                                        if os.path.lexists(final_path):
+                                            # Match the plain open(..., "w")
+                                            # contract: replacing a directory
+                                            # entry must not bypass write access
+                                            # to the existing conversation file,
+                                            # and preserve its mode on the new
+                                            # inode.
+                                            permission_fd = os.open(
+                                                final_path, os.O_WRONLY
+                                            )
+                                            try:
+                                                existing_stat = os.fstat(permission_fd)
+                                            finally:
+                                                os.close(permission_fd)
+                                            permission_mode = (
+                                                _conversation_replacement_mode(
+                                                    existing_stat, file_stat
+                                                )
+                                            )
+                                            try:
+                                                os.chmod(tmp_path, permission_mode)
+                                            except OSError:
+                                                # Some filesystems (notably some
+                                                # Windows mounts) cannot represent
+                                                # POSIX mode bits; keep the save
+                                                # working after the write probe.
+                                                pass
+                                        try:
+                                            os.replace(tmp_path, final_path)
                                             (
                                                 committed_filename,
                                                 committed_directory,
@@ -2414,27 +2698,52 @@ class OpenInterpreter:
                                                 directory=committed_directory,
                                             )
                                             committed = True
-                                        if isinstance(exc, KeyboardInterrupt):
-                                            exc.rename_committed = committed
-                                        raise
-                                finally:
-                                    if os.path.exists(tmp_path):
-                                        os.unlink(tmp_path)
-                                saved_filename = self.conversation_filename
-                                saved_path = os.path.join(
-                                    os.path.realpath(os.path.dirname(final_path)),
-                                    os.path.basename(final_path),
-                                )
-                                saved_identity = file_identity
-                                saved_messages = list(self.messages)
-                            except BaseException:
-                                # Only a name this call allocated and never
-                                # committed is unowned; an established name still
-                                # names its file. BaseException covers Ctrl-C and
-                                # SystemExit during the save as well.
-                                if first_save and not committed:
-                                    self.conversation_filename = None
-                                raise
+                                        except BaseException as exc:
+                                            # Ctrl-C can land after os.replace
+                                            # published the snapshot but before
+                                            # in-memory state was updated. Reconcile
+                                            # while the reservation is still held.
+                                            if (
+                                                not committed
+                                                and not os.path.lexists(tmp_path)
+                                                and self._conversation_file_identity_at(
+                                                    final_path
+                                                )
+                                                == file_identity
+                                            ):
+                                                (
+                                                    committed_filename,
+                                                    committed_directory,
+                                                ) = self._conversation_commit_selectors(
+                                                    target_filename, final_path
+                                                )
+                                                self._set_conversation_filename(
+                                                    committed_filename,
+                                                    file_identity,
+                                                    directory=committed_directory,
+                                                )
+                                                committed = True
+                                            if isinstance(exc, KeyboardInterrupt):
+                                                exc.rename_committed = committed
+                                            raise
+                                    finally:
+                                        if os.path.exists(tmp_path):
+                                            os.unlink(tmp_path)
+                                    saved_filename = self.conversation_filename
+                                    saved_path = os.path.join(
+                                        os.path.realpath(os.path.dirname(final_path)),
+                                        os.path.basename(final_path),
+                                    )
+                                    saved_identity = file_identity
+                                    saved_messages = list(self.messages)
+                                except BaseException:
+                                    # Only a name this call allocated and never
+                                    # committed is unowned; an established name still
+                                    # names its file. BaseException covers Ctrl-C and
+                                    # SystemExit during the save as well.
+                                    if first_save and not committed:
+                                        self.conversation_filename = None
+                                    raise
                         elif (
                             owns_conversation
                             and allocated_filename
@@ -2538,15 +2847,28 @@ class OpenInterpreter:
             with self._conversation_lock:
                 if not owns_stream():
                     return
+            write_tracker = _ResponseWriteTracker()
             try:
                 respond_iter = respond(
                     self,
                     stream_owner=stream_owner,
                     conversation_lifecycle=stream_lifecycle,
+                    write_tracker=write_tracker,
                 )
             except TypeError as exc:
                 message = str(exc)
-                if "conversation_lifecycle" in message:
+                if "write_tracker" in message:
+                    try:
+                        respond_iter = respond(
+                            self,
+                            stream_owner=stream_owner,
+                            conversation_lifecycle=stream_lifecycle,
+                        )
+                    except TypeError as fallback_exc:
+                        if "conversation_lifecycle" not in str(fallback_exc):
+                            raise
+                        respond_iter = respond(self, stream_owner=stream_owner)
+                elif "conversation_lifecycle" in message:
                     try:
                         respond_iter = respond(self, stream_owner=stream_owner)
                     except TypeError as fallback_exc:
@@ -2579,14 +2901,14 @@ class OpenInterpreter:
                         if not owns_stream():
                             return
                         if self.messages[-1]["role"] != "computer":
-                            self.messages.append(
-                                {
-                                    "role": "computer",
-                                    "type": "console",
-                                    "format": "output",
-                                    "content": "",
-                                }
-                            )
+                            empty_output = {
+                                "role": "computer",
+                                "type": "console",
+                                "format": "output",
+                                "content": "",
+                            }
+                            self.messages.append(empty_output)
+                            write_tracker.message_created(empty_output)
 
                 # Handle the special "confirmation" chunk, which neither triggers a flag or creates a message
                 if chunk["type"] == "confirmation":
@@ -2630,9 +2952,20 @@ class OpenInterpreter:
                             and self.messages[-1].get("type") == "code"
                         )
                         if handled_reasoning:
-                            self.messages[-1]["reasoning_content"] = (
-                                self.messages[-1].get("reasoning_content", "")
-                                + chunk["reasoning_content"]
+                            target_message = self.messages[-1]
+                            reasoning_start = len(
+                                target_message.get("reasoning_content", "")
+                            )
+                            reasoning_delta = chunk["reasoning_content"]
+                            target_message["reasoning_content"] = (
+                                target_message.get("reasoning_content", "")
+                                + reasoning_delta
+                            )
+                            write_tracker.message_appended(
+                                target_message,
+                                "reasoning_content",
+                                reasoning_start,
+                                reasoning_delta,
                             )
                     if handled_reasoning:
                         yield chunk.copy()
@@ -2669,13 +3002,36 @@ class OpenInterpreter:
                                     for property in ["role", "type", "format"]
                                 ]
                             ):
-                                self.messages.append(chunk.copy())
+                                stored_chunk = chunk.copy()
+                                self.messages.append(stored_chunk)
+                                write_tracker.message_created(stored_chunk)
                             else:
-                                self.messages[-1]["content"] += chunk["content"]
+                                target_message = self.messages[-1]
+                                content_start = len(target_message.get("content", ""))
+                                content_delta = chunk["content"]
+                                target_message["content"] = (
+                                    target_message.get("content", "") + content_delta
+                                )
+                                write_tracker.message_appended(
+                                    target_message,
+                                    "content",
+                                    content_start,
+                                    content_delta,
+                                )
                                 if chunk.get("reasoning_content"):
-                                    self.messages[-1]["reasoning_content"] = (
-                                        self.messages[-1].get("reasoning_content", "")
-                                        + chunk["reasoning_content"]
+                                    reasoning_start = len(
+                                        target_message.get("reasoning_content", "")
+                                    )
+                                    reasoning_delta = chunk["reasoning_content"]
+                                    target_message["reasoning_content"] = (
+                                        target_message.get("reasoning_content", "")
+                                        + reasoning_delta
+                                    )
+                                    write_tracker.message_appended(
+                                        target_message,
+                                        "reasoning_content",
+                                        reasoning_start,
+                                        reasoning_delta,
                                     )
                 else:
                     # If they don't match, yield a end message for the last message type and a start message for the new one
@@ -2705,7 +3061,9 @@ class OpenInterpreter:
                             return
                         # Add the chunk as a new message
                         if not is_ephemeral(chunk):
-                            self.messages.append(chunk.copy())
+                            stored_chunk = chunk.copy()
+                            self.messages.append(stored_chunk)
+                            write_tracker.message_created(stored_chunk)
 
                 # Truncate the stored output before yielding control so an
                 # early-close save persists the same text as a completed
@@ -2714,10 +3072,16 @@ class OpenInterpreter:
                     with self._conversation_lock:
                         if not owns_stream():
                             return
-                        self.messages[-1]["content"] = truncate_output(
-                            self.messages[-1]["content"],
+                        target_message = self.messages[-1]
+                        old_content = target_message["content"]
+                        new_content = truncate_output(
+                            old_content,
                             self.max_output,
                             add_scrollbars=self.computer.import_computer_api,  # I consider scrollbars to be a computer API thing
+                        )
+                        target_message["content"] = new_content
+                        write_tracker.message_replaced(
+                            target_message, "content", old_content, new_content
                         )
 
                 # Yield a copy so consumers keep incremental deltas; self.messages

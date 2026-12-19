@@ -36,8 +36,103 @@ def _pending_code_message(messages):
 _CONVERSATION_LIFECYCLE_UNSET = object()
 
 
+class ResponseWriteTracker:
+    """Track messages written by one provider request so rollback is attempt-scoped.
+
+    Overlapping ownerless/owned responses share the transcript. Created message
+    identities plus reversible append/replace operations let a failed provider
+    call undo only its own writes, preserving text another response appended to
+    the same message and queued input. ``commit_request`` turns the current
+    journal into completed history before the next provider request starts.
+    """
+
+    def __init__(self):
+        self.created = set()
+        self._operations = []
+        self._originals = []
+        self._original_ids = set()
+
+    def commit_request(self):
+        """Keep writes from a completed provider request out of later rollback."""
+        self.created.clear()
+        self._operations.clear()
+        self._originals.clear()
+        self._original_ids.clear()
+
+    def message_created(self, message):
+        self.created.add(id(message))
+
+    def message_modified(self, message):
+        """Legacy shallow snapshot hook for callers that mutate without deltas."""
+        message_id = id(message)
+        if message_id in self.created or message_id in self._original_ids:
+            return
+        self._original_ids.add(message_id)
+        self._originals.append((message, dict(message) if isinstance(message, dict) else message))
+
+    def message_appended(self, message, key, start, delta):
+        """Record a suffix append from the current provider request."""
+        if not delta or id(message) in self.created:
+            return
+        self._operations.append(
+            ("append", message, key, start, delta)
+        )
+
+    def message_replaced(self, message, key, old_value, new_value):
+        """Record a whole-value replacement from the current provider request."""
+        if id(message) in self.created:
+            return
+        self._operations.append(
+            ("replace", message, key, old_value, new_value)
+        )
+
+    @staticmethod
+    def _remove_appended_text(current, start, delta):
+        end = start + len(delta)
+        if current[start:end] == delta:
+            return current[:start] + current[end:]
+        # Another response may have transformed the prefix; fall back to the
+        # nearest matching occurrence rather than dropping unrelated text.
+        index = current.find(delta)
+        if index != -1:
+            return current[:index] + current[index + len(delta) :]
+        return current
+
+    def undo(self, transcript):
+        for operation in reversed(self._operations):
+            if operation[0] == "append":
+                _, message, key, start, delta = operation
+                if not isinstance(message, dict):
+                    continue
+                current = message.get(key)
+                if isinstance(current, str):
+                    message[key] = self._remove_appended_text(
+                        current, start, delta
+                    )
+            elif operation[0] == "replace":
+                _, message, key, old_value, new_value = operation
+                if not isinstance(message, dict):
+                    continue
+                current = message.get(key)
+                if isinstance(current, str) and isinstance(new_value, str):
+                    if current.startswith(new_value):
+                        message[key] = old_value + current[len(new_value) :]
+                    else:
+                        message[key] = old_value
+        for message, snapshot in self._originals:
+            if isinstance(message, dict) and isinstance(snapshot, dict):
+                message.clear()
+                message.update(snapshot)
+        transcript[:] = [
+            message for message in transcript if id(message) not in self.created
+        ]
+
+
 def respond(
-    interpreter, stream_owner=None, conversation_lifecycle=_CONVERSATION_LIFECYCLE_UNSET
+    interpreter,
+    stream_owner=None,
+    conversation_lifecycle=_CONVERSATION_LIFECYCLE_UNSET,
+    write_tracker=None,
 ):
     """
     Yields chunks.
@@ -117,7 +212,10 @@ def respond(
             return True
 
     def discard_incomplete_response(
-        previous_last_message=None, transcript=None, baseline_message_ids=None
+        previous_last_message=None,
+        transcript=None,
+        baseline_message_ids=None,
+        tracker=None,
     ):
         with conversation_lock or contextlib.nullcontext():
             if not still_current():
@@ -125,6 +223,9 @@ def respond(
             if transcript is None:
                 transcript = interpreter.messages
             if interpreter.messages is not transcript:
+                return
+            if tracker is not None:
+                tracker.undo(transcript)
                 return
             if previous_last_message is not None:
                 original_message, snapshot = previous_last_message
@@ -244,6 +345,8 @@ def respond(
                 len(active_messages),
                 active_messages[-1].get("content"),
             )
+            if write_tracker is not None:
+                write_tracker.commit_request()
             baseline_message_ids = {id(message) for message in active_messages}
             previous_last_message = (
                 (
@@ -285,7 +388,10 @@ def respond(
                 mark_failed()
                 mark_incomplete()
                 discard_incomplete_response(
-                    previous_last_message, active_messages, baseline_message_ids
+                    previous_last_message,
+                    active_messages,
+                    baseline_message_ids,
+                    tracker=write_tracker,
                 )
                 if not current_under_lock():
                     return
@@ -310,7 +416,10 @@ def respond(
                     mark_failed()
                     mark_incomplete()
                     discard_incomplete_response(
-                        previous_last_message, active_messages, baseline_message_ids
+                        previous_last_message,
+                        active_messages,
+                        baseline_message_ids,
+                        tracker=write_tracker,
                     )
                     return
 
@@ -323,7 +432,10 @@ def respond(
                     mark_cancelled()
                     mark_incomplete()
                     discard_incomplete_response(
-                        previous_last_message, active_messages, baseline_message_ids
+                        previous_last_message,
+                        active_messages,
+                        baseline_message_ids,
+                        tracker=write_tracker,
                     )
                     display_markdown_message(
                         f""" > You ran out of current quota for OpenAI's API, please check your plan and billing details. You can either wait for the quota to reset or upgrade your plan.
@@ -338,7 +450,10 @@ def respond(
                 # Discard the failed attempt's partial output before prompting
                 # or re-raising so a later successful turn cannot persist it.
                 discard_incomplete_response(
-                    previous_last_message, active_messages, baseline_message_ids
+                    previous_last_message,
+                    active_messages,
+                    baseline_message_ids,
+                    tracker=write_tracker,
                 )
 
                 if (
@@ -749,7 +864,7 @@ def respond(
             except KeyboardInterrupt:
                 mark_cancelled()
                 break  # It's fine.
-            except:
+            except Exception:
                 if not launch_is_current(active_messages):
                     return
                 yield {

@@ -235,8 +235,10 @@ import matplotlib.pyplot as plt
             # kernel has its own session, so the terminal's SIGINT never reaches
             # it — flag the listener to interrupt it, the way stop() does, then
             # let the interrupt travel up to the terminal's own handler. A run
-            # superseded before dispatch must not stop the replacement.
-            if admission is None or admission.is_current():
+            # superseded before dispatch (or still pending) must not stop the
+            # replacement, so cancellation and the flag checks share one lock
+            # with an active-ownership check.
+            def cancel_request():
                 self.stop()
                 if getattr(self, "_request_submitted", False) and not getattr(
                     self, "_listener_started", False
@@ -245,6 +247,15 @@ import matplotlib.pyplot as plt
                     # its listener started. stop() only sets finish_flag, so no
                     # listener will send the interrupt; do it here.
                     self.km.interrupt_kernel()
+
+            if admission is None:
+                cancel_request()
+            else:
+                run_if_active = getattr(admission, "run_if_active", None)
+                if run_if_active is not None:
+                    run_if_active(cancel_request)
+                elif admission.is_current():
+                    cancel_request()
             raise
         except Exception:
             content = traceback.format_exc()
@@ -260,13 +271,11 @@ import matplotlib.pyplot as plt
         # messages and could set finish_flag on this run's idle status.
         previous_listener = getattr(self, "listener_thread", None)
         previous_alive = previous_listener is not None and previous_listener.is_alive()
-        stopping = {"already": False}
 
         if previous_alive:
             def request_listener_stop():
                 # The stop signal is shared with the running listener. Submit
                 # it only while this launch still owns the runtime.
-                stopping["already"] = bool(getattr(self, "finish_flag", False))
                 self.finish_flag = True
 
             if admission is None:
@@ -438,11 +447,17 @@ import matplotlib.pyplot as plt
             request["generation"] = generation
             self._request_submitted = False
             self._listener_started = False
-            if not stopping["already"] and (admission is not None or previous_alive):
-                self.finish_flag = False
+            # An old listener exits through the generation check before it
+            # consults finish_flag, so every new submission owns a fresh flag.
+            self.finish_flag = False
             request["execution_id"] = self.kc.execute(code)
             self._request_submitted = True
             self._execution_id = request["execution_id"]
+            # Once the kernel accepted the request it owns cancellation, even
+            # if Ctrl-C prevents starting its output listener next.
+            activate_locked = getattr(admission, "_activate_locked", None)
+            if activate_locked is not None:
+                activate_locked()
             self.listener_thread = threading.Thread(
                 target=iopub_message_listener
             )
