@@ -666,7 +666,9 @@ def test_conversation_navigator_nofollow_after_initial_symlink_check(tmp_path):
         conversation_navigator(interpreter)
 
     assert swapped["done"] is True
-    assert opened_flags and all(flags & os.O_NONBLOCK for flags in opened_flags)
+    assert opened_flags
+    if hasattr(os, "O_NONBLOCK"):
+        assert all(flags & os.O_NONBLOCK for flags in opened_flags)
     if hasattr(os, "O_NOFOLLOW"):
         assert all(flags & os.O_NOFOLLOW for flags in opened_flags)
     assert prompts["n"] == 2

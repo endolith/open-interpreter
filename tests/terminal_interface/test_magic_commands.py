@@ -1011,6 +1011,8 @@ def test_save_message_pins_symlinked_directory_during_dump(tmp_path):
 
 def test_save_message_refuses_read_only_destination(tmp_path):
     """%save_message must not replace a read-only target on POSIX."""
+    if os.name == "nt":
+        pytest.skip("POSIX mode bits do not describe read-only targets on Windows")
     interpreter = OpenInterpreter(conversation_history=False, offline=True)
     interpreter.display_message = mock.Mock()
     interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
