@@ -25,6 +25,7 @@ from ..core.utils.execution_allowlist import (
 from ..core.code_evaluation.render import print_evaluation
 from ..core.utils.prompt_choice import prompt_choice
 from ..core.utils.sanitize_terminal_input import sanitize_terminal_input
+from ..core.utils.terminal_input import read_input_line
 from ..core.utils.truncate_output import truncate_output
 from .components.code_block import CodeBlock
 from .components.message_block import MessageBlock
@@ -235,7 +236,7 @@ def terminal_interface(interpreter, message):
                         if interpreter.multi_line
                         # Non-multiline path bypasses cli_input: sanitize here
                         # too (a poisoned log can arm tracking on replay).
-                        else sanitize_terminal_input(input("> ")).strip()
+                        else sanitize_terminal_input(read_input_line("> ")).strip()
                     )
                 except (KeyboardInterrupt, EOFError):
                     # Treat Ctrl-D on an empty line the same as Ctrl-C by exiting gracefully
@@ -652,7 +653,7 @@ def terminal_interface(interpreter, message):
                                         print("  - EDITOR (e.g., nano, vi)")
                                         print("Or install one of: gedit, kate, nano, vi")
                                         print("="*60 + "\n")
-                                        input("Press Enter to continue without editing...")
+                                        read_input_line("Press Enter to continue without editing...")
                                         continue
 
                                 # On Windows, GUI editors like Notepad++ may be set as a
@@ -660,7 +661,7 @@ def terminal_interface(interpreter, message):
                                 # file in an existing instance. We wait for explicit
                                 # confirmation so the user has time to finish editing before
                                 # we read the file, regardless of editor type.
-                                input("  Press Enter when done editing...")
+                                read_input_line("  Press Enter when done editing...")
                                 print("")
 
                                 with open(tmp_path, "r", encoding="utf-8") as f:

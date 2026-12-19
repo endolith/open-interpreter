@@ -668,7 +668,11 @@ Use """ to write multi-line messages.
 
     # Standard in mode
     if args.stdin:
-        stdin_input = input()
+        # Keep this import lazy so importing the CLI entry module for --help or
+        # --version stays standard-library-only.
+        from ..core.utils.terminal_input import read_input_line
+
+        stdin_input = read_input_line()
         interpreter.plain_text_display = True
         interpreter.chat(stdin_input)
     else:

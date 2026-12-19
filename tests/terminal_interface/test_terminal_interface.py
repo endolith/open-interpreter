@@ -1,4 +1,6 @@
+import io
 import os
+import sys
 from unittest import mock
 
 import pytest
@@ -556,6 +558,24 @@ def test_terminal_interface_empty_reply_does_not_resend_message():
 
     assert interpreter.chat.call_count == 1
     assert prompt.call_count == 2
+
+
+def test_terminal_interface_replaces_malformed_utf8_input(monkeypatch):
+    """Non-multiline input replaces invalid bytes instead of crashing the session."""
+    interpreter = _intro_interpreter()
+    interpreter._stopped_retrying = False
+    interpreter.chat = mock.Mock(return_value=iter([]))
+    stdin = io.TextIOWrapper(
+        io.BytesIO(b"hello \xff\n"), encoding="utf-8", errors="strict"
+    )
+    monkeypatch.setattr(sys, "stdin", stdin)
+
+    with pytest.raises(KeyboardInterrupt):
+        list(terminal_interface(interpreter, ""))
+
+    interpreter.chat.assert_called_once_with(
+        "hello \ufffd", display=False, stream=True
+    )
 
 
 def test_terminal_interface_multi_line_uses_cli_input():

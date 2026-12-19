@@ -15,6 +15,8 @@ import wget
 from rich.panel import Panel
 from rich import print as rich_print
 
+from ..core.utils.terminal_input import read_input_line
+
 
 def local_setup(interpreter, provider=None, model=None):
     def download_model(models_dir, models, interpreter):
@@ -397,7 +399,7 @@ def local_setup(interpreter, provider=None, model=None):
 
         jan_model_name = model_name_answer["jan_model_name"]
         if jan_model_name == ">> Type Custom Model ID":
-            jan_model_name = input("Enter the custom model ID: ")
+            jan_model_name = read_input_line("Enter the custom model ID: ")
 
         interpreter.llm.model = jan_model_name
         interpreter.llm.api_key = "dummy"

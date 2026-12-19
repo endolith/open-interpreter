@@ -1,6 +1,7 @@
 from rich import print as rich_print
 
 from .sanitize_terminal_input import sanitize_terminal_input
+from .terminal_input import read_input_line
 
 
 def prompt_choice(prompt, choices):
@@ -35,7 +36,7 @@ def prompt_choice(prompt, choices):
         # replay) so a movement while answering y/n doesn't fail validation.
         # Membership is an exact match, not a prefix match, so a multi-letter
         # answer is rejected rather than silently reduced to its first letter.
-        response = sanitize_terminal_input(input(current_prompt)).strip().lower()
+        response = sanitize_terminal_input(read_input_line(current_prompt)).strip().lower()
         if response in choices:
             print("")
             return response

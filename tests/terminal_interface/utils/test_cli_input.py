@@ -8,6 +8,9 @@ there is tracked in #535. The one-line early return is backend-independent.
 from interpreter.core.utils.prompt_choice import prompt_choice
 from unittest import mock
 
+import io
+import sys
+
 import pytest
 
 from interpreter.terminal_interface.utils.cli_input import cli_input
@@ -154,3 +157,26 @@ def test_missing_readline_is_ignored(monkeypatch):
     monkeypatch.setattr("builtins.input", lambda prompt="": "hello")
 
     assert cli_input() == "hello"
+
+
+def test_cli_input_replaces_invalid_utf8_across_multiline(monkeypatch):
+    """Strict stdin replaces malformed bytes without losing later lines."""
+    stdin = io.TextIOWrapper(
+        io.BytesIO(b'start """ \xed\nline\nend """\nnext\n'),
+        encoding="utf-8",
+        errors="strict",
+    )
+    monkeypatch.setattr(sys, "stdin", stdin)
+
+    assert cli_input("> ") == 'start """ \ufffd\nline\nend """'
+    assert cli_input() == "next"
+
+
+def test_prompt_choice_replaces_malformed_utf8_and_reprompts(monkeypatch):
+    """An invalid byte is rejected as a choice and the next line still answers."""
+    stdin = io.TextIOWrapper(
+        io.BytesIO(b"\xff\ny\n"), encoding="utf-8", errors="strict"
+    )
+    monkeypatch.setattr(sys, "stdin", stdin)
+
+    assert prompt_choice("  ", ("y", "n")) == "y"
