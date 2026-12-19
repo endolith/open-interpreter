@@ -8,9 +8,34 @@ from interpreter.core.llm.llm import (
     Llm,
     SuppressDebugFilter,
     _auxiliary_title_request_context,
+    _auxiliary_title_token_count,
 )
 from tests.helpers import TEST_LLM_MODEL
-from tokentrim.tokentrim import num_tokens_from_messages
+
+
+class _LocalTitleEncoding:
+    """Deterministic one-token-per-UTF-8-byte encoder for title budget tests."""
+
+    def encode(self, text, disallowed_special=()):
+        return list(text.encode("utf-8"))
+
+
+_LOCAL_TITLE_ENCODING = _LocalTitleEncoding()
+
+
+@pytest.fixture(autouse=True)
+def _use_local_title_encoding(monkeypatch):
+    """Keep title counting tests local and independent of tiktoken downloads."""
+    monkeypatch.setattr(
+        "interpreter.core.llm.llm._get_title_encoding",
+        lambda: _LOCAL_TITLE_ENCODING,
+    )
+
+
+def _title_count(messages):
+    return _auxiliary_title_token_count(
+        messages, encoding=_LOCAL_TITLE_ENCODING
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -915,6 +940,9 @@ def test_run_reserves_completion_budget_when_trimming_an_auxiliary_title_request
         with mock.patch(
             "interpreter.core.llm.llm.tt.trim",
             side_effect=lambda msgs, **kwargs: (trim_kwargs.update(kwargs), msgs)[1],
+        ), mock.patch(
+            "interpreter.core.llm.llm._trim_auxiliary_title_messages",
+            side_effect=lambda msgs, **kwargs: (trim_kwargs.update(kwargs), msgs)[1],
         ):
             with mock.patch(
                 "interpreter.core.llm.llm.run_text_llm", return_value=iter(())
@@ -939,9 +967,9 @@ def test_run_reserves_completion_budget_when_trimming_an_auxiliary_title_request
     assert trim_max_tokens["ordinary"] == 4000
     # 2048 completion tokens plus the 25-token buffer, minus the marginal cost
     # of budgeting the system message once.
-    system_tokens = num_tokens_from_messages(
-        [{"role": "system", "content": "s"}], None
-    ) - num_tokens_from_messages([], None)
+    system_tokens = _title_count(
+        [{"role": "system", "content": "s"}]
+    ) - _title_count([])
     assert trim_max_tokens["auxiliary"] == 4000 - 2048 - 25 - system_tokens
 
 
@@ -1008,8 +1036,6 @@ def test_auxiliary_title_request_trims_unknown_model_without_hint():
 
     def trim_unknown_then_fallback(msgs, **kwargs):
         trim_calls.append(kwargs)
-        if "model" in kwargs:
-            raise Exception("unknown model")
         return msgs
 
     def capture_params(llm_obj, params):
@@ -1022,7 +1048,8 @@ def test_auxiliary_title_request_trims_unknown_model_without_hint():
         "interpreter.core.llm.llm.convert_to_openai_messages",
         side_effect=lambda msgs, **kwargs: msgs,
     ), mock.patch(
-        "interpreter.core.llm.llm.tt.trim", side_effect=trim_unknown_then_fallback
+        "interpreter.core.llm.llm._trim_auxiliary_title_messages",
+        side_effect=trim_unknown_then_fallback,
     ):
         _run_title(
             llm,
@@ -1033,7 +1060,10 @@ def test_auxiliary_title_request_trims_unknown_model_without_hint():
         )
 
     interp.display_message.assert_not_called()
-    assert trim_calls[-1]["max_tokens"] == 8000 - 2048
+    system_tokens = _title_count(
+        [{"role": "system", "content": "s"}]
+    ) - _title_count([])
+    assert trim_calls[-1]["max_tokens"] == 8000 - 2048 - system_tokens
     assert captured["params"]["max_tokens"] == 2048
     assert captured["params"]["suppress_dummy_key_notice"] is True
 
@@ -1397,7 +1427,10 @@ def _capture_auxiliary_title_params(
     ), mock.patch(
         "interpreter.core.llm.llm.convert_to_openai_messages",
         side_effect=lambda msgs, **kwargs: msgs,
-    ), mock.patch("interpreter.core.llm.llm.tt.trim", side_effect=record_trim):
+    ), mock.patch(
+        "interpreter.core.llm.llm._trim_auxiliary_title_messages",
+        side_effect=record_trim,
+    ):
         _run_title(
             llm,
             [
@@ -1417,9 +1450,9 @@ def test_auxiliary_title_request_uses_the_capped_output_limit():
     """
     captured = _capture_auxiliary_title_params(context_window=10000, max_tokens=3900)
 
-    system_tokens = num_tokens_from_messages(
-        [{"role": "system", "content": "s"}], None
-    ) - num_tokens_from_messages([], None)
+    system_tokens = _title_count(
+        [{"role": "system", "content": "s"}]
+    ) - _title_count([])
     assert captured["params"]["max_tokens"] == 2048
     assert captured["trim"][-1]["max_tokens"] == 10000 - 2048 - 25 - system_tokens
     assert "system_message" not in captured["trim"][-1]
@@ -1463,8 +1496,8 @@ def test_auxiliary_title_request_keeps_a_short_transcript_near_budget():
         {"role": "system", "type": "message", "content": system_text},
         {"role": "user", "type": "message", "content": "hi"},
     ]
-    combined = num_tokens_from_messages(converted, None)
-    system_standalone = num_tokens_from_messages([converted[0]], None)
+    combined = _title_count(converted)
+    system_standalone = _title_count([converted[0]])
     assert combined < 2 * system_standalone
 
     llm = Llm(_interp())
@@ -1503,9 +1536,9 @@ def test_auxiliary_title_request_accounts_for_listed_model_limit():
         user_content="hi",
     )
 
-    system_tokens = num_tokens_from_messages(
-        [{"role": "system", "content": "s"}], None
-    ) - num_tokens_from_messages([], None)
+    system_tokens = _title_count(
+        [{"role": "system", "content": "s"}]
+    ) - _title_count([])
     assert captured["params"]["max_tokens"] == 2048
     assert captured["trim"] == [
         {
@@ -1536,9 +1569,9 @@ def test_auxiliary_title_request_skips_oversized_listed_model_prompt():
 
 def test_auxiliary_title_request_skips_when_system_alone_exceeds_budget():
     """A positive title budget smaller than one system message is skipped."""
-    system_tokens = num_tokens_from_messages(
-        [{"role": "system", "content": "s"}], None
-    ) - num_tokens_from_messages([], None)
+    system_tokens = _title_count(
+        [{"role": "system", "content": "s"}]
+    ) - _title_count([])
     captured = _capture_auxiliary_title_params(
         context_window=2048 + 25 + system_tokens - 1,
         max_tokens=2048,
@@ -1919,7 +1952,8 @@ def test_auxiliary_title_request_propagates_trim_keyboard_interrupt():
     runner = mock.Mock(return_value=iter(()))
 
     with mock.patch(
-        "interpreter.core.llm.llm.tt.trim", side_effect=KeyboardInterrupt
+        "interpreter.core.llm.llm._trim_auxiliary_title_messages",
+        side_effect=KeyboardInterrupt,
     ), mock.patch(
         "interpreter.core.llm.llm.convert_to_openai_messages",
         side_effect=lambda msgs, **kwargs: msgs,
@@ -1949,7 +1983,7 @@ def test_title_run_stops_when_model_load_returns_unsuccessful():
 
 
 def test_title_tokenizer_failure_uses_conservative_budget_fallback():
-    """Tokenizer initialization failure falls back locally and still bounds prompts."""
+    """Tokenizer initialization failure trims with a byte upper bound."""
     interp = _interp()
     llm = Llm(interp)
     llm._is_loaded = True
@@ -1961,19 +1995,109 @@ def test_title_tokenizer_failure_uses_conservative_budget_fallback():
         {"role": "system", "type": "message", "content": "system"},
         {"role": "user", "type": "message", "content": "x" * 2000},
     ]
+    captured = {}
+
+    def capture_params(llm_obj, params):
+        captured["params"] = params
+        return iter(())
 
     with mock.patch(
-        "interpreter.core.llm.llm.num_tokens_from_messages",
-        side_effect=RuntimeError("tokenizer download failed"),
+        "interpreter.core.llm.llm._get_title_encoding", return_value=None
     ), mock.patch(
-        "interpreter.core.llm.llm.tt.trim",
-        side_effect=RuntimeError("tokenizer download failed"),
+        "interpreter.core.llm.llm.run_text_llm", side_effect=capture_params
+    ):
+        with _auxiliary_title_request_context():
+            list(llm.run(messages))
+
+    sent = captured["params"]["messages"]
+    assert sent[0] == {"role": "system", "content": "system"}
+    assert sent[1]["content"].startswith("xxx")
+    assert len(sent[1]["content"]) < 2000
+    assert (
+        _auxiliary_title_token_count(sent, encoding=None)
+        <= 500 - 100 - 25
+    )
+
+
+def test_auxiliary_title_request_counts_literal_tokenizer_markers(capsys):
+    """Literal tokenizer markers are ordinary text and cannot hide prompt size."""
+    interp = _interp()
+    llm = Llm(interp)
+    llm._is_loaded = True
+    llm.supports_functions = False
+    llm.supports_vision = False
+    llm.context_window = 500
+    llm.max_tokens = 100
+    marker_content = "<|endoftext|> " + "word " * 400
+    messages = [
+        {"role": "system", "type": "message", "content": "s"},
+        {"role": "user", "type": "message", "content": marker_content},
+    ]
+    captured = {}
+
+    def capture_params(llm_obj, params):
+        captured["params"] = params
+        return iter(())
+
+    with mock.patch(
+        "interpreter.core.llm.llm.run_text_llm", side_effect=capture_params
+    ), mock.patch(
+        "interpreter.core.llm.llm.convert_to_openai_messages",
+        side_effect=lambda msgs, **kwargs: msgs,
+    ):
+        with _auxiliary_title_request_context():
+            list(llm.run(messages))
+
+    assert "Failed to parse" not in capsys.readouterr().out
+    sent = captured["params"]["messages"]
+    assert sent[1]["content"].startswith("<|endoftext|>")
+    assert len(sent[1]["content"]) < len(marker_content)
+    assert _title_count(sent) <= 500 - 100 - 25
+
+
+def test_auxiliary_title_request_rejects_oversized_result_from_trimmer():
+    """The final guard rejects an oversized prompt even after trimming."""
+    interp = _interp()
+    llm = Llm(interp)
+    llm._is_loaded = True
+    llm.supports_functions = False
+    llm.supports_vision = False
+    llm.context_window = 500
+    llm.max_tokens = 100
+    messages = [
+        {"role": "system", "type": "message", "content": "s"},
+        {
+            "role": "user",
+            "type": "message",
+            "content": "<|endoftext|> " + "word " * 400,
+        },
+    ]
+
+    with mock.patch(
+        "interpreter.core.llm.llm._trim_auxiliary_title_messages",
+        side_effect=lambda msgs, max_tokens: msgs,
+    ), mock.patch(
+        "interpreter.core.llm.llm.convert_to_openai_messages",
+        side_effect=lambda msgs, **kwargs: msgs,
     ), mock.patch(
         "interpreter.core.llm.llm.run_text_llm",
-        side_effect=AssertionError("unbounded title prompt must not dispatch"),
+        side_effect=AssertionError("oversized title prompt must not dispatch"),
     ):
         with _auxiliary_title_request_context():
             assert list(llm.run(messages)) == []
+
+
+def test_title_token_count_does_not_ignore_an_uncounted_field():
+    """An encoder failure falls back to bytes for that field rather than zero."""
+
+    class BrokenEncoding:
+        def encode(self, text, disallowed_special=()):
+            raise RuntimeError("encoder failed")
+
+    messages = [{"role": "user", "content": "word " * 20}]
+    assert _auxiliary_title_token_count(
+        messages, encoding=BrokenEncoding()
+    ) == _title_count(messages)
 
 
 def test_title_tokenizer_keyboard_interrupt_propagates():
@@ -1986,9 +2110,13 @@ def test_title_tokenizer_keyboard_interrupt_propagates():
     llm.context_window = 500
     llm.max_tokens = 100
 
+    class InterruptEncoding:
+        def encode(self, text, disallowed_special=()):
+            raise KeyboardInterrupt
+
     with mock.patch(
-        "interpreter.core.llm.llm.num_tokens_from_messages",
-        side_effect=KeyboardInterrupt,
+        "interpreter.core.llm.llm._get_title_encoding",
+        return_value=InterruptEncoding(),
     ):
         with _auxiliary_title_request_context():
             with pytest.raises(KeyboardInterrupt):

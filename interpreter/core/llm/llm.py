@@ -13,14 +13,13 @@ import litellm
 litellm.suppress_debug_info = True
 litellm.REPEATED_STREAMING_CHUNK_LIMIT = 99999999
 
-import json
 import logging
 import subprocess
 import time
 
 import requests
 import tokentrim as tt
-from tokentrim.tokentrim import MODEL_MAX_TOKENS, num_tokens_from_messages
+from tokentrim.tokentrim import MODEL_MAX_TOKENS
 
 from .providers import OpenRouterCatalogError, openrouter_model_entry
 
@@ -41,24 +40,116 @@ AUXILIARY_TITLE_MAX_TOKENS = 2048
 OLLAMA_TITLE_METADATA_TIMEOUT = 10
 
 
-def _auxiliary_title_token_count(messages):
-    """Count a title request conservatively if the tokenizer cannot initialize.
+_TITLE_ENCODING_READY = False
+_TITLE_ENCODING = None
+
+
+def _get_title_encoding():
+    """Return the local title tokenizer, or None after a failed initialization."""
+    global _TITLE_ENCODING_READY, _TITLE_ENCODING
+    if not _TITLE_ENCODING_READY:
+        try:
+            import tiktoken
+
+            _TITLE_ENCODING = tiktoken.get_encoding("cl100k_base")
+        except KeyboardInterrupt:
+            raise
+        except Exception:
+            _TITLE_ENCODING = None
+        _TITLE_ENCODING_READY = True
+    return _TITLE_ENCODING
+
+
+def _title_text_byte_bound(text):
+    """Upper-bound tokens for ordinary text in a byte-level BPE tokenizer."""
+    return len(text.encode("utf-8", "surrogatepass"))
+
+
+def _title_text_token_count(text, encoding):
+    """Count text as ordinary content, including literal tokenizer markers."""
+    if encoding is None:
+        return _title_text_byte_bound(text)
+    try:
+        return len(encoding.encode(text, disallowed_special=()))
+    except KeyboardInterrupt:
+        raise
+    except Exception:
+        # An uncounted field is never treated as zero; a byte bound cannot
+        # underestimate supported byte-level tokenizers.
+        return _title_text_byte_bound(text)
+
+
+def _auxiliary_title_token_count(messages, encoding=None):
+    """Count a title request, treating literal tokenizer markers as text.
 
     Automatic titling must not fail or send an unchecked prompt just because
     tiktoken needs to fetch an encoding and the network is unavailable.
     """
-    try:
-        return num_tokens_from_messages(messages, None)
-    except KeyboardInterrupt:
-        raise
-    except Exception:
-        try:
-            encoded = json.dumps(messages, ensure_ascii=False).encode("utf-8")
-        except (TypeError, ValueError):
-            return None
-        # Round up against UTF-8 bytes and add per-message framing overhead so
-        # the local fallback errs on the side of trimming/skipping.
-        return (len(encoded) + 1) // 2 + 4 * len(messages) + 8
+    if encoding is None:
+        encoding = _get_title_encoding()
+    total = 3
+    for message in messages:
+        total += 4
+        if not isinstance(message, dict):
+            total += _title_text_byte_bound(str(message))
+            continue
+        for key, value in message.items():
+            text = str(value)
+            if encoding is None:
+                total += _title_text_byte_bound(text)
+            else:
+                total += _title_text_token_count(text, encoding)
+            if key == "name":
+                total += 2
+            # Including key bytes keeps the unavailable-tokenizer estimate a
+            # true upper bound even for unusual message fields.
+            if encoding is None:
+                total += _title_text_byte_bound(str(key))
+    return total
+
+
+def _trim_auxiliary_title_messages(messages, max_tokens):
+    """Trim a title transcript with the same counter used for its final guard."""
+    encoding = _get_title_encoding()
+    if max_tokens is None or max_tokens <= 0:
+        return []
+    kept = []
+    for message in reversed(messages):
+        candidate = [message] + kept
+        if _auxiliary_title_token_count(candidate, encoding=encoding) <= max_tokens:
+            kept = candidate
+            continue
+
+        remaining = max_tokens - _auxiliary_title_token_count(
+            kept, encoding=encoding
+        )
+        shortened = None
+        if isinstance(message, dict) and isinstance(message.get("content"), str):
+            content = message["content"]
+            low, high = 0, len(content)
+            while low < high:
+                middle = (low + high + 1) // 2
+                trial = dict(message)
+                trial["content"] = content[:middle]
+                if (
+                    _auxiliary_title_token_count([trial], encoding=encoding)
+                    <= remaining
+                ):
+                    low = middle
+                else:
+                    high = middle - 1
+            if low:
+                trial = dict(message)
+                trial["content"] = content[:low]
+                if (
+                    _auxiliary_title_token_count([trial], encoding=encoding)
+                    <= remaining
+                ):
+                    shortened = trial
+        if shortened is not None:
+            kept = [shortened] + kept
+        break
+    return kept
 
 # Title generation is an internal request policy, never a public run() option:
 # an embedding that forwards caller keyword arguments must not be able to
@@ -392,6 +483,8 @@ class Llm:
                     title_prompt_budget = max(
                         0, int(listed_limit) - title_output_tokens - 25
                     )
+                else:
+                    title_prompt_budget = max(0, 8000 - title_output_tokens)
 
         auxiliary_transcript_budget = None
         if auxiliary_title_request:
@@ -432,9 +525,8 @@ class Llm:
                         self.context_window - reserved_output_tokens - 25
                     )  # arbitrary buffer
                 if auxiliary_title_request and title_prompt_budget is not None:
-                    messages = tt.trim(
-                        messages,
-                        max_tokens=auxiliary_transcript_budget,
+                    messages = _trim_auxiliary_title_messages(
+                        messages, max_tokens=auxiliary_transcript_budget
                     )
                     messages = [
                         {"role": "system", "content": system_message}
@@ -456,9 +548,8 @@ class Llm:
                     else self.context_window
                 )
                 if auxiliary_title_request and title_prompt_budget is not None:
-                    messages = tt.trim(
-                        messages,
-                        max_tokens=auxiliary_transcript_budget,
+                    messages = _trim_auxiliary_title_messages(
+                        messages, max_tokens=auxiliary_transcript_budget
                     )
                     messages = [
                         {"role": "system", "content": system_message}
@@ -474,9 +565,8 @@ class Llm:
                 # branch covers a listed model limit when context_window is
                 # unset. Trim the transcript against the remaining budget and
                 # add the system message once, as tokentrim double-deducts it.
-                messages = tt.trim(
-                    messages,
-                    max_tokens=auxiliary_transcript_budget,
+                messages = _trim_auxiliary_title_messages(
+                    messages, max_tokens=auxiliary_transcript_budget
                 )
                 messages = [
                     {"role": "system", "content": system_message}
@@ -520,11 +610,22 @@ Continuing...
                         # against the same total, so the prompt must leave room
                         # for it even when the model's context is unknown.
                         fallback_budget = max(0, fallback_budget - title_output_tokens)
-                    messages = tt.trim(
-                        messages,
-                        system_message=system_message,
-                        max_tokens=fallback_budget,
-                    )
+                        system_tokens = _auxiliary_title_token_count(
+                            [{"role": "system", "content": system_message}]
+                        ) - _auxiliary_title_token_count([])
+                        messages = _trim_auxiliary_title_messages(
+                            messages,
+                            max_tokens=max(0, fallback_budget - system_tokens),
+                        )
+                        messages = [
+                            {"role": "system", "content": system_message}
+                        ] + messages
+                    else:
+                        messages = tt.trim(
+                            messages,
+                            system_message=system_message,
+                            max_tokens=fallback_budget,
+                        )
         except BaseException as trim_error:
             if auxiliary_title_request and isinstance(trim_error, KeyboardInterrupt):
                 raise
