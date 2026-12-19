@@ -1347,3 +1347,69 @@ def test_provider_failure_rolls_back_last_message_in_place():
     assert interpreter.messages == [original]
     assert interpreter.messages[-1] is original
     assert original["content"] == "previous reply"
+
+
+def test_provider_failure_does_not_roll_back_replaced_transcript():
+    """A failure from an old transcript must not rewrite the replacement transcript."""
+    interpreter = _message_interpreter()
+    interpreter._conversation_lock = threading.RLock()
+    replacement = [{"role": "user", "type": "message", "content": "new turn"}]
+
+    def run(_messages):
+        interpreter.messages = replacement
+        raise RuntimeError("provider failed after reset")
+        yield
+
+    interpreter.llm.run = run
+    with pytest.raises(RuntimeError, match="provider failed after reset"):
+        list(respond(interpreter))
+
+    assert interpreter.messages is replacement
+    assert replacement == [
+        {"role": "user", "type": "message", "content": "new turn"}
+    ]
+
+
+def test_provider_failure_does_not_restore_replaced_message_at_saved_index():
+    """Rollback must not overwrite a replacement message at the saved index."""
+    interpreter = _message_interpreter()
+    replacement = {"role": "user", "type": "message", "content": "new speaker"}
+
+    def run(_messages):
+        interpreter.messages[0] = replacement
+        raise RuntimeError("provider failed after replacement")
+        yield
+
+    interpreter.llm.run = run
+    with pytest.raises(RuntimeError, match="provider failed after replacement"):
+        list(respond(interpreter))
+
+    assert interpreter.messages == [replacement]
+    assert interpreter.messages[0] is replacement
+
+
+def test_provider_failure_rolls_back_message_with_uncopyable_metadata():
+    """Shallow rollback keeps opaque metadata without demanding it be copyable."""
+    interpreter = _message_interpreter()
+    metadata = threading.Lock()
+    original = {
+        "role": "user",
+        "type": "message",
+        "content": "hello",
+        "metadata": metadata,
+    }
+    interpreter.messages = [original]
+
+    def run(messages):
+        messages[-1]["content"] = "mutated before failure"
+        raise RuntimeError("provider failed with metadata")
+        yield
+
+    interpreter.llm.run = run
+    with pytest.raises(RuntimeError, match="provider failed with metadata"):
+        list(respond(interpreter))
+
+    assert interpreter.messages == [original]
+    assert interpreter.messages[-1] is original
+    assert original["content"] == "hello"
+    assert original["metadata"] is metadata

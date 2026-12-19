@@ -13,6 +13,7 @@ import socket
 import tempfile
 import threading
 import time
+import uuid
 from datetime import datetime
 
 import psutil
@@ -113,6 +114,10 @@ def _conversation_title_model_heading(content):
     )
     if opening is None:
         return stripped
+    opening_line = lines[opening].lstrip()
+    if opening_line.startswith("```") and opening_line.count("```") >= 2:
+        inline_content = opening_line[3:].split("```", 1)[0].strip()
+        return inline_content
     closing = next(
         (
             index
@@ -273,7 +278,10 @@ class OpenInterpreter:
         self._pending_chat_thread = None
         self._pending_chat_record = None
         self._pending_chat_workers = []
-        self._pending_chat_completed = deque(
+        self._pending_chat_accepted_outcomes = deque(
+            maxlen=_PENDING_CHAT_COMPLETED_OUTCOMES
+        )
+        self._pending_chat_rejected_outcomes = deque(
             maxlen=_PENDING_CHAT_COMPLETED_OUTCOMES
         )
         self._pending_chat_sequence = 0
@@ -340,11 +348,11 @@ class OpenInterpreter:
             self._pending_chat_thread = latest["thread"]
             self._pending_chat_record = latest["record"]
             return
-        for entry in reversed(self._pending_chat_completed):
-            if entry["accepted"]:
-                self._pending_chat_thread = entry["thread"]
-                self._pending_chat_record = entry["record"]
-                return
+        if self._pending_chat_accepted_outcomes:
+            latest = self._pending_chat_accepted_outcomes[-1]
+            self._pending_chat_thread = latest["thread"]
+            self._pending_chat_record = latest["record"]
+            return
         self._pending_chat_thread = None
         self._pending_chat_record = None
 
@@ -353,7 +361,10 @@ class OpenInterpreter:
         with self._pending_chat_lock:
             if entry in self._pending_chat_workers:
                 self._pending_chat_workers.remove(entry)
-            self._pending_chat_completed.append(entry)
+            if entry["accepted"]:
+                self._pending_chat_accepted_outcomes.append(entry)
+            else:
+                self._pending_chat_rejected_outcomes.append(entry)
             self._refresh_pending_chat_fields_locked()
 
     def wait(self):
@@ -366,6 +377,36 @@ class OpenInterpreter:
                 for entry in self._pending_chat_workers
                 if entry["sequence"] <= cutoff
             ]
+            # Claim already-completed outcomes up to this call's launch cutoff.
+            # Accepted and rejected completions live in separate bounded stores
+            # so rejected launches cannot evict the latest accepted reply, and
+            # a later completion cannot change this wait in progress.
+            joined_outcomes = [
+                entry
+                for entry in self._pending_chat_accepted_outcomes
+                if entry["sequence"] <= cutoff
+            ]
+            joined_outcomes += [
+                entry
+                for entry in self._pending_chat_rejected_outcomes
+                if entry["sequence"] <= cutoff
+            ]
+            self._pending_chat_accepted_outcomes = deque(
+                (
+                    entry
+                    for entry in self._pending_chat_accepted_outcomes
+                    if entry["sequence"] > cutoff
+                ),
+                maxlen=_PENDING_CHAT_COMPLETED_OUTCOMES,
+            )
+            self._pending_chat_rejected_outcomes = deque(
+                (
+                    entry
+                    for entry in self._pending_chat_rejected_outcomes
+                    if entry["sequence"] > cutoff
+                ),
+                maxlen=_PENDING_CHAT_COMPLETED_OUTCOMES,
+            )
         current_thread = threading.current_thread()
         in_flight_joined = []
         for entry in pending_workers:
@@ -381,16 +422,21 @@ class OpenInterpreter:
                 for entry in self._pending_chat_workers
                 if id(entry) not in joined_ids
             ]
-            joined_outcomes = [
-                entry
-                for entry in self._pending_chat_completed
-                if entry["sequence"] <= cutoff
-            ]
-            self._pending_chat_completed = deque(
+            # Joined entries may have retired while wait was joining; remove
+            # those duplicates so the next wait does not consume them again.
+            self._pending_chat_accepted_outcomes = deque(
                 (
                     entry
-                    for entry in self._pending_chat_completed
-                    if entry["sequence"] > cutoff
+                    for entry in self._pending_chat_accepted_outcomes
+                    if id(entry) not in joined_ids
+                ),
+                maxlen=_PENDING_CHAT_COMPLETED_OUTCOMES,
+            )
+            self._pending_chat_rejected_outcomes = deque(
+                (
+                    entry
+                    for entry in self._pending_chat_rejected_outcomes
+                    if id(entry) not in joined_ids
                 ),
                 maxlen=_PENDING_CHAT_COMPLETED_OUTCOMES,
             )
@@ -576,6 +622,26 @@ class OpenInterpreter:
                         os.path.join(path, value)
                     )
                 )
+
+    def _conversation_commit_selectors(self, filename, committed_path):
+        """Choose selectors that resolve to the committed file without duplication.
+
+        A nested filename keeps the existing directory/filename pair when it
+        still resolves to the committed file (so the subdirectory is not
+        applied twice). Otherwise adopt the file's parent directory and store
+        its basename, normalizing the directory to the exact committed path.
+        """
+        committed = os.path.abspath(committed_path)
+        basename = os.path.basename(committed)
+        current_path = os.path.abspath(
+            os.path.join(self.conversation_history_path, filename)
+        )
+        if (
+            filename != basename
+            and os.path.normcase(current_path) == os.path.normcase(committed)
+        ):
+            return filename, None
+        return basename, os.path.dirname(committed)
 
     @staticmethod
     def _conversation_file_identity_at(path):
@@ -869,6 +935,7 @@ class OpenInterpreter:
             "pid": os.getpid(),
             "host": socket.gethostname(),
             "created": psutil.Process(os.getpid()).create_time(),
+            "reservation_id": uuid.uuid4().hex,
         }
         data = json.dumps(metadata).encode("utf-8")
         offset = 0
@@ -955,6 +1022,29 @@ class OpenInterpreter:
         except OSError as e:
             return e
         return None
+
+    @staticmethod
+    def _reservation_file_content(reservation_path):
+        """Read the sentinel's metadata bytes to identify the reservation file."""
+        try:
+            with open(reservation_path, "rb") as f:
+                return f.read(1024)
+        except OSError:
+            return None
+
+    def _release_owned_conversation_reservation(self, reservation_path, content):
+        """Remove a sentinel only while it is still the file this save reserved.
+
+        Retrying an interrupted cleanup must not unlink a new writer's sentinel
+        created after the original unlink already succeeded. Comparing the
+        reservation metadata (including its unique id) detects that replacement
+        even when the filesystem reuses the inode.
+        """
+        if not reservation_path or content is None:
+            return None
+        if self._reservation_file_content(reservation_path) != content:
+            return None
+        return self._release_conversation_reservation(reservation_path)
 
     def _run_llm_for_conversation_title_slug(self, transcript, announce=False):
         """Ask the model for a title slug; only %rename announces it.
@@ -1692,6 +1782,7 @@ class OpenInterpreter:
                 dict_role_added,
                 previous_messages,
             ) = self._begin_conversation_stream(message, stream_owner)
+            retired_reservations = []
             completed = False
             save_allowed = True
             response_started = False
@@ -1874,6 +1965,13 @@ class OpenInterpreter:
                                         reserved_destination
                                     )
                                     original_reservation = reservation_path
+                                    original_content = (
+                                        self._reservation_file_content(
+                                            original_reservation
+                                        )
+                                        if original_reservation
+                                        else None
+                                    )
                                     # Only adopt the name once the JSON lands
                                     # below: a failed save must leave the
                                     # conversation pointing at the file it
@@ -1881,11 +1979,22 @@ class OpenInterpreter:
                                     # the takeover instead of writing a new
                                     # file under the sibling name. Register
                                     # the replacement first so interrupting the
-                                    # old sentinel's release cannot leak it.
+                                    # old sentinel's release cannot leak it;
+                                    # keep the old sentinel in cleanup as well.
                                     reservation_path = replacement_reservation
                                     final_path = reserved_destination
                                     reserved_path = final_path
                                     on_disk = None
+                                    if (
+                                        original_reservation
+                                        and original_content is not None
+                                    ):
+                                        retired_reservations.append(
+                                            (
+                                                original_reservation,
+                                                original_content,
+                                            )
+                                        )
                                     self._release_conversation_reservation(
                                         original_reservation
                                     )
@@ -1940,10 +2049,16 @@ class OpenInterpreter:
                                             pass
                                     try:
                                         os.replace(tmp_path, final_path)
+                                        (
+                                            committed_filename,
+                                            committed_directory,
+                                        ) = self._conversation_commit_selectors(
+                                            target_filename, final_path
+                                        )
                                         self._set_conversation_filename(
-                                            target_filename,
+                                            committed_filename,
                                             file_identity,
-                                            directory=os.path.dirname(final_path),
+                                            directory=committed_directory,
                                         )
                                         committed = True
                                     except BaseException as exc:
@@ -1959,10 +2074,16 @@ class OpenInterpreter:
                                             )
                                             == file_identity
                                         ):
+                                            (
+                                                committed_filename,
+                                                committed_directory,
+                                            ) = self._conversation_commit_selectors(
+                                                target_filename, final_path
+                                            )
                                             self._set_conversation_filename(
-                                                target_filename,
+                                                committed_filename,
                                                 file_identity,
-                                                directory=os.path.dirname(final_path),
+                                                directory=committed_directory,
                                             )
                                             committed = True
                                         if isinstance(exc, KeyboardInterrupt):
@@ -2002,13 +2123,22 @@ class OpenInterpreter:
                     try:
                         self._release_conversation_reservation(reservation_path)
                     finally:
-                        with self._conversation_lock:
-                            if self._conversation_owner is stream_owner:
-                                stream_owner.result_messages = list(
-                                    self.messages[self.last_messages_count :]
+                        try:
+                            for (
+                                retired_path,
+                                retired_content,
+                            ) in retired_reservations:
+                                self._release_owned_conversation_reservation(
+                                    retired_path, retired_content
                                 )
-                                self._conversation_owner = None
-                                self.responding = False
+                        finally:
+                            with self._conversation_lock:
+                                if self._conversation_owner is stream_owner:
+                                    stream_owner.result_messages = list(
+                                        self.messages[self.last_messages_count :]
+                                    )
+                                    self._conversation_owner = None
+                                    self.responding = False
                 self._stream_result.messages = stream_owner.result_messages
             if completed and self.conversation_history and saved_path is not None:
                 self._maybe_upgrade_conversation_title(

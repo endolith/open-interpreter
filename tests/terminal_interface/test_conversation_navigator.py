@@ -441,3 +441,96 @@ def test_conversation_navigator_refreshes_when_opened_file_changed(tmp_path):
         "changed after it was listed" in call.args[0]
         for call in interpreter.display_message.call_args_list
     )
+
+
+def test_conversation_navigator_rejects_symlink_selection(tmp_path):
+    """A symlink entry is rejected with a message instead of being resumed."""
+    conv_dir = tmp_path / "conversations"
+    conv_dir.mkdir()
+    target = conv_dir / "real__2024.json"
+    target.write_text(
+        json.dumps([{"role": "user", "type": "message", "content": "hi"}])
+    )
+    link = conv_dir / "link__2024.json"
+    os.symlink(target, link)
+    interpreter = SimpleNamespace(
+        display_message=mock.Mock(),
+        messages=[],
+        chat=mock.Mock(),
+        conversation_filename=None,
+        _conversation_title_upgraded=False,
+        _conversation_lock=threading.RLock(),
+    )
+    calls = {"n": 0}
+
+    def prompt(_questions):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return {"name": "link... (2024)"}
+        return None
+
+    with mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.get_storage_path",
+        return_value=str(conv_dir),
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.inquirer.prompt",
+        side_effect=prompt,
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.render_past_conversation"
+    ):
+        conversation_navigator(interpreter)
+
+    assert calls["n"] == 2
+    assert interpreter.messages == []
+    interpreter.chat.assert_not_called()
+    assert any(
+        "symbolic link" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
+
+
+def test_conversation_navigator_keeps_selected_directory_after_cwd_change(
+    tmp_path, monkeypatch
+):
+    """Resuming a relative history path records the absolute directory it opened."""
+    history = tmp_path / "history"
+    other = tmp_path / "other"
+    history.mkdir()
+    other.mkdir()
+    path = history / "chat__2024.json"
+    messages = [{"role": "user", "type": "message", "content": "saved"}]
+    path.write_text(json.dumps(messages))
+    monkeypatch.chdir(tmp_path)
+    interpreter = SimpleNamespace(
+        display_message=mock.Mock(),
+        messages=[],
+        chat=mock.Mock(),
+        conversation_history_path="history",
+        conversation_filename=None,
+        _conversation_title_upgraded=False,
+        _conversation_lock=threading.RLock(),
+    )
+    real_load = json.load
+
+    def load_then_change_cwd(handle):
+        loaded = real_load(handle)
+        monkeypatch.chdir(other)
+        return loaded
+
+    with mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.inquirer.prompt",
+        return_value={"name": "chat... (2024)"},
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.render_past_conversation"
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.json.load",
+        side_effect=load_then_change_cwd,
+    ):
+        conversation_navigator(interpreter)
+
+    assert interpreter.messages == messages
+    assert interpreter.conversation_history_path == str(history.resolve())
+    assert interpreter.conversation_filename == path.name
+    stat = os.stat(path)
+    assert interpreter._conversation_file_identity == (stat.st_dev, stat.st_ino)
+    interpreter.chat.assert_called_once()

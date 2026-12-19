@@ -4951,6 +4951,7 @@ def test_provider_failure_before_output_removes_submitted_message_dict():
         "```text\nGit branch cleanup\n```",
         "```\nGit branch cleanup\n```",
         "```text\n\nGit branch cleanup\n```",
+        "```Git branch cleanup```",
     ],
 )
 def test_run_llm_title_unwraps_fenced_model_reply(
@@ -5005,7 +5006,7 @@ def test_rename_captures_relative_source_directory_across_cwd_change(
 def test_recovery_reservation_is_cleaned_when_original_release_is_interrupted(
     tmp_path,
 ):
-    """Ctrl-C while releasing the old sentinel must not leak the sibling reservation."""
+    """Ctrl-C while releasing the old sentinel must clean up both reservations."""
     oi = OpenInterpreter(conversation_history=True, offline=True)
     oi.conversation_history_path = str(tmp_path)
     oi.display_message = lambda _message: None
@@ -5048,7 +5049,92 @@ def test_recovery_reservation_is_cleaned_when_original_release_is_interrupted(
 
     assert captured["reservation"] is not None
     assert not os.path.exists(captured["reservation"])
+    assert list(tmp_path.glob("*.reserve")) == []
     assert oi.conversation_filename == original.name
     assert json.loads(original.read_text(encoding="utf-8")) == [
         {"role": "user", "content": "theirs"}
+    ]
+
+
+def test_interrupted_release_after_unlink_keeps_new_writer_sentinel(tmp_path):
+    """Retrying cleanup after an unlink interrupt must not remove a new sentinel."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+    original = tmp_path / "untitled__January_01_2025_12-00-00.json"
+    original.write_text(json.dumps([{"role": "user", "content": "ours"}]), encoding="utf-8")
+    original_sentinel = oi._conversation_reservation_path(str(original))
+    oi.conversation_filename = original.name
+    theirs = tmp_path / "replacement.tmp"
+    theirs.write_text(json.dumps([{"role": "user", "content": "theirs"}]), encoding="utf-8")
+    os.replace(theirs, original)
+
+    original_reserve = oi._reserve_replacement_conversation
+    captured = {}
+
+    def capture_reservation(final_path):
+        replacement = original_reserve(final_path)
+        captured["reservation"] = replacement[1]
+        return replacement
+
+    real_release = oi._release_conversation_reservation
+    release_calls = {"count": 0}
+
+    def release_then_recreate(path):
+        release_calls["count"] += 1
+        if release_calls["count"] == 1:
+            real_release(path)
+            with open(original_sentinel, "w", encoding="utf-8") as f:
+                f.write("new writer")
+            raise KeyboardInterrupt
+        return real_release(path)
+
+    def reply(_interpreter, stream_owner=None):
+        return iter(
+            [{"role": "assistant", "type": "message", "content": "reply"}]
+        )
+
+    with mock.patch("interpreter.core.core.respond", reply), mock.patch.object(
+        oi, "_reserve_replacement_conversation", side_effect=capture_reservation
+    ), mock.patch.object(
+        oi, "_release_conversation_reservation", side_effect=release_then_recreate
+    ):
+        with pytest.raises(KeyboardInterrupt):
+            list(oi._streaming_chat(message="hello", display=False))
+
+    assert captured["reservation"] is not None
+    assert not os.path.exists(captured["reservation"])
+    assert os.path.exists(original_sentinel)
+    assert Path(original_sentinel).read_text(encoding="utf-8") == "new writer"
+    assert oi.conversation_filename == original.name
+
+
+def test_nested_conversation_filename_saves_repeatedly_without_duplication(tmp_path):
+    """A filename containing a subdirectory keeps resolving to the same saved path."""
+    history = tmp_path / "history"
+    (history / "sub").mkdir(parents=True)
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(history)
+    oi.conversation_filename = os.path.join("sub", "chat.json")
+    oi.display_message = lambda _message: None
+    oi._conversation_title_upgraded = True
+
+    def reply(_interpreter, stream_owner=None):
+        return iter([{"role": "assistant", "type": "message", "content": "reply"}])
+
+    with mock.patch("interpreter.core.core.respond", reply):
+        list(oi._streaming_chat(message="first", display=False))
+        list(oi._streaming_chat(message="second", display=False))
+
+    saved = history / "sub" / "chat.json"
+    assert saved.is_file()
+    assert not (history / "sub" / "sub").exists()
+    assert oi.conversation_history_path == str(history)
+    assert oi.conversation_filename == os.path.join("sub", "chat.json")
+    contents = json.loads(saved.read_text(encoding="utf-8"))
+    assert [m["content"] for m in contents if m.get("type") == "message"] == [
+        "first",
+        "reply",
+        "second",
+        "reply",
     ]

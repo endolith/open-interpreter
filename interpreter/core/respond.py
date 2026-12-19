@@ -1,4 +1,3 @@
-import copy
 import json
 import contextlib
 import os
@@ -80,24 +79,34 @@ def respond(interpreter, stream_owner=None):
         with conversation_lock or contextlib.nullcontext():
             return still_current()
 
-    def discard_incomplete_response(start_index, previous_last_message=None):
+    def discard_incomplete_response(
+        start_index, previous_last_message=None, transcript=None
+    ):
         with conversation_lock or contextlib.nullcontext():
             if not still_current():
                 return
+            if transcript is None:
+                transcript = interpreter.messages
+            if interpreter.messages is not transcript:
+                return
             if previous_last_message is not None:
                 index, original_message, snapshot = previous_last_message
-                if index < len(interpreter.messages):
-                    current = interpreter.messages[index]
-                    if isinstance(current, dict) and isinstance(snapshot, dict):
-                        # Restore in place so the submitted message keeps its
-                        # identity for core's failed-turn removal, and an
-                        # earlier assistant message remains the same object.
-                        current.clear()
-                        current.update(snapshot)
-                    else:
-                        interpreter.messages[index] = snapshot
-            if len(interpreter.messages) > start_index:
-                del interpreter.messages[start_index:]
+                if (
+                    index >= len(transcript)
+                    or transcript[index] is not original_message
+                ):
+                    return
+                current = transcript[index]
+                if isinstance(current, dict) and isinstance(snapshot, dict):
+                    # Restore in place so the submitted message keeps its
+                    # identity for core's failed-turn removal, and an earlier
+                    # assistant message remains the same object.
+                    current.clear()
+                    current.update(snapshot)
+                else:
+                    transcript[index] = snapshot
+            if len(transcript) > start_index:
+                del transcript[start_index:]
 
     while True:
         if not still_current():
@@ -187,7 +196,9 @@ def respond(interpreter, stream_owner=None):
                 (
                     llm_response_start - 1,
                     active_messages[-1],
-                    copy.deepcopy(active_messages[-1]),
+                    # Shallow snapshot: streaming only replaces text/reasoning
+                    # keys, and unrelated metadata may hold uncopyable objects.
+                    dict(active_messages[-1]),
                 )
                 if active_messages and isinstance(active_messages[-1], dict)
                 else None
@@ -209,7 +220,9 @@ def respond(interpreter, stream_owner=None):
             except litellm.exceptions.BudgetExceededError:
                 mark_failed()
                 mark_incomplete()
-                discard_incomplete_response(llm_response_start, previous_last_message)
+                discard_incomplete_response(
+                    llm_response_start, previous_last_message, active_messages
+                )
                 if not current_under_lock():
                     return
                 interpreter.display_message(
@@ -231,7 +244,9 @@ def respond(interpreter, stream_owner=None):
                     # apply choices to the replacement conversation.
                     mark_failed()
                     mark_incomplete()
-                    discard_incomplete_response(llm_response_start, previous_last_message)
+                    discard_incomplete_response(
+                        llm_response_start, previous_last_message, active_messages
+                    )
                     return
 
                 if (
@@ -241,7 +256,9 @@ def respond(interpreter, stream_owner=None):
                 ):
                     mark_cancelled()
                     mark_incomplete()
-                    discard_incomplete_response(llm_response_start, previous_last_message)
+                    discard_incomplete_response(
+                        llm_response_start, previous_last_message, active_messages
+                    )
                     display_markdown_message(
                         f""" > You ran out of current quota for OpenAI's API, please check your plan and billing details. You can either wait for the quota to reset or upgrade your plan.
 
@@ -257,7 +274,9 @@ def respond(interpreter, stream_owner=None):
                 # successful turn cannot persist it.
                 mark_failed()
                 mark_incomplete()
-                discard_incomplete_response(llm_response_start, previous_last_message)
+                discard_incomplete_response(
+                    llm_response_start, previous_last_message, active_messages
+                )
 
                 if (
                     interpreter.offline == False

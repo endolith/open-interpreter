@@ -17,7 +17,7 @@ from .utils.local_storage_path import get_storage_path
 def conversation_navigator(interpreter):
     import time
 
-    conversations_dir = (
+    conversations_dir = os.path.abspath(
         getattr(interpreter, "conversation_history_path", None)
         or get_storage_path("conversations")
     )
@@ -119,6 +119,13 @@ def conversation_navigator(interpreter):
         # identity of the file actually read is what the next save must compare
         # against.
         selected_path = os.path.join(conversations_dir, selected_filename)
+        if os.path.islink(selected_path):
+            interpreter.display_message(
+                "> That conversation is a symbolic link (symlink) and cannot "
+                "be resumed. Resume its target path instead. Refreshing the "
+                "list..."
+            )
+            continue
         listed_identity = json_file_identities.get(selected_filename)
         try:
             with open(selected_path, "r") as f:
@@ -165,6 +172,7 @@ def conversation_navigator(interpreter):
             invalidate()
         with interpreter._conversation_lock:
             interpreter.messages = messages
+            interpreter.conversation_history_path = conversations_dir
             interpreter.conversation_filename = selected_filename
             interpreter._conversation_owner = None
             interpreter.responding = False
