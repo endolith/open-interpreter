@@ -13,6 +13,7 @@ from interpreter.core.tools.file_edit import (
     _gawk_argv,
     _normalize_to_style,
     _poke_prepare_script,
+    _raise_patch_failure,
     _reject_wrong_os_path,
     _sed_argv,
     _validate_target,
@@ -628,6 +629,44 @@ class TestRunPatch(unittest.TestCase):
             self.assertEqual(
                 run_mock.call_args.kwargs["cwd"], str(Path(target).parent)
             )
+
+
+class TestPatchFailureParsing(unittest.TestCase):
+    def test_bsd_failure_is_recognized_and_reject_path_stripped(self):
+        """BSD/macOS patch failures still get the trailing-context hint.
+
+        BSD patch prints lowercase "1 out of 1 hunks failed--saving rejects to
+        mod.py.rej", without GNU's uppercase FAILED or the word "file". The
+        summary must still be recognized and the removed reject path must not
+        leak into the message.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            target = os.path.join(tmp, "mod.py")
+            Path(target).write_text(
+                "import os\nimport sys\nimport json\n\n\ndef helper():\n    return 1\n",
+                encoding="utf-8",
+            )
+            diff = (
+                "--- mod.py\n"
+                "+++ mod.py\n"
+                "@@ -1,3 +1,4 @@\n"
+                " import os\n"
+                " import sys\n"
+                " import json\n"
+                "+import re\n"
+            )
+            result = mock.Mock(
+                returncode=1,
+                stdout=b"",
+                stderr=b"1 out of 1 hunks failed--saving rejects to mod.py.rej\n",
+            )
+            with self.assertRaises(RuntimeError) as caught:
+                _raise_patch_failure(result, diff, target)
+            message = str(caught.exception)
+            self.assertIn("1 out of 1 hunks failed", message)
+            self.assertIn("fewer than two unchanged", message)
+            self.assertNotIn("saving rejects", message)
+            self.assertNotIn("mod.py.rej", message)
 
 
 @unittest.skipUnless(shutil.which("patch"), "patch not installed")

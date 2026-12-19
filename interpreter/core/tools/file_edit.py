@@ -833,10 +833,12 @@ def run_patch(target, code):
 def _raise_patch_failure(result, diff, target, reject=""):
     """Turn a patch failure into a message that names the likely mistake."""
     output = _subprocess_text(result)
-    # patch always says it is "saving rejects to file X.rej", but the reject is
-    # removed immediately afterwards. Left in place, the message points at a
-    # file that does not exist.
-    output = re.sub(r"\s*-- saving rejects to file \S+", "", output).strip()
+    # GNU and BSD patch both report where the reject is saved, but with
+    # different wording: GNU prints "-- saving rejects to file X.rej", while
+    # BSD/macOS prints "--saving rejects to X.rej". The reject is removed
+    # immediately afterwards; left in place, the message points at a file that
+    # does not exist.
+    output = re.sub(r"\s*--\s*saving rejects to (?:file )?\S+", "", output).strip()
 
     # The `*** Begin Patch` / `*** Update File:` envelope is a different
     # tool's format. patch cannot read it and says only "Only garbage was
@@ -849,7 +851,9 @@ def _raise_patch_failure(result, diff, target, reject=""):
             "Send a bare unified diff instead: '--- <file>' and '+++ <file>' header "
             "lines, then @@ hunks. No Begin/End Patch wrapper."
         )
-    if "FAILED" in output or "malformed patch" in output:
+    # GNU patch prints uppercase "FAILED"; BSD/macOS prints lowercase
+    # "hunks failed". Match both, plus the shared "malformed patch" wording.
+    if re.search(r"failed|malformed patch", output, re.IGNORECASE):
         thin = _hunks_missing_trailing_context(diff)
         if thin and _context_lines_present(target, diff):
             listed = ", ".join(str(n) for n in thin)
