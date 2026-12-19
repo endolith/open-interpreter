@@ -5399,3 +5399,32 @@ def test_streaming_save_re_reserves_when_symlinked_history_retargets(
     assert seen == {"a_sentinel": False, "b_sentinel": True}
     assert list(dir_a.glob("*.reserve")) == []
     assert list(dir_b.glob("*.reserve")) == []
+
+
+def test_title_transcript_honors_template_without_content_placeholder():
+    """Title text respects user templates that withhold raw content."""
+    oi = OpenInterpreter(conversation_history=True, offline=False)
+    oi.messages = [
+        {"role": "user", "type": "message", "content": "private first"},
+        {"role": "assistant", "type": "message", "content": "reply"},
+        {"role": "user", "type": "message", "content": "private second"},
+    ]
+    oi.user_message_template = "[message withheld]"
+
+    oi.always_apply_user_message_template = True
+    assert oi._conversation_auto_title_transcript() == (
+        "User: [message withheld]\n\n"
+        "Assistant: reply\n\n"
+        "User: [message withheld]"
+    )
+
+    oi.always_apply_user_message_template = False
+    assert oi._conversation_auto_title_transcript() == (
+        "User: private first\n\n"
+        "Assistant: reply\n\n"
+        "User: [message withheld]"
+    )
+
+    oi.user_message_template = "Title prompt wrapper: {content}"
+    assert "private first" in oi._conversation_auto_title_transcript()
+    assert "private second" in oi._conversation_auto_title_transcript()

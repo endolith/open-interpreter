@@ -572,19 +572,45 @@ class OpenInterpreter:
             return text[:cap] + "\n[…truncated…]"
         return text
 
+    def _conversation_title_user_content(self, content, is_last_user):
+        """Apply a withholding user template as ordinary message conversion does.
+
+        Titles bypass prompt wrappers that contain ``{content}`` so a profile's
+        code-snippet instruction cannot turn the title into code. A template
+        without that placeholder omits the raw user text entirely in ordinary
+        requests, so title transcripts must honor that data-handling boundary
+        for the same messages the template applies to.
+        """
+        template = self.user_message_template
+        if "{content}" in template:
+            return content
+        if is_last_user or self.always_apply_user_message_template:
+            return template
+        return content
+
     def _conversation_auto_title_transcript(self, total_char_cap=None, messages=None):
         """Ordered User:/Assistant: turns; skips terminal-injected user alerts only."""
         source_messages = self.messages if messages is None else messages
+        user_indices = [
+            index
+            for index, message in enumerate(source_messages)
+            if self._is_user_message_for_conversation_title(message)
+        ]
+        last_user_index = user_indices[-1] if user_indices else None
         lines = []
-        for m in source_messages:
+        for index, m in enumerate(source_messages):
             label = None
+            content = m.get("content")
             if self._is_user_message_for_conversation_title(m):
                 label = "User"
+                content = self._conversation_title_user_content(
+                    content, index == last_user_index
+                )
             elif self._is_assistant_message_for_conversation_title(m):
                 label = "Assistant"
             else:
                 continue
-            clipped = self._clip_conversation_title_text(m["content"])
+            clipped = self._clip_conversation_title_text(content)
             lines.append(f"{label}: {clipped}")
         body = "\n\n".join(lines)
         cap = (
