@@ -6,7 +6,11 @@ from unittest import mock
 import pytest
 
 from interpreter import OpenInterpreter
-from interpreter.core.respond import _pending_code_message, respond
+from interpreter.core.respond import (
+    ResponseWriteTracker,
+    _pending_code_message,
+    respond,
+)
 from tests.helpers import ObservingRLock
 
 
@@ -1145,6 +1149,7 @@ def test_pre_execution_sync_launch_blocks_reset_until_request_finishes():
         response_cancelled=False, response_failed=False, response_incomplete=False
     )
     interpreter._conversation_owner = owner
+    interpreter._conversation_reset_locked = lambda previous_lifecycle: None
     interpreter.reset = lambda: OpenInterpreter.reset(interpreter)
     entered = threading.Event()
     release = threading.Event()
@@ -1178,10 +1183,13 @@ def test_pre_execution_sync_launch_blocks_reset_until_request_finishes():
     worker.start()
     assert entered.wait(2)
     reset_done = threading.Event()
+    reset_errors = []
 
     def reset():
         try:
             interpreter.reset()
+        except BaseException as exc:
+            reset_errors.append(exc)
         finally:
             reset_done.set()
 
@@ -1194,6 +1202,7 @@ def test_pre_execution_sync_launch_blocks_reset_until_request_finishes():
     reset_thread.join(2)
 
     assert errors == []
+    assert reset_errors == []
     assert reset_done.is_set()
     assert interpreter._conversation_owner is None
 
@@ -1213,6 +1222,7 @@ def test_post_execution_sync_applies_snapshot_atomically_against_reset():
         response_cancelled=False, response_failed=False, response_incomplete=False
     )
     interpreter._conversation_owner = owner
+    interpreter._conversation_reset_locked = lambda previous_lifecycle: None
     interpreter.reset = lambda: OpenInterpreter.reset(interpreter)
     loaded = threading.Event()
     allow_load = threading.Event()
@@ -1255,10 +1265,13 @@ def test_post_execution_sync_applies_snapshot_atomically_against_reset():
     worker.start()
     assert loaded.wait(2)
     reset_done = threading.Event()
+    reset_errors = []
 
     def reset():
         try:
             interpreter.reset()
+        except BaseException as exc:
+            reset_errors.append(exc)
         finally:
             reset_done.set()
 
@@ -1271,6 +1284,7 @@ def test_post_execution_sync_applies_snapshot_atomically_against_reset():
     reset_thread.join(2)
 
     assert errors == []
+    assert reset_errors == []
     assert reset_done.is_set()
     assert interpreter._conversation_owner is None
 
@@ -1908,3 +1922,246 @@ def test_provider_failure_removes_partial_reply_after_command_pop_shifts_transcr
 
     assert interpreter.messages == [user]
     assert interpreter.messages[0] is user
+
+@pytest.mark.parametrize("stop_at", ["output", "active_line"])
+def test_closing_respond_at_execution_output_propagates_generator_exit(stop_at):
+    """Closing on script output or final active_line propagates GeneratorExit cleanly."""
+    interpreter = _code_interpreter()
+    generator = respond(interpreter)
+    reached = False
+    for chunk in generator:
+        if stop_at == "output" and chunk.get("content") == "42":
+            reached = True
+            break
+        if stop_at == "active_line" and chunk.get("format") == "active_line":
+            reached = True
+            break
+    assert reached, f"respond() never yielded the requested {stop_at} chunk"
+    generator.close()
+
+def test_provider_failure_preserves_overlapping_response_reply():
+    """Rollback removes only the failed attempt's stored output."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    user = {"role": "user", "type": "message", "content": "shared prompt"}
+    overlapping_reply = {
+        "role": "assistant",
+        "type": "message",
+        "content": "another response's reply",
+    }
+    interpreter.messages = [user]
+
+    def run(_messages):
+        yield {"type": "message", "content": "failed partial"}
+        interpreter.messages.append(overlapping_reply)
+        raise RuntimeError("provider failed after overlap")
+        yield
+
+    interpreter.llm.run = run
+    with pytest.raises(RuntimeError, match="provider failed after overlap"):
+        list(interpreter._respond_and_store())
+
+    assert interpreter.messages == [user, overlapping_reply]
+    assert interpreter.messages[0] is user
+    assert interpreter.messages[1] is overlapping_reply
+
+
+def test_pending_code_message_ignores_trailing_reasoning_and_non_code_messages():
+    """Only a code block, possibly followed by reasoning-only text, is pending."""
+    assert _pending_code_message([]) is None
+    code = {"role": "assistant", "type": "code", "content": "1+1"}
+    reasoning = {
+        "role": "assistant",
+        "type": "message",
+        "content": "",
+        "reasoning_content": "thinking",
+    }
+    assert _pending_code_message([code, reasoning]) is code
+    assert _pending_code_message([{"role": "user", "type": "message", "content": "hi"}]) is None
+
+
+def test_response_write_tracker_restores_only_its_own_mutations():
+    """Rollback snapshots modified messages and removes only attempt-created ones."""
+    tracker = ResponseWriteTracker()
+    original = {"role": "assistant", "type": "message", "content": "before"}
+    tracker.message_modified(original)
+    original["content"] = "partial"
+    tracker.message_modified(original)
+    assert len(tracker._originals) == 1
+
+    opaque = object()
+    tracker.message_modified(opaque)
+    created = {"role": "assistant", "type": "message", "content": "new"}
+    tracker.message_created(created)
+    tracker.message_modified(created)
+
+    transcript = [original, opaque, created]
+    tracker.undo(transcript)
+
+    assert original == {
+        "role": "assistant",
+        "type": "message",
+        "content": "before",
+    }
+    assert transcript == [original, opaque]
+
+
+def test_response_write_tracker_does_not_restore_opaque_snapshot():
+    """Non-dict originals are left untouched by shallow rollback."""
+    tracker = ResponseWriteTracker()
+    message = "opaque"
+    tracker.message_modified(message)
+    transcript = [message]
+    tracker.undo(transcript)
+    assert transcript == [message]
+
+
+def test_response_write_tracker_preserves_interleaved_overlapping_append():
+    """Undo removes only the tracked slice even when another writer extends it."""
+    message = {"role": "assistant", "type": "message", "content": "B1"}
+    transcript = [message]
+    tracker = ResponseWriteTracker()
+    tracker.message_appended(message, "content", len(message["content"]), "A2")
+    message["content"] += "A2"
+    message["content"] += "B2"
+    assert message["content"] == "B1A2B2"
+
+    tracker.undo(transcript)
+
+    assert message["content"] == "B1B2"
+    assert transcript == [message]
+
+
+def test_response_write_tracker_commit_protects_completed_request_output():
+    """A request committed before the next provider call is not rolled back later."""
+    user = {"role": "user", "type": "message", "content": "hi"}
+    completed = {"role": "assistant", "type": "message", "content": "code"}
+    next_reply = {"role": "assistant", "type": "message", "content": "partial"}
+    transcript = [user, completed]
+    tracker = ResponseWriteTracker()
+    tracker.message_appended(next_reply, "content", 0, "partial")
+    transcript.append(next_reply)
+    tracker.commit_request()
+
+    tracker.undo(transcript)
+
+    assert transcript == [user, completed, {"role": "assistant", "type": "message", "content": "partial"}]
+
+
+def test_provider_failure_after_completed_execution_keeps_code_and_output():
+    """Per-request journaling preserves completed code/output when the next provider fails."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.auto_run = True
+    interpreter.messages = [
+        {"role": "user", "type": "message", "content": "run it"},
+    ]
+    calls = {"n": 0}
+
+    def run(messages):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            yield {"type": "code", "format": "python", "content": "1+1"}
+            return
+        yield {"type": "message", "content": "partial continuation"}
+        raise RuntimeError("provider request failed after completed execution")
+
+    def computer_run(lang, code_to_run, **kwargs):
+        yield {"type": "console", "format": "output", "content": "42"}
+
+    interpreter.computer.run = computer_run
+    interpreter.llm.run = run
+    with pytest.raises(
+        RuntimeError, match="provider request failed after completed execution"
+    ):
+        list(interpreter._respond_and_store())
+
+    assert calls["n"] == 2
+    assert interpreter.messages[0]["content"] == "run it"
+    assert any(
+        message.get("role") == "assistant"
+        and message.get("type") == "code"
+        and message.get("content") == "1+1"
+        for message in interpreter.messages
+    )
+    assert any(
+        message.get("role") == "computer"
+        and message.get("content") == "42"
+        for message in interpreter.messages
+    )
+    assert not any(
+        message.get("content") == "partial continuation"
+        for message in interpreter.messages
+    )
+
+
+def test_response_write_tracker_does_not_delete_shifted_foreign_text():
+    """Rollback preserves another writer's text when its recorded offset shifted."""
+    message = {"role": "assistant", "type": "message", "content": "Xz"}
+    transcript = [message]
+    first = ResponseWriteTracker()
+    first.message_appended(message, "content", 2, "aa")
+    message["content"] += "aa"
+    second = ResponseWriteTracker()
+    second.message_appended(message, "content", 4, "X")
+    message["content"] += "X"
+    assert message["content"] == "XzaaX"
+
+    first.undo(transcript)
+    assert message["content"] == "XzX"
+
+    second.undo(transcript)
+    assert message["content"] == "XzX"
+    assert transcript == [message]
+
+
+def test_provider_failure_rolls_back_replaced_compacted_transcript():
+    """Rollback removes failed output from the live transcript after list replacement."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    user = {"role": "user", "type": "message", "content": "hello"}
+    interpreter.messages = [user]
+
+    def run(_messages):
+        yield {"type": "message", "content": "partial"}
+        interpreter.messages = list(interpreter.messages)
+        raise RuntimeError("failed after compaction")
+        yield
+
+    interpreter.llm.run = run
+    with pytest.raises(RuntimeError, match="failed after compaction"):
+        list(interpreter._respond_and_store())
+
+    assert interpreter.messages == [user]
+    assert interpreter.messages[0] is user
+    assert all(message.get("content") != "partial" for message in interpreter.messages)
+
+
+def test_response_write_tracker_handles_legacy_and_missing_operations():
+    """Undo safely skips non-dict targets and ignores writes created by this request."""
+    tracker = ResponseWriteTracker()
+    created = {"role": "assistant", "type": "message", "content": "new"}
+    tracker.message_created(created)
+    tracker.message_appended(created, "content", 3, "ignored")
+    tracker.message_replaced(created, "content", "old", "ignored")
+    tracker.message_appended("not-a-message", "content", 0, "text")
+    tracker.message_replaced("not-a-message", "content", "old", "new")
+    transcript = ["not-a-message", created]
+    tracker.undo(transcript)
+    assert transcript == ["not-a-message"]
+    assert created["content"] == "new"
+
+
+def test_response_write_tracker_undoes_appends_replaces_and_snapshots():
+    """Undo restores exact appended spans, replaced prefixes, and snapshot originals."""
+    tracker = ResponseWriteTracker()
+    appended = {"role": "assistant", "content": "prefix!"}
+    tracker.message_appended(appended, "content", 6, "!")
+    replaced = {"role": "assistant", "content": "new tail"}
+    tracker.message_replaced(replaced, "content", "old", "new")
+    modified = {"role": "assistant", "content": "before"}
+    tracker.message_modified(modified)
+    modified["content"] = "after"
+
+    tracker.undo([appended, replaced, modified])
+
+    assert appended["content"] == "prefix"
+    assert replaced["content"] == "old tail"
+    assert modified["content"] == "before"

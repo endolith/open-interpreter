@@ -1,12 +1,85 @@
 import os
 import queue
 import re
+import shlex
 import subprocess
 import tempfile
 import threading
 import time
 import traceback
 from .subprocess_language import SubprocessLanguage
+
+def _create_java_staging_directory():
+    """Create a private workdir whose absolute path is one classpath entry."""
+    candidates = []
+    for name in ("TMPDIR", "TEMP", "TMP"):
+        value = os.environ.get(name)
+        if value:
+            candidates.append(value)
+    try:
+        candidates.append(tempfile.gettempdir())
+    except Exception:
+        pass
+    if os.name != "nt":
+        candidates.append("/tmp")
+    try:
+        candidates.append(os.getcwd())
+    except OSError:
+        pass
+
+    seen = set()
+    last_error = None
+    for candidate in candidates:
+        try:
+            absolute = os.path.abspath(candidate)
+        except OSError:
+            continue
+        if absolute in seen or os.pathsep in absolute:
+            continue
+        seen.add(absolute)
+        try:
+            directory = tempfile.TemporaryDirectory(
+                prefix="oi-java-", dir=absolute
+            )
+        except OSError as error:
+            last_error = error
+            continue
+        if os.pathsep not in os.path.abspath(directory.name):
+            return directory
+        directory.cleanup()
+    # Preserve the legacy TemporaryDirectory error/fallback path when none of
+    # the usual writable locations can provide a representable classpath.
+    if last_error is not None:
+        raise last_error
+    return tempfile.TemporaryDirectory(prefix="oi-java-")
+
+
+
+def _effective_launcher_classpath():
+    """Return the classpath the Java launcher would use before our -cp flag."""
+    options = os.environ.get("JDK_JAVA_OPTIONS")
+    if options:
+        try:
+            tokens = shlex.split(options)
+        except ValueError:
+            tokens = options.split()
+        override = None
+        index = 0
+        while index < len(tokens):
+            token = tokens[index]
+            if token in ("-cp", "-classpath", "--class-path"):
+                if index + 1 < len(tokens):
+                    override = tokens[index + 1]
+                    index += 1
+            elif token.startswith(("-cp", "-classpath=", "--class-path=")):
+                if token.startswith("-cp"):
+                    override = token[3:]
+                else:
+                    override = token.split("=", 1)[1]
+            index += 1
+        if override is not None:
+            return override
+    return os.environ.get("CLASSPATH") or os.curdir
 
 class Java(SubprocessLanguage):
     file_extension = "java"
@@ -40,7 +113,7 @@ class Java(SubprocessLanguage):
     def _run(self, code, admission):
         workdir = None
 
-        def start_process(cmd):
+        def start_process(cmd, *, activate=False):
             if admission is None:
                 return subprocess.Popen(
                     cmd,
@@ -58,7 +131,12 @@ class Java(SubprocessLanguage):
                     text=True
                 )
 
-            if not admission.dispatch(spawn):
+            admitted = (
+                admission.dispatch(spawn)
+                if activate
+                else admission.run_if_current(spawn)
+            )
+            if not admitted:
                 return None
             return started["process"]
 
@@ -79,7 +157,7 @@ class Java(SubprocessLanguage):
             def stage_source():
                 # Each run gets its own directory so a rejected or overlapping
                 # run can only ever clean up files it created itself.
-                directory = tempfile.TemporaryDirectory(prefix="oi-java-")
+                directory = _create_java_staging_directory()
                 staged["workdir"] = directory
                 source_path = os.path.join(directory.name, f"{class_name}.java")
                 with open(source_path, "w", newline='\n') as file:
@@ -88,7 +166,7 @@ class Java(SubprocessLanguage):
 
             if admission is None:
                 stage_source()
-            elif not admission.dispatch(stage_source):
+            elif not admission.run_if_current(stage_source):
                 return
             workdir = staged["workdir"]
             source_path = staged["source"]
@@ -110,9 +188,13 @@ class Java(SubprocessLanguage):
                 }
                 return
 
-            # Run the compiled Java code
+            # Run the compiled Java code. Only this launch activates the run
+            # token; staging and compilation stay revocable until the JVM starts.
+            classpath = os.pathsep.join(
+                [workdir.name, _effective_launcher_classpath()]
+            )
             run_process = start_process(
-                ["java", "-cp", workdir.name, class_name]
+                ["java", "-cp", classpath, class_name], activate=True
             )
             if run_process is None:
                 return

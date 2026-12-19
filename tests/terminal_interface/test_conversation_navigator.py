@@ -172,6 +172,9 @@ def test_conversation_navigator_waits_for_the_conversation_lock(tmp_path):
             assert holding.is_set()
             # The load takes the same lock, so it cannot land before the rename.
             assert navigator.is_alive()
+            assert interpreter.messages == []
+            assert interpreter.conversation_filename is None
+            interpreter.chat.assert_not_called()
         finally:
             release.set()
         holder.join(5)
@@ -213,23 +216,12 @@ def test_open_folder_windows():
     reason="Windows denies replacing a file that is open, so this race cannot be simulated",
 )
 def test_conversation_navigator_records_the_identity_of_the_file_it_read(tmp_path):
-    """Identity must come from the opened handle, not the path after loading.
-
-    Another process can replace the JSON while it is being read. Taking the
-    identity from the path afterwards would record the replacement file, and
-    the next save would then write over the conversation that just landed
-    there.
-
-    Windows refuses to replace a file that is still open, so the swap in the
-    middle of the read cannot happen there and the test is skipped; the
-    handle-derived identity is exercised by the normal load test instead.
-    """
+    """A regular file that replaces the selection during the read causes a refresh."""
     conv_dir = tmp_path / "conversations"
     conv_dir.mkdir()
     path = conv_dir / "test_chat__2024.json"
     messages = [{"role": "user", "type": "message", "content": "hi"}]
     path.write_text(json.dumps(messages))
-    read_stat = os.stat(path)
 
     interpreter = SimpleNamespace(
         display_message=mock.Mock(),
@@ -239,7 +231,7 @@ def test_conversation_navigator_records_the_identity_of_the_file_it_read(tmp_pat
         _conversation_title_upgraded=False,
         _conversation_lock=threading.RLock(),
     )
-
+    prompts = iter([{"name": "test chat... (2024)"}, None])
     real_load = json.load
 
     def load_then_replace(handle):
@@ -252,28 +244,22 @@ def test_conversation_navigator_records_the_identity_of_the_file_it_read(tmp_pat
     with mock.patch(
         "interpreter.terminal_interface.conversation_navigator.get_storage_path",
         return_value=str(conv_dir),
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.inquirer.prompt",
+        side_effect=lambda _questions: next(prompts),
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.render_past_conversation"
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.json.load",
+        side_effect=load_then_replace,
     ):
-        with mock.patch(
-            "interpreter.terminal_interface.conversation_navigator.inquirer.prompt",
-            return_value={"name": "test chat... (2024)"},
-        ):
-            with mock.patch(
-                "interpreter.terminal_interface.conversation_navigator.render_past_conversation"
-            ):
-                with mock.patch(
-                    "interpreter.terminal_interface.conversation_navigator.json.load",
-                    side_effect=load_then_replace,
-                ):
-                    conversation_navigator(interpreter)
+        conversation_navigator(interpreter)
 
-    current = os.stat(path)
-    assert interpreter._conversation_file_identity == (
-        read_stat.st_dev,
-        read_stat.st_ino,
-    )
-    assert interpreter._conversation_file_identity != (
-        current.st_dev,
-        current.st_ino,
+    interpreter.chat.assert_not_called()
+    assert interpreter.messages == []
+    assert any(
+        "changed after it was listed" in call.args[0]
+        for call in interpreter.display_message.call_args_list
     )
 
 
@@ -344,12 +330,15 @@ def test_conversation_navigator_skips_entries_renamed_during_sort(tmp_path):
         _conversation_title_upgraded=False,
         _conversation_lock=threading.RLock(),
     )
-    real_getmtime = os.path.getmtime
+    real_lstat = os.lstat
+    disappeared = {"raised": False}
 
-    def getmtime_with_race(path):
-        if path == str(gone):
+    def lstat_with_race(path):
+        if path == str(gone) and not disappeared["raised"]:
+            disappeared["raised"] = True
+            gone.unlink()
             raise FileNotFoundError(path)
-        return real_getmtime(path)
+        return real_lstat(path)
 
     with mock.patch(
         "interpreter.terminal_interface.conversation_navigator.get_storage_path",
@@ -357,15 +346,20 @@ def test_conversation_navigator_skips_entries_renamed_during_sort(tmp_path):
     ), mock.patch(
         "interpreter.terminal_interface.conversation_navigator.inquirer.prompt",
         return_value={"name": "kept... (2024)"},
-    ), mock.patch(
+    ) as prompt, mock.patch(
         "interpreter.terminal_interface.conversation_navigator.render_past_conversation"
     ), mock.patch(
-        "interpreter.terminal_interface.conversation_navigator.os.path.getmtime",
-        side_effect=getmtime_with_race,
+        "interpreter.terminal_interface.conversation_navigator.os.lstat",
+        side_effect=lstat_with_race,
     ):
         conversation_navigator(interpreter)
 
+    assert disappeared["raised"]
+    choices = prompt.call_args.args[0][0].choices
+    assert "kept... (2024)" in choices
+    assert "gone... (2024)" not in choices
     assert interpreter.messages == messages
+    interpreter.chat.assert_called_once()
 
 
 def test_conversation_navigator_uses_configured_history_path(tmp_path):
@@ -1138,6 +1132,12 @@ def test_conversation_navigator_rejects_symlink_inserted_during_read(tmp_path):
     interpreter = _navigator_interpreter()
     prompts = iter([{"name": "chat... (2024)"}, None])
     real_load = json.load
+    probe = conv_dir / "symlink-probe"
+    try:
+        probe.symlink_to(other)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unavailable on this platform")
+    probe.unlink()
 
     def load_then_symlink(handle):
         loaded = real_load(handle)
@@ -1198,6 +1198,8 @@ def test_conversation_navigator_refreshes_when_file_vanishes_during_read(tmp_pat
 
 def test_conversation_navigator_refreshes_when_file_removed_after_read(tmp_path):
     """A rename after the open handle was read must refresh, not adopt the old name."""
+    if os.name == "nt":
+        pytest.skip("Windows refuses to unlink a file while the read handle is open")
     conv_dir = tmp_path / "conversations"
     conv_dir.mkdir()
     path = conv_dir / "chat__2024.json"
@@ -1229,6 +1231,186 @@ def test_conversation_navigator_refreshes_when_file_removed_after_read(tmp_path)
 
     assert any(
         "moved or renamed" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
+    interpreter.chat.assert_not_called()
+
+
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason=r"Win32 resolves missing\.. lexically instead of rejecting traversal",
+)
+def test_conversation_navigator_rejects_non_traversable_history_path(tmp_path, capsys):
+    """A history spelling traversable only after lexical normalization is rejected."""
+    conv_dir = tmp_path / "history"
+    conv_dir.mkdir()
+    (conv_dir / "chat__2024.json").write_text("[]")
+    configured = f"{conv_dir}{os.sep}missing{os.sep}.."
+    interpreter = _navigator_interpreter()
+
+    with mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.get_storage_path",
+        return_value=configured,
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.inquirer.prompt"
+    ) as prompt:
+        conversation_navigator(interpreter)
+
+    prompt.assert_not_called()
+    interpreter.chat.assert_not_called()
+    assert "No conversations found" in capsys.readouterr().out
+
+
+def test_conversation_navigator_refreshes_when_file_changes_during_render(tmp_path):
+    """A rename during message rendering refreshes the menu and loads the new name."""
+    conv_dir = tmp_path / "conversations"
+    conv_dir.mkdir()
+    path = conv_dir / "chat__2024.json"
+    renamed = conv_dir / "renamed__2024.json"
+    messages = [{"role": "user", "type": "message", "content": "hi"}]
+    path.write_text(json.dumps(messages))
+    interpreter = _navigator_interpreter()
+    prompts = iter([{"name": "chat... (2024)"}, {"name": "renamed... (2024)"}])
+    rename_attempted = False
+
+    def rename_during_render(_messages):
+        nonlocal rename_attempted
+        if not rename_attempted:
+            rename_attempted = True
+            os.replace(path, renamed)
+
+    with mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.get_storage_path",
+        return_value=str(conv_dir),
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.inquirer.prompt",
+        side_effect=lambda _questions: next(prompts),
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.render_past_conversation",
+        side_effect=rename_during_render,
+    ):
+        conversation_navigator(interpreter)
+
+    assert any(
+        "moved or renamed while it was being loaded" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
+    assert interpreter.messages == messages
+    assert interpreter.conversation_filename == renamed.name
+    interpreter.chat.assert_called_once()
+
+
+def test_conversation_navigator_invalidates_pending_runs_on_adoption(tmp_path):
+    """Adopting a conversation invalidates prepared runs under its locks."""
+    conv_dir = tmp_path / "conversations"
+    conv_dir.mkdir()
+    messages = [{"role": "user", "type": "message", "content": "hi"}]
+    (conv_dir / "chat__2024.json").write_text(json.dumps(messages))
+    interpreter = _navigator_interpreter()
+    conversation_lock = ObservingRLock()
+    interpreter._conversation_lock = conversation_lock
+    terminal_lock = ObservingRLock()
+    lock_checks = []
+
+    def invalidate():
+        lock_checks.append(
+            (
+                conversation_lock._owner == threading.get_ident(),
+                terminal_lock._owner == threading.get_ident(),
+            )
+        )
+
+    terminal = SimpleNamespace(
+        _run_lock=terminal_lock,
+        invalidate_conversation_runs=mock.Mock(side_effect=invalidate),
+    )
+    interpreter.computer = SimpleNamespace(terminal=terminal)
+
+    with mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.get_storage_path",
+        return_value=str(conv_dir),
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.inquirer.prompt",
+        return_value={"name": "chat... (2024)"},
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.render_past_conversation"
+    ):
+        conversation_navigator(interpreter)
+
+    assert lock_checks == [(True, True)]
+    assert interpreter.messages == messages
+
+
+def test_conversation_navigator_rejects_symlink_swapped_during_render(tmp_path):
+    """A path replaced by a symlink before adoption is rejected as such."""
+    conv_dir = tmp_path / "conversations"
+    conv_dir.mkdir()
+    path = conv_dir / "chat__2024.json"
+    path.write_text(json.dumps([{"role": "user", "type": "message", "content": "hi"}]))
+    other = tmp_path / "target.json"
+    other.write_text(json.dumps([{"role": "user", "type": "message", "content": "bad"}]))
+    interpreter = _navigator_interpreter()
+    prompts = iter([{"name": "chat... (2024)"}, None])
+    swapped = False
+
+    def swap_during_render(_messages):
+        nonlocal swapped
+        if not swapped:
+            swapped = True
+            path.unlink()
+            path.symlink_to(other)
+
+    with mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.get_storage_path",
+        return_value=str(conv_dir),
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.inquirer.prompt",
+        side_effect=lambda _questions: next(prompts),
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.render_past_conversation",
+        side_effect=swap_during_render,
+    ):
+        conversation_navigator(interpreter)
+
+    assert any(
+        "symbolic link" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
+    interpreter.chat.assert_not_called()
+
+
+def test_conversation_navigator_rejects_replaced_file_during_render(tmp_path):
+    """A selected regular file replaced by another inode is not adopted."""
+    conv_dir = tmp_path / "conversations"
+    conv_dir.mkdir()
+    path = conv_dir / "chat__2024.json"
+    path.write_text(json.dumps([{"role": "user", "type": "message", "content": "hi"}]))
+    replacement = conv_dir / "replacement.json"
+    replacement.write_text(json.dumps([{"role": "user", "type": "message", "content": "new"}]))
+    interpreter = _navigator_interpreter()
+    prompts = iter([{"name": "chat... (2024)"}, None])
+    swapped = False
+
+    def swap_during_render(_messages):
+        nonlocal swapped
+        if not swapped:
+            swapped = True
+            os.replace(replacement, path)
+
+    with mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.get_storage_path",
+        return_value=str(conv_dir),
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.inquirer.prompt",
+        side_effect=lambda _questions: next(prompts),
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.render_past_conversation",
+        side_effect=swap_during_render,
+    ):
+        conversation_navigator(interpreter)
+
+    assert any(
+        "changed while it was being loaded" in call.args[0]
         for call in interpreter.display_message.call_args_list
     )
     interpreter.chat.assert_not_called()
