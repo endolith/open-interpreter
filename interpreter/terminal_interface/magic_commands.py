@@ -197,66 +197,71 @@ def handle_save_message(self, json_path):
             "different path."
         )
         return
-    reservation_content = getattr(reservation_path, "content", None)
-    if reservation_content is None:
-        reservation_content = getattr(
-            self, "_reservation_file_content", lambda _path: None
-        )(reservation_path)
+    reservation_content = None
     temp_path = None
     try:
-        fd, temp_path = tempfile.mkstemp(
-            prefix=".tmp-",
-            suffix=".tmp",
-            dir=tempfile_directory(export_directory),
-        )
+        reservation_content = getattr(reservation_path, "content", None)
+        if reservation_content is None:
+            reservation_content = getattr(
+                self, "_reservation_file_content", lambda _path: None
+            )(reservation_path)
         try:
-            file_obj = os.fdopen(fd, "w", encoding="utf-8")
-        except BaseException:
-            os.close(fd)
-            raise
-        with file_obj as f:
-            json.dump(self.messages, f, indent=2)
-            temp_stat = os.fstat(f.fileno())
-        file_identity = (temp_stat.st_dev, temp_stat.st_ino)
-        existing_stat = None
-        existing_identity = None
-        if os.path.lexists(export_path):
-            existing_stat = os.stat(export_path)
-            existing_identity = (existing_stat.st_dev, existing_stat.st_ino)
-            if os.name != "nt" and not os.access(export_path, os.W_OK):
-                self.display_message(
-                    "> Export target is read-only; not overwriting it."
-                )
-                return
+            fd, temp_path = tempfile.mkstemp(
+                prefix=".tmp-",
+                suffix=".tmp",
+                dir=tempfile_directory(export_directory),
+            )
             try:
-                os.chmod(
-                    temp_path,
-                    replacement_file_mode(existing_stat, temp_stat),
-                )
-            except OSError:
-                pass
-        os.replace(temp_path, export_path)
-        temp_path = None
-        adopt = getattr(self, "_adopt_exported_conversation_identity", None)
-        if callable(adopt):
-            adopt(export_path, existing_identity, file_identity)
+                file_obj = os.fdopen(fd, "w", encoding="utf-8")
+            except BaseException:
+                os.close(fd)
+                raise
+            with file_obj as f:
+                json.dump(self.messages, f, indent=2)
+                temp_stat = os.fstat(f.fileno())
+            file_identity = (temp_stat.st_dev, temp_stat.st_ino)
+            existing_stat = None
+            existing_identity = None
+            if os.path.lexists(export_path):
+                existing_stat = os.stat(export_path)
+                existing_identity = (existing_stat.st_dev, existing_stat.st_ino)
+                if os.name != "nt" and not os.access(export_path, os.W_OK):
+                    self.display_message(
+                        "> Export target is read-only; not overwriting it."
+                    )
+                    return
+                try:
+                    os.chmod(
+                        temp_path,
+                        replacement_file_mode(existing_stat, temp_stat),
+                    )
+                except OSError:
+                    pass
+            os.replace(temp_path, export_path)
+            temp_path = None
+            adopt = getattr(self, "_adopt_exported_conversation_identity", None)
+            if callable(adopt):
+                adopt(export_path, existing_identity, file_identity)
+        finally:
+            if temp_path is not None and os.path.exists(temp_path):
+                try:
+                    os.unlink(temp_path)
+                except OSError:
+                    pass
     finally:
-        if temp_path is not None and os.path.exists(temp_path):
-            try:
-                os.unlink(temp_path)
-            except OSError:
-                pass
-        release = getattr(self, "_release_conversation_reservation", None)
-        if callable(release):
-            if reservation_content is not None:
-                owned_release = getattr(
-                    self, "_release_owned_conversation_reservation", None
-                )
-                if callable(owned_release):
-                    owned_release(reservation_path, reservation_content)
-                else:
-                    release(reservation_path)
+        if reservation_content is not None:
+            owned_release = getattr(
+                self, "_release_owned_conversation_reservation", None
+            )
+            if callable(owned_release):
+                owned_release(reservation_path, reservation_content)
             else:
+                release = getattr(self, "_release_conversation_reservation", None)
+                if callable(release):
+                    release(reservation_path)
+        else:
+            release = getattr(self, "_release_conversation_reservation", None)
+            if callable(release):
                 release(reservation_path)
 
     self.display_message(

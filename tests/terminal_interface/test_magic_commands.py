@@ -889,7 +889,7 @@ def test_save_message_ignores_temp_unlink_failure_after_replace_error(tmp_path):
     real_unlink = os.unlink
 
     def fail_temp_unlink(target, *args, **kwargs):
-        if ".tmp-" in str(target):
+        if os.path.basename(str(target)).startswith(".tmp-"):
             raise OSError("unlink failed")
         return real_unlink(target, *args, **kwargs)
 
@@ -900,6 +900,58 @@ def test_save_message_ignores_temp_unlink_failure_after_replace_error(tmp_path):
             magic_commands.handle_save_message(interpreter, str(path))
 
     assert not path.exists()
+    assert list(tmp_path.glob("*.reserve")) == []
+
+
+def test_save_message_releases_reservation_if_content_read_is_interrupted(tmp_path):
+    """Cleanup starts before reservation metadata is read, so Ctrl-C cannot leak it."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.conversation_history_path = str(tmp_path)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "saved"}]
+    real_reserve = interpreter._reserve_conversation_path
+    captured = {}
+
+    def reserve_as_plain_path(path):
+        reserved = real_reserve(path)
+        captured["reservation"] = str(reserved)
+        return str(reserved)
+
+    with mock.patch.object(
+        interpreter, "_reserve_conversation_path", side_effect=reserve_as_plain_path
+    ), mock.patch.object(
+        interpreter, "_reservation_file_content", side_effect=KeyboardInterrupt
+    ):
+        with pytest.raises(KeyboardInterrupt):
+            magic_commands.handle_save_message(
+                interpreter, str(tmp_path / "export.json")
+            )
+
+    assert not os.path.exists(captured["reservation"])
+
+
+def test_save_message_releases_reservation_if_temp_cleanup_is_interrupted(tmp_path):
+    """Ctrl-C while removing a failed temp file still releases the reservation."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.conversation_history_path = str(tmp_path)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "saved"}]
+    path = tmp_path / "export.json"
+    real_unlink = os.unlink
+
+    def interrupt_temp_cleanup(target, *args, **kwargs):
+        if os.path.basename(str(target)).startswith(".tmp-"):
+            raise KeyboardInterrupt
+        return real_unlink(target, *args, **kwargs)
+
+    with mock.patch.object(
+        magic_commands.os, "replace", side_effect=OSError("replace failed")
+    ), mock.patch.object(
+        magic_commands.os, "unlink", side_effect=interrupt_temp_cleanup
+    ):
+        with pytest.raises(KeyboardInterrupt):
+            magic_commands.handle_save_message(interpreter, str(path))
+
     assert list(tmp_path.glob("*.reserve")) == []
 
 

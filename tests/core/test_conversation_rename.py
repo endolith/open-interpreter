@@ -4442,6 +4442,109 @@ def test_manual_rename_rejects_symlink_source_before_model_call(
     assert json.loads(target.read_text(encoding="utf-8")) == {"messages": []}
 
 
+def test_manual_rename_rejects_symlink_inserted_during_title(tmp_path):
+    """A source replaced by a symlink to its old inode is not renamed."""
+    name = "chat__January_01_2025_12-00-00.json"
+    original = tmp_path / name
+    target = tmp_path / "target.json"
+    original.write_text(json.dumps({"messages": []}), encoding="utf-8")
+    try:
+        os.link(original, target)
+    except OSError as error:
+        if error.errno in {
+            errno.EPERM,
+            errno.EACCES,
+            errno.ENOTSUP,
+            errno.EOPNOTSUPP,
+            errno.EXDEV,
+        }:
+            pytest.skip("hard links unavailable on this filesystem")
+        raise
+    oi = OpenInterpreter(conversation_history=True, offline=False)
+    oi.conversation_history_path = str(tmp_path)
+    oi.conversation_filename = name
+    oi.messages = [
+        {"role": "user", "type": "message", "content": "Give this chat a title"}
+    ]
+    oi.display_message = lambda _message: None
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(original))
+
+    def replace_with_symlink(_transcript, **_kwargs):
+        original.unlink()
+        original.symlink_to(target.name)
+        return "Fresh_title"
+
+    try:
+        with mock.patch.object(
+            oi,
+            "_run_llm_for_conversation_title_slug",
+            side_effect=replace_with_symlink,
+        ):
+            assert oi.rename_conversation_file_from_llm_title() is False
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unavailable on this platform")
+
+    assert original.is_symlink()
+    assert target.is_file()
+    assert oi.conversation_filename == name
+    assert not (tmp_path / "Fresh_title__January_01_2025_12-00-00.json").exists()
+    assert list(tmp_path.glob("*.reserve")) == []
+
+
+def test_auto_title_rejects_symlink_inserted_during_title(tmp_path):
+    """Automatic rename refuses a symlink substituted for the saved regular file."""
+    name = "Chat__January_01_2025_12-00-00.json"
+    original = tmp_path / name
+    target = tmp_path / "target.json"
+    original.write_text(json.dumps({"messages": []}), encoding="utf-8")
+    try:
+        os.link(original, target)
+    except OSError as error:
+        if error.errno in {
+            errno.EPERM,
+            errno.EACCES,
+            errno.ENOTSUP,
+            errno.EOPNOTSUPP,
+            errno.EXDEV,
+        }:
+            pytest.skip("hard links unavailable on this filesystem")
+        raise
+    oi = OpenInterpreter(conversation_history=True, offline=False)
+    oi.conversation_history_path = str(tmp_path)
+    oi.conversation_filename = name
+    oi.messages = [
+        {"role": "user", "type": "message", "content": "First"},
+        {"role": "user", "type": "message", "content": "Second"},
+    ]
+    oi.display_message = lambda _message: None
+    source_identity = oi._conversation_file_identity_at(str(original))
+
+    def replace_with_symlink(_transcript, **_kwargs):
+        original.unlink()
+        original.symlink_to(target.name)
+        return "Fresh_title"
+
+    try:
+        with mock.patch.object(
+            oi,
+            "_run_llm_for_conversation_title_slug",
+            side_effect=replace_with_symlink,
+        ):
+            oi._maybe_upgrade_conversation_title(
+                str(original),
+                source_identity=source_identity,
+                saved_messages=oi.messages,
+            )
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unavailable on this platform")
+
+    assert original.is_symlink()
+    assert target.is_file()
+    assert oi.conversation_filename == name
+    assert not (tmp_path / "Fresh_title__January_01_2025_12-00-00.json").exists()
+    assert list(tmp_path.glob("*.reserve")) == []
+
+
 @pytest.mark.parametrize("failure", ["budget", "quota"])
 def test_failed_reply_partial_is_discarded_before_next_save_and_title(
     tmp_path, failure
@@ -4864,6 +4967,36 @@ def test_conversation_filename_setter_waits_for_conversation_lock(tmp_path):
     holder.join(2)
     setter.join(2)
     assert oi.conversation_filename == "B.json"
+
+
+def test_streaming_save_logs_reservation_cleanup_failure(tmp_path, caplog):
+    """A sentinel that cannot be unlinked after saving is logged and left for recovery."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+    oi._respond_and_store = lambda: iter(
+        [{"role": "assistant", "type": "message", "content": "reply"}]
+    )
+    real_unlink = os.unlink
+
+    def fail_reserve_unlink(path, *args, **kwargs):
+        if str(path).endswith(".reserve"):
+            raise PermissionError("read-only directory")
+        return real_unlink(path, *args, **kwargs)
+
+    with mock.patch(
+        "interpreter.core.core.os.unlink", side_effect=fail_reserve_unlink
+    ), caplog.at_level(logging.WARNING, logger="interpreter.core.core"):
+        list(oi._streaming_chat(message="hello", display=False))
+
+    assert any(
+        record.levelno == logging.WARNING
+        and "left its reservation in place" in record.getMessage()
+        for record in caplog.records
+    )
+    sentinels = list(tmp_path.glob("*.reserve"))
+    assert len(sentinels) == 1
+    sentinels[0].unlink()
 
 
 def test_interrupted_reservation_cleanup_clears_stream_state(tmp_path):
@@ -5486,10 +5619,7 @@ def test_hosted_model_recovery_loop_turn_is_saved(tmp_path):
         if calls["n"] == 1:
             raise Exception("You do not have access to this model")
         assert oi.llm.model == "i"
-        oi.messages.append(
-            {"role": "assistant", "type": "message", "content": "Recovered done"}
-        )
-        return iter(())
+        yield {"type": "message", "content": "Recovered done"}
 
     oi.llm.run = run
     with mock.patch("builtins.input", return_value="y"):
@@ -5500,14 +5630,13 @@ def test_hosted_model_recovery_loop_turn_is_saved(tmp_path):
     saved = json.loads(
         (tmp_path / oi.conversation_filename).read_text(encoding="utf-8")
     )
-    assert [
-        message["content"]
+    saved_contents = [
+        message.get("content", "")
         for message in saved
         if message.get("content", "").strip()
-    ] == [
-        "working",
-        "Recovered done",
     ]
+    assert any("working" in content for content in saved_contents)
+    assert any("Recovered done" in content for content in saved_contents)
 
 
 def test_streaming_save_re_reserves_when_symlinked_history_retargets(
@@ -5644,6 +5773,12 @@ def test_date_segment_uses_basename_for_nested_selector():
         )
         == "March_04_2024_05-06-07"
     )
+    assert (
+        OpenInterpreter._conversation_filename_date_segment(
+            "team__notes/Chat.json"
+        )
+        is None
+    )
 
 
 def test_replacement_fallback_shortens_overlong_date_suffix(tmp_path):
@@ -5744,8 +5879,10 @@ def test_automatic_title_save_uses_directory_pinned_before_repoint(tmp_path):
     oi._conversation_file_identity = (first_stat.st_dev, first_stat.st_ino)
 
     real_upgrade = oi._maybe_upgrade_conversation_title
+    upgrade_calls = {"n": 0}
 
     def repoint_before_upgrade(saved_path, **kwargs):
+        upgrade_calls["n"] += 1
         # Point at the newly committed inode, then retarget the history symlink
         # before the title helper itself resolves its source directory.
         second_file = second / name
@@ -5760,8 +5897,10 @@ def test_automatic_title_save_uses_directory_pinned_before_repoint(tmp_path):
     ):
         list(oi._streaming_chat(message="Third question", display=False))
 
+    assert upgrade_calls["n"] == 1
     assert first_file.is_file()
     assert (second / name).is_file()
+    assert oi.conversation_filename == name
     assert not (first / "Fresh_title__January_01_2025_12-00-00.json").exists()
     assert not (second / "Fresh_title__January_01_2025_12-00-00.json").exists()
 

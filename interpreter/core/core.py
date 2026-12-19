@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import socket
+import stat
 import tempfile
 import threading
 import time
@@ -793,6 +794,17 @@ class OpenInterpreter:
             return None
         return (st.st_dev, st.st_ino)
 
+    @staticmethod
+    def _conversation_regular_file_identity_at(path):
+        """Return a regular file's (device, inode) without following symlinks."""
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return None
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        return (st.st_dev, st.st_ino)
+
     def _conversation_filename_opening_words(self):
         """Return the sanitized opening words for a new history filename.
 
@@ -1232,7 +1244,12 @@ class OpenInterpreter:
             return False
         if self._reservation_file_content(reservation_path) != content:
             return False
-        return self._release_conversation_reservation(reservation_path) is None
+        error = self._release_conversation_reservation(reservation_path)
+        if error is not None:
+            logger.warning(
+                "Conversation save left its reservation in place: %s", error
+            )
+        return error is None
 
     def _run_llm_for_conversation_title_slug(self, transcript, announce=False):
         """Ask the model for a title slug; only %rename announces it.
@@ -1422,7 +1439,9 @@ class OpenInterpreter:
                             "generated; not renaming."
                         )
                         return False
-                    current_identity = self._conversation_file_identity_at(old_path)
+                    current_identity = self._conversation_regular_file_identity_at(
+                        old_path
+                    )
                     if current_identity != source_identity:
                         self.display_message(
                             "> The conversation file was replaced while its title "
@@ -1462,7 +1481,7 @@ class OpenInterpreter:
                         # then finish bookkeeping whether or not the move was
                         # already known to have committed.
                         if not committed and not os.path.lexists(old_path):
-                            moved_identity = self._conversation_file_identity_at(
+                            moved_identity = self._conversation_regular_file_identity_at(
                                 new_path
                             )
                             if moved_identity == source_identity:
@@ -1536,7 +1555,7 @@ class OpenInterpreter:
             # consuming the one-shot attempt while its stream changes state.
             if self._conversation_owner is not None:
                 return
-            current_identity = self._conversation_file_identity_at(final_path)
+            current_identity = self._conversation_regular_file_identity_at(final_path)
             if source_identity is not None and current_identity != source_identity:
                 return
             title_messages = self.messages if saved_messages is None else saved_messages
@@ -1625,8 +1644,8 @@ class OpenInterpreter:
                             return
                         if self.messages is not source_messages:
                             return
-                        current_identity = self._conversation_file_identity_at(
-                            final_path
+                        current_identity = (
+                            self._conversation_regular_file_identity_at(final_path)
                         )
                         if (
                             source_identity is not None
@@ -1652,8 +1671,10 @@ class OpenInterpreter:
                             # are held and adopt the committed name before
                             # propagating the interrupt.
                             if not committed and not os.path.lexists(final_path):
-                                moved_identity = self._conversation_file_identity_at(
-                                    new_path
+                                moved_identity = (
+                                    self._conversation_regular_file_identity_at(
+                                        new_path
+                                    )
                                 )
                                 if moved_identity == current_identity:
                                     self._set_conversation_filename(
@@ -2408,7 +2429,14 @@ class OpenInterpreter:
                                 reservation_path, reservation_content
                             )
                         else:
-                            self._release_conversation_reservation(reservation_path)
+                            release_error = self._release_conversation_reservation(
+                                reservation_path
+                            )
+                            if release_error is not None:
+                                logger.warning(
+                                    "Conversation save left its reservation in place: %s",
+                                    release_error,
+                                )
                     finally:
                         try:
                             for (
