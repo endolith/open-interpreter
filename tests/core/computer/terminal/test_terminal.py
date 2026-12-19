@@ -5,7 +5,13 @@ from unittest import mock
 
 import pytest
 
-from interpreter.core.computer.terminal.terminal import Terminal
+from interpreter.core.computer.terminal.terminal import (
+    Terminal,
+    _admitted_generator_start,
+    _LaunchGuard,
+    _PreparedRun,
+    _RunAdmission,
+)
 
 
 def test_get_language_by_name():
@@ -884,7 +890,7 @@ def test_initializer_flag_marks_completion_only_after_callback_returns():
     worker.join(2)
     assert not worker.is_alive()
     assert computer._has_imported_skills is True
-    assert terminal._initializing_flags == set()
+    assert terminal._initializing_flags == {}
 
 
 def test_revoked_initializer_clears_claim_and_successor_retries():
@@ -913,7 +919,7 @@ def test_revoked_initializer_clears_claim_and_successor_retries():
     worker.join(2)
     assert not worker.is_alive()
     assert computer._has_imported_skills is False
-    assert terminal._initializing_flags == set()
+    assert terminal._initializing_flags == {}
 
     new_runtime = SimpleNamespace(run=lambda code: iter(()), stop=mock.Mock(), terminate=mock.Mock())
     terminal._active_languages["python"] = new_runtime
@@ -950,3 +956,128 @@ def test_nested_initializer_request_does_not_recreate_terminated_runtime():
     assert terminal._active_languages == {}
     assert computer._has_imported_skills is False
     old_runtime.terminate.assert_called_once_with()
+
+
+def test_launch_guard_requires_parent_pending_token_and_active_runtime():
+    """Launch authorization fails for a stale parent or mismatched token/runtime."""
+    terminal = Terminal(computer=_bare_computer())
+    runtime = object()
+    token = object()
+    parent = _LaunchGuard(terminal, "x", runtime, "parent-token")
+    guard = _LaunchGuard(
+        terminal, "x", runtime, token, parent_guard=parent
+    )
+
+    assert not guard.is_current()
+
+    terminal._pending_run_tokens["x"] = {
+        token: runtime,
+        "parent-token": runtime,
+    }
+    terminal._active_languages["x"] = runtime
+    assert guard.is_current()
+
+    terminal._pending_run_tokens["x"].pop("parent-token")
+    assert not guard.is_current()
+
+    terminal._pending_run_tokens["x"] = {
+        token: runtime,
+        "parent-token": runtime,
+    }
+    terminal._pending_run_tokens["x"][token] = object()
+    assert not guard.is_current()
+    terminal._pending_run_tokens["x"][token] = runtime
+    terminal._active_languages["x"] = object()
+    assert not guard.is_current()
+
+
+def test_run_admission_guards_callbacks_until_active_dispatch():
+    """Prepared callbacks require pending ownership; active callbacks also require the token."""
+    terminal = Terminal(computer=_bare_computer())
+    runtime = object()
+    token = object()
+    admission = _RunAdmission(terminal, "x", runtime, token)
+    called = []
+
+    assert not admission.run_if_current(lambda: called.append("current"))
+    assert not admission.run_if_active(lambda: called.append("active"))
+    terminal._active_languages["x"] = runtime
+    terminal._pending_run_tokens["x"] = {token: runtime}
+    assert admission.run_if_current(lambda: called.append("current"))
+    assert not admission.run_if_active(lambda: called.append("active"))
+    terminal._active_run_tokens["x"] = token
+    assert admission.run_if_active(lambda: called.append("active"))
+    assert called == ["current", "active"]
+
+
+def test_run_admission_activation_preserves_current_ancestors_only():
+    """Dispatch supersedes unrelated pending tokens but keeps nested ancestors authorized."""
+    terminal = Terminal(computer=_bare_computer())
+    runtime = object()
+    parent_runtime = object()
+    other_runtime = object()
+    token = object()
+    parent_token = object()
+    other_token = object()
+    parent = _LaunchGuard(terminal, "x", parent_runtime, parent_token)
+    admission = _RunAdmission(
+        terminal, "x", runtime, token, parent_guard=parent
+    )
+    terminal._pending_run_tokens["x"] = {
+        token: runtime,
+        parent_token: parent_runtime,
+        other_token: other_runtime,
+    }
+
+    admission._activate_locked()
+
+    assert terminal._pending_run_tokens["x"] == {parent_token: parent_runtime}
+    assert terminal._active_run_tokens["x"] is token
+    assert admission._previous_run_token is None
+
+    terminal._pending_run_tokens["x"] = {token: runtime}
+    admission._activate_locked()
+    assert "x" not in terminal._pending_run_tokens
+    assert terminal._active_run_tokens["x"] is token
+
+
+def test_admitted_generator_skips_stale_start_and_activates_current_start():
+    """The lazy custom-run wrapper activates only a still-current first iteration."""
+    terminal = Terminal(computer=_bare_computer())
+    terminal._run_lock = threading.RLock()
+    events = []
+
+    class Admission:
+        current = False
+
+        def _is_current_locked(self):
+            return self.current
+
+        def _activate_locked(self):
+            events.append("activated")
+
+    generator = _admitted_generator_start(
+        (x for x in [1]), Admission(), terminal._run_lock
+    )
+    assert list(generator) == []
+
+    current = Admission()
+    current.current = True
+    generator = _admitted_generator_start((x for x in [1]), current, terminal._run_lock)
+    assert list(generator) == [1]
+    assert events == ["activated"]
+
+
+def test_prepared_run_discards_pending_token_on_destructor_failure():
+    """Destructor cleanup swallows revocation errors and close always cleans up."""
+    discarded = []
+    prepared = _PreparedRun((x for x in ()), lambda: discarded.append("discard"))
+    prepared.close()
+    assert discarded == ["discard"]
+
+    def fail():
+        raise RuntimeError("cleanup failed")
+
+    prepared = _PreparedRun((x for x in ()), fail)
+    prepared.__del__()
+    assert prepared._discard_pending is fail

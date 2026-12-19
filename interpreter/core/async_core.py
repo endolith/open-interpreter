@@ -43,7 +43,9 @@ except:
 
 
 complete_message = {"role": "server", "type": "status", "content": "complete"}
+cancelled_message = {"role": "server", "type": "status", "content": "cancelled"}
 _RESPOND_LIFECYCLE_UNSET = object()
+_ANY_WORKER = object()
 
 LOCAL_ORIGIN_HOSTS = frozenset({"127.0.0.1", "localhost", "[::1]"})
 
@@ -97,8 +99,11 @@ class AsyncInterpreter(OpenInterpreter):
         self.output_queue = None
         self.unsent_messages = deque()
         self._respond_iterator = None
+        self._respond_iterator_owner = None
         self._approval_event = threading.Event()
         self._approval_granted = False
+        self._approval_owner = None
+        self._confirmation_owner = None
         self.pending_confirmation = None
         self.pending_confirmation_digest = None
         self.id = os.getenv("INTERPRETER_ID", datetime.now().timestamp())
@@ -114,17 +119,49 @@ class AsyncInterpreter(OpenInterpreter):
         # For the 01. This lets the OAI compatible server accumulate context before responding.
         self.context_mode = False
 
-    def _clear_pending_confirmation(self):
+    def reset(self):
+        with self._conversation_lock:
+            active_worker = bool(
+                self.respond_thread is not None and self.respond_thread.is_alive()
+            )
+            previous_queue = self.output_queue
+        super().reset()
+        if active_worker and previous_queue is not None:
+            # Give the cancelled worker's terminal frame a private queue. The
+            # next turn and any live WebSocket sender must not receive it as
+            # the completion marker of the replacement conversation.
+            with self._conversation_lock:
+                if self.output_queue is previous_queue:
+                    self.output_queue = None
+
+    def _clear_pending_confirmation(self, owner=_ANY_WORKER):
+        if owner is not _ANY_WORKER and self._confirmation_owner is not owner:
+            return False
         self.pending_confirmation = None
         self.pending_confirmation_digest = None
+        self._confirmation_owner = None
+        return True
 
-    def _cancel_pending_approval(self):
+    def _cancel_pending_approval(self, owner=_ANY_WORKER):
+        if owner is not _ANY_WORKER and self._approval_owner is not owner:
+            return False
         self._approval_granted = False
         self._approval_event.set()
+        return True
 
-    def _reset_respond_iterator(self):
-        self._respond_iterator = None
-        self._clear_pending_confirmation()
+    def _reset_respond_iterator(self, owner=_ANY_WORKER):
+        if owner is _ANY_WORKER:
+            self._respond_iterator = None
+            self._respond_iterator_owner = None
+            self._approval_owner = None
+            self._clear_pending_confirmation()
+            return
+        if self._respond_iterator_owner is owner:
+            self._respond_iterator = None
+            self._respond_iterator_owner = None
+        if self._approval_owner is owner:
+            self._approval_owner = None
+        self._clear_pending_confirmation(owner=owner)
 
     def _approve_pending_confirmation(self, digest: Optional[str] = None) -> bool:
         if self.pending_confirmation is None:
@@ -239,11 +276,19 @@ class AsyncInterpreter(OpenInterpreter):
         )
 
         conversation_lock = getattr(self, "_conversation_lock", None)
+        output_queue = self.output_queue
+        worker = object()
+        worker_iterator = None
 
         def stream_is_current():
             return (
                 getattr(self, "_conversation_lifecycle", None) is stream_lifecycle
             )
+
+        def settle_cancelled_turn():
+            if output_queue is not None:
+                output_queue.sync_q.put(cancelled_message)
+                output_queue.sync_q.put(complete_message)
 
         for attempt in range(5):  # 5 attempts
             try:
@@ -253,8 +298,9 @@ class AsyncInterpreter(OpenInterpreter):
                 sent_chunks = False
 
                 if not stream_is_current():
-                    self._cancel_pending_approval()
-                    self._reset_respond_iterator()
+                    self._cancel_pending_approval(worker)
+                    self._reset_respond_iterator(worker)
+                    settle_cancelled_turn()
                     return
 
                 if self._respond_iterator is None:
@@ -266,23 +312,33 @@ class AsyncInterpreter(OpenInterpreter):
                         if "conversation_lifecycle" not in str(exc):
                             raise
                         respond_source = self._respond_and_store()
-                    self._respond_iterator = iter(respond_source)
+                    worker_iterator = iter(respond_source)
+                    self._respond_iterator = worker_iterator
+                    self._respond_iterator_owner = worker
+                elif self._respond_iterator_owner is None:
+                    self._respond_iterator_owner = worker
+                    worker_iterator = self._respond_iterator
+                elif self._respond_iterator_owner is worker:
+                    worker_iterator = self._respond_iterator
+                else:
+                    return
 
                 while True:
                     if self.stop_event.is_set():
-                        self._cancel_pending_approval()
-                        self._reset_respond_iterator()
+                        self._cancel_pending_approval(worker)
+                        self._reset_respond_iterator(worker)
                         return
 
                     try:
-                        chunk_og = next(self._respond_iterator)
+                        chunk_og = next(worker_iterator)
                     except StopIteration:
-                        self._reset_respond_iterator()
+                        self._reset_respond_iterator(worker)
                         break
 
                     if not stream_is_current():
-                        self._cancel_pending_approval()
-                        self._reset_respond_iterator()
+                        self._cancel_pending_approval(worker)
+                        self._reset_respond_iterator(worker)
+                        settle_cancelled_turn()
                         return
 
                     chunk = (
@@ -297,6 +353,8 @@ class AsyncInterpreter(OpenInterpreter):
                             self.pending_confirmation_digest = confirmation_digest(
                                 chunk["content"]
                             )
+                            self._confirmation_owner = worker
+                            self._approval_owner = worker
                             chunk["confirmation_id"] = self.pending_confirmation_digest
 
                             if self.print:
@@ -304,12 +362,12 @@ class AsyncInterpreter(OpenInterpreter):
                             if self.debug:
                                 print("Interpreter produced this chunk:", chunk)
 
-                            self.output_queue.sync_q.put(chunk)
+                            output_queue.sync_q.put(chunk)
                             sent_chunks = True
 
                             self._approval_granted = False
                             self._approval_event.clear()
-                            self.output_queue.sync_q.put(complete_message)
+                            output_queue.sync_q.put(complete_message)
                             self._approval_event.wait()
 
                             if not self._approval_granted:
@@ -317,15 +375,15 @@ class AsyncInterpreter(OpenInterpreter):
                                 # parking on the approval. Sending a second one here
                                 # would land as the first frame of whatever the
                                 # client sends next.
-                                self._reset_respond_iterator()
+                                self._reset_respond_iterator(worker)
                                 return
 
-                            self._clear_pending_confirmation()
+                            self._clear_pending_confirmation(worker)
                             continue
 
                     if self.stop_event.is_set():
-                        self._cancel_pending_approval()
-                        self._reset_respond_iterator()
+                        self._cancel_pending_approval(worker)
+                        self._reset_respond_iterator(worker)
                         return
 
                     if self.print:
@@ -354,7 +412,7 @@ class AsyncInterpreter(OpenInterpreter):
                     if self.debug:
                         print("Interpreter produced this chunk:", chunk)
 
-                    self.output_queue.sync_q.put(chunk)
+                    output_queue.sync_q.put(chunk)
                     sent_chunks = True
 
                 if not sent_chunks:
@@ -369,8 +427,9 @@ class AsyncInterpreter(OpenInterpreter):
                     ]
                     with conversation_lock or contextlib.nullcontext():
                         if not stream_is_current():
-                            self._cancel_pending_approval()
-                            self._reset_respond_iterator()
+                            self._cancel_pending_approval(worker)
+                            self._reset_respond_iterator(worker)
+                            settle_cancelled_turn()
                             return
                         self.messages.append(
                             {
@@ -381,20 +440,25 @@ class AsyncInterpreter(OpenInterpreter):
                         )
                     time.sleep(1)
                 else:
-                    self.output_queue.sync_q.put(complete_message)
+                    output_queue.sync_q.put(complete_message)
                     if self.debug:
                         print("\nServer response complete.\n")
                     return
 
             except Exception as e:
+                if not stream_is_current():
+                    self._cancel_pending_approval(worker)
+                    self._reset_respond_iterator(worker)
+                    settle_cancelled_turn()
+                    return
                 error = traceback.format_exc() + "\n" + str(e)
                 error_message = {
                     "role": "server",
                     "type": "error",
                     "content": traceback.format_exc() + "\n" + str(e),
                 }
-                self.output_queue.sync_q.put(error_message)
-                self.output_queue.sync_q.put(complete_message)
+                output_queue.sync_q.put(error_message)
+                output_queue.sync_q.put(complete_message)
                 print("\n\n--- SENT ERROR: ---\n\n")
                 print(error)
                 print("\n\n--- (ERROR ABOVE WAS SENT) ---\n\n")
@@ -405,8 +469,8 @@ class AsyncInterpreter(OpenInterpreter):
             "type": "error",
             "content": "No chunks sent or unknown error.",
         }
-        self.output_queue.sync_q.put(error_message)
-        self.output_queue.sync_q.put(complete_message)
+        output_queue.sync_q.put(error_message)
+        output_queue.sync_q.put(complete_message)
         raise Exception("No chunks sent or unknown error.")
 
     def accumulate(self, chunk):

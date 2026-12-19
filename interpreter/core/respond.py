@@ -36,8 +36,44 @@ def _pending_code_message(messages):
 _CONVERSATION_LIFECYCLE_UNSET = object()
 
 
+class ResponseWriteTracker:
+    """Track messages written by one response attempt so rollback is attempt-scoped.
+
+    Overlapping ownerless/owned responses share the transcript. Remembering
+    created message identities and baseline snapshots lets a failed provider call
+    undo only its own writes, leaving another response's reply and queued input.
+    """
+
+    def __init__(self):
+        self.created = set()
+        self._originals = []
+        self._original_ids = set()
+
+    def message_created(self, message):
+        self.created.add(id(message))
+
+    def message_modified(self, message):
+        message_id = id(message)
+        if message_id in self.created or message_id in self._original_ids:
+            return
+        self._original_ids.add(message_id)
+        self._originals.append((message, dict(message) if isinstance(message, dict) else message))
+
+    def undo(self, transcript):
+        for message, snapshot in self._originals:
+            if isinstance(message, dict) and isinstance(snapshot, dict):
+                message.clear()
+                message.update(snapshot)
+        transcript[:] = [
+            message for message in transcript if id(message) not in self.created
+        ]
+
+
 def respond(
-    interpreter, stream_owner=None, conversation_lifecycle=_CONVERSATION_LIFECYCLE_UNSET
+    interpreter,
+    stream_owner=None,
+    conversation_lifecycle=_CONVERSATION_LIFECYCLE_UNSET,
+    write_tracker=None,
 ):
     """
     Yields chunks.
@@ -117,7 +153,10 @@ def respond(
             return True
 
     def discard_incomplete_response(
-        previous_last_message=None, transcript=None, baseline_message_ids=None
+        previous_last_message=None,
+        transcript=None,
+        baseline_message_ids=None,
+        tracker=None,
     ):
         with conversation_lock or contextlib.nullcontext():
             if not still_current():
@@ -125,6 +164,9 @@ def respond(
             if transcript is None:
                 transcript = interpreter.messages
             if interpreter.messages is not transcript:
+                return
+            if tracker is not None:
+                tracker.undo(transcript)
                 return
             if previous_last_message is not None:
                 original_message, snapshot = previous_last_message
@@ -285,7 +327,10 @@ def respond(
                 mark_failed()
                 mark_incomplete()
                 discard_incomplete_response(
-                    previous_last_message, active_messages, baseline_message_ids
+                    previous_last_message,
+                    active_messages,
+                    baseline_message_ids,
+                    tracker=write_tracker,
                 )
                 if not current_under_lock():
                     return
@@ -310,7 +355,10 @@ def respond(
                     mark_failed()
                     mark_incomplete()
                     discard_incomplete_response(
-                        previous_last_message, active_messages, baseline_message_ids
+                        previous_last_message,
+                        active_messages,
+                        baseline_message_ids,
+                        tracker=write_tracker,
                     )
                     return
 
@@ -323,7 +371,10 @@ def respond(
                     mark_cancelled()
                     mark_incomplete()
                     discard_incomplete_response(
-                        previous_last_message, active_messages, baseline_message_ids
+                        previous_last_message,
+                        active_messages,
+                        baseline_message_ids,
+                        tracker=write_tracker,
                     )
                     display_markdown_message(
                         f""" > You ran out of current quota for OpenAI's API, please check your plan and billing details. You can either wait for the quota to reset or upgrade your plan.
@@ -338,7 +389,10 @@ def respond(
                 # Discard the failed attempt's partial output before prompting
                 # or re-raising so a later successful turn cannot persist it.
                 discard_incomplete_response(
-                    previous_last_message, active_messages, baseline_message_ids
+                    previous_last_message,
+                    active_messages,
+                    baseline_message_ids,
+                    tracker=write_tracker,
                 )
 
                 if (
@@ -749,7 +803,7 @@ def respond(
             except KeyboardInterrupt:
                 mark_cancelled()
                 break  # It's fine.
-            except:
+            except Exception:
                 if not launch_is_current(active_messages):
                     return
                 yield {
