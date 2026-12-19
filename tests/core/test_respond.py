@@ -1885,3 +1885,26 @@ def test_respond_rejects_chunk_when_lifecycle_changes_after_yield():
     interpreter._conversation_lifecycle = object()
 
     assert list(generator) == []
+
+
+def test_provider_failure_removes_partial_reply_after_command_pop_shifts_transcript():
+    """Rollback identifies failed output by identity even if command consumption shifts it."""
+    interpreter = _message_interpreter()
+    user = {"role": "user", "type": "message", "content": "hello"}
+    command = {"role": "user", "type": "command", "content": "go"}
+    interpreter.messages = [user, command]
+
+    def run(_messages):
+        interpreter.messages.pop()
+        interpreter.messages.append(
+            {"role": "assistant", "type": "message", "content": "partial"}
+        )
+        raise RuntimeError("provider failed after command consumption")
+        yield
+
+    interpreter.llm.run = run
+    with pytest.raises(RuntimeError, match="provider failed after command consumption"):
+        list(respond(interpreter))
+
+    assert interpreter.messages == [user]
+    assert interpreter.messages[0] is user

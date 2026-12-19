@@ -117,7 +117,7 @@ def respond(
             return True
 
     def discard_incomplete_response(
-        start_index, previous_last_message=None, transcript=None
+        previous_last_message=None, transcript=None, baseline_message_ids=None
     ):
         with conversation_lock or contextlib.nullcontext():
             if not still_current():
@@ -127,38 +127,36 @@ def respond(
             if interpreter.messages is not transcript:
                 return
             if previous_last_message is not None:
-                index, original_message, snapshot = previous_last_message
-                if (
-                    index >= len(transcript)
-                    or transcript[index] is not original_message
-                ):
-                    return
-                current = transcript[index]
-                if isinstance(current, dict) and isinstance(snapshot, dict):
-                    # Restore in place so the submitted message keeps its
-                    # identity for core's failed-turn removal, and an earlier
-                    # assistant message remains the same object.
-                    current.clear()
-                    current.update(snapshot)
-                else:
-                    transcript[index] = snapshot
-            if len(transcript) > start_index:
-                # Transport commands (for example a client's ``stop``) and
-                # user submissions can arrive while the provider request is
-                # in flight. They are not output owned by the failed
-                # request, so keep them available for AsyncInterpreter.input()
-                # to dispatch while dropping the request's partial reply.
-                preserved_commands = [
+                original_message, snapshot = previous_last_message
+                for index, current in enumerate(transcript):
+                    if current is not original_message:
+                        continue
+                    if isinstance(current, dict) and isinstance(snapshot, dict):
+                        # Restore in place so the submitted message keeps its
+                        # identity for core's failed-turn removal, and an earlier
+                        # assistant message remains the same object.
+                        current.clear()
+                        current.update(snapshot)
+                    else:
+                        transcript[index] = snapshot
+                    break
+            if baseline_message_ids is not None:
+                # Commands popped by AsyncInterpreter during the request shift
+                # the transcript, so the initial start index can no longer
+                # identify the attempt's output. Remove only messages created
+                # since the attempt started, preserving transport/user input.
+                transcript[:] = [
                     message
-                    for message in transcript[start_index:]
-                    if isinstance(message, dict)
-                    and (
-                        message.get("type") == "command"
-                        or message.get("role") == "user"
+                    for message in transcript
+                    if id(message) in baseline_message_ids
+                    or (
+                        isinstance(message, dict)
+                        and (
+                            message.get("type") == "command"
+                            or message.get("role") == "user"
+                        )
                     )
                 ]
-                del transcript[start_index:]
-                transcript.extend(preserved_commands)
 
     recovery_pending = False
     while True:
@@ -246,10 +244,9 @@ def respond(
                 len(active_messages),
                 active_messages[-1].get("content"),
             )
-            llm_response_start = len(active_messages)
+            baseline_message_ids = {id(message) for message in active_messages}
             previous_last_message = (
                 (
-                    llm_response_start - 1,
                     active_messages[-1],
                     # Shallow snapshot: streaming only replaces text/reasoning
                     # keys, and unrelated metadata may hold uncopyable objects.
@@ -288,7 +285,7 @@ def respond(
                 mark_failed()
                 mark_incomplete()
                 discard_incomplete_response(
-                    llm_response_start, previous_last_message, active_messages
+                    previous_last_message, active_messages, baseline_message_ids
                 )
                 if not current_under_lock():
                     return
@@ -313,7 +310,7 @@ def respond(
                     mark_failed()
                     mark_incomplete()
                     discard_incomplete_response(
-                        llm_response_start, previous_last_message, active_messages
+                        previous_last_message, active_messages, baseline_message_ids
                     )
                     return
 
@@ -326,7 +323,7 @@ def respond(
                     mark_cancelled()
                     mark_incomplete()
                     discard_incomplete_response(
-                        llm_response_start, previous_last_message, active_messages
+                        previous_last_message, active_messages, baseline_message_ids
                     )
                     display_markdown_message(
                         f""" > You ran out of current quota for OpenAI's API, please check your plan and billing details. You can either wait for the quota to reset or upgrade your plan.
@@ -341,7 +338,7 @@ def respond(
                 # Discard the failed attempt's partial output before prompting
                 # or re-raising so a later successful turn cannot persist it.
                 discard_incomplete_response(
-                    llm_response_start, previous_last_message, active_messages
+                    previous_last_message, active_messages, baseline_message_ids
                 )
 
                 if (
