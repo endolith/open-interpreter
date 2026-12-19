@@ -1306,3 +1306,44 @@ def test_respond_model_access_prompt_rechecks_owner_before_applying_answer():
         "Model set to `i`" in str(call.args[0])
         for call in interpreter.display_message.call_args_list
     )
+
+
+def test_stale_budget_error_does_not_display_budget_notice():
+    """A budget failure from a superseded response is discarded without notifying."""
+    import litellm
+
+    interpreter = _message_interpreter()
+    owner_a = SimpleNamespace(response_cancelled=False, response_failed=False)
+    owner_b = SimpleNamespace(response_cancelled=False, response_failed=False)
+    interpreter._conversation_owner = owner_a
+
+    def run(_messages):
+        interpreter._conversation_owner = owner_b
+        raise litellm.exceptions.BudgetExceededError(current_cost=0, max_budget=5)
+        yield
+
+    interpreter.llm.run = run
+    assert list(respond(interpreter)) == []
+
+    interpreter.display_message.assert_not_called()
+    assert owner_a.response_failed is True
+
+
+def test_provider_failure_rolls_back_last_message_in_place():
+    """Failed turns restore the earlier assistant message without replacing its dict."""
+    interpreter = _message_interpreter()
+    original = {"role": "assistant", "type": "message", "content": "previous reply"}
+    interpreter.messages = [original]
+
+    def run(messages):
+        messages[-1]["content"] = "mutated before failure"
+        raise RuntimeError("provider failed before output")
+        yield
+
+    interpreter.llm.run = run
+    with pytest.raises(RuntimeError, match="provider failed before output"):
+        list(respond(interpreter))
+
+    assert interpreter.messages == [original]
+    assert interpreter.messages[-1] is original
+    assert original["content"] == "previous reply"

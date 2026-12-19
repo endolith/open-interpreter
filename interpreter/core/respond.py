@@ -85,9 +85,17 @@ def respond(interpreter, stream_owner=None):
             if not still_current():
                 return
             if previous_last_message is not None:
-                index, message = previous_last_message
+                index, original_message, snapshot = previous_last_message
                 if index < len(interpreter.messages):
-                    interpreter.messages[index] = message
+                    current = interpreter.messages[index]
+                    if isinstance(current, dict) and isinstance(snapshot, dict):
+                        # Restore in place so the submitted message keeps its
+                        # identity for core's failed-turn removal, and an
+                        # earlier assistant message remains the same object.
+                        current.clear()
+                        current.update(snapshot)
+                    else:
+                        interpreter.messages[index] = snapshot
             if len(interpreter.messages) > start_index:
                 del interpreter.messages[start_index:]
 
@@ -178,6 +186,7 @@ def respond(interpreter, stream_owner=None):
             previous_last_message = (
                 (
                     llm_response_start - 1,
+                    active_messages[-1],
                     copy.deepcopy(active_messages[-1]),
                 )
                 if active_messages and isinstance(active_messages[-1], dict)
@@ -201,6 +210,8 @@ def respond(interpreter, stream_owner=None):
                 mark_failed()
                 mark_incomplete()
                 discard_incomplete_response(llm_response_start, previous_last_message)
+                if not current_under_lock():
+                    return
                 interpreter.display_message(
                     f"""> Max budget exceeded
 

@@ -4,6 +4,7 @@ It's the main file. `from interpreter import interpreter` will import an instanc
 """
 import contextlib
 import contextvars
+from collections import deque
 import hashlib
 import json
 import logging
@@ -34,6 +35,9 @@ logger = logging.getLogger(__name__)
 # After this many user messages, run one extra completion to rename the JSON once
 # (isolated `llm.run` message list — leaves `interpreter.messages` unchanged).
 _CONVERSATION_AUTO_TITLE_MIN_USER_MESSAGES = 2
+# Completed non-blocking chat outcomes are retained for later wait() calls,
+# but bounded so callers that never wait do not grow memory without limit.
+_PENDING_CHAT_COMPLETED_OUTCOMES = 16
 
 
 def _conversation_replacement_mode(existing_stat, replacement_stat):
@@ -93,6 +97,35 @@ class _StreamOwner:
         self.response_failed = False
         self.response_incomplete = False
         self.result_messages = []
+
+
+def _conversation_title_model_heading(content):
+    """Select the model's heading, unwrapping a single multiline fenced reply."""
+    stripped = content.strip()
+    lines = stripped.splitlines()
+    opening = next(
+        (
+            index
+            for index, line in enumerate(lines)
+            if line.lstrip().startswith("```")
+        ),
+        None,
+    )
+    if opening is None:
+        return stripped
+    closing = next(
+        (
+            index
+            for index in range(opening + 1, len(lines))
+            if lines[index].strip().startswith("```")
+        ),
+        None,
+    )
+    inner = lines[opening + 1 : closing] if closing is not None else lines[opening + 1 :]
+    for line in inner:
+        if line.strip():
+            return line.strip()
+    return ""
 
 
 def _conversation_title_transcript_trim_to_cap(body, cap):
@@ -240,6 +273,10 @@ class OpenInterpreter:
         self._pending_chat_thread = None
         self._pending_chat_record = None
         self._pending_chat_workers = []
+        self._pending_chat_completed = deque(
+            maxlen=_PENDING_CHAT_COMPLETED_OUTCOMES
+        )
+        self._pending_chat_sequence = 0
         self._pending_chat_lock = threading.Lock()
         self._stream_result = threading.local()
         self.conversation_history_path = conversation_history_path
@@ -302,44 +339,80 @@ class OpenInterpreter:
             latest = accepted[-1]
             self._pending_chat_thread = latest["thread"]
             self._pending_chat_record = latest["record"]
-        else:
-            self._pending_chat_thread = None
-            self._pending_chat_record = None
+            return
+        for entry in reversed(self._pending_chat_completed):
+            if entry["accepted"]:
+                self._pending_chat_thread = entry["thread"]
+                self._pending_chat_record = entry["record"]
+                return
+        self._pending_chat_thread = None
+        self._pending_chat_record = None
+
+    def _retire_pending_chat_worker(self, entry):
+        """Move a finished non-blocking worker out of the in-flight list."""
+        with self._pending_chat_lock:
+            if entry in self._pending_chat_workers:
+                self._pending_chat_workers.remove(entry)
+            self._pending_chat_completed.append(entry)
+            self._refresh_pending_chat_fields_locked()
 
     def wait(self):
         # A non-blocking chat returns before its thread claims ownership, so
         # wait must join launched workers instead of observing responding only.
         with self._pending_chat_lock:
-            pending_workers = list(self._pending_chat_workers)
-        joined = []
+            cutoff = self._pending_chat_sequence
+            pending_workers = [
+                entry
+                for entry in self._pending_chat_workers
+                if entry["sequence"] <= cutoff
+            ]
         current_thread = threading.current_thread()
+        in_flight_joined = []
         for entry in pending_workers:
             worker = entry["thread"]
             if worker is current_thread:
                 continue
             worker.join()
-            joined.append(entry)
-        if joined:
-            with self._pending_chat_lock:
-                self._pending_chat_workers = [
+            in_flight_joined.append(entry)
+        with self._pending_chat_lock:
+            joined_ids = {id(entry) for entry in in_flight_joined}
+            self._pending_chat_workers = [
+                entry
+                for entry in self._pending_chat_workers
+                if id(entry) not in joined_ids
+            ]
+            joined_outcomes = [
+                entry
+                for entry in self._pending_chat_completed
+                if entry["sequence"] <= cutoff
+            ]
+            self._pending_chat_completed = deque(
+                (
                     entry
-                    for entry in self._pending_chat_workers
-                    if entry not in joined
-                ]
-                self._refresh_pending_chat_fields_locked()
-            accepted = [entry for entry in joined if entry["accepted"]]
-            candidates = accepted or joined
+                    for entry in self._pending_chat_completed
+                    if entry["sequence"] > cutoff
+                ),
+                maxlen=_PENDING_CHAT_COMPLETED_OUTCOMES,
+            )
+            completed_ids = {id(entry) for entry in joined_outcomes}
+            for entry in in_flight_joined:
+                if id(entry) not in completed_ids:
+                    joined_outcomes.append(entry)
+            joined_outcomes.sort(key=lambda entry: entry["sequence"])
+            self._refresh_pending_chat_fields_locked()
+        if joined_outcomes:
+            accepted = [
+                entry for entry in joined_outcomes if entry["accepted"]
+            ]
+            candidates = accepted or joined_outcomes
             last = candidates[-1]
             record = last["record"]
             if "error" in record:
                 raise record["error"]
-            if accepted:
-                if "result" in record:
-                    return record["result"]
-            elif "result" in record and not accepted:
-                # A worker rejected before acquiring ownership has no turn
-                # result; report its failure instead of polling the shared
-                # responding flag owned by another stream.
+            if "result" in record:
+                # A rejected worker that never acquired ownership can still
+                # carry a result for stream=True; report the selected turn's
+                # outcome instead of polling another stream's responding flag.
                 return record["result"]
             while self.responding:
                 time.sleep(0.2)
@@ -923,7 +996,9 @@ class OpenInterpreter:
             return ""
         if not content:
             return ""
-        return self._sanitize_conversation_title_slug(content)
+        return self._sanitize_conversation_title_slug(
+            _conversation_title_model_heading(content)
+        )
 
     def rename_conversation_file_from_llm_title(
         self, use_full_transcript=False, manual_title=None
@@ -951,7 +1026,7 @@ class OpenInterpreter:
             # input together. A reset or new stream between these reads could
             # otherwise mix two conversations into one move.
             source_filename = self.conversation_filename
-            source_directory = self.conversation_history_path
+            source_directory = os.path.abspath(self.conversation_history_path)
             old_path = os.path.join(source_directory, source_filename)
             source_identity = self._conversation_file_identity
             source_messages = self.messages
@@ -1351,10 +1426,14 @@ class OpenInterpreter:
                     except BaseException as exc:
                         pending_record["error"] = exc
                         raise
+                    finally:
+                        self._retire_pending_chat_worker(pending_entry)
 
                 chat_thread = threading.Thread(target=run_chat)
                 pending_entry["thread"] = chat_thread
                 with self._pending_chat_lock:
+                    self._pending_chat_sequence += 1
+                    pending_entry["sequence"] = self._pending_chat_sequence
                     self._pending_chat_workers.append(pending_entry)
                     try:
                         chat_thread.start()
@@ -1794,19 +1873,22 @@ class OpenInterpreter:
                                     replacement_filename = os.path.basename(
                                         reserved_destination
                                     )
-                                    self._release_conversation_reservation(
-                                        reservation_path
-                                    )
+                                    original_reservation = reservation_path
                                     # Only adopt the name once the JSON lands
                                     # below: a failed save must leave the
                                     # conversation pointing at the file it
                                     # still has, so the next save re-detects
                                     # the takeover instead of writing a new
-                                    # file under the sibling name.
+                                    # file under the sibling name. Register
+                                    # the replacement first so interrupting the
+                                    # old sentinel's release cannot leak it.
                                     reservation_path = replacement_reservation
                                     final_path = reserved_destination
                                     reserved_path = final_path
                                     on_disk = None
+                                    self._release_conversation_reservation(
+                                        original_reservation
+                                    )
                             committed = False
                             try:
                                 fd, tmp_path = tempfile.mkstemp(

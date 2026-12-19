@@ -2897,6 +2897,19 @@ def test_explicit_near_limit_filename_saves_with_hashed_reservation(tmp_path):
     name = "x" * (name_max - len(".json")) + ".json"
     assert len(name.encode("utf-8")) == name_max
     assert len((name + ".reserve").encode("utf-8")) > name_max
+    probe_path = tmp_path / name
+    try:
+        with open(probe_path, "wb"):
+            pass
+    except OSError as exc:
+        if os.name == "nt" and getattr(exc, "winerror", None) in (2, 3, 206):
+            pytest.skip(
+                "temporary directory does not support the maximum filename "
+                "when full Windows paths are disabled"
+            )
+        raise
+    else:
+        probe_path.unlink()
     oi.conversation_filename = name
     oi.messages = []
     oi._respond_and_store = lambda: iter([{"type": "message", "content": "reply"}])
@@ -4911,4 +4924,131 @@ def test_generic_provider_failure_rolls_back_partial_reply_before_next_turn(tmp_
         "first failed",
         "second",
         "successful reply",
+    ]
+
+
+def test_provider_failure_before_output_removes_submitted_message_dict():
+    """A failed first turn removes the caller's submitted dict instead of its copy."""
+    oi = OpenInterpreter(conversation_history=False, offline=True)
+    oi.display_message = lambda _message: None
+    submitted = {"type": "message", "content": "hello"}
+
+    def fail(_messages):
+        raise RuntimeError("provider failed before output")
+        yield
+
+    oi.llm.run = fail
+    with pytest.raises(RuntimeError, match="provider failed before output"):
+        list(oi._streaming_chat(message=submitted, display=False))
+
+    assert oi.messages == []
+    assert "role" not in submitted
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "```text\nGit branch cleanup\n```",
+        "```\nGit branch cleanup\n```",
+        "```text\n\nGit branch cleanup\n```",
+    ],
+)
+def test_run_llm_title_unwraps_fenced_model_reply(
+    interpreter_with_conversation_file, reply
+):
+    """A fenced title reply yields its heading, not the fence language or an empty title."""
+    oi = interpreter_with_conversation_file
+    oi.llm = mock.Mock()
+    oi.llm.run.return_value = [{"content": reply}]
+
+    assert oi._run_llm_for_conversation_title_slug("User: Hello") == "Git_branch_cleanup"
+
+
+def test_rename_captures_relative_source_directory_across_cwd_change(
+    tmp_path, monkeypatch
+):
+    """Changing cwd during title generation must not rename another directory's hardlink."""
+    original_dir = tmp_path / "original"
+    other_dir = tmp_path / "other"
+    original_dir.mkdir()
+    other_dir.mkdir()
+    monkeypatch.chdir(original_dir)
+    name = "untitled__January_01_2025_12-00-00.json"
+    original_path = original_dir / name
+    original_path.write_text(
+        json.dumps([{"role": "user", "type": "message", "content": "saved"}]),
+        encoding="utf-8",
+    )
+    os.link(original_path, other_dir / name)
+    oi = OpenInterpreter(conversation_history=True, offline=False)
+    oi.conversation_history_path = "."
+    oi.display_message = lambda _message: None
+    oi.conversation_filename = name
+    oi.messages = [{"role": "user", "type": "message", "content": "Give a title"}]
+
+    def change_cwd(_transcript, **_kwargs):
+        monkeypatch.chdir(other_dir)
+        return "New_title"
+
+    with mock.patch.object(
+        oi, "_run_llm_for_conversation_title_slug", side_effect=change_cwd
+    ):
+        assert not oi.rename_conversation_file_from_llm_title()
+
+    assert original_path.is_file()
+    assert (other_dir / name).is_file()
+    assert oi.conversation_filename == name
+    assert list(original_dir.glob("*.reserve")) == []
+    assert list(other_dir.glob("*.reserve")) == []
+
+
+def test_recovery_reservation_is_cleaned_when_original_release_is_interrupted(
+    tmp_path,
+):
+    """Ctrl-C while releasing the old sentinel must not leak the sibling reservation."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+    original = tmp_path / "untitled__January_01_2025_12-00-00.json"
+    original.write_text(json.dumps([{"role": "user", "content": "ours"}]), encoding="utf-8")
+    oi.conversation_filename = original.name
+    theirs = tmp_path / "replacement.tmp"
+    theirs.write_text(json.dumps([{"role": "user", "content": "theirs"}]), encoding="utf-8")
+    os.replace(theirs, original)
+
+    original_reserve = oi._reserve_replacement_conversation
+    captured = {}
+
+    def capture_reservation(final_path):
+        replacement = original_reserve(final_path)
+        captured["reservation"] = replacement[1]
+        return replacement
+
+    real_release = oi._release_conversation_reservation
+    release_calls = {"count": 0}
+
+    def interrupt_first_release(path):
+        release_calls["count"] += 1
+        if release_calls["count"] == 1:
+            raise KeyboardInterrupt
+        return real_release(path)
+
+    def reply(_interpreter, stream_owner=None):
+        return iter(
+            [{"role": "assistant", "type": "message", "content": "reply"}]
+        )
+
+    with mock.patch("interpreter.core.core.respond", reply), mock.patch.object(
+        oi, "_reserve_replacement_conversation", side_effect=capture_reservation
+    ), mock.patch.object(
+        oi, "_release_conversation_reservation", side_effect=interrupt_first_release
+    ):
+        with pytest.raises(KeyboardInterrupt):
+            list(oi._streaming_chat(message="hello", display=False))
+
+    assert captured["reservation"] is not None
+    assert not os.path.exists(captured["reservation"])
+    assert oi.conversation_filename == original.name
+    assert json.loads(original.read_text(encoding="utf-8")) == [
+        {"role": "user", "content": "theirs"}
     ]

@@ -8,11 +8,13 @@ chunk assembly logic.
 import json
 import os
 import threading
+import time
 from unittest import mock
 
 import pytest
 
 from interpreter import OpenInterpreter
+from interpreter.core.core import _PENDING_CHAT_COMPLETED_OUTCOMES
 
 
 def test_chat_with_stream_true_returns_generator():
@@ -532,12 +534,26 @@ def test_rejected_nonblocking_worker_keeps_accepted_worker_for_wait():
         oi.chat(message="A", display=False, blocking=False)
         assert started.wait(5)
         oi.chat(message="B", display=False, blocking=False)
-        with oi._pending_chat_lock:
-            rejected = oi._pending_chat_workers[-1]
+        deadline = time.time() + 5
+        while True:
+            with oi._pending_chat_lock:
+                rejected = next(
+                    (
+                        entry
+                        for entry in oi._pending_chat_completed
+                        if not entry["accepted"]
+                    ),
+                    None,
+                )
+            if rejected is not None:
+                break
+            assert time.time() < deadline, "rejected worker never retired"
+            time.sleep(0.01)
         rejected["thread"].join(5)
         assert rejected["accepted"] is False
         assert rejected["record"].get("error") is not None
-        assert oi._pending_chat_thread is not rejected["thread"]
+        with oi._pending_chat_lock:
+            assert oi._pending_chat_thread is not rejected["thread"]
 
         waiter = threading.Thread(target=run_wait)
         waiter.start()
@@ -553,3 +569,76 @@ def test_rejected_nonblocking_worker_keeps_accepted_worker_for_wait():
     assert waited["value"] == [
         {"role": "assistant", "type": "message", "content": "from A"}
     ]
+
+
+def test_nonblocking_workers_retire_and_completed_outcomes_are_bounded():
+    """Completed workers leave the in-flight list and retained outcomes stay bounded."""
+    oi = OpenInterpreter(conversation_history=False, offline=True)
+    oi.display_message = lambda _message: None
+
+    def fake_respond(_interpreter, stream_owner=None):
+        yield {"role": "assistant", "type": "message", "content": "reply"}
+
+    total = _PENDING_CHAT_COMPLETED_OUTCOMES + 4
+    with mock.patch("interpreter.core.core.respond", fake_respond):
+        for index in range(total):
+            oi.chat(message=f"message {index}", display=False, blocking=False)
+            expected = min(index + 1, _PENDING_CHAT_COMPLETED_OUTCOMES)
+            deadline = time.time() + 5
+            while True:
+                with oi._pending_chat_lock:
+                    if (
+                        not oi._pending_chat_workers
+                        and len(oi._pending_chat_completed) == expected
+                    ):
+                        break
+                assert time.time() < deadline, "worker did not retire"
+                time.sleep(0.01)
+
+    assert oi._pending_chat_workers == []
+    assert len(oi._pending_chat_completed) == _PENDING_CHAT_COMPLETED_OUTCOMES
+
+
+def test_wait_returns_retired_accepted_result_over_later_rejected_worker():
+    """A completed accepted result survives a later rejected launch for wait()."""
+    oi = OpenInterpreter(conversation_history=False, offline=True)
+    oi.display_message = lambda _message: None
+
+    def fake_respond(_interpreter, stream_owner=None):
+        yield {"role": "assistant", "type": "message", "content": "from A"}
+
+    with mock.patch("interpreter.core.core.respond", fake_respond):
+        oi.chat(message="A", display=False, blocking=False)
+        deadline = time.time() + 5
+        while True:
+            with oi._pending_chat_lock:
+                if (
+                    not oi._pending_chat_workers
+                    and len(oi._pending_chat_completed) == 1
+                ):
+                    break
+            assert time.time() < deadline, "accepted worker did not retire"
+            time.sleep(0.01)
+
+        owner = object()
+        oi._conversation_owner = owner
+        oi.responding = True
+        oi.chat(message="B", display=False, blocking=False)
+        deadline = time.time() + 5
+        while True:
+            with oi._pending_chat_lock:
+                if (
+                    not oi._pending_chat_workers
+                    and len(oi._pending_chat_completed) == 2
+                ):
+                    break
+            assert time.time() < deadline, "rejected worker did not retire"
+            time.sleep(0.01)
+
+        result = oi.wait()
+
+    assert result == [
+        {"role": "assistant", "type": "message", "content": "from A"}
+    ]
+    assert oi._conversation_owner is owner
+    assert oi.responding is True
