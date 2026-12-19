@@ -1069,26 +1069,31 @@ def test_conversation_navigator_rechecks_listed_entry_after_open(tmp_path, repla
     interpreter = _navigator_interpreter()
     prompts = iter([{"name": "chat... (2024)"}, None])
     real_lstat = os.lstat
-    selected_lstat_calls = {"n": 0}
+    real_open = os.open
+    armed = {"value": False}
+
+    def arm_after_open(candidate, *args, **kwargs):
+        fd = real_open(candidate, *args, **kwargs)
+        if candidate == str(path):
+            armed["value"] = True
+        return fd
 
     def fake_lstat(candidate):
-        if candidate == str(path):
-            selected_lstat_calls["n"] += 1
-            if selected_lstat_calls["n"] > 1:
-                actual = real_lstat(candidate)
-                if replacement == "symlink":
-                    return SimpleNamespace(
-                        st_mode=stat.S_IFLNK,
-                        st_dev=0,
-                        st_ino=0,
-                        st_mtime=actual.st_mtime,
-                    )
+        if candidate == str(path) and armed["value"]:
+            actual = real_lstat(candidate)
+            if replacement == "symlink":
                 return SimpleNamespace(
-                    st_mode=actual.st_mode,
-                    st_dev=actual.st_dev + 1,
-                    st_ino=actual.st_ino,
+                    st_mode=stat.S_IFLNK,
+                    st_dev=0,
+                    st_ino=0,
                     st_mtime=actual.st_mtime,
                 )
+            return SimpleNamespace(
+                st_mode=actual.st_mode,
+                st_dev=actual.st_dev + 1,
+                st_ino=actual.st_ino,
+                st_mtime=actual.st_mtime,
+            )
         return real_lstat(candidate)
 
     with mock.patch(
@@ -1098,14 +1103,23 @@ def test_conversation_navigator_rechecks_listed_entry_after_open(tmp_path, repla
         "interpreter.terminal_interface.conversation_navigator.inquirer.prompt",
         side_effect=lambda _questions: next(prompts),
     ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.os.open",
+        side_effect=arm_after_open,
+    ), mock.patch(
         "interpreter.terminal_interface.conversation_navigator.os.lstat",
         side_effect=fake_lstat,
     ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.json.load"
+    ) as load_json, mock.patch(
         "interpreter.terminal_interface.conversation_navigator.render_past_conversation"
     ):
         conversation_navigator(interpreter)
 
-    assert interpreter.display_message.called
+    load_json.assert_not_called()
+    assert any(
+        "Refreshing the list..." in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
     interpreter.chat.assert_not_called()
 
 
