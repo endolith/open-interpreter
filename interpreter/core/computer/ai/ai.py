@@ -99,6 +99,11 @@ def fast_llm(llm, system_message, user_message):
     calling the shared chat stream would make concurrent workers reject one
     another. Pass an independent transcript straight to the LLM layer instead.
     """
+    custom_instructions = getattr(
+        getattr(llm, "interpreter", None), "custom_instructions", ""
+    )
+    if custom_instructions:
+        system_message = f"{system_message}\n\n{custom_instructions}"
     messages = [
         {"role": "system", "type": "message", "content": system_message},
         {"role": "user", "type": "message", "content": user_message},

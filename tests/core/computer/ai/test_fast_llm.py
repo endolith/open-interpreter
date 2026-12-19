@@ -81,3 +81,20 @@ def test_fast_llm_drains_a_fenced_summary_in_plain_text_mode():
         for message in captured["messages"]
     )
     assert interpreter.messages == ["old"]
+
+
+def test_fast_llm_appends_interpreter_custom_instructions():
+    """Independent summary requests keep the user's custom instructions."""
+    captured = {}
+
+    def run(messages):
+        captured["messages"] = messages
+        return iter([{"type": "message", "content": "summary"}])
+
+    llm = _llm(run)
+    llm.interpreter.custom_instructions = "Always reply in Spanish."
+
+    assert fast_llm(llm, "Summarize", "text") == "summary"
+    assert captured["messages"][0]["content"] == (
+        "Summarize\n\nAlways reply in Spanish."
+    )
