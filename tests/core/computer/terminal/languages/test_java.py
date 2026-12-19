@@ -44,12 +44,13 @@ def test_java_run_compilation_error_cleans_up_java_file(tmp_path, monkeypatch):
     assert not (tmp_path / "Hello.java").exists()
 
 
-def test_java_run_cleans_private_workdir_after_compile_error(tmp_path):
-    """A compile failure removes the run's private source and class directory."""
+def test_java_run_finally_removes_java_and_class_files(tmp_path):
+    """Java.run() finally block removes both .java and .class files after compile errors."""
     java = Java()
     workdir = {}
 
     compile_proc = mock.Mock()
+    compile_proc.communicate.return_value = ("", "syntax error")
     compile_proc.returncode = 1
 
     def popen(cmd, **kwargs):
@@ -64,8 +65,9 @@ def test_java_run_cleans_private_workdir_after_compile_error(tmp_path):
         "interpreter.core.computer.terminal.languages.java.subprocess.Popen",
         side_effect=popen,
     ):
-        list(java.run(_VALID_CLASS))
+        chunks = list(java.run(_VALID_CLASS))
 
+    assert "Compilation Error" in chunks[0]["content"]
     assert not os.path.exists(workdir["path"])
     assert not (tmp_path / "Hello.java").exists()
     assert not (tmp_path / "Hello.class").exists()
@@ -100,18 +102,21 @@ def test_java_run_success_cleans_up_after_execution(tmp_path):
         workdir["classpath"] = cmd[2]
         return run_proc
 
-    with mock.patch(
-        "interpreter.core.computer.terminal.languages.java.subprocess.Popen",
-        side_effect=popen_side_effect,
-    ):
+    with mock.patch.dict(os.environ, {"CLASSPATH": "existing.jar"}):
         with mock.patch(
-            "interpreter.core.computer.terminal.languages.java.threading.Thread"
-        ) as thread_cls:
-            thread_cls.return_value.start = mock.Mock()
-            thread_cls.return_value.join = mock.Mock()
-            list(java.run(_VALID_CLASS))
+            "interpreter.core.computer.terminal.languages.java.subprocess.Popen",
+            side_effect=popen_side_effect,
+        ):
+            with mock.patch(
+                "interpreter.core.computer.terminal.languages.java.threading.Thread"
+            ) as thread_cls:
+                thread_cls.return_value.start = mock.Mock()
+                thread_cls.return_value.join = mock.Mock()
+                list(java.run(_VALID_CLASS))
 
-    assert workdir["classpath"] == workdir["path"]
+    assert workdir["classpath"] == (
+        workdir["path"] + os.pathsep + "existing.jar"
+    )
     assert not os.path.exists(workdir["path"])
     assert not (tmp_path / "Hello.java").exists()
     assert not (tmp_path / "Hello.class").exists()
@@ -136,6 +141,9 @@ def test_java_begin_run_rejects_revoked_compile_dispatch(tmp_path, monkeypatch):
     java = Java()
 
     class RevokedAdmission:
+        def run_if_current(self, callback):
+            return False
+
         def dispatch(self, callback):
             return False
 
@@ -157,14 +165,12 @@ def test_java_begin_run_rejects_revoked_run_dispatch(tmp_path, monkeypatch):
     workdir = {}
 
     class RevokeAfterCompile:
-        calls = 0
-
-        def dispatch(self, callback):
-            self.calls += 1
-            if self.calls > 2:
-                return False
+        def run_if_current(self, callback):
             callback()
             return True
+
+        def dispatch(self, callback):
+            return False
 
     def popen(cmd, **kwargs):
         workdir["path"] = cmd[2]

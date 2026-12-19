@@ -182,6 +182,9 @@ def test_begin_run_skips_initial_process_when_admission_is_revoked():
     lang = _language()
 
     class RevokedAdmission:
+        def run_if_current(self, callback):
+            return False
+
         def dispatch(self, callback):
             return False
 
@@ -192,21 +195,34 @@ def test_begin_run_skips_initial_process_when_admission_is_revoked():
 def test_begin_run_stops_when_restart_dispatch_is_revoked():
     """A broken pipe stops before restarting when admission has been revoked."""
     lang = _language()
-    decisions = iter([True, False])
+    decisions = iter([True, True, False])
+    broken_writes = []
 
     class RevokeOnRestart:
-        def dispatch(self, callback):
+        def _allow(self, callback):
             if not next(decisions):
                 return False
             callback()
             return True
 
+        def run_if_current(self, callback):
+            return self._allow(callback)
+
+        def dispatch(self, callback):
+            return self._allow(callback)
+
     def install_broken_process():
         stdin = mock.Mock()
-        stdin.write.side_effect = BrokenPipeError("pipe closed")
+
+        def broken_write(data):
+            broken_writes.append(data)
+            raise BrokenPipeError("pipe closed")
+
+        stdin.write.side_effect = broken_write
         lang.process = SimpleNamespace(stdin=stdin, stdout=None, stderr=None)
 
     lang.start_process = mock.Mock(side_effect=install_broken_process)
 
     assert list(lang.begin_run("echo hi", RevokeOnRestart())) == []
     assert lang.start_process.call_count == 1
+    assert broken_writes == ["echo hi\n"]

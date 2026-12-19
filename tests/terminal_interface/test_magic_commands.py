@@ -1,5 +1,6 @@
 import json
 import os
+import stat
 import threading
 from types import SimpleNamespace
 from unittest import mock
@@ -857,8 +858,8 @@ def test_save_message_refuses_target_reserved_by_another_writer(tmp_path):
         interpreter._release_conversation_reservation(reservation)
 
 
-def test_save_message_preserves_existing_mode_and_ignores_chmod_failure(tmp_path):
-    """Exporting over an existing file keeps its mode where chmod works and still publishes if it fails."""
+def test_save_message_preserves_existing_mode_and_refuses_chmod_failure(tmp_path):
+    """Exporting over an existing file keeps its mode and refuses to publish if chmod fails."""
     interpreter = OpenInterpreter(conversation_history=False, offline=True)
     interpreter.display_message = mock.Mock()
     interpreter.messages = [{"role": "user", "type": "message", "content": "first"}]
@@ -872,11 +873,17 @@ def test_save_message_preserves_existing_mode_and_ignores_chmod_failure(tmp_path
         assert path.stat().st_mode & 0o777 == 0o640
     assert json.loads(path.read_text(encoding="utf-8")) == interpreter.messages
 
+    previous = path.read_text(encoding="utf-8")
     interpreter.messages = [{"role": "user", "type": "message", "content": "second"}]
     with mock.patch.object(magic_commands.os, "chmod", side_effect=OSError("no chmod")):
         magic_commands.handle_save_message(interpreter, str(path))
 
-    assert json.loads(path.read_text(encoding="utf-8")) == interpreter.messages
+    assert path.read_text(encoding="utf-8") == previous
+    assert list(tmp_path.glob("*.reserve")) == []
+    assert any(
+        "ACL" in call.args[0] and "not overwriting" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
 
 
 def test_save_message_ignores_temp_unlink_failure_after_replace_error(tmp_path):
@@ -1108,7 +1115,14 @@ def test_save_message_rejects_untraversable_missing_parent(tmp_path):
     interpreter.display_message = mock.Mock()
     interpreter.messages = [{"role": "user", "type": "message", "content": "saved"}]
     path = tmp_path / "missing" / ".." / "export.json"
-    assert not path.parent.exists()
+    try:
+        os.stat(str(path.parent))
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        pytest.skip(f"native traversal failure unavailable on this platform: {exc}")
+    else:
+        pytest.skip("platform resolves .. before traversing the missing component")
 
     magic_commands.handle_save_message(interpreter, str(path))
 
@@ -1270,3 +1284,224 @@ def test_save_message_closes_temp_fd_when_fdopen_fails(tmp_path):
     assert list(tmp_path.glob(".tmp-*")) == []
     with pytest.raises(OSError):
         os.fstat(fd_holder["fd"])
+
+
+
+def test_save_message_removes_inherited_acl_from_staged_export(tmp_path):
+    """Replacing a target without ACLs must not publish inherited temp ACLs."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    path = tmp_path / "export.json"
+    path.write_text("old", encoding="utf-8")
+    removed = []
+
+    def list_acl_names(target, **kwargs):
+        if os.path.basename(str(target)).startswith(".tmp-"):
+            return ["system.posix_acl_access"]
+        return []
+
+    def remove_acl(target, name, **kwargs):
+        removed.append((str(target), name))
+        return None
+
+    with mock.patch.object(
+        magic_commands.os, "listxattr", side_effect=list_acl_names, create=True
+    ), mock.patch.object(
+        magic_commands.os, "removexattr", side_effect=remove_acl, create=True
+    ):
+        magic_commands.handle_save_message(interpreter, str(path))
+
+    assert json.loads(path.read_text(encoding="utf-8")) == interpreter.messages
+    assert len(removed) == 1
+    assert removed[0][1] == "system.posix_acl_access"
+    assert os.path.basename(removed[0][0]).startswith(".tmp-")
+    assert list(tmp_path.glob("*.reserve")) == []
+
+
+def test_save_message_refuses_acl_transfer_across_different_ownership(tmp_path):
+    """An ACL tied to another owner is not copied onto the staged inode."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    path = tmp_path / "export.json"
+    path.write_text("old", encoding="utf-8")
+    real_stat = os.stat
+
+    def changed_temp_owner(target, *args, **kwargs):
+        info = real_stat(target, *args, **kwargs)
+        if os.path.basename(str(target)).startswith(".tmp-"):
+            return SimpleNamespace(
+                st_mode=info.st_mode,
+                st_uid=getattr(info, "st_uid", 0) + 1,
+                st_gid=getattr(info, "st_gid", 0),
+                st_dev=info.st_dev,
+                st_ino=info.st_ino,
+            )
+        return info
+
+    with mock.patch.object(
+        magic_commands.os,
+        "listxattr",
+        return_value=["system.posix_acl_access"],
+        create=True,
+    ), mock.patch.object(
+        magic_commands.os, "getxattr", return_value=b"acl", create=True
+    ), mock.patch.object(
+        magic_commands.os, "stat", side_effect=changed_temp_owner
+    ), mock.patch.object(
+        magic_commands.os, "setxattr", create=True
+    ) as setxattr:
+        magic_commands.handle_save_message(interpreter, str(path))
+
+    assert path.read_text(encoding="utf-8") == "old"
+    setxattr.assert_not_called()
+    assert list(tmp_path.glob(".tmp-*")) == []
+    assert list(tmp_path.glob("*.reserve")) == []
+    assert any(
+        "ownership" in call.args[0] and "not overwriting" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
+
+
+def test_save_message_refuses_fifo_export_target(tmp_path):
+    """A FIFO target is rejected without opening or replacing it."""
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("FIFOs unavailable on this platform")
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    path = tmp_path / "pipe.json"
+    os.mkfifo(path)
+
+    magic_commands.handle_save_message(interpreter, str(path))
+
+    assert stat.S_ISFIFO(os.stat(path).st_mode)
+    assert list(tmp_path.glob(".tmp-*")) == []
+    assert list(tmp_path.glob("*.reserve")) == []
+    assert any(
+        "not a regular file" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
+
+
+def test_save_message_rejects_symlink_target_with_missing_traversal(tmp_path):
+    """A symlink whose target walks through a missing component is not followed."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    alias = tmp_path / "alias.json"
+    target = tmp_path / "target.json"
+    link_target = os.path.join("missing", "..", "target.json")
+    try:
+        alias.symlink_to(link_target)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"symlinks unavailable on this platform: {exc}")
+    resolved_parent = os.path.dirname(
+        os.path.join(str(tmp_path), link_target)
+    )
+    try:
+        os.stat(resolved_parent)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        pytest.skip(f"native symlink-target traversal unavailable: {exc}")
+    else:
+        pytest.skip(
+            "platform resolves .. before traversing the missing symlink target"
+        )
+
+    magic_commands.handle_save_message(interpreter, str(alias))
+
+    assert alias.is_symlink()
+    assert not target.exists()
+    assert list(tmp_path.glob(".tmp-*")) == []
+    assert list(tmp_path.glob("*.reserve")) == []
+    assert any(
+        "Could not export messages" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
+
+
+def test_save_message_retries_transient_reservation_release_failure(tmp_path):
+    """A transient ownership-checked release failure is retried after publishing."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    path = tmp_path / "export.json"
+    real_release = interpreter._release_owned_conversation_reservation
+    calls = []
+
+    def release_after_retry(reservation, content):
+        calls.append((reservation, content))
+        if len(calls) == 1:
+            return False
+        return real_release(reservation, content)
+
+    with mock.patch.object(
+        interpreter,
+        "_release_owned_conversation_reservation",
+        side_effect=release_after_retry,
+    ):
+        magic_commands.handle_save_message(interpreter, str(path))
+
+    assert len(calls) == 2
+    assert json.loads(path.read_text(encoding="utf-8")) == interpreter.messages
+    assert list(tmp_path.glob("*.reserve")) == []
+    assert not any(
+        "cleanup is unresolved" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
+
+
+def test_save_message_reports_unresolved_reservation_cleanup(tmp_path):
+    """Repeated release failure still publishes but reports the retained sentinel."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    path = tmp_path / "export.json"
+    retained = []
+    real_release = interpreter._release_owned_conversation_reservation
+
+    def never_confirm(reservation, content):
+        retained.append((reservation, content))
+        return False
+
+    try:
+        with mock.patch.object(
+            interpreter,
+            "_release_owned_conversation_reservation",
+            side_effect=never_confirm,
+        ):
+            magic_commands.handle_save_message(interpreter, str(path))
+
+        assert json.loads(path.read_text(encoding="utf-8")) == interpreter.messages
+        assert len(retained) == 2
+        assert os.path.exists(retained[0][0])
+        assert any(
+            "cleanup is unresolved" in call.args[0]
+            for call in interpreter.display_message.call_args_list
+        )
+    finally:
+        for reservation, content in retained:
+            real_release(reservation, content)
+
+
+def test_save_message_preserves_destination_security_descriptor(tmp_path):
+    """Replacing an export consults the destination's OS security descriptor."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    path = tmp_path / "export.json"
+    path.write_text("old", encoding="utf-8")
+
+    with mock.patch.object(
+        magic_commands, "_copy_windows_export_dacl"
+    ) as copy_descriptor:
+        magic_commands.handle_save_message(interpreter, str(path))
+
+    assert copy_descriptor.call_count == 1
+    source, temp = copy_descriptor.call_args.args
+    assert source == str(path)
+    assert os.path.basename(temp).startswith(".tmp-")
+    assert json.loads(path.read_text(encoding="utf-8")) == interpreter.messages

@@ -404,23 +404,49 @@ def test_begin_run_returns_if_admission_is_revoked_before_kernel_ready(monkeypat
     assert list(lang.begin_run("x = 1", RevokedWhileWaiting())) == []
 
 
-def test_begin_run_rechecks_admission_after_execute_submission():
+def test_begin_run_rechecks_admission_after_execute_submission(monkeypatch):
     """Reset landing after execute submits prevents output capture from starting."""
     lang = _language()
-    states = iter([True, False])
+    lang.preprocess_code = lambda code: code
+    lang.kc.execute.return_value = "request-1"
+    capture_output = mock.Mock(side_effect=AssertionError("must not capture output"))
+    monkeypatch.setattr(lang, "_capture_output", capture_output)
+
+    class DummyThread:
+        def __init__(self, target):
+            self._target = target
+
+        def start(self):
+            pass
+
+        def is_alive(self):
+            return False
+
+        def join(self, timeout=None):
+            pass
+
+    monkeypatch.setattr(
+        "interpreter.core.computer.terminal.languages.jupyter_language.threading.Thread",
+        DummyThread,
+    )
 
     class RevokeAfterSubmit:
+        def __init__(self):
+            self.current = True
+
         def is_current(self):
-            return next(states)
+            return self.current
 
         def dispatch(self, callback):
+            if not self.current:
+                return False
             callback()
+            self.current = False
             return True
 
-    lang.preprocess_code = lambda code: code
-    lang._execute_code = mock.Mock(return_value=True)
-
     assert list(lang.begin_run("x = 1", RevokeAfterSubmit())) == []
+    lang.kc.execute.assert_called_once_with("x = 1")
+    capture_output.assert_not_called()
 
 
 def test_rejected_jupyter_request_leaves_current_listener_state_intact():

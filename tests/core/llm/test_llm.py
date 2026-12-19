@@ -9,6 +9,7 @@ from interpreter.core.llm.llm import (
     SuppressDebugFilter,
     _auxiliary_title_request_context,
     _auxiliary_title_token_count,
+    _trim_auxiliary_title_messages,
 )
 from tests.helpers import TEST_LLM_MODEL
 
@@ -28,7 +29,7 @@ def _use_local_title_encoding(monkeypatch):
     """Keep title counting tests local and independent of tiktoken downloads."""
     monkeypatch.setattr(
         "interpreter.core.llm.llm._get_title_encoding",
-        lambda: _LOCAL_TITLE_ENCODING,
+        lambda *_args, **_kwargs: _LOCAL_TITLE_ENCODING,
     )
 
 
@@ -586,6 +587,58 @@ def test_load_ollama_title_startup_requests_are_bounded():
             timeout=10,
         )
     ]
+
+
+def test_load_ollama_stale_show_does_not_publish_or_restore_over_selection():
+    """A model chosen during /api/show loads later with only its own limits."""
+    interp = _interp()
+    interp.computer.ai = SimpleNamespace(_warm_up_ollama=mock.Mock())
+    llm = Llm(interp)
+    llm.model = "ollama/llama3"
+    llm.api_base = "http://ollama:11434"
+    tags_response = mock.Mock()
+    tags_response.ok = True
+    tags_response.json.return_value = {
+        "models": [{"name": "llama3:latest"}, {"name": "qwen3:latest"}]
+    }
+    stale_show = mock.Mock()
+    stale_show.json.return_value = {
+        "model_info": {"llama3.context_length": 8192}
+    }
+    replacement_show = mock.Mock()
+    replacement_show.json.return_value = {
+        "model_info": {"qwen3.context_length": 4096}
+    }
+    show_calls = 0
+
+    def post(url, **kwargs):
+        nonlocal show_calls
+        if url.endswith("/api/show"):
+            show_calls += 1
+            if show_calls == 1:
+                llm.model = "ollama/qwen3"
+                return stale_show
+            return replacement_show
+        return mock.Mock()
+
+    with mock.patch(
+        "interpreter.core.llm.llm.requests.get", return_value=tags_response
+    ), mock.patch("interpreter.core.llm.llm.requests.post", side_effect=post):
+        assert llm.load() is False
+        assert llm.model == "ollama/qwen3"
+        assert llm.context_window is None
+        assert llm.max_tokens is None
+        assert llm._is_loaded is False
+        interp.computer.ai._warm_up_ollama.assert_not_called()
+
+        assert llm.load() is True
+
+    assert llm.model == "ollama/qwen3:latest"
+    assert llm.context_window == 4096
+    assert llm.max_tokens == 819
+    interp.computer.ai._warm_up_ollama.assert_called_once_with(
+        auxiliary_title_request=False
+    )
 
 
 def test_load_ollama_title_missing_model_does_not_download():
@@ -1540,11 +1593,12 @@ def test_auxiliary_title_request_accounts_for_listed_model_limit():
         [{"role": "system", "content": "s"}]
     ) - _title_count([])
     assert captured["params"]["max_tokens"] == 2048
-    assert captured["trim"] == [
-        {
-            "max_tokens": listed_limit - 2048 - 25 - system_tokens,
-        }
-    ]
+    assert len(captured["trim"]) == 1
+    assert (
+        captured["trim"][0]["max_tokens"]
+        == listed_limit - 2048 - 25 - system_tokens
+    )
+    assert "encoding" in captured["trim"][0]
     assert [m["role"] for m in captured["params"]["messages"]] == [
         "system",
         "user",
@@ -1702,6 +1756,30 @@ def test_load_model_info_keyboard_interrupt_clears_readiness():
         with pytest.raises(KeyboardInterrupt):
             llm.load()
     assert llm._is_loaded is False
+
+
+def test_run_rejects_override_clamped_to_zero_by_tiny_context_window():
+    """A positive override that rounds to zero is rejected, not silently omitted."""
+    interp = _interp()
+    llm = Llm(interp)
+    llm._is_loaded = True
+    llm.supports_functions = False
+    llm.supports_vision = False
+    llm.context_window = 4
+    llm.max_tokens = 100
+    messages = [
+        {"role": "system", "type": "message", "content": "s"},
+        {"role": "user", "type": "message", "content": "ping"},
+    ]
+
+    with mock.patch(
+        "interpreter.core.llm.llm.run_text_llm",
+        side_effect=AssertionError("invalid override must not dispatch"),
+    ):
+        with pytest.raises(ValueError, match="zero after clamping"):
+            _run_capture(llm, messages, function_calling=False, max_tokens=5)
+
+    assert llm.max_tokens == 100
 
 
 def test_run_validates_max_tokens_override_without_mutating_configured_cap(capsys):
@@ -2013,10 +2091,15 @@ def test_title_tokenizer_failure_uses_conservative_budget_fallback():
     assert sent[0] == {"role": "system", "content": "system"}
     assert sent[1]["content"].startswith("xxx")
     assert len(sent[1]["content"]) < 2000
-    assert (
-        _auxiliary_title_token_count(sent, encoding=None)
-        <= 500 - 100 - 25
-    )
+    expected_bound = 3
+    for message in sent:
+        expected_bound += 4
+        for key, value in message.items():
+            expected_bound += len(str(value).encode("utf-8", "surrogatepass"))
+            if key == "name":
+                expected_bound += 2
+            expected_bound += len(str(key).encode("utf-8", "surrogatepass"))
+    assert expected_bound <= 500 - 100 - 25
 
 
 def test_auxiliary_title_request_counts_literal_tokenizer_markers(capsys):
@@ -2034,12 +2117,21 @@ def test_auxiliary_title_request_counts_literal_tokenizer_markers(capsys):
         {"role": "user", "type": "message", "content": marker_content},
     ]
     captured = {}
+    encode_calls = []
+
+    class RecordingEncoder:
+        def encode(self, text, **options):
+            encode_calls.append((text, options))
+            return _LOCAL_TITLE_ENCODING.encode(text, **options)
 
     def capture_params(llm_obj, params):
         captured["params"] = params
         return iter(())
 
     with mock.patch(
+        "interpreter.core.llm.llm._get_title_encoding",
+        return_value=RecordingEncoder(),
+    ), mock.patch(
         "interpreter.core.llm.llm.run_text_llm", side_effect=capture_params
     ), mock.patch(
         "interpreter.core.llm.llm.convert_to_openai_messages",
@@ -2053,6 +2145,51 @@ def test_auxiliary_title_request_counts_literal_tokenizer_markers(capsys):
     assert sent[1]["content"].startswith("<|endoftext|>")
     assert len(sent[1]["content"]) < len(marker_content)
     assert _title_count(sent) <= 500 - 100 - 25
+    assert any(
+        "<|endoftext|>" in text and options.get("disallowed_special") == ()
+        for text, options in encode_calls
+    )
+
+
+def test_auxiliary_title_trim_keeps_bounded_start_and_end_with_marker():
+    """Oversized transcript excerpt retains both ends around an omission marker."""
+    content = "BEGIN " + ("middle " * 400) + "END"
+    trimmed = _trim_auxiliary_title_messages(
+        [{"role": "user", "content": content}],
+        max_tokens=200,
+        encoding=_LOCAL_TITLE_ENCODING,
+    )
+    result = trimmed[0]["content"]
+    assert result.startswith("BEGIN")
+    assert result.endswith("END")
+    assert "middle of conversation omitted" in result
+    assert len(result) < len(content)
+    assert _title_count(trimmed) <= 200
+
+
+def test_auxiliary_title_uses_tokenizer_for_selected_model():
+    """Title budgeting resolves and uses the selected model's tokenizer."""
+    llm = Llm(_interp())
+    llm._is_loaded = True
+    llm.supports_functions = False
+    llm.supports_vision = False
+    llm.model = "gpt-4o"
+    selected_models = []
+
+    def get_encoding(model=None):
+        selected_models.append(model)
+        return _LOCAL_TITLE_ENCODING
+
+    with mock.patch(
+        "interpreter.core.llm.llm._get_title_encoding", side_effect=get_encoding
+    ), mock.patch(
+        "interpreter.core.llm.llm.run_text_llm", return_value=iter(())
+    ):
+        with _auxiliary_title_request_context():
+            list(llm.run(_MESSAGES))
+
+    assert selected_models
+    assert set(selected_models) == {"gpt-4o"}
 
 
 def test_auxiliary_title_request_rejects_oversized_result_from_trimmer():
@@ -2075,7 +2212,7 @@ def test_auxiliary_title_request_rejects_oversized_result_from_trimmer():
 
     with mock.patch(
         "interpreter.core.llm.llm._trim_auxiliary_title_messages",
-        side_effect=lambda msgs, max_tokens: msgs,
+        side_effect=lambda msgs, max_tokens, **_kwargs: msgs,
     ), mock.patch(
         "interpreter.core.llm.llm.convert_to_openai_messages",
         side_effect=lambda msgs, **kwargs: msgs,

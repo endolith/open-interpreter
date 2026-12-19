@@ -235,8 +235,10 @@ import matplotlib.pyplot as plt
             # kernel has its own session, so the terminal's SIGINT never reaches
             # it — flag the listener to interrupt it, the way stop() does, then
             # let the interrupt travel up to the terminal's own handler. A run
-            # superseded before dispatch must not stop the replacement.
-            if admission is None or admission.is_current():
+            # superseded before dispatch (or still pending) must not stop the
+            # replacement, so cancellation and the flag checks share one lock
+            # with an active-ownership check.
+            def cancel_request():
                 self.stop()
                 if getattr(self, "_request_submitted", False) and not getattr(
                     self, "_listener_started", False
@@ -245,6 +247,15 @@ import matplotlib.pyplot as plt
                     # its listener started. stop() only sets finish_flag, so no
                     # listener will send the interrupt; do it here.
                     self.km.interrupt_kernel()
+
+            if admission is None:
+                cancel_request()
+            else:
+                run_if_active = getattr(admission, "run_if_active", None)
+                if run_if_active is not None:
+                    run_if_active(cancel_request)
+                elif admission.is_current():
+                    cancel_request()
             raise
         except Exception:
             content = traceback.format_exc()

@@ -884,7 +884,7 @@ def test_initializer_flag_marks_completion_only_after_callback_returns():
     worker.join(2)
     assert not worker.is_alive()
     assert computer._has_imported_skills is True
-    assert terminal._initializing_flags == set()
+    assert terminal._initializing_flags == {}
 
 
 def test_revoked_initializer_clears_claim_and_successor_retries():
@@ -913,7 +913,7 @@ def test_revoked_initializer_clears_claim_and_successor_retries():
     worker.join(2)
     assert not worker.is_alive()
     assert computer._has_imported_skills is False
-    assert terminal._initializing_flags == set()
+    assert terminal._initializing_flags == {}
 
     new_runtime = SimpleNamespace(run=lambda code: iter(()), stop=mock.Mock(), terminate=mock.Mock())
     terminal._active_languages["python"] = new_runtime

@@ -212,6 +212,15 @@ def conversation_navigator(interpreter):
                 if stat.S_ISLNK(post_read_stat.st_mode):
                     reject_symlink()
                     continue
+                if (
+                    post_read_stat.st_dev,
+                    post_read_stat.st_ino,
+                ) != opened_identity:
+                    interpreter.display_message(
+                        "> That conversation changed after it was listed. "
+                        "Refreshing the list..."
+                    )
+                    continue
             break
         except FileNotFoundError:
             interpreter.display_message(

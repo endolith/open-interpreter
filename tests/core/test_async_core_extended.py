@@ -1,11 +1,18 @@
 import asyncio
 import inspect
 import os
+import threading
 from unittest import mock
 
 import pytest
 
-from interpreter.core.async_core import AsyncInterpreter, Server, authenticate_function
+from interpreter.core.async_core import (
+    AsyncInterpreter,
+    Server,
+    authenticate_function,
+    cancelled_message,
+    complete_message,
+)
 
 
 def test_authenticate_function_no_env_key_allows_all():
@@ -182,7 +189,10 @@ def test_respond_does_not_retry_after_reset_supersedes_worker():
 
     assert calls["n"] == 1
     assert async_i.messages == []
-    assert mock_q.put.call_args_list == []
+    assert [call.args[0] for call in mock_q.put.call_args_list] == [
+        cancelled_message,
+        complete_message,
+    ]
 
 
 def test_respond_retries_when_generator_is_empty():
@@ -282,7 +292,10 @@ def test_end_frame_worker_keeps_captured_lifecycle_after_reset():
     assert async_i.messages == [
         {"role": "user", "type": "message", "content": "hello"}
     ]
-    async_i.output_queue.sync_q.put.assert_not_called()
+    assert [
+        call.args[0]
+        for call in async_i.output_queue.sync_q.put.call_args_list
+    ] == [cancelled_message, complete_message]
 
 
 def test_no_chunk_recovery_does_not_append_after_reset_wins_lock():
@@ -311,3 +324,69 @@ def test_no_chunk_recovery_does_not_append_after_reset_wins_lock():
 
     assert async_i.messages == original
     sleep.assert_not_called()
+
+
+def test_stale_respond_worker_preserves_successor_state():
+    """A stale worker cannot clear a successor iterator or approval state."""
+    async_i = AsyncInterpreter(offline=True)
+    old_queue = mock.MagicMock()
+    async_i.output_queue = old_queue
+    async_i.auto_run = False
+    entered = threading.Event()
+    release = threading.Event()
+    old_lifecycle = object()
+    async_i._conversation_lifecycle = old_lifecycle
+
+    def stale_stream():
+        entered.set()
+        assert release.wait(5)
+        yield {"role": "assistant", "type": "message", "content": "stale"}
+
+    async_i._respond_iterator = stale_stream()
+    worker = threading.Thread(target=async_i.respond, daemon=True)
+    worker.start()
+    assert entered.wait(5)
+
+    successor_iterator = iter([{"role": "assistant", "type": "message", "content": "new"}])
+    successor_owner = object()
+    async_i._conversation_lifecycle = object()
+    async_i._respond_iterator = successor_iterator
+    async_i._respond_iterator_owner = successor_owner
+    async_i.pending_confirmation = {"format": "python", "content": "print(1)"}
+    async_i._confirmation_owner = successor_owner
+    async_i._approval_granted = False
+    async_i._approval_event.clear()
+    async_i._approval_owner = successor_owner
+    release.set()
+    worker.join(5)
+
+    assert not worker.is_alive()
+    assert async_i._respond_iterator is successor_iterator
+    assert async_i._respond_iterator_owner is successor_owner
+    assert async_i._confirmation_owner is successor_owner
+    assert async_i.pending_confirmation == {"format": "python", "content": "print(1)"}
+    assert async_i._approval_owner is successor_owner
+    assert async_i._approval_event.is_set() is False
+    assert [
+        call.args[0] for call in old_queue.sync_q.put.call_args_list
+    ] == [cancelled_message, complete_message]
+
+
+def test_reset_rotates_queue_when_a_worker_is_cancelled():
+    """A cancelled worker settles into its old queue, not the successor's."""
+    async_i = AsyncInterpreter(offline=True)
+    old_queue = mock.MagicMock()
+    async_i.output_queue = old_queue
+    async_i.respond_thread = mock.Mock(is_alive=mock.Mock(return_value=True))
+
+    def replace_lifecycle(instance):
+        instance._conversation_lifecycle = object()
+
+    with mock.patch(
+        "interpreter.core.async_core.OpenInterpreter.reset",
+        autospec=True,
+        side_effect=replace_lifecycle,
+    ):
+        async_i.reset()
+
+    assert async_i.output_queue is None
