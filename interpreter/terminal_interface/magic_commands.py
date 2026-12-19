@@ -2,7 +2,6 @@ import contextlib
 import contextvars
 import json
 import os
-import stat as stat_module
 import subprocess
 import sys
 import tempfile
@@ -11,6 +10,7 @@ from datetime import datetime
 
 from ..core.utils.filesystem_path import (
     filesystem_absolute_path,
+    replacement_file_mode,
     tempfile_directory,
 )
 from ..core.utils.system_debug_info import system_info
@@ -182,6 +182,14 @@ def handle_save_message(self, json_path):
         return
 
     export_path = filesystem_absolute_path(json_path)
+    # The former in-place open("w") followed an existing leaf symlink and
+    # updated its target. Keep that contract instead of replacing the alias,
+    # then pin the target's parent so a repointed directory cannot move the
+    # temp file and publication to another folder.
+    if os.path.islink(export_path):
+        export_path = os.path.realpath(export_path)
+    export_directory = os.path.realpath(os.path.dirname(export_path))
+    export_path = os.path.join(export_directory, os.path.basename(export_path))
     reservation_path = reserve(export_path)
     if reservation_path is None:
         self.display_message(
@@ -189,26 +197,49 @@ def handle_save_message(self, json_path):
             "different path."
         )
         return
-    reservation_content = getattr(
-        self, "_reservation_file_content", lambda _path: None
-    )(reservation_path)
+    reservation_content = getattr(reservation_path, "content", None)
+    if reservation_content is None:
+        reservation_content = getattr(
+            self, "_reservation_file_content", lambda _path: None
+        )(reservation_path)
     temp_path = None
     try:
         fd, temp_path = tempfile.mkstemp(
             prefix=".tmp-",
             suffix=".tmp",
-            dir=tempfile_directory(os.path.dirname(export_path)),
+            dir=tempfile_directory(export_directory),
         )
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
+        try:
+            file_obj = os.fdopen(fd, "w", encoding="utf-8")
+        except BaseException:
+            os.close(fd)
+            raise
+        with file_obj as f:
             json.dump(self.messages, f, indent=2)
-        if os.path.exists(export_path):
-            existing_mode = stat_module.S_IMODE(os.stat(export_path).st_mode)
+            temp_stat = os.fstat(f.fileno())
+        file_identity = (temp_stat.st_dev, temp_stat.st_ino)
+        existing_stat = None
+        existing_identity = None
+        if os.path.lexists(export_path):
+            existing_stat = os.stat(export_path)
+            existing_identity = (existing_stat.st_dev, existing_stat.st_ino)
+            if os.name != "nt" and not os.access(export_path, os.W_OK):
+                self.display_message(
+                    "> Export target is read-only; not overwriting it."
+                )
+                return
             try:
-                os.chmod(temp_path, existing_mode)
+                os.chmod(
+                    temp_path,
+                    replacement_file_mode(existing_stat, temp_stat),
+                )
             except OSError:
                 pass
         os.replace(temp_path, export_path)
         temp_path = None
+        adopt = getattr(self, "_adopt_exported_conversation_identity", None)
+        if callable(adopt):
+            adopt(export_path, existing_identity, file_identity)
     finally:
         if temp_path is not None and os.path.exists(temp_path):
             try:

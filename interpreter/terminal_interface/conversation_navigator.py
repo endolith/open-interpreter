@@ -55,7 +55,6 @@ def conversation_navigator(interpreter):
                 continue
             path = os.path.join(conversations_dir, filename)
             try:
-                mtime = os.path.getmtime(path)
                 stat_result = os.lstat(path)
             except FileNotFoundError:
                 # A concurrent rename can remove the old name before the new
@@ -63,6 +62,7 @@ def conversation_navigator(interpreter):
                 # an empty or stale menu.
                 listing_changed = True
                 continue
+            mtime = stat_result.st_mtime
             if not stat.S_ISREG(stat_result.st_mode):
                 # FIFOs block on read without a writer, and symlinks/directories
                 # are not resumable conversation files.
@@ -165,7 +165,11 @@ def conversation_navigator(interpreter):
                 continue
             raise
         try:
-            selected_stat = os.fstat(fd)
+            try:
+                selected_stat = os.fstat(fd)
+            except BaseException:
+                os.close(fd)
+                raise
             if not stat.S_ISREG(selected_stat.st_mode):
                 os.close(fd)
                 interpreter.display_message(

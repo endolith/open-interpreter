@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import hashlib
 import json
 import os
@@ -141,6 +142,7 @@ class AsyncInterpreter(OpenInterpreter):
         When it hits an "end" flag, calls interpreter.respond().
         """
 
+        conversation_lock = getattr(self, "_conversation_lock", None)
         if "start" in chunk:
             # If the user is starting something, the interpreter should stop.
             # Command blocks (e.g. go/stop) must not tear down a thread waiting on approval.
@@ -152,19 +154,26 @@ class AsyncInterpreter(OpenInterpreter):
                 self.stop_event.set()
                 self._cancel_pending_approval()
                 self.respond_thread.join()
-            self.accumulate(chunk)
+            with conversation_lock or contextlib.nullcontext():
+                self.accumulate(chunk)
         elif "content" in chunk:
-            self.accumulate(chunk)
+            with conversation_lock or contextlib.nullcontext():
+                self.accumulate(chunk)
         elif "end" in chunk:
             # If the user is done talking, the interpreter should respond.
 
             run_code = None  # Will later default to auto_run unless the user makes a command here
 
-            # But first, process any commands.
-            if self.messages[-1].get("type") == "command":
-                command = self.messages[-1]["content"]
-                self.messages.pop()
+            # But first, process any commands. Serialize the check-and-pop
+            # with provider rollback, which rewrites this transcript under the
+            # same conversation lock.
+            command = None
+            with conversation_lock or contextlib.nullcontext():
+                if self.messages and self.messages[-1].get("type") == "command":
+                    command = self.messages[-1]["content"]
+                    self.messages.pop()
 
+            if command is not None:
                 if command == "stop":
                     # Any start flag would have stopped it a moment ago, but to be sure:
                     self.stop_event.set()
@@ -217,6 +226,13 @@ class AsyncInterpreter(OpenInterpreter):
         return await self.output_queue.async_q.get()
 
     def respond(self, run_code=None):
+        stream_lifecycle = getattr(self, "_conversation_lifecycle", None)
+
+        def stream_is_current():
+            return (
+                getattr(self, "_conversation_lifecycle", None) is stream_lifecycle
+            )
+
         for attempt in range(5):  # 5 attempts
             try:
                 if run_code is None:
@@ -224,8 +240,21 @@ class AsyncInterpreter(OpenInterpreter):
 
                 sent_chunks = False
 
+                if not stream_is_current():
+                    self._cancel_pending_approval()
+                    self._reset_respond_iterator()
+                    return
+
                 if self._respond_iterator is None:
-                    self._respond_iterator = iter(self._respond_and_store())
+                    try:
+                        respond_source = self._respond_and_store(
+                            conversation_lifecycle=stream_lifecycle
+                        )
+                    except TypeError as exc:
+                        if "conversation_lifecycle" not in str(exc):
+                            raise
+                        respond_source = self._respond_and_store()
+                    self._respond_iterator = iter(respond_source)
 
                 while True:
                     if self.stop_event.is_set():
@@ -238,6 +267,11 @@ class AsyncInterpreter(OpenInterpreter):
                     except StopIteration:
                         self._reset_respond_iterator()
                         break
+
+                    if not stream_is_current():
+                        self._cancel_pending_approval()
+                        self._reset_respond_iterator()
+                        return
 
                     chunk = (
                         chunk_og.copy()
@@ -310,6 +344,14 @@ class AsyncInterpreter(OpenInterpreter):
 
                     self.output_queue.sync_q.put(chunk)
                     sent_chunks = True
+
+                if not stream_is_current():
+                    # A reset or load superseded this worker while the response
+                    # was running. Do not append a recovery prompt to the new
+                    # conversation or emit completion markers for the old one.
+                    self._cancel_pending_approval()
+                    self._reset_respond_iterator()
+                    return
 
                 if not sent_chunks:
                     print("ERROR. NO CHUNKS SENT. TRYING AGAIN.")

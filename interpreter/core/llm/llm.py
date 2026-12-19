@@ -20,7 +20,7 @@ import time
 
 import requests
 import tokentrim as tt
-from tokentrim.tokentrim import num_tokens_from_messages
+from tokentrim.tokentrim import MODEL_MAX_TOKENS, num_tokens_from_messages
 
 from .providers import OpenRouterCatalogError, openrouter_model_entry
 
@@ -378,6 +378,16 @@ class Llm:
                 title_prompt_budget = max(
                     0, self.context_window - title_output_tokens - 25
                 )
+            else:
+                # LiteLLM may not know a model whose token limit tokentrim
+                # publishes. Give the title prompt only the room left after
+                # its completion cap and the shared trim buffer instead of
+                # relying on tokentrim's 75% default without room for output.
+                listed_limit = MODEL_MAX_TOKENS.get(model)
+                if isinstance(listed_limit, (int, float)) and listed_limit > 0:
+                    title_prompt_budget = max(
+                        0, int(listed_limit) - title_output_tokens - 25
+                    )
 
         auxiliary_transcript_budget = None
         if auxiliary_title_request:
@@ -455,6 +465,18 @@ class Llm:
                         system_message=system_message,
                         max_tokens=trim_to_be_this_many_tokens,
                     )
+            elif auxiliary_title_request and title_prompt_budget is not None:
+                # Known context-window requests were handled above; this
+                # branch covers a listed model limit when context_window is
+                # unset. Trim the transcript against the remaining budget and
+                # add the system message once, as tokentrim double-deducts it.
+                messages = tt.trim(
+                    messages,
+                    max_tokens=auxiliary_transcript_budget,
+                )
+                messages = [
+                    {"role": "system", "content": system_message}
+                ] + messages
             else:
                 try:
                     messages = tt.trim(

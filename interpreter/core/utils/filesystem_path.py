@@ -61,6 +61,25 @@ def same_filesystem_path(first, second):
     )
 
 
+def replacement_file_mode(existing_stat, replacement_stat):
+    """Preserve an existing transcript's permissions without widening ownership.
+
+    A replacement temp file can belong to a different user or group (for
+    example across filesystems or directory setgid settings). In that case,
+    apply only the owner bits so the new inode cannot inherit group/other
+    access the old file had.
+    """
+    mode = existing_stat.st_mode & 0o7777
+    if (
+        getattr(existing_stat, "st_uid", None)
+        != getattr(replacement_stat, "st_uid", None)
+        or getattr(existing_stat, "st_gid", None)
+        != getattr(replacement_stat, "st_gid", None)
+    ):
+        mode &= 0o700
+    return mode
+
+
 def tempfile_directory(path):
     """Return an existing-directory spelling safe for ``tempfile.mkstemp``.
 

@@ -1370,7 +1370,9 @@ def test_auxiliary_title_request_skips_the_profile_user_template():
 
 
 
-def _capture_auxiliary_title_params(context_window, max_tokens, user_content="hi"):
+def _capture_auxiliary_title_params(
+    context_window, max_tokens, user_content="hi", model="gpt-4o"
+):
     """Run one auxiliary title request with the trim and runner stubbed."""
     captured = {"params": None, "trim": []}
 
@@ -1383,6 +1385,7 @@ def _capture_auxiliary_title_params(context_window, max_tokens, user_content="hi
         return msgs
 
     llm = Llm(_interp())
+    llm.model = model
     llm._is_loaded = True
     llm.supports_functions = False
     llm.supports_vision = False
@@ -1485,6 +1488,50 @@ def test_auxiliary_title_request_keeps_a_short_transcript_near_budget():
         _run_title(llm, messages_in)
 
     assert captured["params"]["messages"] == converted
+
+
+def test_auxiliary_title_request_accounts_for_listed_model_limit():
+    """A listed tokentrim model still reserves output when context_window is unset."""
+    from tokentrim.tokentrim import MODEL_MAX_TOKENS
+
+    model = "gpt-3.5-turbo"
+    listed_limit = MODEL_MAX_TOKENS[model]
+    captured = _capture_auxiliary_title_params(
+        context_window=None,
+        max_tokens=None,
+        model=model,
+        user_content="hi",
+    )
+
+    system_tokens = num_tokens_from_messages(
+        [{"role": "system", "content": "s"}], None
+    ) - num_tokens_from_messages([], None)
+    assert captured["params"]["max_tokens"] == 2048
+    assert captured["trim"] == [
+        {
+            "max_tokens": listed_limit - 2048 - 25 - system_tokens,
+        }
+    ]
+    assert [m["role"] for m in captured["params"]["messages"]] == [
+        "system",
+        "user",
+    ]
+
+
+def test_auxiliary_title_request_skips_oversized_listed_model_prompt():
+    """A transcript exceeding the listed model's output-adjusted budget is not sent."""
+    from tokentrim.tokentrim import MODEL_MAX_TOKENS
+
+    model = "gpt-3.5-turbo"
+    captured = _capture_auxiliary_title_params(
+        context_window=None,
+        max_tokens=None,
+        model=model,
+        user_content="word " * MODEL_MAX_TOKENS[model],
+    )
+
+    assert len(captured["trim"]) == 1
+    assert captured["params"] is None
 
 
 def test_auxiliary_title_request_skips_when_system_alone_exceeds_budget():

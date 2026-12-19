@@ -31,6 +31,7 @@ from .respond import respond
 from .utils.filesystem_path import (
     canonical_filesystem_path,
     filesystem_absolute_path,
+    replacement_file_mode,
     same_filesystem_path,
     tempfile_directory,
 )
@@ -48,22 +49,8 @@ _PENDING_CHAT_COMPLETED_OUTCOMES = 16
 
 
 def _conversation_replacement_mode(existing_stat, replacement_stat):
-    """Preserve an existing transcript's permissions without widening ownership.
-
-    A replacement temp file can belong to a different user or group (for
-    example across filesystems or directory setgid settings). In that case,
-    apply only the owner bits so the new inode cannot inherit group/other
-    access the old file had.
-    """
-    mode = existing_stat.st_mode & 0o7777
-    if (
-        getattr(existing_stat, "st_uid", None)
-        != getattr(replacement_stat, "st_uid", None)
-        or getattr(existing_stat, "st_gid", None)
-        != getattr(replacement_stat, "st_gid", None)
-    ):
-        mode &= 0o700
-    return mode
+    """Backward-compatible wrapper around the shared replacement mode helper."""
+    return replacement_file_mode(existing_stat, replacement_stat)
 # Slug segment before `__` + date (sanitized in code; navigator stays readable).
 _CONVERSATION_TITLE_SLUG_MAX_LEN = 80
 # Per-component filename limit: ext4, APFS, and tmpfs use 255 bytes, NTFS 255
@@ -82,6 +69,23 @@ _CONVERSATION_TITLE_TRANSCRIPT_OMITTED_MARKER = (
 # Marks a call to _set_conversation_filename that did not supply the identity
 # the caller observed; distinct from passing None ("no file on disk").
 _CONVERSATION_IDENTITY_UNSET = object()
+_RESPOND_LIFECYCLE_UNSET = object()
+
+
+class _ReservedConversationPath(str):
+    """A reservation path carrying the metadata bytes written when acquired.
+
+    Callers that clean up a reservation need to prove they still own the
+    sentinel. Keeping the bytes captured at acquisition avoids reopening the
+    file later, when permissions may already prevent reading it.
+    """
+
+    __slots__ = ("content",)
+
+    def __new__(cls, path, content):
+        instance = super().__new__(cls, path)
+        instance.content = content
+        return instance
 
 
 class _StreamOwner:
@@ -741,10 +745,13 @@ class OpenInterpreter:
         current_path = filesystem_absolute_path(
             os.path.join(self.conversation_history_path, filename)
         )
-        if (
-            filename != basename
-            and same_filesystem_path(current_path, committed)
+        if same_filesystem_path(current_path, committed) and (
+            filename != basename or os.path.isabs(self.conversation_history_path)
         ):
+            # Keep an absolute directory spelling (including a history symlink)
+            # when it still resolves to the file just committed. A later
+            # retarget then invalidates the active path as before; relative
+            # spellings are normalized because a chdir would move them.
             return filename, None
         return basename, os.path.dirname(committed)
 
@@ -757,6 +764,25 @@ class OpenInterpreter:
                 self.conversation_history_path, self.conversation_filename
             )
         )
+
+    def _adopt_exported_conversation_identity(
+        self, export_path, previous_identity, new_identity
+    ):
+        """Record an export over the active conversation under the same lock."""
+        active_path = self._active_conversation_path()
+        if active_path is None or not same_filesystem_path(
+            active_path, export_path
+        ):
+            return
+        with self._conversation_lock:
+            active_path = self._active_conversation_path()
+            if (
+                active_path is None
+                or not same_filesystem_path(active_path, export_path)
+                or self._conversation_file_identity != previous_identity
+            ):
+                return
+            self._conversation_file_identity = new_identity
 
     @staticmethod
     def _conversation_file_identity_at(path):
@@ -1039,7 +1065,7 @@ class OpenInterpreter:
             break
         try:
             try:
-                self._write_reservation_metadata(fd)
+                content = self._write_reservation_metadata(fd)
             finally:
                 os.close(fd)
         except BaseException:
@@ -1048,7 +1074,7 @@ class OpenInterpreter:
             except OSError:
                 pass
             raise
-        return reservation_path
+        return _ReservedConversationPath(reservation_path, content)
 
     @staticmethod
     def _write_reservation_metadata(fd):
@@ -1066,6 +1092,7 @@ class OpenInterpreter:
             if written <= 0:
                 raise OSError("Incomplete reservation metadata write")
             offset += written
+        return data
 
     def _reserve_replacement_conversation(self, final_path):
         """Reserve a sibling name for a conversation whose file was replaced.
@@ -1138,12 +1165,14 @@ class OpenInterpreter:
             )
             reserved = canonical_filesystem_path(reserved)
             try:
-                self._write_reservation_metadata(fd)
+                try:
+                    content = self._write_reservation_metadata(fd)
+                finally:
+                    os.close(fd)
             except BaseException:
-                os.close(fd)
                 self._release_conversation_reservation(reserved)
                 raise
-            os.close(fd)
+            reserved = _ReservedConversationPath(reserved, content)
             candidate_path = os.path.join(
                 reservation_directory, os.path.basename(reserved)[: -len(".reserve")]
             )
@@ -1171,6 +1200,15 @@ class OpenInterpreter:
             return e
         return None
 
+    def _reservation_content_after_acquire(self, reservation_path):
+        """Return ownership bytes captured at acquisition (or read for test doubles)."""
+        if reservation_path is None:
+            return None
+        content = getattr(reservation_path, "content", None)
+        if content is not None:
+            return content
+        return self._reservation_file_content(reservation_path)
+
     @staticmethod
     def _reservation_file_content(reservation_path):
         """Read the sentinel's metadata bytes to identify the reservation file."""
@@ -1186,13 +1224,15 @@ class OpenInterpreter:
         Retrying an interrupted cleanup must not unlink a new writer's sentinel
         created after the original unlink already succeeded. Comparing the
         reservation metadata (including its unique id) detects that replacement
-        even when the filesystem reuses the inode.
+        even when the filesystem reuses the inode. Return whether the owned
+        reservation is confirmed gone so callers can retain unconfirmed cleanup
+        records without blindly retrying an unlink.
         """
         if not reservation_path or content is None:
-            return None
+            return False
         if self._reservation_file_content(reservation_path) != content:
-            return None
-        return self._release_conversation_reservation(reservation_path)
+            return False
+        return self._release_conversation_reservation(reservation_path) is None
 
     def _run_llm_for_conversation_title_slug(self, transcript, announce=False):
         """Ask the model for a title slug; only %rename announces it.
@@ -1734,10 +1774,10 @@ class OpenInterpreter:
         """Allocate and reserve a new conversation filename.
 
         The caller holds ``_conversation_lock`` and has created the history
-        directory. Returns ``(reservation_path, reserved_path,
-        allocated_filename, allocated_candidate)`` and records the chosen name
-        on the interpreter. ``reserved_path`` is the exact destination held by
-        the sentinel, independent of later selector changes.
+        directory. Returns ``(reservation_path, reservation_content,
+        reserved_path, allocated_filename, allocated_candidate)`` and records
+        the chosen name on the interpreter. ``reserved_path`` is the exact
+        destination held by the sentinel, independent of later selector changes.
         """
         first_few_words = self._conversation_filename_opening_words()
         history_directory = filesystem_absolute_path(self.conversation_history_path)
@@ -1763,11 +1803,22 @@ class OpenInterpreter:
             reservation_path = self._reserve_conversation_path(candidate_path)
             if reservation_path is None:
                 continue
+            reservation_content = self._reservation_content_after_acquire(
+                reservation_path
+            )
             if os.path.lexists(candidate_path):
-                self._release_conversation_reservation(reservation_path)
+                self._release_owned_conversation_reservation(
+                    reservation_path, reservation_content
+                )
                 continue
             self.conversation_filename = candidate
-            return reservation_path, candidate_path, True, candidate
+            return (
+                reservation_path,
+                reservation_content,
+                candidate_path,
+                True,
+                candidate,
+            )
         # Pathological: 100 conversations with the same opening words in one
         # second. Fall back to a guaranteed-unique temp name rather than
         # reusing a reserved path. Keep a date segment so the name stays
@@ -1780,19 +1831,31 @@ class OpenInterpreter:
             )
             reservation_path = canonical_filesystem_path(reservation_path)
             try:
-                self._write_reservation_metadata(fd)
+                try:
+                    reservation_content = self._write_reservation_metadata(fd)
+                finally:
+                    os.close(fd)
             except BaseException:
-                os.close(fd)
                 self._release_conversation_reservation(reservation_path)
                 raise
-            os.close(fd)
+            reservation_path = _ReservedConversationPath(
+                reservation_path, reservation_content
+            )
             candidate = os.path.basename(reservation_path)[: -len(".reserve")]
             candidate_path = os.path.join(history_directory, candidate)
             if os.path.lexists(candidate_path):
-                self._release_conversation_reservation(reservation_path)
+                self._release_owned_conversation_reservation(
+                    reservation_path, reservation_content
+                )
                 continue
             self.conversation_filename = candidate
-            return reservation_path, candidate_path, True, candidate
+            return (
+                reservation_path,
+                reservation_content,
+                candidate_path,
+                True,
+                candidate,
+            )
 
     def _begin_conversation_stream(self, message, stream_owner):
         """Claim one response stream and prepare its conversation file.
@@ -1805,6 +1868,7 @@ class OpenInterpreter:
         owner when its save finishes.
         """
         reservation_path = None
+        reservation_content = None
         reserved_path = None
         allocated_filename = False
         allocated_candidate = None
@@ -1863,6 +1927,7 @@ class OpenInterpreter:
                     if not self.conversation_filename:
                         (
                             reservation_path,
+                            reservation_content,
                             allocated_path,
                             allocated_filename,
                             allocated_candidate,
@@ -1893,16 +1958,21 @@ class OpenInterpreter:
                                     "Conversation file is reserved by another "
                                     "writer; not overwriting it."
                                 )
+                            reservation_content = self._reservation_content_after_acquire(
+                                reservation_path
+                            )
                             reserved_path = canonical_filesystem_path(protected_path)
                 self._mark_pending_chat_accepted()
                 return (
                     reservation_path,
+                    reservation_content,
                     reserved_path,
                     allocated_filename,
                     allocated_candidate,
                     appended_message,
                     dict_role_added,
                     previous_messages,
+                    previous_last_messages_count,
                 )
             except BaseException:
                 if isinstance(message, list):
@@ -1920,7 +1990,9 @@ class OpenInterpreter:
                     message.pop("role", None)
                 try:
                     if reservation_path is not None:
-                        self._release_conversation_reservation(reservation_path)
+                        self._release_owned_conversation_reservation(
+                            reservation_path, reservation_content
+                        )
                 finally:
                     if self._conversation_owner is stream_owner:
                         self._conversation_owner = None
@@ -1942,15 +2014,16 @@ class OpenInterpreter:
                 stream_owner = _StreamOwner()
             (
                 reservation_path,
+                reservation_content,
                 reserved_path,
                 allocated_filename,
                 allocated_candidate,
                 appended_message,
                 dict_role_added,
                 previous_messages,
+                previous_last_messages_count,
             ) = self._begin_conversation_stream(message, stream_owner)
             retired_reservations = []
-            reservation_content = None
             completed = False
             save_allowed = True
             response_started = False
@@ -1960,13 +2033,6 @@ class OpenInterpreter:
             saved_messages = None
             respond_iter = None
             try:
-                if reservation_path is not None:
-                    # Reading the sentinel metadata can be interrupted. Keep it
-                    # inside the cleanup scope so a Ctrl-C here releases the
-                    # sentinel and clears only this stream's owner.
-                    reservation_content = self._reservation_file_content(
-                        reservation_path
-                    )
                 # This is where it all happens!
                 try:
                     try:
@@ -2015,6 +2081,7 @@ class OpenInterpreter:
                                 self.messages.pop()
                             if dict_role_added and isinstance(message, dict):
                                 message.pop("role", None)
+                            self.last_messages_count = previous_last_messages_count
                 raise
             finally:
                 # Persist conversation even if the consumer stops reading the stream early.
@@ -2040,17 +2107,13 @@ class OpenInterpreter:
                             os.makedirs(self.conversation_history_path, exist_ok=True)
                             (
                                 reservation_path,
+                                reservation_content,
                                 allocated_path,
                                 allocated_filename,
                                 allocated_candidate,
                             ) = self._allocate_conversation_filename()
                             reserved_path = (
                                 canonical_filesystem_path(allocated_path)
-                                if reservation_path is not None
-                                else None
-                            )
-                            reservation_content = (
-                                self._reservation_file_content(reservation_path)
                                 if reservation_path is not None
                                 else None
                             )
@@ -2061,11 +2124,15 @@ class OpenInterpreter:
                             and self.conversation_filename
                         ):
                             selected_filename = self.conversation_filename
-                            final_path = filesystem_absolute_path(
+                            selected_path = filesystem_absolute_path(
                                 os.path.join(
                                     self.conversation_history_path,
                                     selected_filename,
                                 )
+                            )
+                            final_path = os.path.join(
+                                os.path.realpath(os.path.dirname(selected_path)),
+                                os.path.basename(selected_path),
                             )
                             if os.path.islink(final_path):
                                 raise OSError(
@@ -2083,12 +2150,23 @@ class OpenInterpreter:
                                     reserved_path, final_path
                                 )
                             ):
-                                self._release_owned_conversation_reservation(
-                                    reservation_path, reservation_content
+                                old_reservation = reservation_path
+                                old_content = reservation_content
+                                retired_reservations.append(
+                                    (old_reservation, old_content)
                                 )
                                 reservation_path = None
                                 reservation_content = None
                                 reserved_path = None
+                                # The finally block retries this recorded
+                                # owner if the unlink is interrupted or remains
+                                # unconfirmed (for example read-error or lost
+                                # ownership); matching metadata prevents that
+                                # retry from deleting a successor's sentinel.
+                                if self._release_owned_conversation_reservation(
+                                    old_reservation, old_content
+                                ):
+                                    retired_reservations.pop()
                             # Established conversations reserve their own path
                             # during the write so a concurrent rename cannot
                             # move a newer file that its source check did not
@@ -2115,7 +2193,7 @@ class OpenInterpreter:
                                             final_path
                                         )
                                         reservation_content = (
-                                            self._reservation_file_content(
+                                            self._reservation_content_after_acquire(
                                                 reservation_path
                                             )
                                         )
@@ -2177,7 +2255,7 @@ class OpenInterpreter:
                                     # keep the old sentinel in cleanup as well.
                                     reservation_path = replacement_reservation
                                     reservation_content = (
-                                        self._reservation_file_content(
+                                        self._reservation_content_after_acquire(
                                             reservation_path
                                         )
                                     )
@@ -2361,7 +2439,9 @@ class OpenInterpreter:
             "`interpreter.chat()` requires a display. Set `display=True` or pass a message into `interpreter.chat(message)`."
         )
 
-    def _respond_and_store(self, stream_owner=None):
+    def _respond_and_store(
+        self, stream_owner=None, conversation_lifecycle=_RESPOND_LIFECYCLE_UNSET
+    ):
         """
         Pulls from the respond stream, adding delimiters. Some things, like active_line, console, confirmation... these act specially.
         Also assembles new messages and adds them to `self.messages`.
@@ -2379,7 +2459,10 @@ class OpenInterpreter:
             return False
 
         last_flag_base = None
-        stream_lifecycle = getattr(self, "_conversation_lifecycle", None)
+        if conversation_lifecycle is _RESPOND_LIFECYCLE_UNSET:
+            stream_lifecycle = getattr(self, "_conversation_lifecycle", None)
+        else:
+            stream_lifecycle = conversation_lifecycle
         if stream_owner is None:
             stream_owner = self._conversation_owner
 
@@ -2400,11 +2483,24 @@ class OpenInterpreter:
                 if not owns_stream():
                     return
             try:
-                respond_iter = respond(self, stream_owner=stream_owner)
+                respond_iter = respond(
+                    self,
+                    stream_owner=stream_owner,
+                    conversation_lifecycle=stream_lifecycle,
+                )
             except TypeError as exc:
-                if "stream_owner" not in str(exc):
+                message = str(exc)
+                if "conversation_lifecycle" in message:
+                    try:
+                        respond_iter = respond(self, stream_owner=stream_owner)
+                    except TypeError as fallback_exc:
+                        if "stream_owner" not in str(fallback_exc):
+                            raise
+                        respond_iter = respond(self)
+                elif "stream_owner" in message:
+                    respond_iter = respond(self)
+                else:
                     raise
-                respond_iter = respond(self)
             for chunk in respond_iter:
                 with self._conversation_lock:
                     if not owns_stream():

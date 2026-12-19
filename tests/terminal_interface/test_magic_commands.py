@@ -100,7 +100,9 @@ def test_handle_load_message_starts_a_new_conversation_file(tmp_path):
     The loaded messages are a different conversation, so keeping the old name
     would autosave them over the conversation that was open.
     """
-    interpreter = OpenInterpreter(conversation_history_path=str(tmp_path))
+    interpreter = OpenInterpreter(
+        conversation_history_path=str(tmp_path), offline=True
+    )
     interpreter.conversation_history = True
 
     _chat_one_turn(interpreter, "first conversation about apples")
@@ -899,6 +901,143 @@ def test_save_message_ignores_temp_unlink_failure_after_replace_error(tmp_path):
 
     assert not path.exists()
     assert list(tmp_path.glob("*.reserve")) == []
+
+
+def test_save_message_follows_leaf_symlink_without_replacing_alias(tmp_path):
+    """Exporting through a leaf symlink updates its target and keeps the alias."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    target = tmp_path / "target.json"
+    target.write_text("old", encoding="utf-8")
+    alias = tmp_path / "alias.json"
+    try:
+        alias.symlink_to(target)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"symlinks unavailable on this platform: {exc}")
+
+    magic_commands.handle_save_message(interpreter, str(alias))
+
+    assert alias.is_symlink()
+    assert json.loads(target.read_text(encoding="utf-8")) == interpreter.messages
+    assert list(tmp_path.glob("*.reserve")) == []
+
+
+def test_save_message_pins_symlinked_directory_during_dump(tmp_path):
+    """Repointing the export directory during dump cannot move publication."""
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    link = tmp_path / "out"
+    try:
+        link.symlink_to(dir_a, target_is_directory=True)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"directory symlinks unavailable on this platform: {exc}")
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "saved"}]
+    real_dump = json.dump
+
+    def retarget_during_dump(value, handle, *args, **kwargs):
+        link.unlink()
+        link.symlink_to(dir_b, target_is_directory=True)
+        return real_dump(value, handle, *args, **kwargs)
+
+    with mock.patch.object(
+        magic_commands.json, "dump", side_effect=retarget_during_dump
+    ):
+        magic_commands.handle_save_message(interpreter, str(link / "export.json"))
+
+    assert json.loads((dir_a / "export.json").read_text(encoding="utf-8")) == (
+        interpreter.messages
+    )
+    assert not (dir_b / "export.json").exists()
+    assert list(dir_a.glob("*.reserve")) == []
+    assert list(dir_b.glob("*.reserve")) == []
+
+
+def test_save_message_refuses_read_only_destination(tmp_path):
+    """%save_message must not replace a read-only target on POSIX."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    path = tmp_path / "readonly.json"
+    path.write_text("old", encoding="utf-8")
+    path.chmod(0o444)
+    real_access = os.access
+    real_replace = os.replace
+
+    def deny_target(candidate, mode):
+        if os.path.abspath(str(candidate)) == os.path.abspath(str(path)):
+            return False
+        return real_access(candidate, mode)
+
+    try:
+        with mock.patch.object(
+            magic_commands.os, "access", side_effect=deny_target
+        ), mock.patch.object(
+            magic_commands.os, "replace", wraps=real_replace
+        ) as replace:
+            magic_commands.handle_save_message(interpreter, str(path))
+
+        assert path.read_text(encoding="utf-8") == "old"
+        replace.assert_not_called()
+        assert any(
+            "read-only" in call.args[0]
+            for call in interpreter.display_message.call_args_list
+        )
+        assert list(tmp_path.glob("*.reserve")) == []
+        assert list(tmp_path.glob(".tmp-*")) == []
+    finally:
+        path.chmod(0o644)
+
+
+def test_save_message_partial_dump_failure_preserves_existing_target(tmp_path):
+    """A failed JSON dump leaves the previous export intact and removes its temp file."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    path = tmp_path / "export.json"
+    path.write_text("old", encoding="utf-8")
+
+    def write_partial(_value, handle, *_args, **_kwargs):
+        handle.write('{"partial":')
+        raise RuntimeError("disk full")
+
+    with mock.patch.object(magic_commands.json, "dump", side_effect=write_partial):
+        with pytest.raises(RuntimeError, match="disk full"):
+            magic_commands.handle_save_message(interpreter, str(path))
+
+    assert path.read_text(encoding="utf-8") == "old"
+    assert list(tmp_path.glob(".tmp-*")) == []
+    assert list(tmp_path.glob("*.reserve")) == []
+
+
+def test_save_message_updates_active_identity_only_for_matching_target(tmp_path):
+    """Exporting over the active conversation updates its identity; unrelated exports do not."""
+    name = "chat__January_01_2025_12-00-00.json"
+    active = tmp_path / name
+    active.write_text("[]", encoding="utf-8")
+    interpreter = OpenInterpreter(conversation_history=True, offline=True)
+    interpreter.conversation_history_path = str(tmp_path)
+    interpreter.conversation_filename = name
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "saved"}]
+    old_stat = active.stat()
+    old_identity = (old_stat.st_dev, old_stat.st_ino)
+    assert interpreter._conversation_file_identity == old_identity
+
+    magic_commands.handle_save_message(interpreter, str(active))
+
+    new_stat = active.stat()
+    new_identity = (new_stat.st_dev, new_stat.st_ino)
+    assert new_identity != old_identity
+    assert interpreter._conversation_file_identity == new_identity
+
+    other = tmp_path / "other.json"
+    magic_commands.handle_save_message(interpreter, str(other))
+    assert interpreter._conversation_file_identity == new_identity
 
 
 @pytest.mark.parametrize("mode", ["owned", "plain", "no-content"])

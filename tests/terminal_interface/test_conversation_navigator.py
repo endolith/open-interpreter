@@ -562,10 +562,12 @@ def test_conversation_navigator_rejects_a_symlink_swapped_after_listing(tmp_path
         _conversation_lock=threading.RLock(),
     )
     prompts = {"n": 0}
+    shown = []
 
-    def prompt(_questions):
+    def prompt(questions):
         prompts["n"] += 1
         if prompts["n"] == 1:
+            shown.extend(questions[0].choices)
             path.unlink()
             path.symlink_to(target)
             return {"name": "test chat... (2024)"}
@@ -582,6 +584,91 @@ def test_conversation_navigator_rejects_a_symlink_swapped_after_listing(tmp_path
     ):
         conversation_navigator(interpreter)
 
+    assert prompts["n"] == 2
+    assert "real... (2024)" in shown
+    assert interpreter.messages == []
+    interpreter.chat.assert_not_called()
+    assert any(
+        "symbolic link" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
+
+
+def test_conversation_navigator_nofollow_after_initial_symlink_check(tmp_path):
+    """Opening after the explicit symlink check still passes O_NOFOLLOW."""
+    conv_dir = tmp_path / "conversations"
+    conv_dir.mkdir()
+    path = conv_dir / "test_chat__2024.json"
+    path.write_text(
+        json.dumps([{"role": "user", "type": "message", "content": "old"}])
+    )
+    try:
+        probe = conv_dir / "symlink_probe"
+        probe.symlink_to(path)
+        probe.unlink()
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"symlinks unavailable on this platform: {exc}")
+
+    interpreter = SimpleNamespace(
+        display_message=mock.Mock(),
+        messages=[],
+        chat=mock.Mock(),
+        conversation_filename=None,
+        _conversation_title_upgraded=False,
+        _conversation_lock=threading.RLock(),
+    )
+    prompts = {"n": 0}
+    real_islink = os.path.islink
+    real_open = os.open
+    swapped = {"done": False}
+    opened_flags = []
+
+    target = conv_dir / "moved__2024.json"
+
+    def swap_after_islink(path_arg):
+        result = real_islink(path_arg)
+        if not swapped["done"] and os.path.abspath(str(path_arg)) == os.path.abspath(
+            str(path)
+        ):
+            swapped["done"] = True
+            # Preserve the listed inode so a matching opened identity cannot
+            # make this race pass without rejecting the symlink entry itself.
+            path.rename(target)
+            path.symlink_to(target)
+            return False
+        return result
+
+    def track_open(path_arg, flags, *args, **kwargs):
+        opened_flags.append(flags)
+        return real_open(path_arg, flags, *args, **kwargs)
+
+    def prompt(_questions):
+        prompts["n"] += 1
+        if prompts["n"] == 1:
+            return {"name": "test chat... (2024)"}
+        return None
+
+    with mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.get_storage_path",
+        return_value=str(conv_dir),
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.inquirer.prompt",
+        side_effect=prompt,
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.os.open",
+        side_effect=track_open,
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.os.path.islink",
+        side_effect=swap_after_islink,
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.render_past_conversation"
+    ):
+        conversation_navigator(interpreter)
+
+    assert swapped["done"] is True
+    assert opened_flags and all(flags & os.O_NONBLOCK for flags in opened_flags)
+    if hasattr(os, "O_NOFOLLOW"):
+        assert all(flags & os.O_NOFOLLOW for flags in opened_flags)
     assert prompts["n"] == 2
     assert interpreter.messages == []
     interpreter.chat.assert_not_called()
@@ -661,6 +748,57 @@ def test_conversation_navigator_refreshes_nonregular_selection(tmp_path):
     )
 
 
+def test_conversation_navigator_closes_fd_when_fstat_rejected(tmp_path):
+    """A descriptor is closed when fstat fails before the file is wrapped."""
+    conv_dir = tmp_path / "conversations"
+    conv_dir.mkdir()
+    path = conv_dir / "broken__2024.json"
+    path.write_text("[]", encoding="utf-8")
+    interpreter = SimpleNamespace(
+        display_message=mock.Mock(),
+        messages=[],
+        chat=mock.Mock(),
+        conversation_filename=None,
+        _conversation_title_upgraded=False,
+        _conversation_lock=threading.RLock(),
+    )
+    opened = []
+    closed = []
+    real_open = os.open
+    real_close = os.close
+
+    def tracked_open(*args, **kwargs):
+        fd = real_open(*args, **kwargs)
+        opened.append(fd)
+        return fd
+
+    def tracked_close(fd):
+        closed.append(fd)
+        return real_close(fd)
+
+    with mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.get_storage_path",
+        return_value=str(conv_dir),
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.inquirer.prompt",
+        return_value={"name": "broken... (2024)"},
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.os.open",
+        side_effect=tracked_open,
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.os.close",
+        side_effect=tracked_close,
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.os.fstat",
+        side_effect=OSError("cannot stat descriptor"),
+    ):
+        with pytest.raises(OSError, match="cannot stat descriptor"):
+            conversation_navigator(interpreter)
+
+    assert opened and all(fd in closed for fd in opened)
+    interpreter.chat.assert_not_called()
+
+
 def test_conversation_navigator_closes_fd_when_fdopen_rejected(tmp_path):
     """A descriptor is closed when os.fdopen rejects the selected regular file."""
     conv_dir = tmp_path / "conversations"
@@ -718,7 +856,18 @@ def test_conversation_navigator_skips_fifo_entries(tmp_path):
     conv_dir = tmp_path / "conversations"
     conv_dir.mkdir()
     fifo = conv_dir / "pipe__2024.json"
-    os.mkfifo(fifo)
+    try:
+        os.mkfifo(fifo)
+    except (AttributeError, NotImplementedError) as exc:
+        pytest.skip(f"FIFO creation unavailable on this platform: {exc}")
+    except OSError as exc:
+        if exc.errno not in {
+            errno.EPERM,
+            errno.ENOSYS,
+            getattr(errno, "EOPNOTSUPP", errno.ENOSYS),
+        }:
+            raise
+        pytest.skip(f"FIFO creation unsupported by this filesystem: {exc}")
     interpreter = SimpleNamespace(
         display_message=mock.Mock(),
         messages=[],
@@ -928,11 +1077,17 @@ def test_conversation_navigator_rechecks_listed_entry_after_open(tmp_path, repla
             if selected_lstat_calls["n"] > 1:
                 actual = real_lstat(candidate)
                 if replacement == "symlink":
-                    return SimpleNamespace(st_mode=stat.S_IFLNK, st_dev=0, st_ino=0)
+                    return SimpleNamespace(
+                        st_mode=stat.S_IFLNK,
+                        st_dev=0,
+                        st_ino=0,
+                        st_mtime=actual.st_mtime,
+                    )
                 return SimpleNamespace(
                     st_mode=actual.st_mode,
                     st_dev=actual.st_dev + 1,
                     st_ino=actual.st_ino,
+                    st_mtime=actual.st_mtime,
                 )
         return real_lstat(candidate)
 

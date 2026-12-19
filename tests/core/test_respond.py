@@ -1429,10 +1429,20 @@ def test_provider_failure_rolls_back_message_with_uncopyable_metadata():
     assert original["metadata"] is metadata
 
 
+def test_current_stream_normalizes_backtick_fenced_code():
+    """A current pending code block strips its leading backtick fence before running."""
+    interpreter = _code_interpreter(language="python", code="`\nx = 1")
+
+    list(itertools.islice(respond(interpreter), 10))
+
+    assert interpreter.messages[0]["content"] == "x = 1"
+    assert interpreter.messages[0]["format"] == "python"
+
+
 @pytest.mark.parametrize("change", ["owner", "transcript", "message"])
 def test_stale_stream_skips_pending_code_normalization(change):
     """A reset between pending-code selection and normalization stops mutation."""
-    interpreter = _code_interpreter(language="py", code="x = 1")
+    interpreter = _code_interpreter(language="python", code="`\nx = 1")
     code = interpreter.messages[0]
     owner_a = SimpleNamespace(response_cancelled=False, response_failed=False)
     owner_b = SimpleNamespace(response_cancelled=False, response_failed=False)
@@ -1465,8 +1475,8 @@ def test_stale_stream_skips_pending_code_normalization(change):
     result = list(respond(interpreter))
 
     assert result == []
-    assert code["format"] == "py"
-    assert code["content"] == "x = 1"
+    assert code["format"] == "python"
+    assert code["content"] == "`\nx = 1"
     assert interpreter._conversation_owner is (owner_b if change == "owner" else owner_a)
 
 
@@ -1593,6 +1603,24 @@ def test_hosted_model_recovery_failure_marks_turn_and_does_not_reprompt():
     assert interpreter.llm.model == "i"
     assert interpreter._response_failed is True
     assert interpreter._response_incomplete is True
+
+
+def test_respond_rejects_explicit_stale_lifecycle_before_prompt():
+    """A lifecycle captured on submission cannot reach a replacement transcript."""
+    interpreter = _message_interpreter()
+    submitted_lifecycle = object()
+    interpreter._conversation_lifecycle = object()
+    calls = {"n": 0}
+
+    def run(_messages):
+        calls["n"] += 1
+        return iter(())
+
+    interpreter.llm.run = run
+    assert (
+        list(respond(interpreter, conversation_lifecycle=submitted_lifecycle)) == []
+    )
+    assert calls["n"] == 0
 
 
 def test_ownerless_respond_rejects_chunk_after_conversation_reset():

@@ -33,7 +33,12 @@ def _pending_code_message(messages):
     return None
 
 
-def respond(interpreter, stream_owner=None):
+_CONVERSATION_LIFECYCLE_UNSET = object()
+
+
+def respond(
+    interpreter, stream_owner=None, conversation_lifecycle=_CONVERSATION_LIFECYCLE_UNSET
+):
     """
     Yields chunks.
     Responds until it decides not to run any more code or say anything else.
@@ -43,7 +48,8 @@ def respond(interpreter, stream_owner=None):
     insert_loop_message = False
     if stream_owner is None:
         stream_owner = getattr(interpreter, "_conversation_owner", None)
-    conversation_lifecycle = getattr(interpreter, "_conversation_lifecycle", None)
+    if conversation_lifecycle is _CONVERSATION_LIFECYCLE_UNSET:
+        conversation_lifecycle = getattr(interpreter, "_conversation_lifecycle", None)
 
     def still_current():
         # A response stream that was reset/replaced must not run code or mutate
