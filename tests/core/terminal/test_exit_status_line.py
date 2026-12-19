@@ -243,11 +243,13 @@ def test_failed_command_keeps_stderr_and_adds_stamp(bash):
     """A real failure keeps its error text and gains the status stamp.
 
     Models must see both: the message explains *what* went wrong, the stamp
-    says the block as a whole did not succeed.
+    says the block as a whole did not succeed. `cat` is used because its
+    missing-file exit code is 1 on both GNU and BSD/macOS, unlike `ls`, which
+    returns 2 on GNU and 1 on BSD.
     """
-    contents = "".join(_contents(bash, "ls /definitely-not-here-oi-test", keep_meta=True))
+    contents = "".join(_contents(bash, "cat /definitely-not-here-oi-test", keep_meta=True))
     assert "No such file or directory" in contents
-    assert "[Exit code: 2 | Shell state: CWD: " in contents
+    assert "[Exit code: 1 | Shell state: CWD: " in contents
     assert "##oi_exit" not in contents
 
 
