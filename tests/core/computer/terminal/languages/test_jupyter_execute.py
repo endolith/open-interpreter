@@ -421,3 +421,85 @@ def test_begin_run_rechecks_admission_after_execute_submission():
     lang._execute_code = mock.Mock(return_value=True)
 
     assert list(lang.begin_run("x = 1", RevokeAfterSubmit())) == []
+
+
+def test_rejected_jupyter_request_leaves_current_listener_state_intact():
+    """A superseded launch must not stop or invalidate the active listener."""
+    lang = _language()
+    active_listener = mock.Mock()
+    active_listener.is_alive.return_value = True
+    lang.listener_thread = active_listener
+    lang.finish_flag = False
+    lang._listener_generation = 7
+    lang._request_submitted = True
+    lang._listener_started = True
+    lang._execution_id = "current"
+    lang.kc.execute.reset_mock()
+
+    class RevokedAdmission:
+        def is_current(self):
+            return False
+
+        def run_if_current(self, callback):
+            raise AssertionError("shared listener state must not change")
+
+        def dispatch(self, callback):
+            raise AssertionError("kernel request must not be submitted")
+
+    assert lang._execute_code("print(1)", queue.Queue(), admission=RevokedAdmission()) is False
+    lang.kc.execute.assert_not_called()
+    active_listener.join.assert_not_called()
+    assert lang.listener_thread is active_listener
+    assert lang.finish_flag is False
+    assert lang._listener_generation == 7
+    assert lang._request_submitted is True
+    assert lang._listener_started is True
+    assert lang._execution_id == "current"
+
+
+def test_jupyter_rechecks_admission_after_listener_join_before_submitting():
+    """A launch revoked while joining the old listener leaves request state intact."""
+    lang = _language()
+    old_listener = mock.Mock()
+    old_listener.is_alive.return_value = True
+    lang.listener_thread = old_listener
+    lang.finish_flag = False
+    lang._listener_generation = 7
+    lang._request_submitted = True
+    lang._listener_started = True
+    lang._execution_id = "current"
+    lang.kc.execute.reset_mock()
+
+    class RevokedDuringJoin:
+        def __init__(self):
+            self.current = True
+
+        def is_current(self):
+            return self.current
+
+        def run_if_current(self, callback):
+            if not self.current:
+                return False
+            callback()
+            return True
+
+        def dispatch(self, callback):
+            if not self.current:
+                return False
+            callback()
+            return True
+
+    admission = RevokedDuringJoin()
+
+    def revoke_on_join(timeout=None):
+        admission.current = False
+
+    old_listener.join.side_effect = revoke_on_join
+    assert lang._execute_code("print(1)", queue.Queue(), admission=admission) is False
+    lang.kc.execute.assert_not_called()
+    old_listener.join.assert_called()
+    assert lang.listener_thread is old_listener
+    assert lang._listener_generation == 7
+    assert lang._request_submitted is True
+    assert lang._listener_started is True
+    assert lang._execution_id == "current"

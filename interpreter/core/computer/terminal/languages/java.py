@@ -2,6 +2,7 @@ import os
 import queue
 import re
 import subprocess
+import tempfile
 import threading
 import time
 import traceback
@@ -37,8 +38,7 @@ class Java(SubprocessLanguage):
         return self._run(code, admission)
 
     def _run(self, code, admission):
-        file_name = None
-        class_file = None
+        workdir = None
 
         def start_process(cmd):
             if admission is None:
@@ -74,14 +74,29 @@ class Java(SubprocessLanguage):
                 return
 
             class_name = match.group(1)
-            file_name = f"{class_name}.java"
+            staged = {}
 
-            # Write the Java code to a file, preserving newlines
-            with open(file_name, "w", newline='\n') as file:
-                file.write(code)
+            def stage_source():
+                # Each run gets its own directory so a rejected or overlapping
+                # run can only ever clean up files it created itself.
+                directory = tempfile.TemporaryDirectory(prefix="oi-java-")
+                staged["workdir"] = directory
+                source_path = os.path.join(directory.name, f"{class_name}.java")
+                with open(source_path, "w", newline='\n') as file:
+                    file.write(code)
+                staged["source"] = source_path
+
+            if admission is None:
+                stage_source()
+            elif not admission.dispatch(stage_source):
+                return
+            workdir = staged["workdir"]
+            source_path = staged["source"]
 
             # Compile the Java code
-            compile_process = start_process(["javac", file_name])
+            compile_process = start_process(
+                ["javac", "-d", workdir.name, source_path]
+            )
             if compile_process is None:
                 return
 
@@ -96,7 +111,9 @@ class Java(SubprocessLanguage):
                 return
 
             # Run the compiled Java code
-            run_process = start_process(["java", class_name])
+            run_process = start_process(
+                ["java", "-cp", workdir.name, class_name]
+            )
             if run_process is None:
                 return
 
@@ -143,13 +160,8 @@ class Java(SubprocessLanguage):
                 "content": f"{traceback.format_exc()}"
             }
         finally:
-            # Clean up the generated Java files
-            if file_name and os.path.exists(file_name):
-                os.remove(file_name)
-            if file_name:
-                class_file = file_name.replace(".java", ".class")
-            if class_file and os.path.exists(class_file):
-                os.remove(class_file)
+            if workdir is not None:
+                workdir.cleanup()
 
 def preprocess_java(code):
     """

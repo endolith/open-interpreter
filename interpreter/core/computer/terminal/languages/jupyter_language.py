@@ -204,7 +204,8 @@ import matplotlib.pyplot as plt
         #         with open(f"{skill_library_path}/{filename}.py", "w") as file:
         #             file.write(function_code)
 
-        self.finish_flag = False
+        if admission is None:
+            self.finish_flag = False
         try:
             try:
                 preprocessed_code = self.preprocess_code(code)
@@ -233,55 +234,58 @@ import matplotlib.pyplot as plt
             # Ctrl-C is the user stopping this block, not the block failing. The
             # kernel has its own session, so the terminal's SIGINT never reaches
             # it — flag the listener to interrupt it, the way stop() does, then
-            # let the interrupt travel up to the terminal's own handler.
-            self.stop()
-            if getattr(self, "_request_submitted", False) and not getattr(
-                self, "_listener_started", False
-            ):
-                # Ctrl-C landed after execute() submitted the block but before
-                # its listener started. stop() only sets finish_flag, so no
-                # listener will send the interrupt; do it here.
-                self.km.interrupt_kernel()
+            # let the interrupt travel up to the terminal's own handler. A run
+            # superseded before dispatch must not stop the replacement.
+            if admission is None or admission.is_current():
+                self.stop()
+                if getattr(self, "_request_submitted", False) and not getattr(
+                    self, "_listener_started", False
+                ):
+                    # Ctrl-C landed after execute() submitted the block but before
+                    # its listener started. stop() only sets finish_flag, so no
+                    # listener will send the interrupt; do it here.
+                    self.km.interrupt_kernel()
             raise
         except Exception:
             content = traceback.format_exc()
             yield {"type": "console", "format": "output", "content": content}
 
     def _execute_code(self, code, message_queue, admission=None):
+        if admission is not None and not admission.is_current():
+            return False
+
         # An earlier run's listener may still be alive if its generator was
         # abandoned before it exited. It reads the same iopub channel, so
         # stop and join it first — otherwise it would steal this run's
         # messages and could set finish_flag on this run's idle status.
         previous_listener = getattr(self, "listener_thread", None)
-        if previous_listener is not None and previous_listener.is_alive():
-            # Only clear the flag if this stop signal is ours: a caller may
-            # have set finish_flag to request an interrupt, and that request
-            # must still be honored by the new listener.
-            already_stopping = getattr(self, "finish_flag", False)
-            self.finish_flag = True
+        previous_alive = previous_listener is not None and previous_listener.is_alive()
+        stopping = {"already": False}
+
+        if previous_alive:
+            def request_listener_stop():
+                # The stop signal is shared with the running listener. Submit
+                # it only while this launch still owns the runtime.
+                stopping["already"] = bool(getattr(self, "finish_flag", False))
+                self.finish_flag = True
+
+            if admission is None:
+                request_listener_stop()
+            elif not admission.run_if_current(request_listener_stop):
+                return False
+
+            # Bounded joins stay outside the terminal lock so reset can revoke
+            # this request while a stuck listener is winding down.
             previous_listener.join(timeout=5)
             if previous_listener.is_alive():
-                # Still stuck (e.g. inside the input-patience model call,
-                # which only notices the flag once it returns). Keep the stop
-                # signal set and give it more time — sending the next request
-                # now would let it consume this run's messages from the
-                # shared channel. Bounded so one stuck thread cannot hang
-                # new runs forever; the generation check below keeps any
-                # overlap from corrupting the new run.
                 for _ in range(5):
                     previous_listener.join(timeout=5)
                     if not previous_listener.is_alive():
                         break
-            if not already_stopping:
-                self.finish_flag = False
 
         # Every request gets a generation number. A listener only consumes
         # the channel while its generation is current; once a newer request
         # starts, a lingering listener exits instead of stealing messages.
-        generation = getattr(self, "_listener_generation", 0) + 1
-        self._listener_generation = generation
-        self._request_submitted = False
-        self._listener_started = False
         request = {}
 
         def iopub_message_listener():
@@ -289,6 +293,7 @@ import matplotlib.pyplot as plt
             # request id from its own execute call, even if a later run
             # overwrites self._execution_id.
             execution_id = request["execution_id"]
+            generation = request["generation"]
             max_retries = 100
             while True:
                 if generation != self._listener_generation:
@@ -322,7 +327,7 @@ import matplotlib.pyplot as plt
 
                         text = f"{self.computer.interpreter.messages}\n\nThe program above has been running for over 15 seconds. It might require user input. Are there keystrokes that the user should type in, to proceed after the last command?"
                         if time.time() - self.last_output_time > 500:
-                            text += f" If you think the process is frozen, or that the user wasn't expect it to run for this long (it has been {time.time() - self.last_output_time} seconds since last output) then say <input>CTRL-C</input>."
+                            text += f" If you think the program is frozen, or that the user wasn't expect it to run for this long (it has been {time.time() - self.last_output_time} seconds since last output) then say <input>CTRL-C</input>."
 
                         messages = [
                             {
@@ -426,9 +431,15 @@ import matplotlib.pyplot as plt
                     message_queue.put(_display_data_chunk(content["data"]))
 
         def submit_request():
-            # Send the request first so its message id is known before
-            # anything listens. Starting the listener in the same admission
-            # callback keeps reset from terminating between submit and listen.
+            # Shared listener state and the kernel submission are one guarded
+            # operation: reset either sees the whole request or none of it.
+            generation = getattr(self, "_listener_generation", 0) + 1
+            self._listener_generation = generation
+            request["generation"] = generation
+            self._request_submitted = False
+            self._listener_started = False
+            if not stopping["already"] and (admission is not None or previous_alive):
+                self.finish_flag = False
             request["execution_id"] = self.kc.execute(code)
             self._request_submitted = True
             self._execution_id = request["execution_id"]

@@ -1,4 +1,5 @@
 import threading
+from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest import mock
 
@@ -243,7 +244,10 @@ def test_run_imports_computer_api_for_python_once(monkeypatch):
     # away to exercise the import path regardless of the environment.
     monkeypatch.delenv("INTERPRETER_COMPUTER_API", raising=False)
 
-    def fake_streaming_run(language, code, display=False):
+    def fake_streaming_run(language, code, display=False, initializations=None):
+        for flag_name, initialize in initializations or ():
+            initialize()
+            setattr(computer, flag_name, True)
         yield {"type": "console", "format": "output", "content": "done"}
 
     with mock.patch.object(terminal, "_streaming_run", side_effect=fake_streaming_run):
@@ -259,7 +263,10 @@ def test_run_imports_skills_once_before_python():
     computer = _bare_computer(import_skills=True)
     terminal = Terminal(computer=computer)
 
-    def fake_streaming_run(language, code, display=False):
+    def fake_streaming_run(language, code, display=False, initializations=None):
+        for flag_name, initialize in initializations or ():
+            initialize()
+            setattr(computer, flag_name, True)
         yield {"type": "console", "format": "output", "content": "done"}
 
     with mock.patch.object(terminal, "_streaming_run", side_effect=fake_streaming_run):
@@ -616,8 +623,15 @@ def test_streaming_python_initialization_runs_outside_lock_and_reset_revokes_run
     )
     terminal._active_languages["python"] = runtime
     stream = terminal.run("python", "1+1", stream=True)
-    chunks = []
-    worker = threading.Thread(target=lambda: chunks.extend(stream))
+    worker_result = Future()
+
+    def consume_stream():
+        try:
+            worker_result.set_result(list(stream))
+        except BaseException as exc:
+            worker_result.set_exception(exc)
+
+    worker = threading.Thread(target=consume_stream)
     worker.start()
     assert import_started.wait(2)
 
@@ -629,7 +643,8 @@ def test_streaming_python_initialization_runs_outside_lock_and_reset_revokes_run
     allow_import.set()
     worker.join(2)
 
-    assert chunks == []
+    assert worker_result.result(timeout=2) == []
+    assert not worker.is_alive()
     assert submitted == []
     runtime.terminate.assert_called_once_with()
 
@@ -731,3 +746,207 @@ def test_consume_stops_between_initializations_after_reset():
     )
     assert list(stream) == []
     assert calls == ["first"]
+
+
+def test_custom_language_run_override_is_not_bypassed_by_inherited_begin_run():
+    """A subclass overriding run() keeps that hook instead of inherited begin_run."""
+    events = []
+
+    class BaseRuntime:
+        def begin_run(self, code, admission):
+            events.append("begin_run")
+            yield {"type": "console", "format": "output", "content": "base"}
+
+        def run(self, code):
+            events.append("base_run")
+            yield {"type": "console", "format": "output", "content": "base"}
+
+    class CustomRuntime(BaseRuntime):
+        def run(self, code):
+            events.append("custom_run")
+            yield {"type": "console", "format": "output", "content": "custom"}
+
+    terminal = Terminal(computer=_bare_computer())
+    terminal._active_languages["custom"] = CustomRuntime()
+    chunks = list(terminal._streaming_run("custom", "x", display=False))
+    assert chunks[0]["content"] == "custom"
+    assert events == ["custom_run"]
+
+
+def test_unsubmitted_successor_keeps_predecessor_active_token():
+    """A superseded unsubmitted stream cannot steal cancellation ownership."""
+    terminal = Terminal(computer=_bare_computer())
+    entered_second = threading.Event()
+    second_ready = threading.Event()
+    events = []
+
+    class Runtime:
+        def __init__(self):
+            self.stop = mock.Mock()
+
+        def begin_run(self, code, admission):
+            def stream():
+                if code == "first":
+                    if admission.dispatch(lambda: events.append("first")):
+                        yield {"type": "console", "format": "output", "content": "a"}
+                else:
+                    entered_second.set()
+                    assert second_ready.wait(2)
+                    if admission.dispatch(lambda: events.append("second")):
+                        yield {"type": "console", "format": "output", "content": "b"}
+
+            return stream()
+
+    runtime = Runtime()
+    terminal._active_languages["fake"] = runtime
+    stream_a = terminal._streaming_run("fake", "first", display=False)
+    assert next(stream_a)["content"] == "a"
+    active_token = terminal._active_run_tokens["fake"]
+    assert terminal._live_run_tokens == {active_token}
+
+    stream_b = terminal._streaming_run("fake", "second", display=False)
+    worker = threading.Thread(target=lambda: list(stream_b))
+    worker.start()
+    assert entered_second.wait(2)
+    terminal.invalidate_pending_runs()
+    second_ready.set()
+    worker.join(2)
+    assert not worker.is_alive()
+    assert events == ["first"]
+    assert terminal._active_run_tokens["fake"] is active_token
+    runtime.stop.assert_not_called()
+
+    stream_a.close()
+    runtime.stop.assert_called_once_with()
+
+
+def test_predecessor_token_survives_successor_interrupt_before_dispatch():
+    """Interrupting a successor before backend dispatch preserves the predecessor."""
+    terminal = Terminal(computer=_bare_computer())
+    events = []
+
+    class Runtime:
+        def __init__(self):
+            self.stop = mock.Mock()
+
+        def begin_run(self, code, admission):
+            def stream():
+                if code == "first":
+                    if admission.dispatch(lambda: events.append("first")):
+                        yield {"type": "console", "format": "output", "content": "a"}
+                else:
+                    raise KeyboardInterrupt
+                    yield  # pragma: no cover
+
+            return stream()
+
+    runtime = Runtime()
+    terminal._active_languages["fake"] = runtime
+    stream_a = terminal._streaming_run("fake", "first", display=False)
+    assert next(stream_a)["content"] == "a"
+    active_token = terminal._active_run_tokens["fake"]
+
+    try:
+        next(terminal._streaming_run("fake", "second", display=False))
+    except KeyboardInterrupt:
+        pass
+    else:  # pragma: no cover
+        raise AssertionError("successor interrupt did not propagate")
+
+    assert terminal._active_run_tokens["fake"] is active_token
+    stream_a.close()
+    runtime.stop.assert_called_once_with()
+
+
+def test_initializer_flag_marks_completion_only_after_callback_returns():
+    """The completed flag stays false and in-progress until the initializer finishes."""
+    computer = _bare_computer(import_skills=True)
+    started = threading.Event()
+    allow = threading.Event()
+
+    def import_skills():
+        started.set()
+        assert allow.wait(2)
+
+    computer.skills.import_skills = import_skills
+    terminal = Terminal(computer=computer)
+    runtime = SimpleNamespace(run=lambda code: iter(()), stop=mock.Mock())
+    terminal._active_languages["python"] = runtime
+    stream = terminal.run("python", "print(1)", stream=True)
+    worker = threading.Thread(target=lambda: list(stream))
+    worker.start()
+    assert started.wait(2)
+    with terminal._run_lock:
+        assert computer._has_imported_skills is False
+        assert "_has_imported_skills" in terminal._initializing_flags
+
+    allow.set()
+    worker.join(2)
+    assert not worker.is_alive()
+    assert computer._has_imported_skills is True
+    assert terminal._initializing_flags == set()
+
+
+def test_revoked_initializer_clears_claim_and_successor_retries():
+    """Reset during an initializer permits the next run to retry that setup."""
+    computer = _bare_computer(import_skills=True)
+    started = threading.Event()
+    allow = threading.Event()
+    calls = []
+
+    def import_skills():
+        calls.append("start")
+        if len(calls) == 1:
+            started.set()
+            assert allow.wait(2)
+
+    computer.skills.import_skills = import_skills
+    terminal = Terminal(computer=computer)
+    old_runtime = SimpleNamespace(run=lambda code: iter(()), stop=mock.Mock(), terminate=mock.Mock())
+    terminal._active_languages["python"] = old_runtime
+    stream = terminal.run("python", "print(1)", stream=True)
+    worker = threading.Thread(target=lambda: list(stream))
+    worker.start()
+    assert started.wait(2)
+    terminal.terminate()
+    allow.set()
+    worker.join(2)
+    assert not worker.is_alive()
+    assert computer._has_imported_skills is False
+    assert terminal._initializing_flags == set()
+
+    new_runtime = SimpleNamespace(run=lambda code: iter(()), stop=mock.Mock(), terminate=mock.Mock())
+    terminal._active_languages["python"] = new_runtime
+    list(terminal.run("python", "print(2)", stream=True))
+    assert len(calls) == 2
+    assert computer._has_imported_skills is True
+    old_runtime.terminate.assert_called_once_with()
+
+
+def test_nested_initializer_request_does_not_recreate_terminated_runtime():
+    """A nested computer.run after reset is rejected before runtime creation."""
+    computer = _bare_computer(import_skills=True)
+    terminal = Terminal(computer=computer)
+    computer.run = terminal.run
+    started = threading.Event()
+    allow = threading.Event()
+
+    def import_skills():
+        started.set()
+        assert allow.wait(2)
+        computer.run("python", "print('nested')", stream=False)
+
+    computer.skills.import_skills = import_skills
+    old_runtime = SimpleNamespace(run=lambda code: iter(()), stop=mock.Mock(), terminate=mock.Mock())
+    terminal._active_languages["python"] = old_runtime
+    stream = terminal.run("python", "print('outer')", stream=True)
+    worker = threading.Thread(target=lambda: list(stream))
+    worker.start()
+    assert started.wait(2)
+    terminal.terminate()
+    allow.set()
+    worker.join(2)
+    assert not worker.is_alive()
+    assert terminal._active_languages == {}
+    assert computer._has_imported_skills is False
+    old_runtime.terminate.assert_called_once_with()

@@ -104,7 +104,10 @@ class SubprocessLanguage(BaseLanguage):
         return self._stream_processed_code(code, admission)
 
     def run(self, code):
-        return self.begin_run(code, None)
+        def lazy_stream():
+            yield from self.begin_run(code, None)
+
+        return lazy_stream()
 
     def _dispatch_admitted(self, admission, callback):
         if admission is None:
@@ -128,10 +131,21 @@ class SubprocessLanguage(BaseLanguage):
             self.done.clear()
 
             try:
-                self.process.stdin.write(code + "\n")
-                self.process.stdin.flush()
+                if admission is None:
+                    self.process.stdin.write(code + "\n")
+                    self.process.stdin.flush()
+                else:
+                    # Writing into the runtime is the backend dispatch for an
+                    # existing process, so it carries the same ownership check
+                    # as spawning a replacement process below.
+                    def write_code():
+                        self.process.stdin.write(code + "\n")
+                        self.process.stdin.flush()
+
+                    if not admission.dispatch(write_code):
+                        return
                 break
-            except:
+            except Exception:
                 if retry_count != 0:
                     # For UX, I like to hide this if it happens once. Obviously feels better to not see errors
                     # Most of the time it doesn't matter, but we should figure out why it happens frequently with:
