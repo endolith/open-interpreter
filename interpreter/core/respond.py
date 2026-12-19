@@ -143,16 +143,19 @@ def respond(
                 else:
                     transcript[index] = snapshot
             if len(transcript) > start_index:
-                # Transport commands (for example a client's ``stop``) can be
-                # accumulated while the provider request is in flight. They
-                # are not output owned by the failed request, so keep them
-                # available for AsyncInterpreter.input() to dispatch while
-                # dropping the request's partial reply.
+                # Transport commands (for example a client's ``stop``) and
+                # user submissions can arrive while the provider request is
+                # in flight. They are not output owned by the failed
+                # request, so keep them available for AsyncInterpreter.input()
+                # to dispatch while dropping the request's partial reply.
                 preserved_commands = [
                     message
                     for message in transcript[start_index:]
                     if isinstance(message, dict)
-                    and message.get("type") == "command"
+                    and (
+                        message.get("type") == "command"
+                        or message.get("role") == "user"
+                    )
                 ]
                 del transcript[start_index:]
                 transcript.extend(preserved_commands)
@@ -252,7 +255,9 @@ def respond(
                     # keys, and unrelated metadata may hold uncopyable objects.
                     dict(active_messages[-1]),
                 )
-                if active_messages and isinstance(active_messages[-1], dict)
+                if active_messages
+                and isinstance(active_messages[-1], dict)
+                and active_messages[-1].get("role") == "assistant"
                 else None
             )
             try:

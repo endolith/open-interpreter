@@ -630,6 +630,7 @@ def test_respond_keyboard_interrupt_marks_only_its_own_stream_cancelled():
     interpreter._conversation_owner = owner_a
 
     def run(lang, code_to_run, **run_kwargs):
+        interpreter._conversation_owner = owner_b
         raise KeyboardInterrupt
 
     interpreter.computer.run = run
@@ -1407,9 +1408,9 @@ def test_provider_failure_rolls_back_message_with_uncopyable_metadata():
     interpreter = _message_interpreter()
     metadata = threading.Lock()
     original = {
-        "role": "user",
+        "role": "assistant",
         "type": "message",
-        "content": "hello",
+        "content": "previous reply",
         "metadata": metadata,
     }
     interpreter.messages = [original]
@@ -1425,8 +1426,51 @@ def test_provider_failure_rolls_back_message_with_uncopyable_metadata():
 
     assert interpreter.messages == [original]
     assert interpreter.messages[-1] is original
-    assert original["content"] == "hello"
+    assert original["content"] == "previous reply"
     assert original["metadata"] is metadata
+
+
+def test_provider_failure_does_not_restore_empty_transport_command_snapshot():
+    """Rollback must not replace a command completed during a failed request."""
+    interpreter = _message_interpreter()
+    command = {"role": "user", "type": "command", "content": ""}
+    interpreter.messages = [command]
+
+    def run(messages):
+        messages[-1]["content"] = "stop"
+        raise RuntimeError("provider failed after command input")
+        yield
+
+    interpreter.llm.run = run
+    with pytest.raises(RuntimeError, match="provider failed after command input"):
+        list(respond(interpreter))
+
+    assert interpreter.messages == [command]
+    assert interpreter.messages[0] is command
+    assert command["content"] == "stop"
+
+
+def test_provider_failure_keeps_user_submission_appended_during_request():
+    """Rollback drops partial output but retains user input received mid-request."""
+    interpreter = _message_interpreter()
+    previous = {"role": "assistant", "type": "message", "content": "previous reply"}
+    interpreter.messages = [previous]
+    queued = {"role": "user", "type": "message", "content": "queued submission"}
+
+    def run(messages):
+        messages[-1]["content"] = "partial reply"
+        interpreter.messages.append(queued)
+        raise RuntimeError("provider failed after user input")
+        yield
+
+    interpreter.llm.run = run
+    with pytest.raises(RuntimeError, match="provider failed after user input"):
+        list(respond(interpreter))
+
+    assert interpreter.messages[0] is previous
+    assert interpreter.messages[0]["content"] == "previous reply"
+    assert interpreter.messages[1] is queued
+    assert queued["content"] == "queued submission"
 
 
 def test_current_stream_normalizes_backtick_fenced_code():
