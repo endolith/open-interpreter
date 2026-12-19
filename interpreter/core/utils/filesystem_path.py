@@ -106,7 +106,9 @@ def tempfile_directory(path):
     resolution is preserved where it matters.
     """
     raw = os.fspath(path)
-    normalized_separators = raw.replace("\\", "/")
-    if ".." in normalized_separators.split("/"):
+    normalized = raw
+    if os.altsep:
+        normalized = normalized.replace(os.altsep, os.sep)
+    if ".." in normalized.split(os.sep):
         return os.path.realpath(raw)
     return raw

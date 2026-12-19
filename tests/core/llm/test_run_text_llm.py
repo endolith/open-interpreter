@@ -693,7 +693,7 @@ def test_plain_title_stream_skips_reasoning_and_fence_parsing():
             {"choices": []},
             {"choices": [{"delta": {"reasoning_content": "thinking"}}]},
             {"choices": [{"delta": {"content": None}}]},
-            {"choices": [{"delta": {"content": "A title"}}]},
+            {"choices": [{"delta": {"content": "```text\nA title\n```"}}]},
         ]
     )
 
@@ -707,7 +707,7 @@ def test_plain_title_stream_skips_reasoning_and_fence_parsing():
         )
     )
 
-    assert result == [{"type": "message", "content": "A title"}]
+    assert result == [{"type": "message", "content": "```text\nA title\n```"}]
 
 
 def test_plain_title_stream_verbose_logs_chunks(capsys):

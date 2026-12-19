@@ -404,23 +404,50 @@ def test_begin_run_returns_if_admission_is_revoked_before_kernel_ready(monkeypat
     assert list(lang.begin_run("x = 1", RevokedWhileWaiting())) == []
 
 
-def test_begin_run_rechecks_admission_after_execute_submission():
+def test_begin_run_rechecks_admission_after_execute_submission(monkeypatch):
     """Reset landing after execute submits prevents output capture from starting."""
     lang = _language()
-    states = iter([True, False])
+    lang.preprocess_code = lambda code: code
+    lang.kc.execute.return_value = "request-1"
+    capture_output = mock.Mock(side_effect=AssertionError("must not capture output"))
+    monkeypatch.setattr(lang, "_capture_output", capture_output)
+
+    class DummyThread:
+        def __init__(self, target):
+            self._target = target
+
+        def start(self):
+            pass
+
+        def is_alive(self):
+            return False
+
+        def join(self, timeout=None):
+            pass
+
+    monkeypatch.setattr(
+        "interpreter.core.computer.terminal.languages.jupyter_language.threading.Thread",
+        DummyThread,
+    )
 
     class RevokeAfterSubmit:
+        def __init__(self):
+            self.current = True
+
         def is_current(self):
-            return next(states)
+            return self.current
 
         def dispatch(self, callback):
+            if not self.current:
+                return False
             callback()
+            self.current = False
             return True
 
-    lang.preprocess_code = lambda code: code
-    lang._execute_code = mock.Mock(return_value=True)
-
     assert list(lang.begin_run("x = 1", RevokeAfterSubmit())) == []
+    lang.kc.execute.assert_called_once()
+    assert lang.kc.execute.call_args.args[0].endswith("x = 1")
+    capture_output.assert_not_called()
 
 
 def test_rejected_jupyter_request_leaves_current_listener_state_intact():
@@ -503,3 +530,212 @@ def test_jupyter_rechecks_admission_after_listener_join_before_submitting():
     assert lang._request_submitted is True
     assert lang._listener_started is True
     assert lang._execution_id == "current"
+
+
+def test_jupyter_ctrl_c_during_listener_start_interrupts_submitted_request():
+    """A submitted request activates cancellation before listener startup."""
+    lang = _language()
+    lang.kc.execute.return_value = "exec-1"
+
+    class Admission:
+        def __init__(self):
+            self.active = False
+
+        def _is_current_locked(self):
+            return True
+
+        def is_current(self):
+            return True
+
+        def _activate_locked(self):
+            self.active = True
+
+        def dispatch(self, callback):
+            callback()
+            self._activate_locked()
+            return True
+
+        def run_if_active(self, callback):
+            if not self.active:
+                return False
+            callback()
+            return True
+
+    admission = Admission()
+
+    class InterruptingThread:
+        def __init__(self, target=None):
+            self._target = target
+
+        def start(self):
+            raise KeyboardInterrupt
+
+        def is_alive(self):
+            return False
+
+        def join(self, timeout=None):
+            pass
+
+    with mock.patch(
+        "interpreter.core.computer.terminal.languages.jupyter_language.threading.Thread",
+        InterruptingThread,
+    ):
+        with pytest.raises(KeyboardInterrupt):
+            list(lang.begin_run("x = 1", admission))
+
+    lang.kc.execute.assert_called_once()
+    assert lang.kc.execute.call_args.args[0].endswith("x = 1")
+    assert admission.active is True
+    assert lang._request_submitted is True
+    assert lang._listener_started is False
+    lang.km.interrupt_kernel.assert_called_once_with()
+
+
+def test_jupyter_ctrl_c_before_submission_preserves_predecessor():
+    """Interrupt before kernel submission neither activates nor interrupts it."""
+    lang = _language()
+    old_listener = mock.Mock()
+    old_listener.is_alive.return_value = True
+    lang.listener_thread = old_listener
+    lang._listener_generation = 3
+    lang._request_submitted = True
+    lang._listener_started = True
+    lang._execution_id = "old-request"
+    lang.finish_flag = True
+
+    class Admission:
+        def __init__(self):
+            self.activated = False
+
+        def _is_current_locked(self):
+            return True
+
+        def is_current(self):
+            return True
+
+        def _activate_locked(self):
+            self.activated = True
+
+        def dispatch(self, callback):
+            callback()
+            self._activate_locked()
+            return True
+
+        def run_if_current(self, callback):
+            callback()
+            return True
+
+        def run_if_active(self, callback):
+            if not self.activated:
+                return False
+            callback()
+            return True
+
+    admission = Admission()
+    lang.kc.execute.side_effect = KeyboardInterrupt
+    with pytest.raises(KeyboardInterrupt):
+        list(lang.begin_run("x = 1", admission))
+    assert admission.activated is False
+    lang.km.interrupt_kernel.assert_not_called()
+    assert lang._listener_generation == 3
+    assert lang._request_submitted is True
+    assert lang._listener_started is True
+    assert lang._execution_id == "old-request"
+    assert lang.listener_thread is old_listener
+    assert lang.finish_flag is True
+
+
+def test_jupyter_new_request_clears_previous_stop_flag():
+    """A new request owns a fresh finish flag even after a stop of the old listener."""
+    lang = _language()
+    old_listener = mock.Mock()
+    old_listener.is_alive.return_value = True
+    lang.listener_thread = old_listener
+    lang.finish_flag = True
+    lang._listener_generation = 3
+    lang._request_submitted = True
+    lang._listener_started = True
+    lang._execution_id = "old"
+    lang.kc.execute.return_value = "new-exec"
+
+    class FakeThread:
+        def __init__(self, target=None):
+            self._target = target
+            self.started = False
+
+        def start(self):
+            self.started = True
+
+        def is_alive(self):
+            return self.started
+
+        def join(self, timeout=None):
+            pass
+
+    with mock.patch(
+        "interpreter.core.computer.terminal.languages.jupyter_language.threading.Thread",
+        FakeThread,
+    ):
+        request = lang._execute_code("print(1)", queue.Queue())
+
+    assert isinstance(request, dict)
+    assert request["execution_id"] == "new-exec"
+
+    assert lang.finish_flag is False
+    assert lang._request_submitted is True
+    assert lang._listener_started is True
+    assert lang._execution_id == "new-exec"
+
+
+def test_capture_output_stops_when_admission_is_revoked_before_or_after_get():
+    """Revoked request ownership breaks capture before yielding queued output."""
+    import queue as queue_module
+
+    class Admission:
+        def __init__(self, outcomes):
+            self._outcomes = list(outcomes)
+
+        def is_current(self):
+            if len(self._outcomes) == 1:
+                return self._outcomes[0]
+            return self._outcomes.pop(0)
+
+    lang = _language()
+    lang.listener_thread = True
+    q = queue_module.Queue()
+    q._oi_request_state = ({"finished": False}, Admission([False]))
+    with mock.patch(
+        "interpreter.core.computer.terminal.languages.jupyter_language.time.sleep"
+    ):
+        assert list(lang._capture_output(q)) == []
+
+    lang.listener_thread = True
+    q = queue_module.Queue()
+    q.put("queued")
+    requested_state = {"finished": False}
+    q._oi_request_state = (requested_state, Admission([True, False]))
+    with mock.patch(
+        "interpreter.core.computer.terminal.languages.jupyter_language.time.sleep"
+    ):
+        assert list(lang._capture_output(q)) == []
+
+
+def test_capture_output_marks_request_finished_on_stop_event():
+    """Stop_event flags the request-local state and terminates capture."""
+    import queue as queue_module
+
+    class Admission:
+        def is_current(self):
+            return True
+
+    lang = _language()
+    lang.listener_thread = True
+    lang.computer.interpreter.stop_event = SimpleNamespace(is_set=lambda: True)
+    state = {"finished": False}
+    q = queue_module.Queue()
+    q._oi_request_state = (state, Admission())
+    with mock.patch(
+        "interpreter.core.computer.terminal.languages.jupyter_language.time.sleep"
+    ):
+        assert list(lang._capture_output(q)) == []
+    assert state["finished"] is True
