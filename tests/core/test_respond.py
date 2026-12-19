@@ -6,7 +6,11 @@ from unittest import mock
 import pytest
 
 from interpreter import OpenInterpreter
-from interpreter.core.respond import _pending_code_message, respond
+from interpreter.core.respond import (
+    ResponseWriteTracker,
+    _pending_code_message,
+    respond,
+)
 from tests.helpers import ObservingRLock
 
 
@@ -1908,3 +1912,90 @@ def test_provider_failure_removes_partial_reply_after_command_pop_shifts_transcr
 
     assert interpreter.messages == [user]
     assert interpreter.messages[0] is user
+
+@pytest.mark.parametrize("stop_at", ["output", "active_line"])
+def test_closing_respond_at_execution_output_propagates_generator_exit(stop_at):
+    """Closing on script output or final active_line propagates GeneratorExit cleanly."""
+    interpreter = _code_interpreter()
+    generator = respond(interpreter)
+    for chunk in generator:
+        if stop_at == "output" and chunk.get("content") == "42":
+            break
+        if stop_at == "active_line" and chunk.get("format") == "active_line":
+            break
+    generator.close()
+
+def test_provider_failure_preserves_overlapping_response_reply():
+    """Rollback removes only the failed attempt's stored output."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    user = {"role": "user", "type": "message", "content": "shared prompt"}
+    overlapping_reply = {
+        "role": "assistant",
+        "type": "message",
+        "content": "another response's reply",
+    }
+    interpreter.messages = [user]
+
+    def run(_messages):
+        yield {"type": "message", "content": "failed partial"}
+        interpreter.messages.append(overlapping_reply)
+        raise RuntimeError("provider failed after overlap")
+        yield
+
+    interpreter.llm.run = run
+    with pytest.raises(RuntimeError, match="provider failed after overlap"):
+        list(interpreter._respond_and_store())
+
+    assert interpreter.messages == [user, overlapping_reply]
+    assert interpreter.messages[0] is user
+    assert interpreter.messages[1] is overlapping_reply
+
+
+def test_pending_code_message_ignores_trailing_reasoning_and_non_code_messages():
+    """Only a code block, possibly followed by reasoning-only text, is pending."""
+    assert _pending_code_message([]) is None
+    code = {"role": "assistant", "type": "code", "content": "1+1"}
+    reasoning = {
+        "role": "assistant",
+        "type": "message",
+        "content": "",
+        "reasoning_content": "thinking",
+    }
+    assert _pending_code_message([code, reasoning]) is code
+    assert _pending_code_message([{"role": "user", "type": "message", "content": "hi"}]) is None
+
+
+def test_response_write_tracker_restores_only_its_own_mutations():
+    """Rollback snapshots modified messages and removes only attempt-created ones."""
+    tracker = ResponseWriteTracker()
+    original = {"role": "assistant", "type": "message", "content": "before"}
+    tracker.message_modified(original)
+    original["content"] = "partial"
+    tracker.message_modified(original)
+    assert len(tracker._originals) == 1
+
+    opaque = object()
+    tracker.message_modified(opaque)
+    created = {"role": "assistant", "type": "message", "content": "new"}
+    tracker.message_created(created)
+    tracker.message_modified(created)
+
+    transcript = [original, opaque, created]
+    tracker.undo(transcript)
+
+    assert original == {
+        "role": "assistant",
+        "type": "message",
+        "content": "before",
+    }
+    assert transcript == [original, opaque]
+
+
+def test_response_write_tracker_does_not_restore_opaque_snapshot():
+    """Non-dict originals are left untouched by shallow rollback."""
+    tracker = ResponseWriteTracker()
+    message = "opaque"
+    tracker.message_modified(message)
+    transcript = [message]
+    tracker.undo(transcript)
+    assert transcript == [message]

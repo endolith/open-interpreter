@@ -44,12 +44,13 @@ def test_java_run_compilation_error_cleans_up_java_file(tmp_path, monkeypatch):
     assert not (tmp_path / "Hello.java").exists()
 
 
-def test_java_run_cleans_private_workdir_after_compile_error(tmp_path):
-    """A compile failure removes the run's private source and class directory."""
+def test_java_run_finally_removes_java_and_class_files(tmp_path):
+    """Java.run() finally block removes both .java and .class files after compile errors."""
     java = Java()
     workdir = {}
 
     compile_proc = mock.Mock()
+    compile_proc.communicate.return_value = ("", "syntax error")
     compile_proc.returncode = 1
 
     def popen(cmd, **kwargs):
@@ -64,8 +65,9 @@ def test_java_run_cleans_private_workdir_after_compile_error(tmp_path):
         "interpreter.core.computer.terminal.languages.java.subprocess.Popen",
         side_effect=popen,
     ):
-        list(java.run(_VALID_CLASS))
+        chunks = list(java.run(_VALID_CLASS))
 
+    assert "Compilation Error" in chunks[0]["content"]
     assert not os.path.exists(workdir["path"])
     assert not (tmp_path / "Hello.java").exists()
     assert not (tmp_path / "Hello.class").exists()
@@ -100,18 +102,21 @@ def test_java_run_success_cleans_up_after_execution(tmp_path):
         workdir["classpath"] = cmd[2]
         return run_proc
 
-    with mock.patch(
-        "interpreter.core.computer.terminal.languages.java.subprocess.Popen",
-        side_effect=popen_side_effect,
-    ):
+    with mock.patch.dict(os.environ, {"CLASSPATH": "existing.jar"}):
         with mock.patch(
-            "interpreter.core.computer.terminal.languages.java.threading.Thread"
-        ) as thread_cls:
-            thread_cls.return_value.start = mock.Mock()
-            thread_cls.return_value.join = mock.Mock()
-            list(java.run(_VALID_CLASS))
+            "interpreter.core.computer.terminal.languages.java.subprocess.Popen",
+            side_effect=popen_side_effect,
+        ):
+            with mock.patch(
+                "interpreter.core.computer.terminal.languages.java.threading.Thread"
+            ) as thread_cls:
+                thread_cls.return_value.start = mock.Mock()
+                thread_cls.return_value.join = mock.Mock()
+                list(java.run(_VALID_CLASS))
 
-    assert workdir["classpath"] == workdir["path"]
+    assert workdir["classpath"] == (
+        workdir["path"] + os.pathsep + "existing.jar"
+    )
     assert not os.path.exists(workdir["path"])
     assert not (tmp_path / "Hello.java").exists()
     assert not (tmp_path / "Hello.class").exists()
@@ -136,6 +141,9 @@ def test_java_begin_run_rejects_revoked_compile_dispatch(tmp_path, monkeypatch):
     java = Java()
 
     class RevokedAdmission:
+        def run_if_current(self, callback):
+            return False
+
         def dispatch(self, callback):
             return False
 
@@ -157,14 +165,12 @@ def test_java_begin_run_rejects_revoked_run_dispatch(tmp_path, monkeypatch):
     workdir = {}
 
     class RevokeAfterCompile:
-        calls = 0
-
-        def dispatch(self, callback):
-            self.calls += 1
-            if self.calls > 2:
-                return False
+        def run_if_current(self, callback):
             callback()
             return True
+
+        def dispatch(self, callback):
+            return False
 
     def popen(cmd, **kwargs):
         workdir["path"] = cmd[2]
@@ -180,3 +186,37 @@ def test_java_begin_run_rejects_revoked_run_dispatch(tmp_path, monkeypatch):
     assert not os.path.exists(workdir["path"])
     assert not (tmp_path / "Hello.java").exists()
     assert not (tmp_path / "Hello.class").exists()
+
+
+def test_java_preprocess_code_delegates_to_preprocess_java():
+    """Java.preprocess_code() applies the Java marker transformation."""
+    assert Java().preprocess_code("int x = 1;") == preprocess_java("int x = 1;")
+
+
+def test_java_run_reports_unexpected_staging_failure():
+    """An unexpected staging failure becomes a console traceback instead of escaping."""
+    java = Java()
+    with mock.patch(
+        "interpreter.core.computer.terminal.languages.java.tempfile.TemporaryDirectory",
+        side_effect=OSError("staging unavailable"),
+    ):
+        chunks = list(java.run(_VALID_CLASS))
+    assert chunks[0]["format"] == "output"
+    assert "staging unavailable" in chunks[0]["content"]
+
+
+def test_java_run_stops_when_compile_spawn_is_revoked():
+    """A revoked admission returning no compile process exits without spawning JVM."""
+    java = Java()
+    calls = []
+
+    class Admission:
+        def run_if_current(self, callback):
+            calls.append("check")
+            if len(calls) == 1:
+                callback()
+                return True
+            return False
+
+    assert list(java._run(_VALID_CLASS, Admission())) == []
+    assert calls == ["check", "check"]

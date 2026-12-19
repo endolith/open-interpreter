@@ -16,6 +16,8 @@ import time
 from types import SimpleNamespace
 from unittest import mock
 
+import pytest
+
 from interpreter.core.computer.terminal.languages.subprocess_language import (
     SubprocessLanguage,
 )
@@ -182,6 +184,9 @@ def test_begin_run_skips_initial_process_when_admission_is_revoked():
     lang = _language()
 
     class RevokedAdmission:
+        def run_if_current(self, callback):
+            return False
+
         def dispatch(self, callback):
             return False
 
@@ -192,21 +197,250 @@ def test_begin_run_skips_initial_process_when_admission_is_revoked():
 def test_begin_run_stops_when_restart_dispatch_is_revoked():
     """A broken pipe stops before restarting when admission has been revoked."""
     lang = _language()
-    decisions = iter([True, False])
+    decisions = iter([True, True, False])
+    broken_writes = []
 
     class RevokeOnRestart:
-        def dispatch(self, callback):
+        def _allow(self, callback):
             if not next(decisions):
                 return False
             callback()
             return True
 
+        def run_if_current(self, callback):
+            return self._allow(callback)
+
+        def dispatch(self, callback):
+            return self._allow(callback)
+
     def install_broken_process():
         stdin = mock.Mock()
-        stdin.write.side_effect = BrokenPipeError("pipe closed")
+
+        def broken_write(data):
+            broken_writes.append(data)
+            raise BrokenPipeError("pipe closed")
+
+        stdin.write.side_effect = broken_write
         lang.process = SimpleNamespace(stdin=stdin, stdout=None, stderr=None)
 
     lang.start_process = mock.Mock(side_effect=install_broken_process)
 
     assert list(lang.begin_run("echo hi", RevokeOnRestart())) == []
     assert lang.start_process.call_count == 1
+    assert broken_writes == ["echo hi\n"]
+
+
+class _Stdin:
+    """Minimal stdin double exposing optional fileno and write bookkeeping."""
+
+    def __init__(self, fileno_value=7, fileno_error=None):
+        self.encoding = "utf-8"
+        self.errors = "replace"
+        self.fileno_value = fileno_value
+        self.fileno_error = fileno_error
+        self.writes = []
+        self.flush_count = 0
+
+    def write(self, data):
+        self.writes.append(data)
+
+    def flush(self):
+        self.flush_count += 1
+
+    def fileno(self):
+        if self.fileno_error is not None:
+            raise self.fileno_error
+        return self.fileno_value
+
+
+def test_dispatch_admitted_uses_dispatch_and_legacy_fallback():
+    """Admission helpers activate via dispatch and support minimal legacy objects."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    lang = _language()
+    events = []
+
+    class Admission:
+        def dispatch(self, callback):
+            events.append("dispatch")
+            callback()
+            return True
+
+    assert lang._dispatch_admitted(Admission(), lambda: events.append("called"))
+    assert events == ["dispatch", "called"]
+
+    class LegacyAdmission:
+        def dispatch(self, callback):
+            events.append("legacy")
+            callback()
+            return True
+
+    assert subprocess_language.SubprocessLanguage._dispatch_admitted(
+        lang, LegacyAdmission(), lambda: events.append("legacy-called"), activate=False
+    )
+    assert events[-2:] == ["legacy", "legacy-called"]
+
+
+def test_write_submission_falls_back_without_a_usable_fileno(monkeypatch):
+    """Submission uses ordinary write/flush when nonblocking descriptors are absent."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    lang = _language()
+    lang.process = SimpleNamespace(stdin=_Stdin())
+    assert lang._write_submission("code", None) is True
+    assert lang.process.stdin.writes == ["code\n"]
+    assert lang.process.stdin.flush_count == 1
+
+    class WithoutFileno:
+        def __init__(self):
+            self.writes = []
+            self.flush_count = 0
+
+        def write(self, data):
+            self.writes.append(data)
+
+        def flush(self):
+            self.flush_count += 1
+
+    lang.process.stdin = WithoutFileno()
+    assert lang._write_submission("code", object()) is True
+    assert lang.process.stdin.writes == ["code\n"]
+
+    lang.process.stdin = _Stdin(fileno_error=ValueError("closed"))
+    assert lang._write_submission("code", SimpleNamespace(is_current=lambda: True)) is True
+    assert lang.process.stdin.writes == ["code\n"]
+
+    monkeypatch.delattr(subprocess_language.os, "set_blocking", raising=False)
+    lang.process.stdin = _Stdin()
+    assert lang._write_submission("code", SimpleNamespace(is_current=lambda: True)) is True
+    assert lang.process.stdin.writes == ["code\n"]
+
+
+def test_write_submission_falls_back_when_blocking_state_probe_fails(monkeypatch):
+    """A get_blocking failure uses the ordinary buffered write path."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    lang = _language()
+    stdin = _Stdin()
+    lang.process = SimpleNamespace(stdin=stdin)
+
+    def fail_get_blocking(fd):
+        raise OSError("not supported")
+
+    monkeypatch.setattr(subprocess_language.os, "get_blocking", fail_get_blocking)
+    assert lang._write_submission("code", SimpleNamespace(is_current=lambda: True)) is True
+    assert stdin.writes == ["code\n"]
+
+
+def test_write_submission_handles_partial_blocked_and_interrupted_writes(monkeypatch):
+    """Nonblocking submission polls for room while checking admission ownership."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    lang = _language()
+    stdin = _Stdin()
+    lang.process = SimpleNamespace(stdin=stdin)
+    payload = "echo hi\n".encode()
+    write_outcomes = iter([2, BlockingIOError(), InterruptedError(), len(payload) - 2])
+    write_payloads = []
+    select_calls = []
+    blocking_calls = []
+
+    def fake_write(fd, data):
+        assert fd == 7
+        write_payloads.append(data)
+        outcome = next(write_outcomes)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(subprocess_language.os, "get_blocking", lambda fd: True)
+    monkeypatch.setattr(
+        subprocess_language.os,
+        "set_blocking",
+        lambda fd, blocking: blocking_calls.append((fd, blocking)),
+    )
+    monkeypatch.setattr(subprocess_language.os, "write", fake_write)
+    monkeypatch.setattr(
+        subprocess_language.select,
+        "select",
+        lambda r, w, x, timeout: select_calls.append((r, w, x, timeout)),
+    )
+    admission = SimpleNamespace(is_current=lambda: True)
+    assert lang._write_submission("echo hi", admission) is True
+    assert blocking_calls == [(7, False), (7, True)]
+    assert select_calls == [([], [7], [], 0.05)]
+    assert write_payloads == [payload, payload[2:], payload[2:], payload[2:]]
+
+
+def test_write_submission_revocation_and_incomplete_write(monkeypatch):
+    """Stale admission stops writing; zero-byte progress raises an OS error."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    lang = _language()
+    stdin = _Stdin()
+    lang.process = SimpleNamespace(stdin=stdin)
+    blocking_calls = []
+    monkeypatch.setattr(subprocess_language.os, "get_blocking", lambda fd: True)
+    monkeypatch.setattr(
+        subprocess_language.os,
+        "set_blocking",
+        lambda fd, blocking: blocking_calls.append((fd, blocking)),
+    )
+    monkeypatch.setattr(subprocess_language.os, "write", mock.Mock(return_value=1))
+    assert lang._write_submission("code", SimpleNamespace(is_current=lambda: False)) is False
+    assert blocking_calls == [(7, False), (7, True)]
+    subprocess_language.os.write.assert_not_called()
+
+    blocking_calls.clear()
+    monkeypatch.setattr(subprocess_language.os, "write", mock.Mock(return_value=0))
+    with pytest.raises(OSError, match="Incomplete stdin write"):
+        lang._write_submission("code", SimpleNamespace(is_current=lambda: True))
+    assert blocking_calls == [(7, False), (7, True)]
+
+
+def test_write_submission_ignores_restore_blocking_failure(monkeypatch):
+    """A descriptor restore failure does not discard an accepted submission."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    lang = _language()
+    stdin = _Stdin()
+    lang.process = SimpleNamespace(stdin=stdin)
+    monkeypatch.setattr(subprocess_language.os, "get_blocking", lambda fd: True)
+    calls = []
+
+    def set_blocking(fd, blocking):
+        calls.append((fd, blocking))
+        if blocking:
+            raise OSError("descriptor closed")
+
+    monkeypatch.setattr(subprocess_language.os, "set_blocking", set_blocking)
+    monkeypatch.setattr(subprocess_language.os, "write", lambda fd, data: len(data))
+    assert lang._write_submission("code", SimpleNamespace(is_current=lambda: True)) is True
+    assert calls == [(7, False), (7, True)]
+
+
+def test_streaming_admission_revocation_skips_submission_and_logs_verbose(monkeypatch):
+    """A revoked dispatch stops before clearing done or writing to stdin."""
+    lang = _with_process(_language())
+    lang.verbose = True
+    events = []
+
+    class Admission:
+        def dispatch(self, callback):
+            events.append("dispatch")
+            return False
+
+    lang.done.set()
+    assert list(lang._stream_processed_code("echo hi", Admission())) == []
+    assert events == ["dispatch"]
+    assert lang.done.is_set()
+
+    class AcceptedAdmission:
+        def dispatch(self, callback):
+            callback()
+            return True
+
+    lang._write_submission = mock.Mock(return_value=False)
+    assert list(lang._stream_processed_code("echo hi", AcceptedAdmission())) == []
+    assert lang._write_submission.call_count == 1
+    assert lang.process.stdin.write.call_count == 0

@@ -42,11 +42,32 @@ OLLAMA_TITLE_METADATA_TIMEOUT = 10
 
 _TITLE_ENCODING_READY = False
 _TITLE_ENCODING = None
+_TITLE_ENCODINGS = {}
+_TITLE_ENCODING_UNAVAILABLE = object()
+_ENCODING_UNSET = object()
 
 
-def _get_title_encoding():
-    """Return the local title tokenizer, or None after a failed initialization."""
+def _get_title_encoding(model=None):
+    """Return the title tokenizer for the selected model or a conservative None."""
     global _TITLE_ENCODING_READY, _TITLE_ENCODING
+    if model is not None:
+        if model in _TITLE_ENCODINGS:
+            cached = _TITLE_ENCODINGS[model]
+            return None if cached is _TITLE_ENCODING_UNAVAILABLE else cached
+        try:
+            import tiktoken
+
+            try:
+                encoding = tiktoken.encoding_for_model(model)
+            except KeyError:
+                raise LookupError(f"no tokenizer for {model}")
+        except KeyboardInterrupt:
+            raise
+        except Exception:
+            _TITLE_ENCODINGS[model] = _TITLE_ENCODING_UNAVAILABLE
+            return None
+        _TITLE_ENCODINGS[model] = encoding
+        return encoding
     if not _TITLE_ENCODING_READY:
         try:
             import tiktoken
@@ -79,13 +100,14 @@ def _title_text_token_count(text, encoding):
         return _title_text_byte_bound(text)
 
 
-def _auxiliary_title_token_count(messages, encoding=None):
+def _auxiliary_title_token_count(messages, encoding=_ENCODING_UNSET):
     """Count a title request, treating literal tokenizer markers as text.
 
     Automatic titling must not fail or send an unchecked prompt just because
-    tiktoken needs to fetch an encoding and the network is unavailable.
+    the selected model's encoder is unavailable. Passing encoding=None
+    explicitly requests that conservative byte fallback.
     """
-    if encoding is None:
+    if encoding is _ENCODING_UNSET:
         encoding = _get_title_encoding()
     total = 3
     for message in messages:
@@ -108,9 +130,15 @@ def _auxiliary_title_token_count(messages, encoding=None):
     return total
 
 
-def _trim_auxiliary_title_messages(messages, max_tokens):
+_TITLE_MESSAGE_OMITTED_MARKER = "\n\n[ … middle of conversation omitted … ]\n\n"
+
+
+def _trim_auxiliary_title_messages(
+    messages, max_tokens, encoding=_ENCODING_UNSET
+):
     """Trim a title transcript with the same counter used for its final guard."""
-    encoding = _get_title_encoding()
+    if encoding is _ENCODING_UNSET:
+        encoding = _get_title_encoding()
     if max_tokens is None or max_tokens <= 0:
         return []
     kept = []
@@ -126,11 +154,26 @@ def _trim_auxiliary_title_messages(messages, max_tokens):
         shortened = None
         if isinstance(message, dict) and isinstance(message.get("content"), str):
             content = message["content"]
+            marker = _TITLE_MESSAGE_OMITTED_MARKER
+
+            def excerpt(kept_chars):
+                if kept_chars >= len(content):
+                    return content
+                if kept_chars < 2:
+                    return None
+                prefix_len = (kept_chars + 1) // 2
+                suffix_len = kept_chars - prefix_len
+                return content[:prefix_len] + marker + content[-suffix_len:]
+
             low, high = 0, len(content)
             while low < high:
                 middle = (low + high + 1) // 2
+                text = excerpt(middle)
+                if text is None:
+                    high = middle - 1
+                    continue
                 trial = dict(message)
-                trial["content"] = content[:middle]
+                trial["content"] = text
                 if (
                     _auxiliary_title_token_count([trial], encoding=encoding)
                     <= remaining
@@ -138,9 +181,10 @@ def _trim_auxiliary_title_messages(messages, max_tokens):
                     low = middle
                 else:
                     high = middle - 1
-            if low:
+            text = excerpt(low)
+            if text is not None:
                 trial = dict(message)
-                trial["content"] = content[:low]
+                trial["content"] = text
                 if (
                     _auxiliary_title_token_count([trial], encoding=encoding)
                     <= remaining
@@ -318,6 +362,11 @@ class Llm:
                 # A per-call override is validated locally and must not warn
                 # about or mutate the configured setting used by later calls.
                 effective_max_tokens = int(0.2 * self.context_window)
+            if effective_max_tokens is not None and effective_max_tokens <= 0:
+                raise ValueError(
+                    "max_tokens becomes zero after clamping to context_window "
+                    f"(got {self.context_window!r})"
+                )
 
         # Assertions
         assert (
@@ -337,6 +386,9 @@ class Llm:
         ]:
             model = "claude-sonnet-4-6"
             self.model = "claude-sonnet-4-6"
+        title_encoding = (
+            _get_title_encoding(model) if auxiliary_title_request else _ENCODING_UNSET
+        )
         # The free, hosted `i` model was shut down. Fail loudly instead of
         # silently pointing at a dead endpoint.
         if model == "i":
@@ -500,9 +552,12 @@ class Llm:
                 # cost of adding the system message: both standalone counts
                 # include tokentrim's shared trailing overhead.
                 system_count = _auxiliary_title_token_count(
-                    [{"role": "system", "content": system_message}]
+                    [{"role": "system", "content": system_message}],
+                    encoding=title_encoding,
                 )
-                empty_count = _auxiliary_title_token_count([])
+                empty_count = _auxiliary_title_token_count(
+                    [], encoding=title_encoding
+                )
                 if system_count is None or empty_count is None:
                     return False
                 system_tokens = system_count - empty_count
@@ -526,7 +581,9 @@ class Llm:
                     )  # arbitrary buffer
                 if auxiliary_title_request and title_prompt_budget is not None:
                     messages = _trim_auxiliary_title_messages(
-                        messages, max_tokens=auxiliary_transcript_budget
+                        messages,
+                        max_tokens=auxiliary_transcript_budget,
+                        encoding=title_encoding,
                     )
                     messages = [
                         {"role": "system", "content": system_message}
@@ -549,7 +606,9 @@ class Llm:
                 )
                 if auxiliary_title_request and title_prompt_budget is not None:
                     messages = _trim_auxiliary_title_messages(
-                        messages, max_tokens=auxiliary_transcript_budget
+                        messages,
+                        max_tokens=auxiliary_transcript_budget,
+                        encoding=title_encoding,
                     )
                     messages = [
                         {"role": "system", "content": system_message}
@@ -566,7 +625,9 @@ class Llm:
                 # unset. Trim the transcript against the remaining budget and
                 # add the system message once, as tokentrim double-deducts it.
                 messages = _trim_auxiliary_title_messages(
-                    messages, max_tokens=auxiliary_transcript_budget
+                    messages,
+                    max_tokens=auxiliary_transcript_budget,
+                    encoding=title_encoding,
                 )
                 messages = [
                     {"role": "system", "content": system_message}
@@ -611,11 +672,15 @@ Continuing...
                         # for it even when the model's context is unknown.
                         fallback_budget = max(0, fallback_budget - title_output_tokens)
                         system_tokens = _auxiliary_title_token_count(
-                            [{"role": "system", "content": system_message}]
-                        ) - _auxiliary_title_token_count([])
+                            [{"role": "system", "content": system_message}],
+                            encoding=title_encoding,
+                        ) - _auxiliary_title_token_count(
+                            [], encoding=title_encoding
+                        )
                         messages = _trim_auxiliary_title_messages(
                             messages,
                             max_tokens=max(0, fallback_budget - system_tokens),
+                            encoding=title_encoding,
                         )
                         messages = [
                             {"role": "system", "content": system_message}
@@ -639,7 +704,9 @@ Continuing...
             pass
 
         if auxiliary_title_request and title_prompt_budget is not None:
-            final_count = _auxiliary_title_token_count(messages)
+            final_count = _auxiliary_title_token_count(
+                messages, encoding=title_encoding
+            )
             if final_count is None or final_count > title_prompt_budget:
                 return False
 
@@ -751,6 +818,7 @@ Continuing...
         if self.model.startswith("ollama/") and not ":" in self.model:
             self.model = self.model + ":latest"
 
+        loading_model = self.model
         self._is_loaded = True
         previous_context_window = self.context_window
         previous_max_tokens = self.max_tokens
@@ -780,7 +848,8 @@ Continuing...
                         ]
 
                 except Exception as e:
-                    self._is_loaded = False
+                    if self.model == loading_model:
+                        self._is_loaded = False
                     if auxiliary_title_request:
                         # A title request is best-effort: propagate the timeout
                         # so the caller returns the existing filename, without
@@ -795,7 +864,8 @@ Continuing...
                 # A title request must not provision/download a model as a
                 # side effect. Only an interactive model load may pull it.
                 if model_name not in names and auxiliary_title_request:
-                    self._is_loaded = False
+                    if self.model == loading_model:
+                        self._is_loaded = False
                     return False
 
                 # Download model if not already installed
@@ -810,12 +880,16 @@ Continuing...
                     )
 
                 # Get context window if not set
+                if self.model != loading_model:
+                    return False
                 if self.context_window == None:
                     response = requests.post(
                         f"{api_base}/api/show",
                         json={"name": model_name},
                         **metadata_timeout,
                     )
+                    if self.model != loading_model:
+                        return False
                     model_info = response.json().get("model_info", {})
                     context_length = None
                     for key in model_info:
@@ -833,13 +907,18 @@ Continuing...
                 if announce:
                     print(f"Loading {model_name}...\n")
 
+                if self.model != loading_model:
+                    return False
                 try:
                     dispatched = self.interpreter.computer.ai._warm_up_ollama(
                         auxiliary_title_request=auxiliary_title_request
                     )
                 except BaseException:
-                    self._is_loaded = False
+                    if self.model == loading_model:
+                        self._is_loaded = False
                     raise
+                if self.model != loading_model:
+                    return False
                 if dispatched is False:
                     # The warm-up request was skipped (for example, the
                     # one-token prompt budget was zero). The model is not
@@ -868,13 +947,18 @@ Continuing...
                 except Exception:
                     pass
         except BaseException:
-            self._is_loaded = False
-            if self.model.startswith("ollama/"):
-                # Limits probed before a failed Ollama startup are provisional;
-                # restore the caller's settings so a retry probes fresh values.
-                self.context_window = previous_context_window
-                self.max_tokens = previous_max_tokens
+            if self.model == loading_model:
+                self._is_loaded = False
+                if self.model.startswith("ollama/"):
+                    # Limits probed before a failed Ollama startup are
+                    # provisional; restore the caller's settings so a retry
+                    # probes fresh values. A replacement model owns its own
+                    # settings and must not receive the old model's limits.
+                    self.context_window = previous_context_window
+                    self.max_tokens = previous_max_tokens
             raise
+        if self.model != loading_model:
+            return False
         return True
 
 
