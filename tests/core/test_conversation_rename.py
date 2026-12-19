@@ -4973,6 +4973,21 @@ def test_run_llm_title_unwraps_fenced_model_reply(
     assert oi._run_llm_for_conversation_title_slug("User: Hello") == "Git_branch_cleanup"
 
 
+@pytest.mark.parametrize(
+    "reply",
+    ["User: Hello", "Assistant: Hello", " user: Hello"],
+)
+def test_model_title_echoing_transcript_is_rejected(
+    interpreter_with_conversation_file, reply
+):
+    """A model that echoes a User:/Assistant: line must not become the title."""
+    oi = interpreter_with_conversation_file
+    oi.llm = mock.Mock()
+    oi.llm.run.return_value = [{"content": reply}]
+
+    assert oi._run_llm_for_conversation_title_slug("User: Hello\n\nAssistant: Hi") == ""
+
+
 def test_rename_captures_relative_source_directory_across_cwd_change(
     tmp_path, monkeypatch
 ):

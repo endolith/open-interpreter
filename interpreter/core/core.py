@@ -139,6 +139,19 @@ def _conversation_title_model_heading(content):
     return ""
 
 
+def _conversation_title_heading_echoes_transcript(heading, transcript):
+    """Return whether a model heading is just a transcript line echoed back."""
+    normalized = " ".join(heading.casefold().split())
+    if normalized.startswith(("user:", "assistant:")):
+        return True
+    transcript_lines = {
+        " ".join(line.casefold().split())
+        for line in transcript.splitlines()
+        if line.strip()
+    }
+    return normalized in transcript_lines
+
+
 def _conversation_title_transcript_trim_to_cap(body, cap):
     """Keep start and end of the transcript under ``cap`` chars so topics that drift still surface."""
     if cap <= 0:
@@ -1221,9 +1234,10 @@ class OpenInterpreter:
             return ""
         if not content:
             return ""
-        return self._sanitize_conversation_title_slug(
-            _conversation_title_model_heading(content)
-        )
+        heading = _conversation_title_model_heading(content)
+        if _conversation_title_heading_echoes_transcript(heading, transcript):
+            return ""
+        return self._sanitize_conversation_title_slug(heading)
 
     def rename_conversation_file_from_llm_title(
         self, use_full_transcript=False, manual_title=None
