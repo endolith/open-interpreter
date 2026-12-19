@@ -17,7 +17,10 @@ from .utils.local_storage_path import get_storage_path
 def conversation_navigator(interpreter):
     import time
 
-    conversations_dir = get_storage_path("conversations")
+    conversations_dir = (
+        getattr(interpreter, "conversation_history_path", None)
+        or get_storage_path("conversations")
+    )
 
     interpreter.display_message(
         f"""> Conversations are stored in "`{conversations_dir}`".
@@ -37,12 +40,15 @@ def conversation_navigator(interpreter):
         # A rename can remove an entry between listdir() and getmtime(); skip it so the
         # navigator refreshes instead of exiting.
         json_file_mtimes = []
+        json_file_identities = {}
         listing_changed = False
         for filename in os.listdir(conversations_dir):
             if not filename.endswith(".json"):
                 continue
+            path = os.path.join(conversations_dir, filename)
             try:
-                mtime = os.path.getmtime(os.path.join(conversations_dir, filename))
+                mtime = os.path.getmtime(path)
+                stat_result = os.stat(path)
             except FileNotFoundError:
                 # A concurrent rename can remove the old name before the new
                 # name is visible in this snapshot. Rebuild instead of showing
@@ -50,6 +56,10 @@ def conversation_navigator(interpreter):
                 listing_changed = True
                 continue
             json_file_mtimes.append((mtime, filename))
+            json_file_identities[filename] = (
+                stat_result.st_dev,
+                stat_result.st_ino,
+            )
         if listing_changed and not listing_retry:
             # Rebuild once so a rename that is visible under its new name can
             # be selected; if entries keep disappearing, fall through with the
@@ -109,10 +119,21 @@ def conversation_navigator(interpreter):
         # identity of the file actually read is what the next save must compare
         # against.
         selected_path = os.path.join(conversations_dir, selected_filename)
+        listed_identity = json_file_identities.get(selected_filename)
         try:
             with open(selected_path, "r") as f:
-                messages = json.load(f)
                 selected_stat = os.fstat(f.fileno())
+                opened_identity = (
+                    selected_stat.st_dev,
+                    selected_stat.st_ino,
+                )
+                if listed_identity != opened_identity:
+                    interpreter.display_message(
+                        "> That conversation changed after it was listed. "
+                        "Refreshing the list..."
+                    )
+                    continue
+                messages = json.load(f)
             break
         except FileNotFoundError:
             interpreter.display_message(

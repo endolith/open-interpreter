@@ -364,3 +364,80 @@ def test_conversation_navigator_skips_entries_renamed_during_sort(tmp_path):
         conversation_navigator(interpreter)
 
     assert interpreter.messages == messages
+
+
+def test_conversation_navigator_uses_configured_history_path(tmp_path):
+    """--conversations lists and loads from the interpreter's configured directory."""
+    configured = tmp_path / "configured"
+    default = tmp_path / "default"
+    configured.mkdir()
+    default.mkdir()
+    messages = [{"role": "user", "type": "message", "content": "custom"}]
+    (configured / "custom__2024.json").write_text(json.dumps(messages))
+    interpreter = SimpleNamespace(
+        display_message=mock.Mock(),
+        messages=[],
+        chat=mock.Mock(),
+        conversation_history_path=str(configured),
+        conversation_filename=None,
+        _conversation_title_upgraded=False,
+        _conversation_lock=threading.RLock(),
+    )
+
+    with mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.get_storage_path",
+        return_value=str(default),
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.inquirer.prompt",
+        return_value={"name": "custom... (2024)"},
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.render_past_conversation"
+    ):
+        conversation_navigator(interpreter)
+
+    assert interpreter.messages == messages
+    assert interpreter.conversation_filename == "custom__2024.json"
+    interpreter.chat.assert_called_once()
+
+
+def test_conversation_navigator_refreshes_when_opened_file_changed(tmp_path):
+    """A same-named replacement opened after the menu listing is rejected."""
+    conv_dir = tmp_path / "conversations"
+    conv_dir.mkdir()
+    path = conv_dir / "test_chat__2024.json"
+    path.write_text(json.dumps([{"role": "user", "content": "mine"}]))
+    interpreter = SimpleNamespace(
+        display_message=mock.Mock(),
+        messages=[],
+        chat=mock.Mock(),
+        conversation_filename=None,
+        _conversation_title_upgraded=False,
+        _conversation_lock=threading.RLock(),
+    )
+    calls = {"n": 0}
+
+    def prompt(_questions):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            decoy = conv_dir / "decoy.tmp"
+            decoy.write_text(json.dumps([{"role": "user", "content": "theirs"}]))
+            os.replace(decoy, path)
+            return {"name": "test chat... (2024)"}
+        return None
+
+    with mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.get_storage_path",
+        return_value=str(conv_dir),
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.inquirer.prompt",
+        side_effect=prompt,
+    ):
+        conversation_navigator(interpreter)
+
+    assert calls["n"] == 2
+    assert interpreter.messages == []
+    interpreter.chat.assert_not_called()
+    assert any(
+        "changed after it was listed" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
