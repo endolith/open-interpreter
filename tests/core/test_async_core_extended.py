@@ -245,3 +245,69 @@ def test_run_does_not_advertise_a_dead_retries_parameter():
     with pytest.raises(TypeError):
         server.run(retries=3)
     server.uvicorn_server.run.assert_not_called()
+
+
+def test_end_frame_worker_keeps_captured_lifecycle_after_reset():
+    """A worker started by an end frame must not adopt a replacement lifecycle."""
+    import asyncio
+
+    async_i = AsyncInterpreter()
+    async_i.output_queue = mock.MagicMock(sync_q=mock.MagicMock())
+    async_i.messages = [
+        {"role": "user", "type": "message", "content": "hello"}
+    ]
+    old_lifecycle = object()
+    async_i._conversation_lifecycle = old_lifecycle
+    captured = {}
+
+    class FakeThread:
+        def __init__(self, target=None, args=()):
+            captured["target"] = target
+            captured["args"] = args
+
+        def start(self):
+            pass
+
+    with mock.patch("interpreter.core.async_core.threading.Thread", FakeThread):
+        asyncio.run(async_i.input({"type": "message", "end": True}))
+
+    async_i._conversation_lifecycle = object()
+    with mock.patch.object(
+        async_i,
+        "_respond_and_store",
+        side_effect=AssertionError("stale worker must not call the provider"),
+    ):
+        captured["target"](*captured["args"])
+
+    assert async_i.messages == [
+        {"role": "user", "type": "message", "content": "hello"}
+    ]
+    async_i.output_queue.sync_q.put.assert_not_called()
+
+
+def test_no_chunk_recovery_does_not_append_after_reset_wins_lock():
+    """The recovery nudge is checked and appended under the conversation lock."""
+    async_i = AsyncInterpreter()
+    async_i.output_queue = mock.MagicMock(sync_q=mock.MagicMock())
+    async_i.auto_run = True
+    async_i.messages = [
+        {"role": "user", "type": "message", "content": "hello"}
+    ]
+    original = list(async_i.messages)
+
+    class ResetOnLock:
+        def __enter__(self):
+            async_i._conversation_lifecycle = object()
+            return self
+
+        def __exit__(self, *exc_info):
+            return False
+
+    async_i._conversation_lock = ResetOnLock()
+    with mock.patch.object(
+        async_i, "_respond_and_store", return_value=iter(())
+    ), mock.patch("interpreter.core.async_core.time.sleep") as sleep:
+        async_i.respond()
+
+    assert async_i.messages == original
+    sleep.assert_not_called()

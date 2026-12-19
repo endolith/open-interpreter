@@ -43,6 +43,7 @@ except:
 
 
 complete_message = {"role": "server", "type": "status", "content": "complete"}
+_RESPOND_LIFECYCLE_UNSET = object()
 
 LOCAL_ORIGIN_HOSTS = frozenset({"127.0.0.1", "localhost", "[::1]"})
 
@@ -169,6 +170,9 @@ class AsyncInterpreter(OpenInterpreter):
             # same conversation lock.
             command = None
             with conversation_lock or contextlib.nullcontext():
+                conversation_lifecycle = getattr(
+                    self, "_conversation_lifecycle", None
+                )
                 if self.messages and self.messages[-1].get("type") == "command":
                     command = self.messages[-1]["content"]
                     self.messages.pop()
@@ -216,7 +220,7 @@ class AsyncInterpreter(OpenInterpreter):
             self.stop_event.clear()
             self._reset_respond_iterator()
             self.respond_thread = threading.Thread(
-                target=self.respond, args=(run_code,)
+                target=self.respond, args=(run_code, conversation_lifecycle)
             )
             self.respond_thread.start()
 
@@ -225,8 +229,16 @@ class AsyncInterpreter(OpenInterpreter):
             self.output_queue = janus.Queue()
         return await self.output_queue.async_q.get()
 
-    def respond(self, run_code=None):
-        stream_lifecycle = getattr(self, "_conversation_lifecycle", None)
+    def respond(
+        self, run_code=None, conversation_lifecycle=_RESPOND_LIFECYCLE_UNSET
+    ):
+        stream_lifecycle = (
+            getattr(self, "_conversation_lifecycle", None)
+            if conversation_lifecycle is _RESPOND_LIFECYCLE_UNSET
+            else conversation_lifecycle
+        )
+
+        conversation_lock = getattr(self, "_conversation_lock", None)
 
         def stream_is_current():
             return (
@@ -345,14 +357,6 @@ class AsyncInterpreter(OpenInterpreter):
                     self.output_queue.sync_q.put(chunk)
                     sent_chunks = True
 
-                if not stream_is_current():
-                    # A reset or load superseded this worker while the response
-                    # was running. Do not append a recovery prompt to the new
-                    # conversation or emit completion markers for the old one.
-                    self._cancel_pending_approval()
-                    self._reset_respond_iterator()
-                    return
-
                 if not sent_chunks:
                     print("ERROR. NO CHUNKS SENT. TRYING AGAIN.")
                     print("Messages:", self.messages)
@@ -363,13 +367,18 @@ class AsyncInterpreter(OpenInterpreter):
                         "Can you respond?",
                         "Please reply.",
                     ]
-                    self.messages.append(
-                        {
-                            "role": "user",
-                            "type": "message",
-                            "content": messages[attempt % len(messages)],
-                        }
-                    )
+                    with conversation_lock or contextlib.nullcontext():
+                        if not stream_is_current():
+                            self._cancel_pending_approval()
+                            self._reset_respond_iterator()
+                            return
+                        self.messages.append(
+                            {
+                                "role": "user",
+                                "type": "message",
+                                "content": messages[attempt % len(messages)],
+                            }
+                        )
                     time.sleep(1)
                 else:
                     self.output_queue.sync_q.put(complete_message)

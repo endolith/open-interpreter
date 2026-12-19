@@ -3044,7 +3044,10 @@ class TestAsyncInputCommandGaps(TestCase):
         # Bound methods are recreated per attribute access, so compare by equality
         # (same function and instance) rather than identity.
         self.assertEqual(kwargs["target"], self.interpreter.respond)
-        self.assertEqual(kwargs["args"], (None,))
+        self.assertEqual(
+            kwargs["args"],
+            (None, getattr(self.interpreter, "_conversation_lifecycle", None)),
+        )
         thread_cls.return_value.start.assert_called_once_with()
 
 
