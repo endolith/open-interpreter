@@ -178,7 +178,8 @@ class Llm:
 
         And then processing its output, whether it's a function or non function calling model, into LMC format.
 
-        max_tokens: optional per-call output cap without mutating the shared setting.
+        max_tokens: optional positive per-call output cap without mutating the
+        shared setting.
         """
         auxiliary_context = _AUXILIARY_REQUEST.get()
         auxiliary_title_request = auxiliary_context is not None
@@ -189,12 +190,15 @@ class Llm:
             else True
         )
 
+        if max_tokens is not None and max_tokens <= 0:
+            raise ValueError(f"max_tokens must be positive, got {max_tokens!r}")
+
         if not self._is_loaded:
             loaded = self.load(
                 auxiliary_title_request=auxiliary_title_request, announce=announce
             )
             if loaded is False:
-                return
+                return False
 
         if max_tokens is None:
             effective_max_tokens = self.max_tokens

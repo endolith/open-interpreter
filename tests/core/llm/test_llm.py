@@ -1702,6 +1702,28 @@ def test_run_validates_max_tokens_override_without_mutating_configured_cap(capsy
     assert "Warning" not in capsys.readouterr().out
 
 
+def test_run_rejects_nonpositive_max_tokens_override():
+    """A nonpositive per-call output cap must fail before any provider dispatch."""
+    llm = Llm(_interp())
+    llm._is_loaded = True
+    llm.supports_functions = False
+    llm.supports_vision = False
+    for invalid in (0, -1):
+        with pytest.raises(ValueError, match="max_tokens must be positive"):
+            list(llm.run(_MESSAGES, max_tokens=invalid))
+
+
+def test_run_returns_false_when_load_skips_dispatch():
+    """A skipped load must report no dispatch instead of looking like an empty response."""
+    llm = Llm(_interp())
+    llm._is_loaded = False
+    with mock.patch.object(llm, "load", return_value=False):
+        generator = llm.run(_MESSAGES)
+        with pytest.raises(StopIteration) as stopped:
+            next(generator)
+    assert stopped.value.value is False
+
+
 def test_run_rejects_public_auxiliary_title_policy_kwarg():
     """A forwarding caller cannot opt into auxiliary conversion through run()."""
     llm = Llm(_interp())
