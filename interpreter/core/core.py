@@ -12,10 +12,12 @@ import logging
 import os
 import socket
 import stat
+import sys
 import tempfile
 import threading
 import time
 import uuid
+import weakref
 from datetime import datetime
 
 import psutil
@@ -74,6 +76,7 @@ _CONVERSATION_TITLE_TRANSCRIPT_OMITTED_MARKER = (
 # the caller observed; distinct from passing None ("no file on disk").
 _CONVERSATION_IDENTITY_UNSET = object()
 _RESPOND_LIFECYCLE_UNSET = object()
+_RESPOND_STREAM_OWNER_UNSET = object()
 
 
 class _ConversationResponseBusy(RuntimeError):
@@ -1383,8 +1386,64 @@ class OpenInterpreter:
             )
             return False
         if getattr(self, "_deferred_conversation_saves", None):
-            self._flush_deferred_conversation_saves()
+            self._flush_deferred_conversation_saves(reservation_released=True)
         return True
+
+    def _release_rename_reservation(self, reservation_path):
+        """Release a rename sentinel with ownership, retrying an interrupted unlink.
+
+        Returns ``(error, interrupt)``. The ownership bytes captured with the
+        reservation prevent the retry from unlinking a replacement writer's
+        sentinel after the first unlink already succeeded.
+        """
+        if not reservation_path:
+            return None, None
+        content = getattr(reservation_path, "content", None)
+        interrupted = None
+        for _attempt in range(2):
+            try:
+                if content is None:
+                    error = self._release_conversation_reservation(reservation_path)
+                    if error is None:
+                        return None, interrupted
+                    return error, interrupted
+                if self._release_owned_conversation_reservation(
+                    reservation_path, content
+                ):
+                    return None, interrupted
+                if self._reservation_file_content(reservation_path) != content:
+                    # Already gone, or a successor owns the name now.
+                    return None, interrupted
+            except KeyboardInterrupt as exc:
+                interrupted = interrupted or exc
+                continue
+        if self._reservation_file_content(reservation_path) == content:
+            return (
+                OSError("reservation cleanup was interrupted"),
+                interrupted,
+            )
+        return None, interrupted
+
+    def _reservation_matches_destination(
+        self, reservation_path, reserved_path, final_path
+    ):
+        """Return whether the held sentinel protects this exact destination entry."""
+        if reserved_path is None:
+            return False
+        if reserved_path == final_path:
+            return True
+        try:
+            if os.path.samefile(reserved_path, final_path):
+                return True
+        except OSError:
+            pass
+        try:
+            expected_sentinel = self._conversation_reservation_path(final_path)
+            if os.path.samefile(reservation_path, expected_sentinel):
+                return True
+        except OSError:
+            pass
+        return False
 
     def _deferred_conversation_save_key(self, path):
         """Stable key for a pending autosave deferred behind an export."""
@@ -1408,15 +1467,17 @@ class OpenInterpreter:
             self._conversation_save_generation(key),
         )
 
-    def _flush_deferred_conversation_saves(self):
+    def _flush_deferred_conversation_saves(self, *, reservation_released=False):
         """Replay pending autosaves whose export reservation has been released."""
         pending = getattr(self, "_deferred_conversation_saves", None)
         if not pending:
             return
         for key in list(pending):
-            self._flush_deferred_conversation_save(key)
+            self._flush_deferred_conversation_save(
+                key, reservation_released=reservation_released
+            )
 
-    def _flush_deferred_conversation_save(self, key):
+    def _flush_deferred_conversation_save(self, key, *, reservation_released=False):
         """Persist one deferred snapshot to the same file after an export ends."""
         pending = getattr(self, "_deferred_conversation_saves", None)
         if not pending or key not in pending:
@@ -1464,8 +1525,19 @@ class OpenInterpreter:
                 return
             reservation_path = self._reserve_conversation_path(final_path)
             if reservation_path is None:
-                # Another writer still owns the path. Leave the snapshot queued
-                # so its release can replay it again.
+                if not reservation_released:
+                    # A local export still holds this path; its release will
+                    # trigger another replay. Keep the snapshot queued.
+                    return
+                # The reservation we released was immediately taken by a
+                # competing writer, whose own release cannot notify this
+                # instance. Report the unsaved turn rather than dropping it at
+                # session close.
+                self._discard_deferred_conversation_save(key)
+                self.display_message(
+                    "> Could not save the latest conversation turn: the "
+                    "conversation file is being saved by another writer."
+                )
                 return
             reservation_content = self._reservation_content_after_acquire(
                 reservation_path
@@ -1546,8 +1618,7 @@ class OpenInterpreter:
                         # selector adoption. Reconcile while the reservation is
                         # still held so later autosaves keep the canonical path.
                         if (
-                            not committed
-                            and self._conversation_file_identity_at(final_path)
+                            self._conversation_file_identity_at(final_path)
                             == new_identity
                         ):
                             (
@@ -1748,6 +1819,8 @@ class OpenInterpreter:
             self.display_message("> A conversation with that title already exists.")
             return False
         cleanup_errors = []
+        cleanup_interrupt = None
+        committed = False
         try:
             if os.path.lexists(new_path):
                 self.display_message(
@@ -1820,7 +1893,6 @@ class OpenInterpreter:
                             "> A conversation with that title already exists."
                         )
                         return False
-                    committed = False
                     try:
                         try:
                             os.replace(old_path, new_path)
@@ -1863,23 +1935,30 @@ class OpenInterpreter:
                             exc.rename_committed = committed
                         raise
             finally:
-                source_error = self._release_conversation_reservation(
+                source_error, source_interrupt = self._release_rename_reservation(
                     source_reservation_path
                 )
                 if source_error is not None:
                     cleanup_errors.append(source_error)
+                if source_interrupt is not None:
+                    cleanup_interrupt = cleanup_interrupt or source_interrupt
         finally:
-            destination_error = self._release_conversation_reservation(reservation_path)
+            destination_error, destination_interrupt = (
+                self._release_rename_reservation(reservation_path)
+            )
             if destination_error is not None:
                 cleanup_errors.append(destination_error)
-        # The rename already succeeded. A sentinel the directory refused to
-        # unlink must not undo it, but the user should know its name stays
-        # reserved.
-        if cleanup_errors:
-            self.display_message(
-                "> Renamed the conversation, but its reservation could not be "
-                f"removed: {cleanup_errors[0]}"
-            )
+            if destination_interrupt is not None:
+                cleanup_interrupt = cleanup_interrupt or destination_interrupt
+            if cleanup_errors:
+                self.display_message(
+                    "> Renamed the conversation, but its reservation could not be "
+                    f"removed: {cleanup_errors[0]}"
+                )
+            if cleanup_interrupt is not None and sys.exc_info()[0] is None:
+                if committed:
+                    cleanup_interrupt.rename_committed = True
+                raise cleanup_interrupt
         self.display_message(f"> Renamed saved conversation to `{new_filename}`")
         return True
 
@@ -1991,6 +2070,7 @@ class OpenInterpreter:
                 return
             if reservation_path is None:
                 continue
+            pending_cleanup_interrupt = []
             try:
                 try:
                     source_reservation_path = self._reserve_conversation_path(
@@ -2077,8 +2157,8 @@ class OpenInterpreter:
                             raise
                     return
                 finally:
-                    cleanup_error = self._release_conversation_reservation(
-                        source_reservation_path
+                    cleanup_error, source_interrupt = (
+                        self._release_rename_reservation(source_reservation_path)
                     )
                     if cleanup_error is not None:
                         # The automatic upgrade runs after a turn whose caller may
@@ -2089,15 +2169,24 @@ class OpenInterpreter:
                             "Conversation rename left its reservation in place: %s",
                             cleanup_error,
                         )
+                    if source_interrupt is not None:
+                        pending_cleanup_interrupt.append(source_interrupt)
             finally:
-                destination_error = self._release_conversation_reservation(
-                    reservation_path
+                destination_error, destination_interrupt = (
+                    self._release_rename_reservation(reservation_path)
                 )
                 if destination_error is not None:
                     logger.warning(
                         "Conversation rename left its reservation in place: %s",
                         destination_error,
                     )
+                if destination_interrupt is not None:
+                    pending_cleanup_interrupt.append(destination_interrupt)
+                if (
+                    pending_cleanup_interrupt
+                    and sys.exc_info()[0] is None
+                ):
+                    raise pending_cleanup_interrupt[0]
 
     def chat(self, message=None, display=True, stream=False, blocking=True):
         try:
@@ -2574,9 +2663,8 @@ class OpenInterpreter:
                             # destination; release it and reserve the path we
                             # will actually publish to.
                             if reservation_path is not None and (
-                                reserved_path is None
-                                or not same_filesystem_path(
-                                    reserved_path, final_path
+                                not self._reservation_matches_destination(
+                                    reservation_path, reserved_path, final_path
                                 )
                             ):
                                 old_reservation = reservation_path
@@ -2813,8 +2901,7 @@ class OpenInterpreter:
                                             # in-memory state was updated. Reconcile
                                             # while the reservation is still held.
                                             if (
-                                                not committed
-                                                and not os.path.lexists(tmp_path)
+                                                not os.path.lexists(tmp_path)
                                                 and self._conversation_file_identity_at(
                                                     final_path
                                                 )
@@ -2935,7 +3022,9 @@ class OpenInterpreter:
         return any(stored is message for stored in messages)
 
     def _respond_and_store(
-        self, stream_owner=None, conversation_lifecycle=_RESPOND_LIFECYCLE_UNSET
+        self,
+        stream_owner=_RESPOND_STREAM_OWNER_UNSET,
+        conversation_lifecycle=_RESPOND_LIFECYCLE_UNSET,
     ):
         """
         Pulls from the respond stream, adding delimiters. Some things, like active_line, console, confirmation... these act specially.
@@ -2962,7 +3051,7 @@ class OpenInterpreter:
             stream_lifecycle = getattr(self, "_conversation_lifecycle", None)
         else:
             stream_lifecycle = conversation_lifecycle
-        if stream_owner is None:
+        if stream_owner is _RESPOND_STREAM_OWNER_UNSET:
             stream_owner = self._conversation_owner
 
         def owns_stream():
@@ -2982,6 +3071,14 @@ class OpenInterpreter:
                 if not owns_stream():
                     return
             write_tracker = _ResponseWriteTracker()
+            with self._conversation_lock:
+                active_trackers = getattr(
+                    self, "_active_response_write_trackers", None
+                )
+                if active_trackers is None:
+                    active_trackers = weakref.WeakSet()
+                    self._active_response_write_trackers = active_trackers
+                active_trackers.add(write_tracker)
             try:
                 respond_iter = respond(
                     self,

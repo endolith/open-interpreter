@@ -6473,3 +6473,41 @@ def test_conversation_title_llm_handles_system_exit_and_keyboard_interrupt():
     oi.llm = SimpleNamespace(run=interrupt_run, _is_loaded=True)
     with pytest.raises(KeyboardInterrupt):
         oi._run_llm_for_conversation_title_slug("user: hi")
+
+
+def test_manual_rename_retries_interrupted_cleanup_and_preserves_successor(tmp_path):
+    """Ctrl-C after destination unlink retries with ownership and keeps a new sentinel."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    original = tmp_path / "untitled__January_01_2025_12-00-00.json"
+    original.write_text(json.dumps({"messages": []}), encoding="utf-8")
+    oi.conversation_filename = original.name
+    oi.display_message = lambda _message: None
+
+    real_release = oi._release_conversation_reservation
+    calls = {"n": 0}
+    replacement_sentinel = {}
+
+    def release_destination_then_raise(path):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            real_release(path)
+            Path(path).write_text("new writer", encoding="utf-8")
+            replacement_sentinel["path"] = Path(path)
+            raise KeyboardInterrupt
+        return real_release(path)
+
+    with mock.patch.object(
+        oi,
+        "_release_conversation_reservation",
+        side_effect=release_destination_then_raise,
+    ):
+        with pytest.raises(KeyboardInterrupt) as exc_info:
+            oi.rename_conversation_file_from_llm_title(manual_title="Cleanup Title")
+
+    renamed = tmp_path / oi.conversation_filename
+    assert renamed.is_file()
+    assert not original.exists()
+    assert exc_info.value.rename_committed is True
+    assert replacement_sentinel["path"].read_text(encoding="utf-8") == "new writer"
+    assert list(tmp_path.glob("*.reserve")) == [replacement_sentinel["path"]]

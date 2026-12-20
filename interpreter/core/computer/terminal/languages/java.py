@@ -51,7 +51,14 @@ def _create_java_staging_directory():
     # the usual writable locations can provide a representable classpath.
     if last_error is not None:
         raise last_error
-    return tempfile.TemporaryDirectory(prefix="oi-java-")
+    directory = tempfile.TemporaryDirectory(prefix="oi-java-")
+    if os.pathsep not in os.path.abspath(directory.name):
+        return directory
+    directory.cleanup()
+    raise RuntimeError(
+        "Could not create a Java staging directory whose absolute path is a "
+        "single classpath entry."
+    )
 
 
 

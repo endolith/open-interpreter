@@ -178,12 +178,15 @@ class Ai:
 
     def _warm_up_ollama(self, auxiliary_title_request=False):
         """Send the fixed warm-up ping without exposing title conversion to callers."""
-        response, dispatched = self._chat(
-            "ping",
-            auxiliary_title_request=auxiliary_title_request,
-            max_tokens=1,
-            report_dispatched=True,
-        )
+        from ...llm.llm import _ollama_warmup_ping_context
+
+        with _ollama_warmup_ping_context():
+            response, dispatched = self._chat(
+                "ping",
+                auxiliary_title_request=auxiliary_title_request,
+                max_tokens=1,
+                report_dispatched=True,
+            )
         if not dispatched:
             return False
         return response if response else True

@@ -239,6 +239,7 @@ def conversation_navigator(interpreter):
             if not hasattr(type(terminal_lock), "__enter__"):
                 terminal_lock = None
             stale_reason = None
+            detached_queue = None
             with terminal_lock or contextlib.nullcontext():
                 terminal = getattr(getattr(interpreter, "computer", None), "terminal", None)
                 invalidate = getattr(terminal, "invalidate_conversation_runs", None)
@@ -264,18 +265,36 @@ def conversation_navigator(interpreter):
                         else:
                             if callable(invalidate):
                                 invalidate()
+                            previous_lifecycle = getattr(
+                                interpreter, "_conversation_lifecycle", None
+                            )
                             interpreter.messages = messages
                             interpreter.conversation_history_path = conversations_dir
                             interpreter.conversation_filename = selected_filename
                             interpreter._conversation_owner = None
                             interpreter._conversation_lifecycle = object()
                             interpreter.responding = False
+                            reset_lifecycle = getattr(
+                                interpreter, "_conversation_reset_locked", None
+                            )
+                            detached_queue = (
+                                reset_lifecycle(previous_lifecycle)
+                                if callable(reset_lifecycle)
+                                else None
+                            )
+                            detached_queue = detached_queue or None
                             # Do not run one-shot LLM rename on resumed logs (filename is already chosen on disk).
                             interpreter._conversation_title_upgraded = True
                             interpreter._conversation_file_identity = (
                                 selected_stat.st_dev,
                                 selected_stat.st_ino,
                             )
+                if detached_queue is not None:
+                    close_queue = getattr(
+                        interpreter, "_close_detached_output_queue", None
+                    )
+                    if callable(close_queue):
+                        close_queue(detached_queue)
 
             if stale_reason is not None:
                 if stale_reason == "symlink":

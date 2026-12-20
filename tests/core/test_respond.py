@@ -1,5 +1,6 @@
 import itertools
 import threading
+import weakref
 from types import SimpleNamespace
 from unittest import mock
 
@@ -2109,7 +2110,7 @@ def test_response_write_tracker_does_not_delete_shifted_foreign_text():
     assert message["content"] == "XzX"
 
     second.undo(transcript)
-    assert message["content"] == "XzX"
+    assert message["content"] == "Xz"
     assert transcript == [message]
 
 
@@ -2165,3 +2166,49 @@ def test_response_write_tracker_undoes_appends_replaces_and_snapshots():
     assert appended["content"] == "prefix"
     assert replaced["content"] == "old tail"
     assert modified["content"] == "before"
+
+
+def test_loop_compaction_skips_messages_with_uncommitted_provider_text():
+    """A concurrent request's partial reply is not copied into a completed reply."""
+    interpreter = _code_interpreter()
+    partial = {
+        "role": "assistant",
+        "type": "message",
+        "content": "uncommitted partial",
+    }
+    interpreter.messages = [
+        {"role": "user", "type": "message", "content": "task"},
+        partial,
+    ]
+    tracker = ResponseWriteTracker()
+    tracker.message_created(partial)
+    interpreter._active_response_write_trackers = weakref.WeakSet([tracker])
+    interpreter.loop = True
+    interpreter.loop_message = "continue"
+    interpreter.loop_breakers = ["done"]
+    calls = {"n": 0}
+
+    def run(_messages):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            interpreter.messages.append(
+                {
+                    "role": "assistant",
+                    "type": "message",
+                    "content": "completed reply",
+                }
+            )
+        else:
+            interpreter.messages.append(
+                {"role": "assistant", "type": "message", "content": "done"}
+            )
+        return iter(())
+
+    interpreter.llm.run = run
+    list(respond(interpreter))
+
+    assert partial["content"] == "uncommitted partial"
+    assert any(
+        message.get("content") == "completed reply"
+        for message in interpreter.messages
+    )

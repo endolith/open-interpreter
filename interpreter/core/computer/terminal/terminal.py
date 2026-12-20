@@ -300,6 +300,10 @@ def _guard_chain_tokens(guard):
 _NESTED_RUN_GUARD = contextvars.ContextVar(
     "open_interpreter_nested_run_guard", default=None
 )
+_RUN_LIFECYCLE_UNSET = object()
+_NESTED_RUN_LIFECYCLE = contextvars.ContextVar(
+    "open_interpreter_nested_run_lifecycle", default=_RUN_LIFECYCLE_UNSET
+)
 
 class Terminal:
     def __init__(self, computer):
@@ -384,7 +388,14 @@ class Terminal:
             return language
         return lang_class.name.lower()
 
-    def run(self, language, code, stream=False, display=False):
+    def run(
+        self,
+        language,
+        code,
+        stream=False,
+        display=False,
+        conversation_lifecycle=_RUN_LIFECYCLE_UNSET,
+    ):
         # Normalize aliases ("bash" -> "shell", "py" -> "python") so aliased
         # blocks share one persistent process and hit the exact-name checks
         # below (#323).
@@ -411,6 +422,10 @@ class Terminal:
             extra["initializations"] = initializations
         if parent_guard is not None:
             extra["parent_guard"] = parent_guard
+        if conversation_lifecycle is _RUN_LIFECYCLE_UNSET:
+            conversation_lifecycle = _NESTED_RUN_LIFECYCLE.get()
+        if conversation_lifecycle is not _RUN_LIFECYCLE_UNSET:
+            extra["conversation_lifecycle"] = conversation_lifecycle
 
         if stream == False:
             # Pull from the same prepared launch the streaming path uses, so
@@ -449,12 +464,19 @@ class Terminal:
         ):
             def import_computer_api():
                 # Give it access to the computer via Python
+                if (
+                    not self.computer.import_computer_api
+                    or "computer" not in code
+                    or os.getenv("INTERPRETER_COMPUTER_API", "True") == "False"
+                ):
+                    return False
                 time.sleep(0.5)
                 self.computer.run(
                     language="python",
                     code=import_computer_api_code,
                     display=self.computer.verbose,
                 )
+                return True
 
             import_computer_api._oi_builtin_setup = True
             initializations.append(
@@ -462,7 +484,10 @@ class Terminal:
             )
         if self.computer.import_skills and not skills_done:
             def import_skills():
+                if not self.computer.import_skills:
+                    return False
                 self.computer.skills.import_skills()
+                return True
 
             import_skills._oi_builtin_setup = True
             initializations.append(("_has_imported_skills", import_skills))
@@ -475,7 +500,10 @@ class Terminal:
         display=False,
         initializations=None,
         parent_guard=None,
+        conversation_lifecycle=_RUN_LIFECYCLE_UNSET,
     ):
+        if conversation_lifecycle is _RUN_LIFECYCLE_UNSET:
+            conversation_lifecycle = _NESTED_RUN_LIFECYCLE.get()
         with self._run_lock:
             if parent_guard is not None and not parent_guard._is_current_locked():
                 # A nested initialization request that outlived a reset must
@@ -493,16 +521,8 @@ class Terminal:
             run_token = object()
             self._prepared_run_sequence += 1
             self._pending_run_order[run_token] = self._prepared_run_sequence
-            interpreter = getattr(
-                getattr(self, "computer", None), "interpreter", None
-            )
-            if interpreter is not None and (
-                getattr(interpreter, "responding", False)
-                or getattr(interpreter, "_conversation_owner", None) is not None
-            ):
-                self._pending_run_conversations[run_token] = getattr(
-                    interpreter, "_conversation_lifecycle", None
-                )
+            if conversation_lifecycle is not _RUN_LIFECYCLE_UNSET:
+                self._pending_run_conversations[run_token] = conversation_lifecycle
             self._pending_run_tokens.setdefault(language, {})[run_token] = runtime
 
         launch_guard = _LaunchGuard(
@@ -604,14 +624,22 @@ class Terminal:
                         if not launch_is_prepared():
                             return
                         context_token = _NESTED_RUN_GUARD.set(launch_guard)
+                        lifecycle_token = None
+                        if conversation_lifecycle is not _RUN_LIFECYCLE_UNSET:
+                            lifecycle_token = _NESTED_RUN_LIFECYCLE.set(
+                                conversation_lifecycle
+                            )
                         try:
-                            initialize()
+                            performed = initialize()
                         finally:
+                            if lifecycle_token is not None:
+                                _NESTED_RUN_LIFECYCLE.reset(lifecycle_token)
                             _NESTED_RUN_GUARD.reset(context_token)
                         with self._run_lock:
                             if not launch_is_prepared_locked():
                                 return
-                            setattr(self.computer, flag_name, True)
+                            if performed is not False:
+                                setattr(self.computer, flag_name, True)
                             if self._initializing_flags.get(flag_name) == (
                                 runtime,
                                 run_token,
