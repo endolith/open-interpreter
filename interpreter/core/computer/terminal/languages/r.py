@@ -17,7 +17,10 @@ class R(SubprocessLanguage):
         Wrap in a tryCatch for better error handling in R
         Add end of execution marker
         """
+        return self.prepare_code(code)[0]
 
+    def prepare_code(self, code):
+        """Return processed R code and how many echoed input lines to filter."""
         lines = code.split("\n")
         processed_lines = []
 
@@ -37,16 +40,12 @@ tryCatch({{
 }})
 cat("##end_of_execution##\\n");
 """
-        # Count the number of lines of processed_code
-        # (R echoes all code back for some reason, but we can skip it if we track this!)
-        self.code_line_count = len(processed_code.split("\n")) - 1
-
-        return processed_code
+        # R echoes all code back, so the reader filters this many lines once
+        # the submission is accepted.
+        return processed_code, len(processed_code.split("\n")) - 1
 
     def line_postprocessor(self, line):
-        # If the line count attribute is set and non-zero, decrement and skip the line
-        if hasattr(self, "code_line_count") and self.code_line_count > 0:
-            self.code_line_count -= 1
+        if self._consume_echoed_input_line():
             return None
 
         if re.match(r"^(\s*>>>\s*|\s*\.\.\.\s*|\s*>\s*|\s*\+\s*|\s*)$", line):

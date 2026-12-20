@@ -1,4 +1,6 @@
 import os
+
+import pytest
 from unittest import mock
 
 from interpreter.core.computer.terminal.languages.java import (
@@ -325,13 +327,30 @@ def test_java_staging_directory_skips_bad_candidates_and_cleans_entries(monkeypa
 
 
 def test_java_staging_directory_falls_back_when_no_candidate_survives(monkeypatch):
-    """All skipped candidates still return a short mkstemp fallback directory."""
-    import tempfile
+    """Skipped candidates can still use a fallback temp directory when its path is safe."""
     import interpreter.core.computer.terminal.languages.java as java_module
 
-    monkeypatch.setattr(java_module.os, "pathsep", "/")
+    monkeypatch.setattr(java_module.os, "pathsep", "|")
+    monkeypatch.setenv("TMPDIR", "bad|entry")
+    monkeypatch.delenv("TEMP", raising=False)
+    monkeypatch.delenv("TMP", raising=False)
+    monkeypatch.setattr(java_module.os, "getcwd", lambda: "also|unsafe")
+    monkeypatch.setattr(
+        java_module.tempfile,
+        "gettempdir",
+        lambda: os.path.join(os.sep, "safe", "fallback"),
+    )
     directory = java_module._create_java_staging_directory()
     try:
         assert os.path.basename(directory.name).startswith("oi-java-")
     finally:
         directory.cleanup()
+
+
+def test_java_staging_directory_rejects_unsafe_fallback(monkeypatch):
+    """With no safe candidate or fallback parent, staging fails with a clear error."""
+    import interpreter.core.computer.terminal.languages.java as java_module
+
+    monkeypatch.setattr(java_module.os, "pathsep", "/")
+    with pytest.raises(RuntimeError, match="single classpath entry"):
+        java_module._create_java_staging_directory()

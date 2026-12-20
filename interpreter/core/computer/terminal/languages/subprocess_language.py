@@ -1,4 +1,5 @@
 import contextlib
+from collections import deque
 import errno
 import os
 import queue
@@ -27,6 +28,11 @@ class SubprocessLanguage(BaseLanguage):
         self.stream_threads = []
         # Serialize writers sharing one stdin pipe and its blocking mode.
         self._stdin_write_lock = threading.Lock()
+        # Echoed-input line counts for accepted blocks, oldest first. The
+        # reader consumes these in order so a rejected submission cannot
+        # replace a running block's filter.
+        self._echoed_input_counts = deque()
+        self._echoed_input_lock = threading.Lock()
 
     def detect_active_line(self, line):
         return None
@@ -45,6 +51,49 @@ class SubprocessLanguage(BaseLanguage):
         Optionally, add active line markers for detect_active_line.
         """
         return code
+
+    def prepare_code(self, code):
+        """Return processed code and optional echoed-input line count metadata."""
+        return self.preprocess_code(code), None
+
+    def _echoed_input_state(self):
+        counts = getattr(self, "_echoed_input_counts", None)
+        if counts is None:
+            counts = self._echoed_input_counts = deque()
+        lock = getattr(self, "_echoed_input_lock", None)
+        if lock is None:
+            lock = self._echoed_input_lock = threading.Lock()
+        return counts, lock
+
+    def _queue_echoed_input_lines(self, count):
+        if count:
+            counts, lock = self._echoed_input_state()
+            with lock:
+                counts.append(count)
+
+    def _remove_last_queued_echoed_input_lines(self, count):
+        if not count:
+            return
+        counts, lock = self._echoed_input_state()
+        with lock:
+            if counts and counts[-1] == count:
+                counts.pop()
+
+    def _consume_echoed_input_line(self):
+        counts, lock = self._echoed_input_state()
+        with lock:
+            while counts:
+                count = counts[0]
+                if count <= 0:
+                    counts.popleft()
+                    continue
+                count -= 1
+                if count <= 0:
+                    counts.popleft()
+                else:
+                    counts[0] = count
+                return True
+        return False
 
     def terminate(self):
         if self.process:
@@ -93,9 +142,19 @@ class SubprocessLanguage(BaseLanguage):
         run instead of leaving a stale consumer able to spawn one afterward.
         """
         try:
-            code = self.preprocess_code(code)
+            prepare_code = getattr(type(self), "prepare_code", None)
+            if prepare_code is not None and prepare_code is not SubprocessLanguage.prepare_code:
+                code, echoed_line_count = self.prepare_code(code)
+            else:
+                code = self.preprocess_code(code)
+                echoed_line_count = None
+
+            def start_if_missing():
+                if self.process is None:
+                    self.start_process()
+
             if not self.process and not self._dispatch_admitted(
-                admission, self.start_process, activate=False
+                admission, start_if_missing, activate=False
             ):
                 return iter(())
         except BaseException:
@@ -106,7 +165,9 @@ class SubprocessLanguage(BaseLanguage):
                     "content": traceback.format_exc(),
                 },
             ))
-        return self._stream_processed_code(code, admission)
+        return self._stream_processed_code(
+            code, admission, echoed_line_count=echoed_line_count
+        )
 
     def run(self, code):
         def lazy_stream():
@@ -162,7 +223,15 @@ class SubprocessLanguage(BaseLanguage):
         else:
             select.select([], [fd], [], timeout)
 
-    def _write_submission(self, code, admission, *, clear_done=False):
+    def _write_submission(
+        self,
+        code,
+        admission,
+        *,
+        clear_done=False,
+        on_write_started=None,
+        on_write_aborted=None,
+    ):
         """Write a block without holding the launch lock on a full stdin pipe."""
         data = code + "\n"
         if admission is None:
@@ -215,7 +284,16 @@ class SubprocessLanguage(BaseLanguage):
                         return False
                 if clear_done:
                     self.done.clear()
-                stdin.write(data)
+                installed_filter = False
+                try:
+                    if on_write_started is not None:
+                        on_write_started()
+                        installed_filter = True
+                    stdin.write(data)
+                except BaseException:
+                    if installed_filter and on_write_aborted is not None:
+                        on_write_aborted()
+                    raise
                 stdin.flush()
                 activate_locked = getattr(admission, "_activate_locked", None)
                 if admitted is True and callable(activate_locked):
@@ -258,16 +336,25 @@ class SubprocessLanguage(BaseLanguage):
                 errors = getattr(stdin, "errors", None) or "replace"
                 payload = memoryview(data.encode(encoding, errors))
                 offset = 0
+                filter_installed = False
 
                 def write_once():
-                    nonlocal offset
+                    nonlocal offset, filter_installed
                     previous_done = None
                     if offset == 0 and clear_done:
                         previous_done = self.done.is_set()
                         self.done.clear()
+                    installed_now = False
+                    if not filter_installed and offset == 0 and on_write_started is not None:
+                        on_write_started()
+                        installed_now = True
+                        filter_installed = True
                     try:
                         written = os.write(owned_fd, payload[offset:])
                     except OSError as exc:
+                        if installed_now and on_write_aborted is not None:
+                            on_write_aborted()
+                            filter_installed = False
                         if os.name == "nt" and exc.errno in (
                             errno.EAGAIN,
                             errno.EWOULDBLOCK,
@@ -282,10 +369,16 @@ class SubprocessLanguage(BaseLanguage):
                                 self.done.set()
                             raise
                     except BaseException:
+                        if installed_now and on_write_aborted is not None:
+                            on_write_aborted()
+                            filter_installed = False
                         if offset == 0 and clear_done and previous_done:
                             self.done.set()
                         raise
                     if written == 0 and os.name == "nt":
+                        if installed_now and on_write_aborted is not None:
+                            on_write_aborted()
+                            filter_installed = False
                         # A full Windows pipe can report zero bytes without an
                         # exception. Treat it like EAGAIN so the caller waits
                         # outside the lifecycle lock and retries.
@@ -295,6 +388,9 @@ class SubprocessLanguage(BaseLanguage):
                             errno.EAGAIN, "stdin pipe is full"
                         )
                     if written <= 0:
+                        if installed_now and on_write_aborted is not None:
+                            on_write_aborted()
+                            filter_installed = False
                         if offset == 0 and clear_done and previous_done:
                             self.done.set()
                         raise OSError("Incomplete stdin write")
@@ -348,7 +444,9 @@ class SubprocessLanguage(BaseLanguage):
                 except OSError:
                     pass
 
-    def _stream_processed_code(self, code, admission):
+    def _stream_processed_code(
+        self, code, admission, *, echoed_line_count=None
+    ):
         # WARNING: Do not add a wall-clock timeout to this method.
         # Long-running shell jobs (btrfs scrub, model downloads, training)
         # are valid use cases that can take hours or days.
@@ -361,16 +459,35 @@ class SubprocessLanguage(BaseLanguage):
             if self.verbose:
                 print(f"(after processing) Running processed code:\n{code}\n---")
 
+            def install_echo_filter():
+                self._queue_echoed_input_lines(echoed_line_count)
+
+            def revert_echo_filter():
+                self._remove_last_queued_echoed_input_lines(echoed_line_count)
+
             try:
                 if admission is None:
                     self.done.clear()
-                    self.process.stdin.write(code + "\n")
-                    self.process.stdin.flush()
+                    install_echo_filter()
+                    try:
+                        self.process.stdin.write(code + "\n")
+                        self.process.stdin.flush()
+                    except BaseException:
+                        revert_echo_filter()
+                        raise
                 else:
                     # Activation belongs to the first accepted bytes, not to
                     # starting an idle process or announcing a blocked write.
                     if not self._write_submission(
-                        code, admission, clear_done=True
+                        code,
+                        admission,
+                        clear_done=True,
+                        on_write_started=(
+                            install_echo_filter if echoed_line_count else None
+                        ),
+                        on_write_aborted=(
+                            revert_echo_filter if echoed_line_count else None
+                        ),
                     ):
                         return
                 break

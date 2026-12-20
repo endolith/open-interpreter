@@ -11,10 +11,36 @@ def test_r_preprocess_code_wraps_in_trycatch():
 
 
 def test_r_line_postprocessor_skips_echoed_code():
-    """R line_postprocessor returns None while still within the submitted code line count."""
+    """Accepted R input queues its echoed line count for the reader to drop."""
     r_lang = R()
-    r_lang.preprocess_code("x <- 1")
-    assert r_lang.line_postprocessor("ignored") is None
+    code, echoed_lines = r_lang.prepare_code("x <- 1")
+    assert code.startswith("\ntryCatch")
+    assert echoed_lines > 0
+    assert r_lang.line_postprocessor("not echoed yet") == "not echoed yet"
+
+    r_lang._queue_echoed_input_lines(echoed_lines)
+    for _ in range(echoed_lines):
+        assert r_lang.line_postprocessor("echoed code") is None
+    assert r_lang.line_postprocessor("real output") == "real output"
+
+
+def test_r_rejected_submission_does_not_replace_the_active_echo_filter():
+    """Preparing a rejected R block must leave the running block's filter intact."""
+    class RejectingAdmission:
+        def run_if_current(self, _callback):
+            return False
+
+    class PreparedR(R):
+        def start_process(self):
+            raise AssertionError("a rejected block must not start a process")
+
+    prepared = PreparedR()
+    prepared._queue_echoed_input_lines(2)
+    assert list(prepared.begin_run("x <- 2", RejectingAdmission())) == []
+
+    assert prepared.line_postprocessor("first echoed line") is None
+    assert prepared.line_postprocessor("second echoed line") is None
+    assert prepared.line_postprocessor("real output") == "real output"
 
 
 def test_r_line_postprocessor_strips_string_output():

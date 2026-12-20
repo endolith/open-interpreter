@@ -11,10 +11,32 @@ def test_ruby_preprocess_code_wraps_in_begin_rescue():
 
 
 def test_ruby_line_postprocessor_skips_echoed_code():
-    """Ruby line_postprocessor returns None while still within the submitted code line count."""
+    """Accepted Ruby input queues its echoed line count for the reader to drop."""
     ruby = Ruby()
-    ruby.preprocess_code("puts 1")
-    assert ruby.line_postprocessor("ignored") is None
+    code, echoed_lines = ruby.prepare_code("puts 1")
+    assert "begin" in code
+    assert echoed_lines > 0
+    assert ruby.line_postprocessor("not echoed yet") == "not echoed yet"
+
+    ruby._queue_echoed_input_lines(echoed_lines)
+    for _ in range(echoed_lines):
+        assert ruby.line_postprocessor("echoed code") is None
+    assert ruby.line_postprocessor("real output") == "real output"
+
+
+def test_ruby_rejected_submission_does_not_replace_the_active_echo_filter():
+    """Preparing a rejected Ruby block must leave the running block's filter intact."""
+    ruby = Ruby()
+    ruby._queue_echoed_input_lines(2)
+
+    class RejectingAdmission:
+        def run_if_current(self, _callback):
+            return False
+
+    assert list(ruby.begin_run("puts 2", RejectingAdmission())) == []
+    assert ruby.line_postprocessor("first echoed line") is None
+    assert ruby.line_postprocessor("second echoed line") is None
+    assert ruby.line_postprocessor("real output") == "real output"
 
 
 def test_ruby_line_postprocessor_filters_nil():
@@ -56,17 +78,23 @@ def test_ruby_detect_end_of_execution_covers_error_marker():
 
 
 def test_ruby_line_postprocessor_consumes_exactly_the_code_line_count():
-    """Each postprocess call decrements code_line_count by exactly one.
-
-    The counter is set from the wrapped code and consumed one line per call; a
-    -= 2 mutation would skip real output lines after the echoed code.
-    """
+    """Each postprocess call decrements the echoed-input queue by exactly one."""
     ruby = Ruby()
-    ruby.preprocess_code("puts 1")
-    start = ruby.code_line_count
+    _, echoed_lines = ruby.prepare_code("puts 1")
+    ruby._queue_echoed_input_lines(echoed_lines)
 
+    remaining = list(ruby._echoed_input_state()[0])
     ruby.line_postprocessor("first")
-    assert ruby.code_line_count == start - 1
-
+    after_first = list(ruby._echoed_input_state()[0])
     ruby.line_postprocessor("second")
-    assert ruby.code_line_count == start - 2
+    after_second = list(ruby._echoed_input_state()[0])
+
+    if remaining[0] > 2:
+        assert after_first == [remaining[0] - 1, *remaining[1:]]
+        assert after_second == [remaining[0] - 2, *remaining[1:]]
+    elif remaining[0] == 2:
+        assert after_first == remaining[1:]
+        assert after_second == remaining[1:]
+    else:
+        assert after_first == remaining[1:]
+        assert after_second == remaining[1:]
