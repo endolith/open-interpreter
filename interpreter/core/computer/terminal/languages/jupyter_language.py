@@ -4,7 +4,6 @@ Gotta split this out, generalize it, and move all the python additions to python
 """
 
 import ast
-import contextvars
 import logging
 import os
 import queue
@@ -21,9 +20,6 @@ from jupyter_client import KernelManager
 from ..base_language import BaseLanguage
 
 DEBUG_MODE = False
-_REQUEST_START_STOP_EPOCH = contextvars.ContextVar(
-    "oi_jupyter_request_start_stop_epoch", default=None
-)
 
 # When running from an executable, ipykernel calls itself infinitely
 # This is a workaround to detect it and launch it manually
@@ -96,6 +92,8 @@ class JupyterLanguage(BaseLanguage):
     # messages. Class-level so a freshly built language is in a known state.
     _execution_id = None
     _listener_generation = 0
+    _listener_request = None
+    _starting_request = None
 
     def __init__(self, computer):
         self.computer = computer
@@ -117,8 +115,8 @@ class JupyterLanguage(BaseLanguage):
         # listener has started, for the narrow Ctrl-C window in between.
         self._request_submitted = False
         self._listener_started = False
-        # Incremented by stop(); a request captures this epoch before
-        # preprocessing so its stop survives request submission.
+        # Monotonic diagnostic count of stop() calls. Stops are delivered to
+        # a specific request rather than carried across by epoch.
         self._stop_epoch = 0
 
         # DISABLED because sometimes this bypasses sending it up to us for some reason!
@@ -211,43 +209,45 @@ import matplotlib.pyplot as plt
         #         with open(f"{skill_library_path}/{filename}.py", "w") as file:
         #             file.write(function_code)
 
+        request = {"finished": False, "stopped": False}
         state_lock = self._control_state_lock()
         with state_lock:
-            starting_stop_epoch = getattr(self, "_stop_epoch", 0)
+            self._starting_request = request
             if admission is None:
                 self.finish_flag = False
         try:
             try:
-                preprocessed_code = self.preprocess_code(code)
-            except Exception:
-                # Any errors produced here are our fault.
-                # Also, for python, you don't need them! It's just for active_line and stuff. Just looks pretty.
-                # Exception-only: a bare except also catches KeyboardInterrupt,
-                # which would fall through and execute the block the user just
-                # cancelled. The interrupt has to reach the handler below.
-                preprocessed_code = code
-            message_queue = queue.Queue()
-            stop_epoch_token = _REQUEST_START_STOP_EPOCH.set(
-                starting_stop_epoch
-            )
-            try:
+                try:
+                    preprocessed_code = self.preprocess_code(code)
+                except Exception:
+                    # Any errors produced here are our fault.
+                    # Also, for python, you don't need them! It's just for active_line and stuff. Just looks pretty.
+                    # Exception-only: a bare except also catches KeyboardInterrupt,
+                    # which would fall through and execute the block the user just
+                    # cancelled. The interrupt has to reach the handler below.
+                    preprocessed_code = code
+                message_queue = queue.Queue()
                 if admission is None:
                     executed = self._execute_code(
                         preprocessed_code, message_queue
                     )
                 else:
                     executed = self._execute_code(
-                        preprocessed_code, message_queue, admission=admission
+                        preprocessed_code,
+                        message_queue,
+                        admission=admission,
                     )
+                if executed is False:
+                    return
+                if admission is not None and not admission.is_current():
+                    return
+                if isinstance(executed, dict):
+                    message_queue._oi_request_state = (executed, admission)
+                yield from self._capture_output(message_queue)
             finally:
-                _REQUEST_START_STOP_EPOCH.reset(stop_epoch_token)
-            if executed is False:
-                return
-            if admission is not None and not admission.is_current():
-                return
-            if isinstance(executed, dict):
-                message_queue._oi_request_state = (executed, admission)
-            yield from self._capture_output(message_queue)
+                with self._control_state_lock():
+                    if getattr(self, "_starting_request", None) is request:
+                        self._starting_request = None
         except GeneratorExit:
             raise  # gotta pass this up!
         except KeyboardInterrupt:
@@ -259,7 +259,7 @@ import matplotlib.pyplot as plt
             # replacement, so cancellation and the flag checks share one lock
             # with an active-ownership check.
             def cancel_request():
-                self.stop()
+                self.stop(request)
                 if getattr(self, "_request_submitted", False) and not getattr(
                     self, "_listener_started", False
                 ):
@@ -281,27 +281,41 @@ import matplotlib.pyplot as plt
             content = traceback.format_exc()
             yield {"type": "console", "format": "output", "content": content}
 
-    def _execute_code(self, code, message_queue, admission=None):
+    def _execute_code(self, code, message_queue, admission=None, request=None):
         if admission is not None and not admission.is_current():
             return False
 
         # An earlier run's listener may still be alive if its generator was
         # abandoned before it exited. It reads the same iopub channel, so
-        # stop and join it first — otherwise it would steal this run's
-        # messages and could set finish_flag on this run's idle status.
-        previous_listener = getattr(self, "listener_thread", None)
-        previous_alive = previous_listener is not None and previous_listener.is_alive()
+        # stop and join the same listener identity first — otherwise it would
+        # steal this run's messages and could set finish_flag on its idle
+        # status. If another launch replaces the listener during the handoff,
+        # repeat against the replacement while admission remains current.
+        while True:
+            with self._control_state_lock():
+                previous_listener = getattr(self, "listener_thread", None)
+                if previous_listener is None or not previous_listener.is_alive():
+                    break
+                signaled = []
+                identity_changed = []
 
-        if previous_alive:
-            def request_listener_stop():
-                # The stop signal is shared with the running listener. Submit
-                # it only while this launch still owns the runtime.
-                self.finish_flag = True
+                def request_listener_stop():
+                    if self.listener_thread is not previous_listener:
+                        identity_changed.append(True)
+                        return True
+                    self.finish_flag = True
+                    previous_request = getattr(self, "_listener_request", None)
+                    if previous_request is not None:
+                        previous_request["stopped"] = True
+                    signaled.append(True)
+                    return True
 
-            if admission is None:
-                request_listener_stop()
-            elif not admission.run_if_current(request_listener_stop):
-                return False
+                if admission is None:
+                    request_listener_stop()
+                elif not admission.run_if_current(request_listener_stop):
+                    return False
+                if identity_changed or not signaled:
+                    continue
 
             # Bounded joins stay outside the terminal lock so reset can revoke
             # this request while a stuck listener is winding down.
@@ -311,13 +325,34 @@ import matplotlib.pyplot as plt
                     previous_listener.join(timeout=5)
                     if not previous_listener.is_alive():
                         break
+            with self._control_state_lock():
+                replacement = getattr(self, "listener_thread", None)
+                if (
+                    replacement is not None
+                    and replacement is not previous_listener
+                    and replacement.is_alive()
+                ):
+                    continue
+            break
 
         # Every request gets a generation number. A listener only consumes
         # the channel while its generation is current; once a newer request
         # starts, a lingering listener exits instead of stealing messages.
-        request = {"finished": False}
+        if request is None:
+            request = getattr(self, "_starting_request", None)
+            if request is None:
+                request = {"finished": False, "stopped": False}
 
         def iopub_message_listener():
+            try:
+                listen()
+            finally:
+                with self._control_state_lock():
+                    request["finished"] = True
+                    if getattr(self, "_listener_request", None) is request:
+                        self._listener_request = None
+
+        def listen():
             # Captured per request so this listener always filters against the
             # request id from its own execute call, even if a later run
             # overwrites self._execution_id.
@@ -329,9 +364,9 @@ import matplotlib.pyplot as plt
                     # A newer request started: stop consuming the channel so
                     # the current listener gets this run's messages.
                     return
-                # If self.finish_flag = True, and we didn't set it (we do below), we need to stop. That's our "stop"
-                if self.finish_flag == True:
-                    request["finished"] = True
+                # If this request was stopped or the active request set the shared
+                # finish flag, interrupt and finish it.
+                if request.get("stopped") or self.finish_flag == True:
                     if DEBUG_MODE:
                         print("interrupting kernel!!!!!")
                     self.km.interrupt_kernel()
@@ -473,15 +508,13 @@ import matplotlib.pyplot as plt
                 self._listener_generation = generation
                 self._request_submitted = False
                 self._listener_started = False
-                # An old listener exits through the generation check before it
-                # consults finish_flag, so every new submission owns a fresh
-                # flag. The epoch check shares the lock with stop().
-                starting_stop_epoch = _REQUEST_START_STOP_EPOCH.get()
-                if (
-                    starting_stop_epoch is None
-                    or starting_stop_epoch == getattr(self, "_stop_epoch", 0)
-                ):
-                    self.finish_flag = False
+                self._listener_request = request
+                # A fresh flag belongs to this request. Its own preprocessing
+                # stop is preserved; a predecessor's shared flag is discarded.
+                self.finish_flag = bool(request.get("stopped", False))
+                self.listener_thread = threading.Thread(
+                    target=iopub_message_listener
+                )
             self._request_submitted = True
             self._execution_id = request["execution_id"]
             # Once the kernel accepted the request it owns cancellation, even
@@ -489,9 +522,6 @@ import matplotlib.pyplot as plt
             activate_locked = getattr(admission, "_activate_locked", None)
             if activate_locked is not None:
                 activate_locked()
-            self.listener_thread = threading.Thread(
-                target=iopub_message_listener
-            )
             # self.listener_thread.daemon = True
             self.listener_thread.start()
             self._listener_started = True
@@ -563,7 +593,10 @@ import matplotlib.pyplot as plt
                 except queue.Empty:
                     finished = self.finish_flag or bool(
                         request_state is not None
-                        and request_state.get("finished", False)
+                        and (
+                            request_state.get("finished", False)
+                            or request_state.get("stopped", False)
+                        )
                     )
                     if finished:
                         time.sleep(0.1)
@@ -580,9 +613,26 @@ import matplotlib.pyplot as plt
                                 print("we're done")
                             break
 
-    def stop(self):
+    def stop(self, request=None):
         with self._control_state_lock():
             self._stop_epoch = getattr(self, "_stop_epoch", 0) + 1
+            if request is None:
+                listener_request = getattr(self, "_listener_request", None)
+                listener = getattr(self, "listener_thread", None)
+                if (
+                    listener_request is not None
+                    and not listener_request.get("finished", False)
+                    and (
+                        listener is None
+                        or listener.is_alive()
+                        or not getattr(self, "_listener_started", False)
+                    )
+                ):
+                    request = listener_request
+                else:
+                    request = getattr(self, "_starting_request", None)
+            if request is not None:
+                request["stopped"] = True
             self.finish_flag = True
 
     def preprocess_code(self, code):

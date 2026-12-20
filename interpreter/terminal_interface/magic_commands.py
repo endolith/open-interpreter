@@ -545,46 +545,68 @@ def handle_save_message(self, json_path):
             finally:
                 if fd_owned is not None:
                     os.close(fd_owned)
-            try:
-                current_stat = os.stat(export_path)
-            except FileNotFoundError:
-                current_identity = None
-            except OSError:
-                current_identity = object()
-            else:
-                current_identity = (
-                    (current_stat.st_dev, current_stat.st_ino)
-                    if stat.S_ISREG(current_stat.st_mode)
-                    else object()
-                )
-            if current_identity != existing_identity:
-                self.display_message(
-                    "> Export target changed during export; not overwriting it."
-                )
-                return
             adopt = getattr(self, "_adopt_exported_conversation_identity", None)
-            try:
-                os.replace(temp_path, export_path)
-                temp_path = None
-                export_committed = True
-                if callable(adopt):
-                    adopt(export_path, existing_identity, file_identity)
-            except BaseException:
-                # Ctrl-C can land after replace committed but before adoption.
-                # Reconcile while the destination reservation is still held,
-                # only if the staged inode is actually the destination.
-                if staged_identity is not None and callable(adopt):
-                    try:
-                        destination_stat = os.stat(export_path)
-                    except OSError:
-                        pass
-                    else:
-                        if (
-                            destination_stat.st_dev,
-                            destination_stat.st_ino,
-                        ) == staged_identity:
-                            adopt(export_path, existing_identity, staged_identity)
-                raise
+            conversation_lock = getattr(self, "_conversation_lock", None)
+            with conversation_lock or contextlib.nullcontext():
+                # Revalidate at publication time, under the same lock held
+                # across replace and adoption, so a concurrent save cannot
+                # change the mode after this check and before publication.
+                try:
+                    current_stat = os.stat(export_path)
+                except FileNotFoundError:
+                    current_identity = None
+                except OSError:
+                    current_identity = object()
+                else:
+                    current_identity = (
+                        (current_stat.st_dev, current_stat.st_ino)
+                        if stat.S_ISREG(current_stat.st_mode)
+                        else object()
+                    )
+                if current_identity != existing_identity:
+                    self.display_message(
+                        "> Export target changed during export; not overwriting it."
+                    )
+                    return
+                if existing_stat is not None and current_identity is not None:
+                    if (
+                        current_stat is None
+                        or not stat.S_ISREG(current_stat.st_mode)
+                        or stat.S_IMODE(current_stat.st_mode)
+                        != stat.S_IMODE(existing_stat.st_mode)
+                    ):
+                        self.display_message(
+                            "> Export target permissions changed during export; not overwriting it."
+                        )
+                        return
+                try:
+                    os.replace(temp_path, export_path)
+                    temp_path = None
+                    export_committed = True
+                    if callable(adopt):
+                        adopt(export_path, existing_identity, file_identity)
+                except BaseException:
+                    # Ctrl-C can land after replace committed but before adoption.
+                    # Reconcile while the destination reservation is still held,
+                    # only if the staged inode is actually the destination.
+                    if staged_identity is not None:
+                        try:
+                            destination_stat = os.stat(export_path)
+                        except OSError:
+                            pass
+                        else:
+                            if (
+                                destination_stat.st_dev,
+                                destination_stat.st_ino,
+                            ) == staged_identity:
+                                export_committed = True
+                                if callable(adopt):
+                                    adopt(
+                                        export_path,
+                                        existing_identity,
+                                        staged_identity,
+                                    )
+                    raise
         finally:
             if temp_path is not None and os.path.exists(temp_path):
                 try:

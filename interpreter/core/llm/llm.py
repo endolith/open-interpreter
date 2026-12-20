@@ -200,6 +200,9 @@ _AUXILIARY_REQUEST = contextvars.ContextVar("oi_auxiliary_title_request", defaul
 _PLAIN_TEXT_REQUEST = contextvars.ContextVar("oi_plain_text_request", default=False)
 _PLAIN_TEXT_RUN = contextvars.ContextVar("oi_plain_text_run", default=_ENCODING_UNSET)
 _OLLAMA_LOADING_LIMITS = contextvars.ContextVar("oi_ollama_loading_limits", default=None)
+_OLLAMA_WARMUP_PING = contextvars.ContextVar("oi_ollama_warmup_ping", default=False)
+_OLLAMA_METADATA_IN_FLIGHT = set()
+_OLLAMA_METADATA_IN_FLIGHT_LOCK = threading.Lock()
 
 
 @contextlib.contextmanager
@@ -221,10 +224,40 @@ def _plain_text_request_context():
         _PLAIN_TEXT_REQUEST.reset(token)
 
 
-def _run_with_metadata_deadline(callback, timeout=None):
-    """Run one Ollama metadata request and parse within a total deadline."""
+@contextlib.contextmanager
+def _ollama_warmup_ping_context():
+    token = _OLLAMA_WARMUP_PING.set(True)
+    try:
+        yield
+    finally:
+        _OLLAMA_WARMUP_PING.reset(token)
+
+
+def _run_with_metadata_deadline(callback, timeout=None, *, endpoint_key=None):
+    """Run one Ollama metadata request and parse within a total deadline.
+
+    A timed-out metadata request keeps its worker alive until blocked I/O
+    settles. At most one unresolved worker per endpoint is allowed so repeated
+    title attempts cannot accumulate them; once it settles a retry may start.
+    """
+    if endpoint_key is not None:
+        with _OLLAMA_METADATA_IN_FLIGHT_LOCK:
+            if endpoint_key in _OLLAMA_METADATA_IN_FLIGHT:
+                raise requests.Timeout(
+                    "Previous Ollama metadata request is still unresolved"
+                )
+            _OLLAMA_METADATA_IN_FLIGHT.add(endpoint_key)
+
+    def release_endpoint():
+        if endpoint_key is not None:
+            with _OLLAMA_METADATA_IN_FLIGHT_LOCK:
+                _OLLAMA_METADATA_IN_FLIGHT.discard(endpoint_key)
+
     if timeout is None:
-        return callback()
+        try:
+            return callback()
+        finally:
+            release_endpoint()
 
     result = {}
     done = threading.Event()
@@ -236,6 +269,7 @@ def _run_with_metadata_deadline(callback, timeout=None):
             result["error"] = exc
         finally:
             done.set()
+            release_endpoint()
 
     worker = threading.Thread(target=target, daemon=True)
     worker.start()
@@ -345,6 +379,8 @@ class Llm:
         """
         auxiliary_context = _AUXILIARY_REQUEST.get()
         plain_text_context = _PLAIN_TEXT_REQUEST.get()
+        loading_limits_context = _OLLAMA_LOADING_LIMITS.get()
+        warmup_ping = _OLLAMA_WARMUP_PING.get()
 
         def isolated_steps():
             raw = self._run_with_auxiliary_context(
@@ -357,6 +393,10 @@ class Llm:
                     token = _AUXILIARY_REQUEST.set(None)
                     plain_token = _PLAIN_TEXT_REQUEST.set(False)
                     plain_run_token = _PLAIN_TEXT_RUN.set(plain_text_context)
+                    limits_token = _OLLAMA_LOADING_LIMITS.set(
+                        loading_limits_context if warmup_ping else None
+                    )
+                    ping_token = _OLLAMA_WARMUP_PING.set(False)
                     try:
                         if send_value is sentinel:
                             yielded = next(raw)
@@ -365,6 +405,8 @@ class Llm:
                     except StopIteration as stop:
                         return stop.value
                     finally:
+                        _OLLAMA_WARMUP_PING.reset(ping_token)
+                        _OLLAMA_LOADING_LIMITS.reset(limits_token)
                         _PLAIN_TEXT_RUN.reset(plain_run_token)
                         _PLAIN_TEXT_REQUEST.reset(plain_token)
                         _AUXILIARY_REQUEST.reset(token)
@@ -375,9 +417,15 @@ class Llm:
                 token = _AUXILIARY_REQUEST.set(None)
                 plain_token = _PLAIN_TEXT_REQUEST.set(False)
                 plain_run_token = _PLAIN_TEXT_RUN.set(plain_text_context)
+                limits_token = _OLLAMA_LOADING_LIMITS.set(
+                    loading_limits_context if warmup_ping else None
+                )
+                ping_token = _OLLAMA_WARMUP_PING.set(False)
                 try:
                     raw.close()
                 finally:
+                    _OLLAMA_WARMUP_PING.reset(ping_token)
+                    _OLLAMA_LOADING_LIMITS.reset(limits_token)
                     _PLAIN_TEXT_RUN.reset(plain_run_token)
                     _PLAIN_TEXT_REQUEST.reset(plain_token)
                     _AUXILIARY_REQUEST.reset(token)
@@ -980,7 +1028,9 @@ Continuing...
                         return response, data
 
                     response, data = _run_with_metadata_deadline(
-                        fetch_tags, remaining_metadata_timeout()
+                        fetch_tags,
+                        remaining_metadata_timeout(),
+                        endpoint_key=api_base,
                     )
                     if data is not None:
                         names = [
@@ -1036,7 +1086,9 @@ Continuing...
                         return response, read_metadata_json(response)
 
                     response, show_data = _run_with_metadata_deadline(
-                        fetch_show, remaining_metadata_timeout()
+                        fetch_show,
+                        remaining_metadata_timeout(),
+                        endpoint_key=api_base,
                     )
                     if self.model != loading_model:
                         return False

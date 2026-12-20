@@ -1252,7 +1252,12 @@ def test_conversation_invalidation_spares_direct_pending_run():
 
     direct = terminal._streaming_run("shell", "direct", display=False)
     interpreter.responding = True
-    conversation = terminal._streaming_run("shell", "conversation", display=False)
+    conversation = terminal._streaming_run(
+        "shell",
+        "conversation",
+        display=False,
+        conversation_lifecycle=interpreter._conversation_lifecycle,
+    )
     assert len(terminal._pending_run_tokens["shell"]) == 2
 
     terminal.invalidate_conversation_runs()
@@ -1276,7 +1281,12 @@ def test_conversation_invalidation_drops_empty_language_bucket():
     terminal = Terminal(computer=computer)
     terminal.languages = [_FakeShell]
     interpreter.responding = True
-    conversation = terminal._streaming_run("shell", "conversation", display=False)
+    conversation = terminal._streaming_run(
+        "shell",
+        "conversation",
+        display=False,
+        conversation_lifecycle=interpreter._conversation_lifecycle,
+    )
     assert "shell" in terminal._pending_run_tokens
     terminal.invalidate_conversation_runs()
     assert "shell" not in terminal._pending_run_tokens

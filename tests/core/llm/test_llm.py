@@ -1,4 +1,6 @@
 import sys
+
+import requests
 from types import SimpleNamespace
 from unittest import mock
 
@@ -2463,7 +2465,7 @@ def test_ollama_metadata_deadline_is_shared_and_bounds_parsing():
     }
     seen_timeouts = []
 
-    def bounded(callback, timeout=None):
+    def bounded(callback, timeout=None, **_kwargs):
         seen_timeouts.append(timeout)
         return callback()
 
@@ -2516,9 +2518,16 @@ def test_ollama_metadata_deadline_covers_a_stalled_response_body():
 
     response.iter_content = stalled_body
 
+    # Keep the deadline from advancing until the worker has entered the body,
+    # so a busy runner cannot time out before the condition under test exists.
+    def monotonic():
+        return 100.0 if entered.is_set() else 0.0
+
     try:
         with mock.patch.object(
             llm_module, "OLLAMA_TITLE_METADATA_TIMEOUT", 0.05
+        ), mock.patch.object(
+            llm_module, "time", SimpleNamespace(monotonic=monotonic)
         ), mock.patch(
             "interpreter.core.llm.llm.requests.get", return_value=response
         ):
@@ -2537,7 +2546,7 @@ def test_load_ollama_timeout_preserves_limits_set_while_tags_pending():
     interp.computer.ai = SimpleNamespace(_warm_up_ollama=mock.Mock())
     llm = Llm(interp)
     llm.model = "ollama/llama3"
-    llm.api_base = "http://ollama:11434"
+    llm.api_base = "http://ollama-title-limits:11434"
 
     def slow_tags(url, **kwargs):
         llm.context_window = 111
@@ -2644,3 +2653,205 @@ def test_auxiliary_title_excerpt_accepts_exact_full_prompt_budget():
         max_tokens=budget - 1,
         encoding=_LOCAL_TITLE_ENCODING,
     ) == []
+
+
+def test_metadata_deadline_rejects_overlapping_endpoint_work():
+    """A second metadata request for an endpoint with unresolved work times out."""
+    from interpreter.core.llm import llm as llm_module
+
+    endpoint = "http://busy-metadata:11434"
+    with llm_module._OLLAMA_METADATA_IN_FLIGHT_LOCK:
+        llm_module._OLLAMA_METADATA_IN_FLIGHT.add(endpoint)
+    try:
+        with pytest.raises(requests.Timeout, match="still unresolved"):
+            llm_module._run_with_metadata_deadline(
+                lambda: {"models": []},
+                timeout=1,
+                endpoint_key=endpoint,
+            )
+    finally:
+        with llm_module._OLLAMA_METADATA_IN_FLIGHT_LOCK:
+            llm_module._OLLAMA_METADATA_IN_FLIGHT.discard(endpoint)
+
+
+def test_auxiliary_context_falls_back_to_plain_text_contextvar():
+    """Direct auxiliary-context calls still honor the outer plain-text request flag."""
+    interpreter = _interp()
+    interpreter.user_message_template = "{content}"
+    interpreter.always_apply_user_message_template = False
+    llm = Llm(interpreter)
+    llm._is_loaded = True
+    llm.model = TEST_LLM_MODEL
+    llm.supports_functions = False
+    llm.supports_vision = False
+    llm.context_window = 8000
+    llm.max_tokens = 1000
+    messages = [
+        {"role": "system", "type": "message", "content": "system"},
+        {"role": "user", "type": "message", "content": "hello"},
+    ]
+    with mock.patch(
+        "interpreter.core.llm.llm.run_text_llm", return_value=iter(())
+    ):
+        assert list(llm._run_with_auxiliary_context(messages, None)) == []
+
+
+def test_load_ollama_streaming_http_response_parses_tags():
+    """Real requests.Response tag bodies are streamed through the metadata deadline."""
+    import requests
+
+    interp = _interp()
+    interp.computer.ai = SimpleNamespace(_warm_up_ollama=mock.Mock())
+    llm = Llm(interp)
+    llm.model = "ollama/llama3"
+    llm.api_base = "http://ollama:11434"
+    llm.context_window = 8192
+    llm.max_tokens = 1638
+
+    class StreamingResponse(requests.Response):
+        def iter_content(self, chunk_size=1, decode_unicode=False):
+            yield b'{"models": [{"name": "llama3:latest"}]}'
+
+    response = StreamingResponse()
+    response.status_code = 200
+    response.encoding = "utf-8"
+    response.close = mock.Mock()
+    with mock.patch(
+        "interpreter.core.llm.llm.requests.get", return_value=response
+    ):
+        assert llm.load(announce=False) is True
+    response.close.assert_called_once()
+
+
+def test_load_ollama_returns_false_when_model_changes_during_tags():
+    """A model selection during tag lookup aborts the stale load before show."""
+    interp = _interp()
+    interp.computer.ai = SimpleNamespace(_warm_up_ollama=mock.Mock())
+    llm = Llm(interp)
+    llm.model = "ollama/llama3"
+    llm.api_base = "http://ollama:11434"
+    tags_response = mock.Mock()
+    tags_response.ok = True
+    tags_response.json.return_value = {"models": [{"name": "llama3:latest"}]}
+
+    def select_other(*args, **kwargs):
+        llm.model = "ollama/other"
+        return tags_response
+
+    with mock.patch("interpreter.core.llm.llm.requests.get", side_effect=select_other):
+        assert llm.load(auxiliary_title_request=True) is False
+    interp.computer.ai._warm_up_ollama.assert_not_called()
+
+
+def test_load_ollama_returns_false_when_model_changes_after_announcement():
+    """A model change while announcing startup stops before warm-up dispatch."""
+    interp = _interp()
+    interp.computer.ai = SimpleNamespace(_warm_up_ollama=mock.Mock())
+    llm = Llm(interp)
+    llm.model = "ollama/llama3"
+    llm.api_base = "http://ollama:11434"
+    tags_response = mock.Mock()
+    tags_response.ok = True
+    tags_response.json.return_value = {"models": [{"name": "llama3:latest"}]}
+    show_response = mock.Mock()
+    show_response.json.return_value = {"model_info": {"llama3.context_length": 8192}}
+
+    def announce_selects_other(text, *args, **kwargs):
+        llm.model = "ollama/other"
+
+    with mock.patch(
+        "interpreter.core.llm.llm.requests.get", return_value=tags_response
+    ), mock.patch(
+        "interpreter.core.llm.llm.requests.post", return_value=show_response
+    ), mock.patch("builtins.print", side_effect=announce_selects_other):
+        assert llm.load(announce=True) is False
+    interp.computer.ai._warm_up_ollama.assert_not_called()
+
+
+def test_load_ollama_returns_false_when_model_changes_during_warmup():
+    """A model selected while warming up discards the stale warm-up completion."""
+    interp = _interp()
+    def warm_other(*args, **kwargs):
+        llm.model = "ollama/other"
+        return None
+
+    interp.computer.ai = SimpleNamespace(_warm_up_ollama=mock.Mock(side_effect=warm_other))
+    llm = Llm(interp)
+    llm.model = "ollama/llama3"
+    llm.api_base = "http://ollama:11434"
+    llm.context_window = 8192
+    llm.max_tokens = 1638
+    tags_response = mock.Mock()
+    tags_response.ok = True
+    tags_response.json.return_value = {"models": [{"name": "llama3:latest"}]}
+    with mock.patch(
+        "interpreter.core.llm.llm.requests.get", return_value=tags_response
+    ):
+        assert llm.load(announce=False) is False
+
+
+def test_load_ollama_returns_false_when_model_changes_in_loaded_message():
+    """A model change while displaying completion prevents returning success."""
+    interp = _interp()
+    interp.computer.ai = SimpleNamespace(_warm_up_ollama=mock.Mock())
+    llm = Llm(interp)
+    llm.model = "ollama/llama3"
+    llm.api_base = "http://ollama:11434"
+    llm.context_window = 8192
+    llm.max_tokens = 1638
+
+    def display_selects_other(text):
+        llm.model = "ollama/other"
+
+    interp.display_message = mock.Mock(side_effect=display_selects_other)
+    tags_response = mock.Mock()
+    tags_response.ok = True
+    tags_response.json.return_value = {"models": [{"name": "llama3:latest"}]}
+    with mock.patch(
+        "interpreter.core.llm.llm.requests.get", return_value=tags_response
+    ):
+        assert llm.load(announce=True) is False
+
+
+def test_auxiliary_title_stops_when_token_count_is_unavailable():
+    """Uncountable title messages return no title instead of dispatching."""
+    interp = _interp()
+    llm = Llm(interp)
+    llm._is_loaded = True
+    llm.supports_functions = False
+    llm.supports_vision = False
+    llm.context_window = 500
+    llm.max_tokens = 100
+    messages = [
+        {"role": "system", "type": "message", "content": "system"},
+        {"role": "user", "type": "message", "content": "hello"},
+    ]
+    with mock.patch.object(
+        llm_module, "_auxiliary_title_token_count", return_value=None
+    ), mock.patch(
+        "interpreter.core.llm.llm.run_text_llm",
+        side_effect=AssertionError("must not dispatch"),
+    ):
+        assert _run_title(llm, messages) == []
+
+
+def test_auxiliary_title_stops_when_trimming_removes_all_user_turns():
+    """A title prompt without a remaining user turn is not dispatched."""
+    interp = _interp()
+    llm = Llm(interp)
+    llm._is_loaded = True
+    llm.supports_functions = False
+    llm.supports_vision = False
+    llm.context_window = 500
+    llm.max_tokens = 100
+    messages = [
+        {"role": "system", "type": "message", "content": "system"},
+        {"role": "user", "type": "message", "content": "hello"},
+    ]
+    with mock.patch.object(
+        llm_module, "_trim_auxiliary_title_messages", return_value=[]
+    ), mock.patch(
+        "interpreter.core.llm.llm.run_text_llm",
+        side_effect=AssertionError("must not dispatch"),
+    ):
+        assert _run_title(llm, messages) == []

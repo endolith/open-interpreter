@@ -2084,3 +2084,114 @@ def test_save_message_reports_reservation_failure(tmp_path):
         "Could not export messages" in call.args[0]
         for call in interpreter.display_message.call_args_list
     )
+
+
+def test_macos_acl_copy_clears_inherited_acl_and_preserves_errors(monkeypatch):
+    """macOS ACL transfer clears absent source ACLs and reports transfer failures."""
+    import ctypes
+    from types import SimpleNamespace as NS
+
+    state = {"errno": 0}
+
+    def get_acl(path, kind):
+        state["errno"] = magic_commands.errno.ENOENT
+        return None
+
+    delete_acl = mock.Mock(return_value=-1)
+    delete_acl.side_effect = lambda path, kind: (
+        state.__setitem__("errno", magic_commands.errno.ENODATA) or -1
+    )
+    libc = NS(
+        acl_get_file=get_acl,
+        acl_set_file=mock.Mock(return_value=0),
+        acl_free=mock.Mock(return_value=0),
+        acl_delete_file_np=delete_acl,
+    )
+    monkeypatch.setattr(magic_commands.sys, "platform", "darwin")
+    monkeypatch.setattr(ctypes, "CDLL", lambda *a, **k: libc)
+    monkeypatch.setattr(
+        ctypes, "set_errno", lambda value: state.__setitem__("errno", value)
+    )
+    monkeypatch.setattr(ctypes, "get_errno", lambda: state["errno"])
+    magic_commands._copy_macos_export_acl("existing", "staged")
+    assert delete_acl.call_count == 1
+
+    def denied_delete(path, kind):
+        state["errno"] = magic_commands.errno.EACCES
+        return -1
+
+    delete_acl.side_effect = denied_delete
+    with pytest.raises(OSError, match="Cannot clear inherited macOS export ACL"):
+        magic_commands._copy_macos_export_acl("existing", "staged")
+
+
+def test_macos_acl_copy_reports_unreadable_acl_and_ownership_mismatch(
+    monkeypatch, tmp_path
+):
+    """ACL copy refuses unreadable source ACLs and cross-ownership transfers."""
+    import ctypes
+    from types import SimpleNamespace as NS
+
+    existing = tmp_path / "existing"
+    staged = tmp_path / "staged"
+    existing.write_text("old", encoding="utf-8")
+    staged.write_text("new", encoding="utf-8")
+    state = {"errno": 0}
+    libc = NS(
+        acl_get_file=mock.Mock(return_value=None),
+        acl_set_file=mock.Mock(return_value=0),
+        acl_free=mock.Mock(return_value=0),
+    )
+    monkeypatch.setattr(magic_commands.sys, "platform", "darwin")
+    monkeypatch.setattr(ctypes, "CDLL", lambda *a, **k: libc)
+    monkeypatch.setattr(
+        ctypes, "set_errno", lambda value: state.__setitem__("errno", value)
+    )
+    monkeypatch.setattr(ctypes, "get_errno", lambda: state["errno"])
+
+    def unreadable(path, kind):
+        state["errno"] = magic_commands.errno.EACCES
+        return None
+
+    libc.acl_get_file = unreadable
+    with pytest.raises(OSError, match="Cannot read macOS export ACL"):
+        magic_commands._copy_macos_export_acl(str(existing), str(staged))
+
+    libc.acl_get_file = mock.Mock(return_value=object())
+    real_stat = os.stat
+
+    def mismatched_stat(path, *args, **kwargs):
+        result = real_stat(path, *args, **kwargs)
+        return NS(
+            st_mode=result.st_mode,
+            st_uid=1 if path == str(existing) else 2,
+            st_gid=result.st_gid,
+        )
+
+    monkeypatch.setattr(magic_commands.os, "stat", mismatched_stat)
+    with pytest.raises(OSError, match="different file ownership"):
+        magic_commands._copy_macos_export_acl(str(existing), str(staged))
+
+    monkeypatch.setattr(magic_commands.os, "stat", real_stat)
+
+    def failed_set(path, kind, acl):
+        state["errno"] = magic_commands.errno.EIO
+        return -1
+
+    libc.acl_set_file = failed_set
+    with pytest.raises(OSError, match="Cannot transfer macOS export ACL"):
+        magic_commands._copy_macos_export_acl(str(existing), str(staged))
+    assert libc.acl_free.call_count == 2
+
+
+def test_resolve_export_path_rejects_symlink_loop(tmp_path):
+    """A self-referential export symlink is rejected instead of looping forever."""
+    if not hasattr(os, "symlink"):
+        pytest.skip("symlinks unavailable")
+    link = tmp_path / "loop.json"
+    try:
+        link.symlink_to(link.name)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"symlinks unavailable: {exc}")
+    with pytest.raises(OSError, match="Too many levels"):
+        magic_commands._resolve_export_path(str(link))

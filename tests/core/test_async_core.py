@@ -3248,3 +3248,73 @@ def test_reset_revokes_old_lifecycle_channels_and_pending_state():
     assert interpreter.pending_confirmation_digest is None
     assert interpreter._confirmation_owner is None
     assert interpreter._confirmation_lifecycle is None
+
+
+def test_ownerless_respond_and_store_retries_legacy_signatures():
+    """Ownerless responses retry older respond entry points and re-raise unrelated errors."""
+    interpreter = AsyncInterpreter()
+
+    def make_respond(calls, behavior):
+        def respond_stub(**kwargs):
+            calls.append(kwargs)
+            result = behavior(len(calls), kwargs)
+            if isinstance(result, BaseException):
+                raise result
+            return result
+
+        return respond_stub
+
+    lifecycle = object()
+    calls = []
+    interpreter._respond_and_store = make_respond(
+        calls,
+        lambda attempt, kwargs: (
+            TypeError("unexpected keyword argument 'conversation_lifecycle'")
+            if attempt == 1
+            else "legacy"
+        ),
+    )
+    assert interpreter._ownerless_respond_and_store(lifecycle) == "legacy"
+    assert calls == [
+        {"stream_owner": None, "conversation_lifecycle": lifecycle},
+        {"stream_owner": None},
+    ]
+
+    calls = []
+    interpreter._respond_and_store = make_respond(
+        calls,
+        lambda attempt, kwargs: (
+            TypeError("unexpected keyword argument 'conversation_lifecycle'")
+            if attempt == 1
+            else TypeError("unexpected keyword argument 'stream_owner'")
+        ),
+    )
+    assert interpreter._ownerless_respond_and_store(lifecycle) is None
+
+    calls = []
+    interpreter._respond_and_store = make_respond(
+        calls,
+        lambda attempt, kwargs: TypeError(
+            "unexpected keyword argument 'conversation_lifecycle'"
+            if attempt == 1
+            else "different failure"
+        ),
+    )
+    with pytest.raises(TypeError, match="different failure"):
+        interpreter._ownerless_respond_and_store(lifecycle)
+
+    calls = []
+    interpreter._respond_and_store = make_respond(
+        calls,
+        lambda attempt, kwargs: (
+            TypeError("unexpected keyword argument 'stream_owner'")
+            if attempt == 1
+            else "old"
+        ),
+    )
+    assert interpreter._ownerless_respond_and_store(None) == "old"
+    assert calls == [{"stream_owner": None}, {}]
+
+    interpreter._respond_and_store = mock.Mock(side_effect=TypeError("broken argument"))
+    with pytest.raises(TypeError, match="broken argument"):
+        interpreter._ownerless_respond_and_store(None)
