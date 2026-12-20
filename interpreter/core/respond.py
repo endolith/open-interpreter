@@ -2,8 +2,10 @@ import json
 import contextlib
 import os
 import re
+import threading
 import time
 import traceback
+import weakref
 
 os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
 import litellm
@@ -34,6 +36,9 @@ def _pending_code_message(messages):
 
 
 _CONVERSATION_LIFECYCLE_UNSET = object()
+_STREAM_OWNER_UNSET = object()
+_RESPONSE_WRITE_TRACKERS = weakref.WeakSet()
+_RESPONSE_WRITE_TRACKERS_LOCK = threading.RLock()
 
 
 class ResponseWriteTracker:
@@ -51,6 +56,8 @@ class ResponseWriteTracker:
         self._operations = []
         self._originals = []
         self._original_ids = {}
+        with _RESPONSE_WRITE_TRACKERS_LOCK:
+            _RESPONSE_WRITE_TRACKERS.add(self)
 
     def commit_request(self):
         """Keep writes from a completed provider request out of later rollback."""
@@ -78,19 +85,47 @@ class ResponseWriteTracker:
 
     def message_appended(self, message, key, start, delta):
         """Record a suffix append from the current provider request."""
-        if not delta or self._created_by_this_request(message):
-            return
-        self._operations.append(
-            ("append", message, key, start, delta)
-        )
+        with _RESPONSE_WRITE_TRACKERS_LOCK:
+            if not delta or self._created_by_this_request(message):
+                return
+            self._operations.append(
+                ("append", message, key, start, delta)
+            )
 
     def message_replaced(self, message, key, old_value, new_value):
         """Record a whole-value replacement from the current provider request."""
-        if self._created_by_this_request(message):
+        with _RESPONSE_WRITE_TRACKERS_LOCK:
+            if self._created_by_this_request(message):
+                return
+            self._operations.append(
+                ("replace", message, key, old_value, new_value)
+            )
+
+    @staticmethod
+    def _shift_foreign_spans(message, key, position, old_length, new_length):
+        """Keep other active trackers' append offsets after this removal."""
+        shift = new_length - old_length
+        if not shift:
             return
-        self._operations.append(
-            ("replace", message, key, old_value, new_value)
-        )
+        removed_end = position + old_length
+        for tracker in tuple(_RESPONSE_WRITE_TRACKERS):
+            operations = []
+            for operation in tracker._operations:
+                if (
+                    operation[0] == "append"
+                    and operation[1] is message
+                    and operation[2] == key
+                    and operation[3] >= removed_end
+                ):
+                    operation = (
+                        operation[0],
+                        operation[1],
+                        operation[2],
+                        operation[3] + shift,
+                        operation[4],
+                    )
+                operations.append(operation)
+            tracker._operations = operations
 
     @staticmethod
     def _remove_appended_text(current, start, delta):
@@ -102,38 +137,55 @@ class ResponseWriteTracker:
         return current
 
     def undo(self, transcript):
-        for operation in reversed(self._operations):
-            if operation[0] == "append":
-                _, message, key, start, delta = operation
-                if not isinstance(message, dict):
-                    continue
-                current = message.get(key)
-                if isinstance(current, str):
-                    message[key] = self._remove_appended_text(
-                        current, start, delta
-                    )
-            elif operation[0] == "replace":
-                _, message, key, old_value, new_value = operation
-                if not isinstance(message, dict):
-                    continue
-                current = message.get(key)
-                if isinstance(current, str) and isinstance(new_value, str):
-                    if current.startswith(new_value):
-                        message[key] = old_value + current[len(new_value) :]
-        for message, snapshot in self._originals:
-            if isinstance(message, dict) and isinstance(snapshot, dict):
-                message.clear()
-                message.update(snapshot)
-        transcript[:] = [
-            message
-            for message in transcript
-            if not self._created_by_this_request(message)
-        ]
+        with _RESPONSE_WRITE_TRACKERS_LOCK:
+            for operation in reversed(self._operations):
+                if operation[0] == "append":
+                    _, message, key, start, delta = operation
+                    if not isinstance(message, dict):
+                        continue
+                    current = message.get(key)
+                    if isinstance(current, str):
+                        updated = self._remove_appended_text(
+                            current, start, delta
+                        )
+                        if updated != current:
+                            message[key] = updated
+                            self._shift_foreign_spans(
+                                message, key, start, len(delta), 0
+                            )
+                elif operation[0] == "replace":
+                    _, message, key, old_value, new_value = operation
+                    if not isinstance(message, dict):
+                        continue
+                    current = message.get(key)
+                    if (
+                        isinstance(current, str)
+                        and isinstance(new_value, str)
+                        and isinstance(old_value, str)
+                    ):
+                        if current.startswith(new_value):
+                            message[key] = old_value + current[len(new_value) :]
+                            self._shift_foreign_spans(
+                                message,
+                                key,
+                                0,
+                                len(new_value),
+                                len(old_value),
+                            )
+            for message, snapshot in self._originals:
+                if isinstance(message, dict) and isinstance(snapshot, dict):
+                    message.clear()
+                    message.update(snapshot)
+            transcript[:] = [
+                message
+                for message in transcript
+                if not self._created_by_this_request(message)
+            ]
 
 
 def respond(
     interpreter,
-    stream_owner=None,
+    stream_owner=_STREAM_OWNER_UNSET,
     conversation_lifecycle=_CONVERSATION_LIFECYCLE_UNSET,
     write_tracker=None,
 ):
@@ -144,7 +196,7 @@ def respond(
 
     last_unsupported_code = ""
     insert_loop_message = False
-    if stream_owner is None:
+    if stream_owner is _STREAM_OWNER_UNSET:
         stream_owner = getattr(interpreter, "_conversation_owner", None)
     if conversation_lifecycle is _CONVERSATION_LIFECYCLE_UNSET:
         conversation_lifecycle = getattr(interpreter, "_conversation_lifecycle", None)
@@ -198,6 +250,11 @@ def respond(
             or getattr(interpreter, "_conversation_lifecycle", None)
             is conversation_lifecycle
         )
+
+    def run_computer(language, code, **kwargs):
+        if conversation_lifecycle is not None:
+            kwargs["conversation_lifecycle"] = conversation_lifecycle
+        return interpreter.computer.run(language, code, **kwargs)
 
     def launch_is_current(transcript, pending=None):
         """Check ownership and the captured transcript under the conversation lock.
@@ -376,6 +433,10 @@ def respond(
                 with conversation_lock or contextlib.nullcontext():
                     if not still_current():
                         return
+                    if write_tracker is not None:
+                        # The provider request finished: its output is now a
+                        # completed reply, not provisional rollback text.
+                        write_tracker.commit_request()
                     llm_made_progress = (
                         len(interpreter.messages),
                         interpreter.messages[-1].get("content"),
@@ -785,7 +846,7 @@ def respond(
                             if not launch_is_current(active_messages, code_message):
                                 return
                             sync_code = f"""import json\ncomputer.load_dict(json.loads('''{computer_json}'''))"""
-                            interpreter.computer.run("python", sync_code)
+                            run_computer("python", sync_code)
                         if not launch_is_current(active_messages, code_message):
                             return
                 except Exception as e:
@@ -802,7 +863,7 @@ def respond(
                     # Terminal.run claims its run token synchronously for a
                     # streaming run; do not hold the conversation lock across
                     # the call, which could block reset during execution.
-                    computer_stream = interpreter.computer.run(
+                    computer_stream = run_computer(
                         language, code, stream=True
                     )
                 for line in computer_stream:
@@ -828,7 +889,7 @@ def respond(
                         with terminal_lock or contextlib.nullcontext():
                             if not launch_is_current(active_messages):
                                 return
-                            result = interpreter.computer.run(
+                            result = run_computer(
                                 "python",
                                 """
                                 import json
@@ -913,6 +974,23 @@ def respond(
                         for message in interpreter.messages
                         if message.get("content", "") != loop_message
                     ]
+                    active_trackers = tuple(
+                        getattr(
+                            interpreter, "_active_response_write_trackers", ()
+                        )
+                    )
+
+                    def has_uncommitted_text(message):
+                        return any(
+                            any(
+                                created is message
+                                for created in getattr(
+                                    tracker, "created", {}
+                                ).values()
+                            )
+                            for tracker in active_trackers
+                        )
+
                     # Combine adjacent assistant messages, so hopefully it learns to just keep going!
                     combined_messages = []
                     for message in interpreter.messages:
@@ -922,6 +1000,8 @@ def respond(
                             and combined_messages[-1]["role"] == "assistant"
                             and message["type"] == "message"
                             and combined_messages[-1]["type"] == "message"
+                            and not has_uncommitted_text(combined_messages[-1])
+                            and not has_uncommitted_text(message)
                         ):
                             combined_messages[-1]["content"] += (
                                 "\n" + message["content"]

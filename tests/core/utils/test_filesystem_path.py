@@ -145,3 +145,20 @@ def test_tempfile_directory_resolves_only_paths_containing_parent_reference(tmp_
         )
     else:
         assert tempfile_directory(backslash_spelling) == backslash_spelling
+
+
+def test_tempfile_directory_normalizes_alternate_separators(monkeypatch):
+    """Alternate separators are canonicalized before looking for parent traversal."""
+    import interpreter.core.utils.filesystem_path as filesystem_path
+
+    monkeypatch.setattr(filesystem_path.os, "altsep", "/")
+    monkeypatch.setattr(filesystem_path.os, "sep", "\\")
+    resolved = []
+    monkeypatch.setattr(
+        filesystem_path.os.path,
+        "realpath",
+        lambda path: resolved.append(path) or "resolved-parent",
+    )
+    assert filesystem_path.tempfile_directory("plain/child") == "plain/child"
+    assert filesystem_path.tempfile_directory("plain/..") == "resolved-parent"
+    assert resolved == ["plain/.."]

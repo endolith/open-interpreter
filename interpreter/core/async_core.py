@@ -159,6 +159,7 @@ class AsyncInterpreter(OpenInterpreter):
         # await output(), so it reconnects instead of staying bound to the
         # detached turn or forwarding an old complete frame.
         self.output_queue = janus.Queue()
+        self._reset_detached_output_queue = previous_queue
         return previous_queue
 
     @staticmethod
@@ -189,6 +190,7 @@ class AsyncInterpreter(OpenInterpreter):
     def reset(self):
         # Captured for subclasses/tests that replace OpenInterpreter.reset()
         # without running the lifecycle hook.
+        self._reset_detached_output_queue = None
         previous_queue = self.output_queue
         previous_approval_owner = self._approval_owner
         previous_confirmation_owner = self._confirmation_owner
@@ -223,12 +225,16 @@ class AsyncInterpreter(OpenInterpreter):
             # The lifecycle hook detaches the queue before runtime shutdown.
             # Wake and close it even if shutdown raises, so no connected sender
             # stays parked on the old channel, then preserve that exception.
-            if (
+            detached_queue = getattr(self, "_reset_detached_output_queue", None)
+            if detached_queue is not None:
+                queue_to_close = detached_queue
+            elif (
                 queue_to_close is None
                 and previous_queue is not None
                 and self.output_queue is not previous_queue
             ):
                 queue_to_close = previous_queue
+            self._reset_detached_output_queue = None
             self._close_detached_output_queue(queue_to_close)
 
     def _clear_pending_confirmation(self, owner=_ANY_WORKER):
@@ -379,7 +385,6 @@ class AsyncInterpreter(OpenInterpreter):
                     conversation_output_queue,
                 ),
             )
-            self.respond_thread = respond_thread
             with conversation_lock or contextlib.nullcontext():
                 # Re-check at the actual launch point, after Thread creation.
                 if getattr(self, "_conversation_lifecycle", None) is not (
@@ -389,6 +394,7 @@ class AsyncInterpreter(OpenInterpreter):
                 if self.output_queue is not conversation_output_queue:
                     return
                 respond_thread.start()
+                self.respond_thread = respond_thread
 
     async def _output_with_channel(self):
         while True:
@@ -410,6 +416,26 @@ class AsyncInterpreter(OpenInterpreter):
     async def output(self):
         output, _queue = await self._output_with_channel()
         return output
+
+    def _ownerless_respond_and_store(self, conversation_lifecycle=None):
+        """Start an ownerless stored response without adopting another turn's token."""
+        kwargs = {"stream_owner": None}
+        if conversation_lifecycle is not None:
+            kwargs["conversation_lifecycle"] = conversation_lifecycle
+        try:
+            return self._respond_and_store(**kwargs)
+        except TypeError as exc:
+            message = str(exc)
+            if conversation_lifecycle is not None and "conversation_lifecycle" in message:
+                try:
+                    return self._respond_and_store(stream_owner=None)
+                except TypeError as fallback_exc:
+                    if "stream_owner" not in str(fallback_exc):
+                        raise
+            elif "stream_owner" in message:
+                return self._respond_and_store()
+            else:
+                raise
 
     def respond(
         self,
@@ -463,14 +489,9 @@ class AsyncInterpreter(OpenInterpreter):
                         return
 
                     if self._respond_iterator is None:
-                        try:
-                            respond_source = self._respond_and_store(
-                                conversation_lifecycle=stream_lifecycle
-                            )
-                        except TypeError as exc:
-                            if "conversation_lifecycle" not in str(exc):
-                                raise
-                            respond_source = self._respond_and_store()
+                        respond_source = self._ownerless_respond_and_store(
+                            stream_lifecycle
+                        )
                         worker_iterator = iter(respond_source)
                         self._respond_iterator = worker_iterator
                         self._respond_iterator_owner = worker
@@ -1002,12 +1023,31 @@ def create_router(async_interpreter):
                             if websocket.client_state != WebSocketState.CONNECTED:
                                 return
                             output = async_interpreter.unsent_messages[0]
+                            sent_lifecycle = getattr(
+                                async_interpreter, "_conversation_lifecycle", None
+                            )
                             if async_interpreter.debug:
                                 print("This was unsent, sending it again:", output)
 
                             success = await send_message(output)
                             if success:
-                                async_interpreter.unsent_messages.popleft()
+                                # A reset can clear the parked queue (or enqueue a
+                                # replacement turn) while the acknowledgement is in
+                                # flight. Only pop the exact frame/lifecycle we sent.
+                                if (
+                                    getattr(
+                                        async_interpreter,
+                                        "_conversation_lifecycle",
+                                        None,
+                                    )
+                                    is sent_lifecycle
+                                    and async_interpreter.unsent_messages
+                                    and (
+                                        async_interpreter.unsent_messages[0]
+                                        is output
+                                    )
+                                ):
+                                    async_interpreter.unsent_messages.popleft()
 
                         # If we've sent all unsent messages, get a new output
                         if not async_interpreter.unsent_messages:
@@ -1335,7 +1375,10 @@ def create_router(async_interpreter):
     async def openai_compatible_generator(run_code, model):
         if run_code:
             print("Running code.\n")
-            for i, chunk in enumerate(async_interpreter._respond_and_store()):
+            lifecycle = getattr(async_interpreter, "_conversation_lifecycle", None)
+            for i, chunk in enumerate(
+                async_interpreter._ownerless_respond_and_store(lifecycle)
+            ):
                 if "content" in chunk:
                     print(chunk["content"], end="")  # Sorry! Shitty display for now
                 if "start" in chunk:

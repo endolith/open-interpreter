@@ -7,6 +7,7 @@ import socket
 import stat
 import tempfile
 import threading
+from collections import deque
 from types import SimpleNamespace
 from datetime import datetime
 from pathlib import Path
@@ -22,6 +23,7 @@ from interpreter.core.llm.llm import (
 )
 
 from interpreter import OpenInterpreter
+from interpreter.core.core import _PENDING_CHAT_COMPLETED_OUTCOMES
 from interpreter.terminal_interface.conversation_navigator import (
     conversation_navigator,
 )
@@ -6473,3 +6475,475 @@ def test_conversation_title_llm_handles_system_exit_and_keyboard_interrupt():
     oi.llm = SimpleNamespace(run=interrupt_run, _is_loaded=True)
     with pytest.raises(KeyboardInterrupt):
         oi._run_llm_for_conversation_title_slug("user: hi")
+
+
+def test_manual_rename_retries_interrupted_cleanup_and_preserves_successor(tmp_path):
+    """Ctrl-C after destination unlink retries with ownership and keeps a new sentinel."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    original = tmp_path / "untitled__January_01_2025_12-00-00.json"
+    original.write_text(json.dumps({"messages": []}), encoding="utf-8")
+    oi.conversation_filename = original.name
+    oi.display_message = lambda _message: None
+
+    real_release = oi._release_conversation_reservation
+    calls = {"n": 0}
+    replacement_sentinel = {}
+
+    def release_destination_then_raise(path):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            real_release(path)
+            Path(path).write_text("new writer", encoding="utf-8")
+            replacement_sentinel["path"] = Path(path)
+            raise KeyboardInterrupt
+        return real_release(path)
+
+    with mock.patch.object(
+        oi,
+        "_release_conversation_reservation",
+        side_effect=release_destination_then_raise,
+    ):
+        with pytest.raises(KeyboardInterrupt) as exc_info:
+            oi.rename_conversation_file_from_llm_title(manual_title="Cleanup Title")
+
+    renamed = tmp_path / oi.conversation_filename
+    assert renamed.is_file()
+    assert not original.exists()
+    assert exc_info.value.rename_committed is True
+    assert replacement_sentinel["path"].read_text(encoding="utf-8") == "new writer"
+    assert list(tmp_path.glob("*.reserve")) == [replacement_sentinel["path"]]
+
+
+def test_release_reservation_helpers_handle_missing_ownership_and_deferred_flush(tmp_path):
+    """Reservation helpers reject missing or foreign sentinels and notify deferred saves."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    sentinel = tmp_path / "conversation.reserve"
+    sentinel.write_bytes(b"owner")
+
+    assert oi._release_conversation_reservation(None) is None
+    assert oi._reservation_content_after_acquire(None) is None
+    assert oi._reservation_content_after_acquire(SimpleNamespace(content=b"token")) == b"token"
+    assert oi._reservation_content_after_acquire(str(sentinel)) == b"owner"
+    assert oi._reservation_file_content(tmp_path / "missing") is None
+    assert oi._release_owned_conversation_reservation(None, b"owner") is False
+    assert oi._release_owned_conversation_reservation(str(sentinel), None) is False
+    assert oi._release_owned_conversation_reservation(str(sentinel), b"other") is False
+
+    with mock.patch.object(
+        oi, "_release_conversation_reservation", return_value=OSError("busy")
+    ):
+        assert oi._release_owned_conversation_reservation(str(sentinel), b"owner") is False
+
+    flushed = []
+    oi._deferred_conversation_saves = {"pending": object()}
+    with mock.patch.object(
+        oi, "_release_conversation_reservation", return_value=None
+    ), mock.patch.object(
+        oi,
+        "_flush_deferred_conversation_saves",
+        side_effect=lambda **kwargs: flushed.append(kwargs),
+    ):
+        assert oi._release_owned_conversation_reservation(str(sentinel), b"owner") is True
+    assert flushed == [{"reservation_released": True}]
+    oi._deferred_conversation_saves = None
+
+
+def test_release_rename_reservation_handles_legacy_errors_and_double_interrupt(tmp_path):
+    """Rename sentinel cleanup distinguishes legacy errors from owned retries and interrupts."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    legacy = tmp_path / "legacy.reserve"
+    legacy.write_bytes(b"legacy")
+    assert oi._release_rename_reservation(None) == (None, None)
+
+    with mock.patch.object(
+        oi, "_release_conversation_reservation", return_value=None
+    ):
+        assert oi._release_rename_reservation(str(legacy)) == (None, None)
+    error = OSError("legacy cleanup failed")
+    with mock.patch.object(
+        oi, "_release_conversation_reservation", return_value=error
+    ):
+        assert oi._release_rename_reservation(str(legacy)) == (error, None)
+
+    owned = SimpleNamespace(content=b"owned")
+    with mock.patch.object(
+        oi,
+        "_release_owned_conversation_reservation",
+        side_effect=[KeyboardInterrupt, KeyboardInterrupt],
+    ), mock.patch.object(
+        oi, "_reservation_file_content", return_value=b"owned"
+    ):
+        cleanup_error, interrupt = oi._release_rename_reservation(owned)
+    assert isinstance(cleanup_error, OSError)
+    assert isinstance(interrupt, KeyboardInterrupt)
+
+    with mock.patch.object(
+        oi,
+        "_release_owned_conversation_reservation",
+        side_effect=[KeyboardInterrupt, False],
+    ), mock.patch.object(
+        oi, "_reservation_file_content", return_value=b"replacement"
+    ):
+        cleanup_error, interrupt = oi._release_rename_reservation(
+            SimpleNamespace(content=b"owned")
+        )
+    assert cleanup_error is None
+    assert isinstance(interrupt, KeyboardInterrupt)
+
+
+def test_reservation_matches_destination_handles_missing_and_samefile(tmp_path):
+    """Destination matching rejects absent reserved paths and accepts hardlink identities."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    first = tmp_path / "first.json"
+    second = tmp_path / "second.json"
+    first.write_text("{}", encoding="utf-8")
+
+    assert oi._reservation_matches_destination(None, None, str(first)) is False
+    with mock.patch("interpreter.core.core.os.path.samefile", return_value=True):
+        assert oi._reservation_matches_destination(
+            str(tmp_path / "held.reserve"), str(first), str(second)
+        ) is True
+    with mock.patch("interpreter.core.core.os.path.samefile", side_effect=OSError):
+        assert oi._reservation_matches_destination(
+            str(tmp_path / "held.reserve"), str(first), str(second)
+        ) is False
+
+
+def test_auto_title_upgrade_returns_when_destination_directory_is_unsearchable(tmp_path):
+    """An unsearchable title parent exits before trying to reserve a target name."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    with mock.patch(
+        "interpreter.core.core.require_traversable_directory",
+        side_effect=OSError("gone"),
+    ):
+        assert (
+            oi._maybe_upgrade_conversation_title(
+                str(tmp_path / "conversation.json"),
+                source_identity=None,
+                saved_messages=[],
+            )
+            is None
+        )
+
+
+def test_stale_reservation_lock_failure_closes_fd_and_cleanup_error_is_tolerated(tmp_path):
+    """Reaper lock failures close their descriptor while release errors stay advisory."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    lock_path = str(tmp_path / "lock")
+    with mock.patch("fcntl.flock", side_effect=OSError("locking unavailable")):
+        with pytest.raises(OSError, match="locking unavailable"):
+            oi._acquire_stale_reservation_lock(lock_path)
+
+    sentinel = tmp_path / "chat.reserve"
+    sentinel.write_text("{}", encoding="utf-8")
+    with mock.patch.object(
+        oi, "_reservation_owner_is_dead", return_value=True
+    ), mock.patch.object(
+        oi,
+        "_release_stale_reservation_lock",
+        side_effect=OSError("close failed"),
+    ):
+        assert oi._clear_stale_reservation(str(sentinel)) is True
+
+
+def test_reserve_path_retries_vanished_and_keeps_live_reservations(tmp_path):
+    """Reservation retries a vanished collision and refuses a still-existing sentinel."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    path = tmp_path / "chat.json"
+    sentinel = Path(oi._conversation_reservation_path(str(path)))
+    sentinel.write_text("{}", encoding="utf-8")
+    real_open = os.open
+    first = True
+
+    def open_after_vanish(candidate, flags, mode=0o777):
+        nonlocal first
+        if candidate == str(sentinel) and first:
+            first = False
+            os.unlink(candidate)
+            raise FileExistsError(candidate)
+        return real_open(candidate, flags, mode)
+
+    with mock.patch("interpreter.core.core.os.open", side_effect=open_after_vanish):
+        reserved = oi._reserve_conversation_path(str(path))
+    assert reserved == str(sentinel)
+    oi._release_conversation_reservation(reserved)
+
+    sentinel.write_text("{}", encoding="utf-8")
+    with mock.patch.object(oi, "_clear_stale_reservation", return_value=False):
+        assert oi._reserve_conversation_path(str(path)) is None
+
+    def vanish_during_reap(candidate):
+        os.unlink(candidate)
+        return False
+
+    sentinel.write_text("{}", encoding="utf-8")
+    with mock.patch.object(
+        oi, "_clear_stale_reservation", side_effect=vanish_during_reap
+    ):
+        reserved = oi._reserve_conversation_path(str(path))
+    assert reserved == str(sentinel)
+    oi._release_conversation_reservation(reserved)
+
+
+def test_reserve_path_reports_unreadable_metadata_and_cleans_sentinel(tmp_path):
+    """Metadata mismatch is rejected and the unusable reservation is unlinked."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    path = tmp_path / "chat.json"
+    with mock.patch.object(
+        oi, "_write_reservation_metadata", return_value=b"expected"
+    ):
+        with pytest.raises(OSError, match="not readable after creation"):
+            oi._reserve_conversation_path(str(path))
+    assert list(tmp_path.glob("*.reserve")) == []
+
+
+def test_reservation_write_rejects_zero_progress_and_selectors_tolerate_removed_parent(
+    tmp_path,
+):
+    """Short metadata writes fail and selector adoption falls back after parent loss."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    with mock.patch("interpreter.core.core.os.write", return_value=0):
+        with pytest.raises(OSError, match="Incomplete reservation metadata"):
+            oi._write_reservation_metadata(1)
+
+    oi._deferred_conversation_saves = {"key": object()}
+    oi._conversation_save_generations = {"key": 2}
+    oi._discard_deferred_conversation_save("key")
+    assert oi._deferred_conversation_saves == {}
+    assert oi._conversation_save_generations == {}
+
+    committed = tmp_path / "chat.json"
+    with mock.patch(
+        "interpreter.core.core.require_traversable_directory",
+        side_effect=OSError("parent gone"),
+    ):
+        assert oi._conversation_commit_selectors("chat.json", str(committed)) == (
+            "chat.json",
+            str(tmp_path),
+        )
+
+
+def test_wait_skips_current_thread_and_polls_without_pending_outcome(monkeypatch):
+    """wait ignores a worker entry for the current thread and polls responding state."""
+    oi = OpenInterpreter(conversation_history=False, offline=True)
+    entry = {
+        "sequence": 1,
+        "accepted": False,
+        "thread": threading.current_thread(),
+        "record": {},
+    }
+    oi._pending_chat_sequence = 1
+    oi._pending_chat_workers = [entry]
+    oi.responding = True
+    oi.messages = [{"role": "user", "type": "message", "content": "kept"}]
+    oi.last_messages_count = 0
+    sleeps = []
+
+    def stop_responding(delay):
+        sleeps.append(delay)
+        oi.responding = False
+
+    monkeypatch.setattr("interpreter.core.core.time.sleep", stop_responding)
+    assert oi.wait() == oi.messages
+    assert sleeps == [0.2]
+    assert oi._pending_chat_workers == [entry]
+
+
+def test_wait_returns_empty_for_retired_outcome_without_result():
+    """A rejected outcome carrying no result resolves as an empty turn."""
+    oi = OpenInterpreter(conversation_history=False, offline=True)
+    oi.responding = False
+    outcome = {
+        "sequence": 1,
+        "accepted": False,
+        "thread": object(),
+        "record": {},
+    }
+    oi._pending_chat_sequence = 1
+    oi._pending_chat_rejected_outcomes = deque(
+        [outcome], maxlen=_PENDING_CHAT_COMPLETED_OUTCOMES
+    )
+    assert oi.wait() == []
+
+
+def test_wait_restores_claimed_outcomes_when_first_lock_exits_with_interrupt():
+    """An interrupt leaving the initial queue snapshot restores claimed outcomes."""
+    oi = OpenInterpreter(conversation_history=False, offline=True)
+    oi.responding = False
+    reply = [{"role": "assistant", "type": "message", "content": "kept"}]
+    done = {
+        "sequence": 1,
+        "accepted": True,
+        "thread": object(),
+        "record": {"result": reply},
+    }
+
+    class InterruptExit:
+        def __init__(self, real_lock):
+            self.real_lock = real_lock
+
+        def __enter__(self):
+            return self.real_lock.__enter__()
+
+        def __exit__(self, *args):
+            self.real_lock.__exit__(*args)
+            raise KeyboardInterrupt
+
+    oi._pending_chat_sequence = 1
+    oi._pending_chat_accepted_outcomes = deque(
+        [done], maxlen=_PENDING_CHAT_COMPLETED_OUTCOMES
+    )
+    oi._pending_chat_lock = InterruptExit(oi._pending_chat_lock)
+    with pytest.raises(KeyboardInterrupt):
+        oi.wait()
+    assert list(oi._pending_chat_accepted_outcomes) == [done]
+
+
+def test_same_directory_helper_delegates_to_path_comparison(tmp_path):
+    """The legacy same-directory helper recognizes equivalent paths."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    first = tmp_path / "one"
+    second = tmp_path / "two"
+    first.mkdir()
+    second.mkdir()
+    assert OpenInterpreter._same_directory(str(first), str(first)) is True
+    assert OpenInterpreter._same_directory(str(first), str(second)) is False
+
+
+def test_finish_fallback_reservation_tolerates_cleanup_failure(tmp_path):
+    """A failed fallback readback still raises even if unlinking also fails."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    fd, reservation_path = tempfile.mkstemp(dir=tmp_path, suffix=".reserve")
+    with mock.patch.object(
+        oi, "_write_reservation_metadata", return_value=b"expected"
+    ), mock.patch(
+        "interpreter.core.core.os.unlink", side_effect=OSError("busy")
+    ):
+        with pytest.raises(OSError, match="not readable after creation"):
+            oi._finish_fallback_reservation(fd, reservation_path)
+
+
+def test_reserve_replacement_skips_existing_and_raced_candidates(tmp_path):
+    """Replacement reservations skip existing names and names taken after reservation."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    final = tmp_path / "chat__2025.json"
+    final.write_text("{}", encoding="utf-8")
+    occupied = tmp_path / "chat__2025_2.json"
+    occupied.write_text("{}", encoding="utf-8")
+    real_reserve = oi._reserve_conversation_path
+    raced = []
+
+    def reserve_then_create(candidate):
+        reserved = real_reserve(candidate)
+        if not raced:
+            raced.append(candidate)
+            Path(candidate).write_text("{}", encoding="utf-8")
+        return reserved
+
+    with mock.patch.object(
+        oi, "_reserve_conversation_path", side_effect=reserve_then_create
+    ):
+        destination, reservation = oi._reserve_replacement_conversation(str(final))
+    try:
+        assert destination.endswith("_4.json")
+        assert raced and raced[0].endswith("_3.json")
+    finally:
+        oi._release_owned_conversation_reservation(
+            reservation, oi._reservation_file_content(reservation)
+        )
+
+
+def test_reserve_replacement_fallback_truncates_generated_date(tmp_path):
+    """The short fallback date is truncated to the remaining filename budget."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    final = tmp_path / (("a" * 50) + ".json")
+    final.write_text("{}", encoding="utf-8")
+    with mock.patch.object(oi, "_conversation_filename_byte_budget", return_value=45):
+        destination, reservation = oi._reserve_replacement_conversation(str(final))
+    try:
+        assert os.path.basename(destination).startswith(".conversation")
+    finally:
+        oi._release_owned_conversation_reservation(
+            reservation, oi._reservation_file_content(reservation)
+        )
+
+
+def test_deferred_flush_reports_lost_reservation_and_legacy_release(tmp_path):
+    """Replay reports a lost reservation and supports legacy path-only reservations."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = mock.Mock()
+    path = tmp_path / "chat__2025.json"
+    path.write_text(json.dumps([]), encoding="utf-8")
+    oi.conversation_filename = path.name
+    oi.messages = [{"role": "user", "type": "message", "content": "new"}]
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(path))
+    key = _queue_deferred_save(oi, path)
+    with mock.patch.object(oi, "_reserve_conversation_path", return_value=None):
+        oi._flush_deferred_conversation_save(key, reservation_released=True)
+    assert key not in oi._deferred_conversation_saves
+    assert any(
+        "another writer" in call.args[0] for call in oi.display_message.call_args_list
+    )
+
+    oi.display_message = mock.Mock()
+    key = _queue_deferred_save(oi, path)
+    oi._reservation_content_after_acquire = lambda _reservation: None
+    released = []
+    real_release = oi._release_conversation_reservation
+    with mock.patch.object(
+        oi,
+        "_release_conversation_reservation",
+        side_effect=lambda p: (released.append(p), real_release(p))[1],
+    ):
+        oi._flush_deferred_conversation_save(key)
+    assert released
+
+
+def test_deferred_flush_survives_chmod_and_temp_cleanup_errors(tmp_path):
+    """Replay ignores chmod failures and cleans temp files after replace errors."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    path = tmp_path / "chat__2025.json"
+    path.write_text(json.dumps([]), encoding="utf-8")
+    oi.conversation_filename = path.name
+    oi.messages = [{"role": "user", "type": "message", "content": "new"}]
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(path))
+    key = _queue_deferred_save(oi, path)
+    with mock.patch("interpreter.core.core.os.chmod", side_effect=OSError("denied")):
+        oi._flush_deferred_conversation_save(key)
+    assert json.loads(path.read_text(encoding="utf-8")) == oi.messages
+
+    key = _queue_deferred_save(oi, path)
+    with mock.patch(
+        "interpreter.core.core.os.replace", side_effect=OSError("replace failed")
+    ), mock.patch(
+        "interpreter.core.core.os.unlink", side_effect=OSError("unlink failed")
+    ):
+        with pytest.raises(OSError, match="replace failed"):
+            oi._flush_deferred_conversation_save(key)
+    assert key not in oi._deferred_conversation_saves
+
+
+def test_manual_rename_reports_unsearchable_history_directory(tmp_path):
+    """Manual rename reports an inaccessible source directory instead of crashing."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.conversation_filename = "chat.json"
+    messages = []
+    oi.display_message = messages.append
+    with mock.patch(
+        "interpreter.core.core.require_traversable_directory",
+        side_effect=OSError("denied"),
+    ):
+        assert (
+            oi.rename_conversation_file_from_llm_title(manual_title="New title")
+            is False
+        )
+    assert any("Could not rename conversation file" in message for message in messages)
