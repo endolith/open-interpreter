@@ -1,4 +1,6 @@
 import os
+
+import pytest
 from unittest import mock
 
 from interpreter.core.computer.terminal.languages.java import (
@@ -325,13 +327,62 @@ def test_java_staging_directory_skips_bad_candidates_and_cleans_entries(monkeypa
 
 
 def test_java_staging_directory_falls_back_when_no_candidate_survives(monkeypatch):
-    """All skipped candidates still return a short mkstemp fallback directory."""
-    import tempfile
+    """Skipped candidates can still use a safe fallback temp directory."""
+    from types import SimpleNamespace as NS
+
     import interpreter.core.computer.terminal.languages.java as java_module
 
-    monkeypatch.setattr(java_module.os, "pathsep", "/")
+    monkeypatch.setattr(java_module.os, "pathsep", "|")
+    monkeypatch.setenv("TMPDIR", "bad|entry")
+    monkeypatch.delenv("TEMP", raising=False)
+    monkeypatch.delenv("TMP", raising=False)
+    monkeypatch.setattr(java_module.os, "getcwd", lambda: "also|unsafe")
+    cleaned = []
+    good = NS(
+        name="/safe/oi-java-fallback",
+        cleanup=lambda: cleaned.append(True),
+    )
+
+    def tempdir(*_args, dir=None, **_kwargs):
+        if dir is None:
+            return good
+        return NS(
+            name=os.path.join(dir, "bad|candidate"),
+            cleanup=lambda: cleaned.append(True),
+        )
+
+    monkeypatch.setattr(
+        java_module,
+        "tempfile",
+        NS(gettempdir=lambda: "temp|dir", TemporaryDirectory=tempdir),
+    )
     directory = java_module._create_java_staging_directory()
-    try:
-        assert os.path.basename(directory.name).startswith("oi-java-")
-    finally:
-        directory.cleanup()
+    assert directory is good
+    good.cleanup()
+
+
+def test_java_staging_directory_rejects_unsafe_fallback(monkeypatch):
+    """With no safe candidate or fallback path, staging fails with a clear error."""
+    from types import SimpleNamespace as NS
+
+    import interpreter.core.computer.terminal.languages.java as java_module
+
+    monkeypatch.setattr(java_module.os, "pathsep", "|")
+    monkeypatch.setenv("TMPDIR", "bad|entry")
+    monkeypatch.delenv("TEMP", raising=False)
+    monkeypatch.delenv("TMP", raising=False)
+    monkeypatch.setattr(java_module.os, "getcwd", lambda: "also|unsafe")
+    cleaned = []
+    monkeypatch.setattr(
+        java_module,
+        "tempfile",
+        NS(
+            gettempdir=lambda: "temp|dir",
+            TemporaryDirectory=lambda *_a, **_k: NS(
+                name="still|unsafe", cleanup=lambda: cleaned.append(True)
+            ),
+        ),
+    )
+    with pytest.raises(RuntimeError, match="single classpath entry"):
+        java_module._create_java_staging_directory()
+    assert cleaned

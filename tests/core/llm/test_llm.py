@@ -2463,7 +2463,7 @@ def test_ollama_metadata_deadline_is_shared_and_bounds_parsing():
     }
     seen_timeouts = []
 
-    def bounded(callback, timeout=None):
+    def bounded(callback, timeout=None, **_kwargs):
         seen_timeouts.append(timeout)
         return callback()
 
@@ -2516,9 +2516,16 @@ def test_ollama_metadata_deadline_covers_a_stalled_response_body():
 
     response.iter_content = stalled_body
 
+    # Keep the deadline from advancing until the worker has entered the body,
+    # so a busy runner cannot time out before the condition under test exists.
+    def monotonic():
+        return 100.0 if entered.is_set() else 0.0
+
     try:
         with mock.patch.object(
             llm_module, "OLLAMA_TITLE_METADATA_TIMEOUT", 0.05
+        ), mock.patch.object(
+            llm_module, "time", SimpleNamespace(monotonic=monotonic)
         ), mock.patch(
             "interpreter.core.llm.llm.requests.get", return_value=response
         ):
@@ -2537,7 +2544,7 @@ def test_load_ollama_timeout_preserves_limits_set_while_tags_pending():
     interp.computer.ai = SimpleNamespace(_warm_up_ollama=mock.Mock())
     llm = Llm(interp)
     llm.model = "ollama/llama3"
-    llm.api_base = "http://ollama:11434"
+    llm.api_base = "http://ollama-title-limits:11434"
 
     def slow_tags(url, **kwargs):
         llm.context_window = 111

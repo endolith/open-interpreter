@@ -24,6 +24,27 @@ from interpreter.core.computer.terminal.languages.subprocess_language import (
 )
 
 
+def _use_os_proxy(monkeypatch, *, name):
+    """Install a module-local os proxy so Windows tests never patch global os.name."""
+    import os as real_os
+    from types import SimpleNamespace
+
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    proxy = SimpleNamespace(
+        name=name,
+        environ=real_os.environ,
+        path=real_os.path,
+        get_blocking=lambda fd: True,
+        set_blocking=lambda fd, blocking: None,
+        dup=lambda fd: fd,
+        close=lambda fd: None,
+        write=lambda fd, data: len(data),
+    )
+    monkeypatch.setattr(subprocess_language, "os", proxy)
+    return subprocess_language, proxy
+
+
 def _language(start_cmd=("bash",)):
     """A SubprocessLanguage with a fake Popen and no real subprocess."""
     lang = SubprocessLanguage.__new__(SubprocessLanguage)
@@ -333,7 +354,8 @@ def test_write_submission_falls_back_when_blocking_state_probe_fails(monkeypatch
 
     monkeypatch.setattr(subprocess_language.os, "dup", lambda fd: fd)
     monkeypatch.setattr(subprocess_language.os, "close", lambda fd: None)
-    monkeypatch.setattr(subprocess_language.os, "get_blocking", observe_get_blocking)
+    monkeypatch.setattr(subprocess_language.os, "get_blocking", observe_get_blocking, raising=False)
+    monkeypatch.setattr(subprocess_language.os, "set_blocking", lambda fd, blocking: None, raising=False)
     assert lang._write_submission("code", SimpleNamespace(is_current=lambda: True)) is True
     assert observed == [7]
     assert stdin.writes == ["code\n"]
@@ -362,11 +384,12 @@ def test_write_submission_handles_partial_blocked_and_interrupted_writes(monkeyp
 
     monkeypatch.setattr(subprocess_language.os, "dup", lambda fd: fd)
     monkeypatch.setattr(subprocess_language.os, "close", lambda fd: None)
-    monkeypatch.setattr(subprocess_language.os, "get_blocking", lambda fd: True)
+    monkeypatch.setattr(subprocess_language.os, "get_blocking", lambda fd: True, raising=False)
     monkeypatch.setattr(
         subprocess_language.os,
         "set_blocking",
         lambda fd, blocking: blocking_calls.append((fd, blocking)),
+        raising=False,
     )
     monkeypatch.setattr(subprocess_language.os, "write", fake_write)
     monkeypatch.setattr(
@@ -400,11 +423,12 @@ def test_write_submission_revocation_and_incomplete_write(monkeypatch):
     blocking_calls = []
     monkeypatch.setattr(subprocess_language.os, "dup", lambda fd: fd)
     monkeypatch.setattr(subprocess_language.os, "close", lambda fd: None)
-    monkeypatch.setattr(subprocess_language.os, "get_blocking", lambda fd: True)
+    monkeypatch.setattr(subprocess_language.os, "get_blocking", lambda fd: True, raising=False)
     monkeypatch.setattr(
         subprocess_language.os,
         "set_blocking",
         lambda fd, blocking: blocking_calls.append((fd, blocking)),
+        raising=False,
     )
     monkeypatch.setattr(subprocess_language.os, "write", mock.Mock(return_value=1))
     assert lang._write_submission("code", SimpleNamespace(is_current=lambda: False)) is False
@@ -426,7 +450,7 @@ def test_write_submission_ignores_restore_blocking_failure(monkeypatch):
     lang.process = SimpleNamespace(stdin=stdin)
     monkeypatch.setattr(subprocess_language.os, "dup", lambda fd: fd)
     monkeypatch.setattr(subprocess_language.os, "close", lambda fd: None)
-    monkeypatch.setattr(subprocess_language.os, "get_blocking", lambda fd: True)
+    monkeypatch.setattr(subprocess_language.os, "get_blocking", lambda fd: True, raising=False)
     calls = []
 
     def set_blocking(fd, blocking):
@@ -434,7 +458,7 @@ def test_write_submission_ignores_restore_blocking_failure(monkeypatch):
         if blocking:
             raise OSError("descriptor closed")
 
-    monkeypatch.setattr(subprocess_language.os, "set_blocking", set_blocking)
+    monkeypatch.setattr(subprocess_language.os, "set_blocking", set_blocking, raising=False)
     monkeypatch.setattr(subprocess_language.os, "write", lambda fd, data: len(data))
     assert lang._write_submission("code", SimpleNamespace(is_current=lambda: True)) is True
     assert calls == [(7, False), (7, True)]
@@ -480,11 +504,12 @@ def test_write_submission_pins_pipe_descriptor_and_closes_own_copy(monkeypatch):
     monkeypatch.setattr(
         subprocess_language.os, "close", lambda fd: calls["close"].append(fd)
     )
-    monkeypatch.setattr(subprocess_language.os, "get_blocking", lambda fd: True)
+    monkeypatch.setattr(subprocess_language.os, "get_blocking", lambda fd: True, raising=False)
     monkeypatch.setattr(
         subprocess_language.os,
         "set_blocking",
         lambda fd, blocking: calls["blocking"].append((fd, blocking)),
+        raising=False,
     )
 
     def fake_write(fd, data):
@@ -528,8 +553,8 @@ def test_write_submission_activates_only_after_bytes_accepted(monkeypatch):
 
     monkeypatch.setattr(subprocess_language.os, "dup", lambda fd: 99)
     monkeypatch.setattr(subprocess_language.os, "close", lambda fd: None)
-    monkeypatch.setattr(subprocess_language.os, "get_blocking", lambda fd: True)
-    monkeypatch.setattr(subprocess_language.os, "set_blocking", lambda fd, b: None)
+    monkeypatch.setattr(subprocess_language.os, "get_blocking", lambda fd: True, raising=False)
+    monkeypatch.setattr(subprocess_language.os, "set_blocking", lambda fd, b: None, raising=False)
     monkeypatch.setattr(subprocess_language.os, "write", fake_write)
     waits = []
     monkeypatch.setattr(
@@ -614,12 +639,9 @@ def test_windows_zero_byte_write_waits_and_preserves_done(monkeypatch):
             return 0
         return len(payload)
 
-    monkeypatch.setattr(subprocess_language.os, "name", "nt")
-    monkeypatch.setattr(subprocess_language.os, "dup", lambda fd: 99)
-    monkeypatch.setattr(subprocess_language.os, "close", lambda fd: None)
-    monkeypatch.setattr(subprocess_language.os, "get_blocking", lambda fd: True)
-    monkeypatch.setattr(subprocess_language.os, "set_blocking", lambda fd, b: None)
-    monkeypatch.setattr(subprocess_language.os, "write", fake_write)
+    subprocess_language, proxy = _use_os_proxy(monkeypatch, name="nt")
+    proxy.dup = lambda fd: 99
+    proxy.write = fake_write
     waits = []
 
     def fake_wait(fd, timeout):
@@ -720,8 +742,8 @@ def test_write_submission_interrupt_after_partial_write_discards_process(monkeyp
 
     monkeypatch.setattr(subprocess_language.os, "dup", lambda fd: fd)
     monkeypatch.setattr(subprocess_language.os, "close", lambda fd: None)
-    monkeypatch.setattr(subprocess_language.os, "get_blocking", lambda fd: True)
-    monkeypatch.setattr(subprocess_language.os, "set_blocking", lambda fd, b: None)
+    monkeypatch.setattr(subprocess_language.os, "get_blocking", lambda fd: True, raising=False)
+    monkeypatch.setattr(subprocess_language.os, "set_blocking", lambda fd, b: None, raising=False)
     monkeypatch.setattr(subprocess_language.os, "write", fake_write)
 
     with pytest.raises(KeyboardInterrupt):
@@ -768,8 +790,8 @@ def test_write_submission_requires_stdin_and_survives_close_failure(monkeypatch)
     stdin = _Stdin()
     lang.process = SimpleNamespace(stdin=stdin)
     monkeypatch.setattr(subprocess_language.os, "dup", lambda fd: fd)
-    monkeypatch.setattr(subprocess_language.os, "get_blocking", lambda fd: True)
-    monkeypatch.setattr(subprocess_language.os, "set_blocking", lambda fd, flag: None)
+    monkeypatch.setattr(subprocess_language.os, "get_blocking", lambda fd: True, raising=False)
+    monkeypatch.setattr(subprocess_language.os, "set_blocking", lambda fd, flag: None, raising=False)
     monkeypatch.setattr(subprocess_language.os, "write", lambda fd, data: len(data))
     monkeypatch.setattr(
         subprocess_language.os,
@@ -793,12 +815,8 @@ def test_write_submission_zero_write_and_interrupted_retry(monkeypatch):
     lang.done.set()
     # Exercise the non-Windows incomplete-write branch even on Windows CI;
     # Windows treats zero-byte writes as a full pipe and retries until writable.
-    monkeypatch.setattr(subprocess_language.os, "name", "posix")
-    monkeypatch.setattr(subprocess_language.os, "dup", lambda fd: fd)
-    monkeypatch.setattr(subprocess_language.os, "get_blocking", lambda fd: True)
-    monkeypatch.setattr(subprocess_language.os, "set_blocking", lambda fd, flag: None)
-    monkeypatch.setattr(subprocess_language.os, "close", lambda fd: None)
-    monkeypatch.setattr(subprocess_language.os, "write", lambda fd, data: 0)
+    subprocess_language, proxy = _use_os_proxy(monkeypatch, name="posix")
+    proxy.write = lambda fd, data: 0
     with pytest.raises(OSError, match="Incomplete stdin write"):
         lang._write_submission("x", Admission(), clear_done=True)
     assert lang.done.is_set()
@@ -811,7 +829,7 @@ def test_write_submission_zero_write_and_interrupted_retry(monkeypatch):
             raise result
         return result
 
-    monkeypatch.setattr(subprocess_language.os, "write", flaky_write)
+    proxy.write = flaky_write
     assert lang._write_submission("x", Admission()) is True
 
 
@@ -829,8 +847,8 @@ def test_write_submission_returns_false_when_admission_revokes_midwrite(monkeypa
     lang = _language()
     lang.process = SimpleNamespace(stdin=stdin)
     monkeypatch.setattr(subprocess_language.os, "dup", lambda fd: fd)
-    monkeypatch.setattr(subprocess_language.os, "get_blocking", lambda fd: True)
-    monkeypatch.setattr(subprocess_language.os, "set_blocking", lambda fd, flag: None)
+    monkeypatch.setattr(subprocess_language.os, "get_blocking", lambda fd: True, raising=False)
+    monkeypatch.setattr(subprocess_language.os, "set_blocking", lambda fd, flag: None, raising=False)
     monkeypatch.setattr(subprocess_language.os, "close", lambda fd: None)
 
     def partial_write(fd, data):
@@ -845,7 +863,7 @@ def test_wait_writable_uses_select_without_poll(monkeypatch):
     """Platforms without poll() fall back to select() for writability waits."""
     from interpreter.core.computer.terminal.languages import subprocess_language
 
-    monkeypatch.setattr(subprocess_language.os, "name", "posix")
+    subprocess_language, _proxy = _use_os_proxy(monkeypatch, name="posix")
     monkeypatch.setattr(subprocess_language.select, "poll", None, raising=False)
     select = mock.Mock()
     monkeypatch.setattr(subprocess_language.select, "select", select)
@@ -916,11 +934,7 @@ def test_write_submission_retries_full_windows_pipe_without_losing_done(monkeypa
     lang.process = SimpleNamespace(stdin=stdin)
     written = []
 
-    monkeypatch.setattr(subprocess_language.os, "name", "nt")
-    monkeypatch.setattr(subprocess_language.os, "dup", lambda fd: fd)
-    monkeypatch.setattr(subprocess_language.os, "get_blocking", lambda fd: True)
-    monkeypatch.setattr(subprocess_language.os, "set_blocking", lambda fd, flag: None)
-    monkeypatch.setattr(subprocess_language.os, "close", lambda fd: None)
+    subprocess_language, proxy = _use_os_proxy(monkeypatch, name="nt")
     monkeypatch.setattr(subprocess_language.time, "sleep", lambda seconds: None)
 
     def write(fd, data):
@@ -929,7 +943,7 @@ def test_write_submission_retries_full_windows_pipe_without_losing_done(monkeypa
             raise OSError(subprocess_language.errno.EAGAIN, "full")
         return len(data)
 
-    monkeypatch.setattr(subprocess_language.os, "write", write)
+    proxy.write = write
     assert lang._write_submission("retry", Admission(), clear_done=True) is True
     assert len(written) == 2
     assert lang.done.is_set() is False
@@ -947,8 +961,8 @@ def test_write_submission_restores_done_on_interrupt_before_write(monkeypatch):
     lang.done.set()
     lang.process = SimpleNamespace(stdin=_Stdin())
     monkeypatch.setattr(subprocess_language.os, "dup", lambda fd: fd)
-    monkeypatch.setattr(subprocess_language.os, "get_blocking", lambda fd: True)
-    monkeypatch.setattr(subprocess_language.os, "set_blocking", lambda fd, flag: None)
+    monkeypatch.setattr(subprocess_language.os, "get_blocking", lambda fd: True, raising=False)
+    monkeypatch.setattr(subprocess_language.os, "set_blocking", lambda fd, flag: None, raising=False)
     monkeypatch.setattr(subprocess_language.os, "close", lambda fd: None)
     monkeypatch.setattr(
         subprocess_language.os,
