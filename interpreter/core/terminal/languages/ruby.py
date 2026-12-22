@@ -53,29 +53,95 @@ class Ruby(SubprocessLanguage):
         # the process is irb itself, so the base terminate() already stops it.
         self._launched_through_cmd = self.start_cmd != ["irb"]
 
-    def terminate(self):
-        """Stop irb, taking the cmd.exe wrapper's tree down on Windows.
+    def _snapshot_descendants(self):
+        """Return earlier background jobs, not the cmd-wrapped irb itself.
 
-        cmd.exe does not propagate termination to the program it launched, so
-        terminating the wrapper alone leaves irb alive holding the pipes.
-        taskkill /T ends the whole tree; the base implementation then reaps the
-        wrapper and closes the streams.
+        A blanket empty baseline made a later selective kill fall back to
+        ``taskkill /T``, which also killed background jobs started by earlier
+        blocks. Keep the interpreter chain out of the baseline while retaining
+        its other descendants so those jobs are protected.
         """
-        if self._launched_through_cmd and self.process and os.name == "nt":
+        if self._launched_through_cmd and os.name == "nt":
             try:
-                subprocess.run(
-                    [
-                        _taskkill_path(),
-                        "/T",
-                        "/F",
-                        "/PID",
-                        str(self.process.pid),
-                    ],
-                    capture_output=True,
-                    timeout=5,
-                )
+                import psutil
+
+                root = psutil.Process(self.process.pid)
+                direct_pids = {
+                    child.pid for child in root.children(recursive=False)
+                }
+                snapshot = {}
+                for child in root.children(recursive=True):
+                    if child.pid in direct_pids:
+                        continue
+                    try:
+                        cmdline = " ".join(str(part) for part in child.cmdline()).lower()
+                    except Exception:
+                        cmdline = ""
+                    if "irb" in cmdline:
+                        continue
+                    snapshot[child.pid] = child.create_time()
+                return snapshot
             except Exception:
-                pass
+                return None
+        return super()._snapshot_descendants()
+
+    def _taskkill_windows_tree(self):
+        """Stop the cmd wrapper tree and confirm its tracked descendants are gone."""
+        process = self.process
+        if process is None or process.poll() is not None:
+            return False
+        try:
+            import psutil
+
+            descendants = psutil.Process(process.pid).children(recursive=True)
+        except Exception:
+            return False
+        try:
+            result = subprocess.run(
+                [
+                    _taskkill_path(),
+                    "/T",
+                    "/F",
+                    "/PID",
+                    str(process.pid),
+                ],
+                capture_output=True,
+                timeout=5,
+            )
+        except Exception:
+            return False
+        if getattr(result, "returncode", 1) != 0:
+            return False
+        try:
+            process.wait(timeout=5)
+        except Exception:
+            pass
+        if process.poll() is None:
+            return False
+        if descendants:
+            try:
+                _gone, alive = psutil.wait_procs(descendants, timeout=2)
+            except Exception:
+                return False
+            if alive:
+                return False
+        return True
+
+    def _kill_process_group(self, preserve_pids=None):
+        """Stop the wrapper tree; selective kills use per-PID signaling."""
+        if self._launched_through_cmd and os.name == "nt" and self.process is not None:
+            if preserve_pids is None:
+                if self.process.poll() is None and self._taskkill_windows_tree():
+                    return True
+                if self.process.poll() is None:
+                    return super()._kill_process_group(preserve_pids=None)
+                return False
+            # A model kill must not use taskkill /T: earlier background jobs
+            # inside the wrapper tree are preserved by the selective path.
+        return super()._kill_process_group(preserve_pids=preserve_pids)
+
+    def terminate(self):
+        """Stop irb; the base teardown runs the Windows wrapper-tree hook."""
         super().terminate()
 
     def preprocess_code(self, code):

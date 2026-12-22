@@ -1,9 +1,12 @@
 import shutil
+from types import SimpleNamespace
 from unittest import mock
 
+import psutil
 import pytest
 
 from interpreter.core.terminal.languages.ruby import Ruby
+from interpreter.core.terminal.languages.subprocess_language import SubprocessLanguage
 
 
 def test_ruby_preprocess_code_wraps_in_begin_rescue():
@@ -119,14 +122,31 @@ def test_ruby_terminate_kills_the_cmd_wrapper_tree_on_windows(monkeypatch):
     """Killing cmd.exe alone leaves the batch-launched irb running.
 
     cmd.exe does not terminate the program it launched, so terminate() must
-    taskkill the tree before the base implementation reaps the wrapper.
+    taskkill the tree and verify both the wrapper and its tracked descendants
+    are gone before reporting success.
     """
     calls = []
+    exited = False
 
     def fake_run(argv, **kwargs):
         calls.append(argv)
         return mock.Mock(returncode=0)
 
+    def fake_poll():
+        return 0 if exited else None
+
+    def fake_wait(*args, **kwargs):
+        nonlocal exited
+        exited = True
+        return 0
+
+    child = SimpleNamespace(pid=555, create_time=lambda: 1.0)
+    monkeypatch.setattr(
+        psutil,
+        "Process",
+        lambda pid: SimpleNamespace(children=lambda recursive=False: [child]),
+    )
+    monkeypatch.setattr(psutil, "wait_procs", lambda procs, timeout=2: ([], []))
     monkeypatch.setattr(
         "interpreter.core.terminal.languages.ruby.subprocess.run", fake_run
     )
@@ -136,6 +156,8 @@ def test_ruby_terminate_kills_the_cmd_wrapper_tree_on_windows(monkeypatch):
     ruby.start_cmd = ["cmd.exe", "/d", "/c", r"C:\Ruby\bin\irb.cmd"]
     ruby._launched_through_cmd = True
     ruby.process = mock.Mock(pid=4321)
+    ruby.process.poll.side_effect = fake_poll
+    ruby.process.wait.side_effect = fake_wait
 
     ruby.terminate()
 
@@ -146,6 +168,80 @@ def test_ruby_terminate_kills_the_cmd_wrapper_tree_on_windows(monkeypatch):
         "/PID",
         "4321",
     ]
+
+
+def test_ruby_taskkill_requires_success_and_descendants_exited(monkeypatch):
+    """taskkill cannot report success from wrapper exit alone."""
+    child = SimpleNamespace(pid=555, create_time=lambda: 1.0)
+    monkeypatch.setattr(
+        psutil,
+        "Process",
+        lambda pid: SimpleNamespace(children=lambda recursive=False: [child]),
+    )
+    monkeypatch.setattr(
+        "interpreter.core.terminal.languages.ruby.subprocess.run",
+        lambda *args, **kwargs: mock.Mock(returncode=1),
+    )
+    ruby = Ruby()
+    ruby._launched_through_cmd = True
+    ruby.process = mock.Mock(pid=4321)
+    ruby.process.poll.return_value = None
+
+    assert ruby._taskkill_windows_tree() is False
+
+
+def test_ruby_snapshot_keeps_earlier_background_jobs(monkeypatch):
+    """The cmd-wrapped baseline protects earlier jobs but not the irb chain."""
+    class FakeChild:
+        def __init__(self, pid, cmdline, create_time=1.0):
+            self.pid = pid
+            self._cmdline = cmdline
+            self._create_time = create_time
+
+        def cmdline(self):
+            return self._cmdline
+
+        def create_time(self):
+            return self._create_time
+
+    irb = FakeChild(10, ["cmd.exe", "/c", "irb.cmd"])
+    job = FakeChild(20, ["sleep", "600"], create_time=2.0)
+    monkeypatch.setattr(
+        psutil,
+        "Process",
+        lambda pid: SimpleNamespace(
+            children=lambda recursive=False: [irb] if not recursive else [irb, job]
+        ),
+    )
+    monkeypatch.setattr("interpreter.core.terminal.languages.ruby.os.name", "nt")
+    ruby = Ruby()
+    ruby._launched_through_cmd = True
+    ruby.process = mock.Mock(pid=4321)
+
+    assert ruby._snapshot_descendants() == {20: 2.0}
+
+
+def test_ruby_selective_kill_honors_preserve_pids(monkeypatch):
+    """A model kill must not invoke taskkill /T over protected background jobs."""
+    calls = []
+    monkeypatch.setattr(
+        SubprocessLanguage,
+        "_kill_process_group",
+        lambda self, preserve_pids=None: calls.append(preserve_pids) or "base",
+    )
+    monkeypatch.setattr(
+        "interpreter.core.terminal.languages.ruby.subprocess.run",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("taskkill")),
+    )
+    monkeypatch.setattr("interpreter.core.terminal.languages.ruby.os.name", "nt")
+    ruby = Ruby()
+    ruby._launched_through_cmd = True
+    ruby.process = mock.Mock(pid=4321)
+
+    result = ruby._kill_process_group(preserve_pids={20: 2.0})
+
+    assert result == "base"
+    assert calls == [{20: 2.0}]
 
 
 def test_ruby_terminate_skips_taskkill_off_windows(monkeypatch):

@@ -181,7 +181,7 @@ print("__TOOLBOX_API_IMPORTED__")
         """
         return self._active_languages.get(language)
 
-    def run(self, language, code, stream=False, display=False):
+    def run(self, language, code, stream=False, display=False, check_in_interval=None):
         # Check if this is an apt install command
         if language == "bash" and code.strip().startswith("apt install"):
             package = code.split()[-1]
@@ -251,7 +251,10 @@ print("__TOOLBOX_API_IMPORTED__")
         if stream == False:
             # If stream == False, *pull* from _streaming_run.
             output_messages = []
-            for chunk in self._streaming_run(language, code, display=display):
+            run_kwargs = {"display": display}
+            if check_in_interval is not None:
+                run_kwargs["check_in_interval"] = check_in_interval
+            for chunk in self._streaming_run(language, code, **run_kwargs):
                 if chunk.get("format") != "active_line":
                     # Should we append this to the last message, or make a new one?
                     if (
@@ -266,11 +269,16 @@ print("__TOOLBOX_API_IMPORTED__")
 
         elif stream == True:
             # If stream == True, replace this with _streaming_run.
-            return self._streaming_run(language, code, display=display)
+            run_kwargs = {"display": display}
+            if check_in_interval is not None:
+                run_kwargs["check_in_interval"] = check_in_interval
+            return self._streaming_run(language, code, **run_kwargs)
 
-    def _streaming_run(self, language, code, display=False):
+    def _streaming_run(self, language, code, display=False, check_in_interval=None):
         start_time = time.time()
         _sync_active_line_detection_env(self.interpreter)
+        language_instance = None
+        language_generator = None
 
         if language not in self._active_languages:
             # Get the language. Pass in self.interpreter *if it takes a single argument>
@@ -296,8 +304,20 @@ print("__TOOLBOX_API_IMPORTED__")
         try:
             buffered_output = ""
             state_line = None
+            language_instance = self._active_languages[language]
+            try:
+                # Omitting check_in_interval keeps direct Terminal.run calls
+                # (including the /run endpoint) out of the model loop; chat
+                # execution passes the resolved default explicitly.
+                language_instance.check_in_interval = (
+                    0 if check_in_interval is None else check_in_interval
+                )
+            except Exception:
+                pass
+            self._active_execution_language = language_instance
+            language_generator = language_instance.run(code)
 
-            for chunk in self._active_languages[language].run(code):
+            for chunk in language_generator:
                 # self.format_to_recipient can format some messages as having a certain recipient.
                 # Here we add that to the LMC messages:
                 if chunk["type"] == "console" and chunk.get("format") == "output":
@@ -372,11 +392,25 @@ print("__TOOLBOX_API_IMPORTED__")
                     print(content, end="")
 
         except GeneratorExit:
+            # Keep the inner generator open until stop() has signaled the
+            # command; closing it first clears the language's active-run flag
+            # and turns stop() into a no-op.
             self.stop()
+            raise
+        finally:
+            if language_generator is not None:
+                close = getattr(language_generator, "close", None)
+                if callable(close):
+                    close()
+            if getattr(self, "_active_execution_language", None) is language_instance:
+                self._active_execution_language = None
 
     def stop(self):
-        for language in self._active_languages.values():
-            language.stop()
+        active = getattr(self, "_active_execution_language", None)
+        if active is not None:
+            stop = getattr(active, "stop", None)
+            if callable(stop):
+                stop()
 
     def terminate(self):
         for language_name in list(self._active_languages.keys()):
