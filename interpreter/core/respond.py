@@ -1,3 +1,4 @@
+import inspect
 import json
 import os
 import re
@@ -15,11 +16,25 @@ from .tools.file_edit import dry_run_edit, run_edit
 from .toolbox.web.web import WebToolboxError, ApiKeyError
 from .utils.prompt_choice import prompt_choice
 from .code_evaluation.evaluator import evaluate_code
+from .utils.check_in import normalize_check_in_interval
 
 # Deferred so interpreter construction does not pay litellm's ~4s import. Both
 # are hard dependencies of the generation path, never optional ones.
 litellm = lazy_import("litellm", optional=False)
 openai = lazy_import("openai", optional=False)
+
+
+def _run_accepts_check_in_interval(run_callable):
+    """Whether a terminal run method can accept the check-in interval keyword."""
+    try:
+        parameters = inspect.signature(run_callable).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        parameter.name == "check_in_interval"
+        or parameter.kind == inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters
+    )
 
 
 def _litellm_optional_api_exceptions():
@@ -1074,9 +1089,13 @@ def respond(interpreter):
                     break
 
                 # They may have edited the code! Grab it again
-                code = [m for m in interpreter.messages if m["type"] == "code"][-1][
-                    "content"
-                ]
+                code_message = [m for m in interpreter.messages if m["type"] == "code"][-1]
+                code = code_message["content"]
+                check_in_interval = code_message.get("check_in_interval")
+                if check_in_interval is None:
+                    # Chat execution opts in to the documented 120s default;
+                    # direct Terminal.run callers must opt in explicitly.
+                    check_in_interval = normalize_check_in_interval(None)
 
                 # don't let it import toolbox — we handle that!
                 if interpreter.toolbox.import_toolbox_api and language == "python":
@@ -1158,7 +1177,13 @@ def respond(interpreter):
 
                 ## ↓ CODE IS RUN HERE
 
-                for line in interpreter.terminal.run(language, code, stream=True):
+                run_kwargs = {"stream": True}
+                if (
+                    check_in_interval is not None
+                    and _run_accepts_check_in_interval(interpreter.terminal.run)
+                ):
+                    run_kwargs["check_in_interval"] = check_in_interval
+                for line in interpreter.terminal.run(language, code, **run_kwargs):
                     yield {"role": "computer", **line}
 
                 ## ↑ CODE IS RUN HERE
