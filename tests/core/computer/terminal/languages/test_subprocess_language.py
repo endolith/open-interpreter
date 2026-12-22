@@ -21,6 +21,38 @@ class EchoLanguage(SubprocessLanguage):
         return "##done##" in line
 
 
+def test_handle_stream_output_rejects_a_closed_fd_stream():
+    """A closed stream must not be polled or read through a possibly reused fd."""
+    import os
+    import threading
+
+    read_fd, write_fd = os.pipe()
+
+    class ClosedStream:
+        closed = True
+        encoding = "utf-8"
+
+        def fileno(self):
+            return read_fd
+
+    lang = EchoLanguage()
+    thread = threading.Thread(
+        target=lang.handle_stream_output,
+        args=(ClosedStream(), False),
+        daemon=True,
+    )
+    thread.start()
+    try:
+        os.write(write_fd, b"must stay unread\n")
+        thread.join(1)
+        assert not thread.is_alive()
+        assert lang.output_queue.empty()
+        assert os.read(read_fd, 100) == b"must stay unread\n"
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+
+
 def test_handle_stream_output_puts_console_chunks():
     """handle_stream_output() enqueues console output and signals completion at end markers."""
     lang = EchoLanguage()
