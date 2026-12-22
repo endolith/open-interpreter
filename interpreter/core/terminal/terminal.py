@@ -1,4 +1,5 @@
 import atexit
+import inspect
 import json
 import os
 import platform
@@ -7,6 +8,7 @@ import subprocess
 import getpass
 import weakref
 
+from ..utils import check_in
 from ..utils.recipient_utils import parse_for_recipient
 from .languages.applescript import AppleScript
 from .languages.bash import Bash
@@ -85,6 +87,8 @@ class Terminal:
         self.interpreter = interpreter
         self.languages = _default_terminal_languages()
         self._active_languages = {}
+        self._active_executions = {}
+        self._latest_execution_by_language = {}
 
     def sudo_install(self, package):
         try:
@@ -181,7 +185,7 @@ print("__TOOLBOX_API_IMPORTED__")
         """
         return self._active_languages.get(language)
 
-    def run(self, language, code, stream=False, display=False):
+    def run(self, language, code, stream=False, display=False, check_in_interval=None):
         # Check if this is an apt install command
         if language == "bash" and code.strip().startswith("apt install"):
             package = code.split()[-1]
@@ -251,7 +255,10 @@ print("__TOOLBOX_API_IMPORTED__")
         if stream == False:
             # If stream == False, *pull* from _streaming_run.
             output_messages = []
-            for chunk in self._streaming_run(language, code, display=display):
+            run_kwargs = {"display": display}
+            if check_in_interval is not None:
+                run_kwargs["check_in_interval"] = check_in_interval
+            for chunk in self._streaming_run(language, code, **run_kwargs):
                 if chunk.get("format") != "active_line":
                     # Should we append this to the last message, or make a new one?
                     if (
@@ -266,11 +273,17 @@ print("__TOOLBOX_API_IMPORTED__")
 
         elif stream == True:
             # If stream == True, replace this with _streaming_run.
-            return self._streaming_run(language, code, display=display)
+            run_kwargs = {"display": display}
+            if check_in_interval is not None:
+                run_kwargs["check_in_interval"] = check_in_interval
+            return self._streaming_run(language, code, **run_kwargs)
 
-    def _streaming_run(self, language, code, display=False):
+    def _streaming_run(self, language, code, display=False, check_in_interval=None):
         start_time = time.time()
         _sync_active_line_detection_env(self.interpreter)
+        language_instance = None
+        language_generator = None
+        execution_token = object()
 
         if language not in self._active_languages:
             # Get the language. Pass in self.interpreter *if it takes a single argument>
@@ -296,8 +309,36 @@ print("__TOOLBOX_API_IMPORTED__")
         try:
             buffered_output = ""
             state_line = None
+            language_instance = self._active_languages[language]
+            # Omitting check_in_interval keeps direct Terminal.run calls
+            # (including the /run endpoint) out of the model loop; chat
+            # execution passes the resolved default explicitly. Pass it per
+            # call when the runner supports that, so overlapping executions on
+            # one cached language instance cannot inherit each other's value.
+            resolved_interval = 0 if check_in_interval is None else check_in_interval
+            accepts_interval = False
+            try:
+                signature = inspect.signature(language_instance.run)
+                accepts_interval = "check_in_interval" in signature.parameters
+            except (TypeError, ValueError):
+                pass
+            if not accepts_interval:
+                try:
+                    language_instance.check_in_interval = resolved_interval
+                except Exception:
+                    pass
+            self._active_executions[execution_token] = language_instance
+            self._latest_execution_by_language[id(language_instance)] = (
+                execution_token
+            )
+            if accepts_interval:
+                language_generator = language_instance.run(
+                    code, check_in_interval=resolved_interval
+                )
+            else:
+                language_generator = language_instance.run(code)
 
-            for chunk in self._active_languages[language].run(code):
+            for chunk in language_generator:
                 # self.format_to_recipient can format some messages as having a certain recipient.
                 # Here we add that to the LMC messages:
                 if chunk["type"] == "console" and chunk.get("format") == "output":
@@ -313,11 +354,7 @@ print("__TOOLBOX_API_IMPORTED__")
 
                     # Sometimes, we want to hide the traceback to preserve tokens.
                     # (is this a good idea?)
-                    if "@@@HIDE_TRACEBACK@@@" in content:
-                        chunk["content"] = (
-                            "Stopping execution.\n\n"
-                            + content.split("@@@HIDE_TRACEBACK@@@")[-1].strip()
-                        )
+                    chunk["content"] = check_in.strip_hidden_traceback(content)
 
                     if language in _BUFFERED_CONSOLE_LANGUAGES:
                         if not buffered_output:
@@ -372,11 +409,44 @@ print("__TOOLBOX_API_IMPORTED__")
                     print(content, end="")
 
         except GeneratorExit:
-            self.stop()
+            # Keep the inner generator open until stop() has signaled the
+            # command; closing it first clears the language's active-run flag
+            # and turns stop() into a no-op. Only the current run for this
+            # language may stop it, not a stale wrapper whose replacement is
+            # running.
+            active = getattr(self, "_active_executions", {}).get(execution_token)
+            if (
+                active is not None
+                and getattr(self, "_latest_execution_by_language", {}).get(id(active))
+                is execution_token
+            ):
+                if len(self._active_executions) == 1:
+                    # Preserve the single-execution contract (and test seam)
+                    # where closing the wrapper delegates to Terminal.stop().
+                    self.stop()
+                else:
+                    stop = getattr(active, "stop", None)
+                    if callable(stop):
+                        stop()
+            raise
+        finally:
+            if language_generator is not None:
+                close = getattr(language_generator, "close", None)
+                if callable(close):
+                    close()
+            active = getattr(self, "_active_executions", {}).pop(execution_token, None)
+            if (
+                active is not None
+                and getattr(self, "_latest_execution_by_language", {}).get(id(active))
+                is execution_token
+            ):
+                self._latest_execution_by_language.pop(id(active), None)
 
     def stop(self):
-        for language in self._active_languages.values():
-            language.stop()
+        for active in list(getattr(self, "_active_executions", {}).values()):
+            stop = getattr(active, "stop", None)
+            if callable(stop):
+                stop()
 
     def terminate(self):
         for language_name in list(self._active_languages.keys()):
