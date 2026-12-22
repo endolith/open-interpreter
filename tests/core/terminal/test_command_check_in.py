@@ -1,0 +1,1321 @@
+"""Tests for model-owned long-running command check-ins (#401)."""
+
+import os
+import shlex
+import threading
+import time
+from types import SimpleNamespace
+
+import psutil
+import pytest
+
+from interpreter.core.terminal.languages.bash import Bash
+from interpreter.core.terminal.languages.resolve_bash import resolve_bash_executable
+from interpreter.core.terminal.terminal import Terminal
+from interpreter.core.utils import check_in
+
+
+def _interpreter():
+    return SimpleNamespace(
+        messages=[{"role": "user", "type": "message", "content": "run it"}],
+        llm=SimpleNamespace(model="local/test", sanitize_secrets="auto"),
+        toolbox=SimpleNamespace(
+            import_toolbox_api=False,
+            _has_imported_toolbox_api=False,
+            import_skills=False,
+            _has_imported_skills=False,
+            verbose=False,
+        ),
+    )
+
+
+@pytest.fixture
+def fast_check_in(monkeypatch):
+    """Lower clamping so tests can exercise real intervals in a fraction of a second."""
+    monkeypatch.setattr(check_in, "MIN_CHECK_IN_INTERVAL", 0.05)
+
+
+@pytest.fixture
+def live_bash():
+    """Skip live-Bash tests when no Bash executable is available."""
+    try:
+        resolve_bash_executable()
+    except (FileNotFoundError, OSError) as exc:
+        pytest.skip(f"Bash executable unavailable: {exc}")
+
+
+def test_normalize_check_in_interval_defaults_disables_and_clamps():
+    """Missing/invalid means the 120s default; non-positive disables; extremes clamp."""
+    assert check_in.normalize_check_in_interval(None) == 120.0
+    assert check_in.normalize_check_in_interval("not-a-number") == 120.0
+    assert check_in.normalize_check_in_interval(0) == 0.0
+    assert check_in.normalize_check_in_interval(-10) == 0.0
+    assert check_in.normalize_check_in_interval("60") == 60.0
+    assert check_in.normalize_check_in_interval(1) == check_in.MIN_CHECK_IN_INTERVAL
+    assert check_in.normalize_check_in_interval(10**9) == check_in.MAX_CHECK_IN_INTERVAL
+    assert check_in.normalize_check_in_interval(10**400) == 120.0
+
+
+def test_normalize_check_in_override_ignores_non_positive_and_clamps():
+    """Finite overrides clamp; non-positive values disable future check-ins."""
+    assert check_in.normalize_check_in_override(None) is None
+    assert check_in.normalize_check_in_override(True) is None
+    assert check_in.normalize_check_in_override("bad") is None
+    assert check_in.normalize_check_in_override(0) == 0.0
+    assert check_in.normalize_check_in_override(-5) == 0.0
+    assert check_in.normalize_check_in_override(1) == check_in.MIN_CHECK_IN_INTERVAL
+    assert check_in.normalize_check_in_override(10**9) == check_in.MAX_CHECK_IN_INTERVAL
+    assert check_in.normalize_check_in_override(10**400) is None
+
+
+def test_parse_check_in_response_tags_json_and_malformed_fallback():
+    """Tagged wait/kill/interval parse; malformed or unknown input is a safe wait."""
+    assert check_in.parse_check_in_response(
+        "<check_in><decision>wait</decision><interval>300</interval></check_in>"
+    ) == ("wait", 300.0)
+    assert check_in.parse_check_in_response("<decision>KILL</decision>") == (
+        "kill",
+        None,
+    )
+    assert check_in.parse_check_in_response('{"decision": "wait", "interval": 45}') == (
+        "wait",
+        45,
+    )
+    assert check_in.parse_check_in_response("I think it is stuck") == ("wait", None)
+    assert check_in.parse_check_in_response("") == ("wait", None)
+    assert check_in.parse_check_in_response(
+        "prose <decision>kill</decision> more prose"
+    ) == ("wait", None)
+    assert check_in.parse_check_in_response(
+        "<check_in><decision>kill</decision> trailing</check_in>"
+    ) == ("wait", None)
+
+
+def test_terminal_passes_interval_attribute_to_language(fast_check_in):
+    """Terminal.run sets check_in_interval on the live language instance."""
+    seen = {}
+
+    class FakeLanguage:
+        name = "fake"
+
+        def __init__(self):
+            pass
+
+        def run(self, code):
+            seen["interval"] = self.check_in_interval
+            yield {"type": "console", "format": "output", "content": "ok"}
+
+    terminal = Terminal(_interpreter())
+    terminal.languages = [FakeLanguage]
+    output = terminal.run("fake", "ping", stream=False, check_in_interval=17)
+
+    assert seen["interval"] == 17
+    assert output == [{"type": "console", "format": "output", "content": "ok"}]
+
+
+def test_terminal_run_without_interval_disables_check_ins():
+    """Direct Terminal.run callers must opt in explicitly; omission disables check-ins."""
+    seen = {}
+
+    class FakeLanguage:
+        name = "fake"
+
+        def __init__(self):
+            pass
+
+        def run(self, code):
+            seen["interval"] = self.check_in_interval
+            yield {"type": "console", "format": "output", "content": "ok"}
+
+    terminal = Terminal(_interpreter())
+    terminal.languages = [FakeLanguage]
+    terminal.run("fake", "ping", stream=False)
+
+    assert seen["interval"] == 0
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Bash check-ins require the POSIX control channel")
+def test_bash_check_in_waits_and_appends_bounded_log(
+    fast_check_in, monkeypatch, live_bash
+):
+    """A wait decision is non-destructive, yields a live chunk, and logs in the result."""
+    monkeypatch.setattr(
+        check_in,
+        "complete_side_channel",
+        lambda interpreter, messages: "<check_in><decision>wait</decision><interval>0.2</interval></check_in>",
+    )
+    language = Bash()
+    language.interpreter = _interpreter()
+    language.check_in_interval = 0.15
+
+    try:
+        chunks = list(language.run("echo START; sleep 0.5; echo DONE"))
+    finally:
+        language.terminate()
+
+    assert any(c.get("format") == "check_in" for c in chunks)
+    assert any(isinstance(c.get("content"), str) and "DONE" in c.get("content") for c in chunks)
+    assert any(isinstance(c.get("content"), str) and "[Check-ins]" in c.get("content") for c in chunks)
+
+
+def _pid_running(pid):
+    """Whether pid exists and is not merely a zombie (reaped or not)."""
+    try:
+        process = psutil.Process(pid)
+        return process.is_running() and process.status() != psutil.STATUS_ZOMBIE
+    except psutil.NoSuchProcess:
+        return False
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Bash check-ins require the POSIX control channel")
+def test_bash_check_in_kill_terminates_command_and_starts_fresh_session(
+    fast_check_in, monkeypatch, tmp_path, live_bash
+):
+    """A kill decision terminates the shell and its recorded descendant."""
+    monkeypatch.setattr(
+        check_in,
+        "complete_side_channel",
+        lambda interpreter, messages: "<check_in><decision>kill</decision></check_in>",
+    )
+    language = Bash()
+    language.interpreter = _interpreter()
+    language.check_in_interval = 0.15
+    pid_file = tmp_path / "descendant.pid"
+    command = (
+        "echo START; sleep 30 & echo $! > "
+        + shlex.quote(str(pid_file))
+        + "; wait; echo NEVER"
+    )
+
+    descendant_pid = None
+    try:
+        started = time.monotonic()
+        chunks = list(language.run(command))
+        elapsed = time.monotonic() - started
+        assert elapsed < 5
+        assert pid_file.exists()
+        descendant_pid = int(pid_file.read_text().strip())
+        assert not any(isinstance(c.get("content"), str) and "NEVER" in c.get("content") for c in chunks)
+        assert any(
+            isinstance(c.get("content"), str) and "Command killed by the model check-in" in c.get("content")
+            for c in chunks
+        )
+        assert any(
+            isinstance(c.get("content"), str) and "The next command starts a fresh bash session" in c.get("content")
+            for c in chunks
+        )
+        deadline = time.monotonic() + 2
+        while _pid_running(descendant_pid) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not _pid_running(descendant_pid), "descendant survived the kill"
+
+        next_chunks = list(language.run("echo AGAIN"))
+    finally:
+        if descendant_pid is not None:
+            try:
+                if _pid_running(descendant_pid):
+                    psutil.Process(descendant_pid).kill()
+            except Exception:
+                pass
+        language.terminate()
+
+    assert any(isinstance(c.get("content"), str) and "AGAIN" in c.get("content") for c in next_chunks)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Bash check-ins require the POSIX control channel")
+def test_bash_check_in_side_channel_failure_defaults_to_wait(
+    fast_check_in, monkeypatch, live_bash
+):
+    """A side-channel exception logs the failure and never kills the command."""
+
+    def boom(interpreter, messages):
+        raise RuntimeError("provider down")
+
+    monkeypatch.setattr(check_in, "complete_side_channel", boom)
+    language = Bash()
+    language.interpreter = _interpreter()
+    language.check_in_interval = 0.15
+
+    try:
+        chunks = list(language.run("echo START; sleep 0.4; echo DONE"))
+    finally:
+        language.terminate()
+
+    assert any(isinstance(c.get("content"), str) and "DONE" in c.get("content") for c in chunks)
+    assert any(
+        isinstance(c.get("content"), str) and "check-in failed (RuntimeError); waiting" in c.get("content")
+        for c in chunks
+    )
+    assert any(
+        isinstance(c.get("content"), str) and "failed (RuntimeError), waited" in c.get("content") for c in chunks
+    )
+    assert not any(
+        isinstance(c.get("content"), str) and "Command killed by the model check-in" in c.get("content") for c in chunks
+    )
+
+
+def test_format_check_in_log_keeps_only_bounded_tail():
+    """The permanent log omits earlier entries when more than the cap occurred."""
+    entries = [f"- at {i}s: wait" for i in range(25)]
+    text = check_in.format_check_in_log(entries[-check_in.MAX_CHECK_IN_LOG_ENTRIES :], 25)
+    assert "5 earlier check-in(s) omitted" in text
+    assert "- at 24s: wait" in text
+    assert "- at 0s: wait" not in text
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Bash check-ins require the POSIX control channel")
+def test_stop_leaves_an_idle_persistent_session_alive(
+    fast_check_in, live_bash
+):
+    """Terminal.stop/cancel must not kill an idle shell or lose its state."""
+    language = Bash()
+    language.interpreter = _interpreter()
+    language.check_in_interval = 0
+
+    try:
+        list(language.run("STATE_VALUE=preserved"))
+        language.stop()
+        chunks = list(language.run("echo $STATE_VALUE"))
+    finally:
+        language.terminate()
+
+    assert any(
+        isinstance(c.get("content"), str) and "preserved" in c.get("content")
+        for c in chunks
+    )
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Bash check-ins require the POSIX control channel")
+def test_check_in_excludes_user_recipient_output_and_history(
+    fast_check_in, monkeypatch, live_bash
+):
+    """Recipient-addressed text must not leave the interpreter via check-in."""
+    captured = []
+
+    def fake_side_channel(interpreter, messages):
+        captured.append(messages)
+        return "<check_in><decision>wait</decision><interval>0.2</interval></check_in>"
+
+    monkeypatch.setattr(check_in, "complete_side_channel", fake_side_channel)
+    secret = "user-only-secret"
+    escaped = "".join(f"\\x{ord(ch):02x}" for ch in secret)
+    command = (
+        "printf '@@@RECIPIENT:user@@@CONTENT:'; "
+        f"printf '{escaped}'; "
+        "printf '@@@END\\n'; sleep 0.35; echo visible"
+    )
+    interpreter = _interpreter()
+    interpreter.messages.append(
+        {
+            "role": "assistant",
+            "type": "message",
+            "recipient": "user",
+            "content": "history-user-only-secret",
+        }
+    )
+    language = Bash()
+    language.interpreter = interpreter
+    language.check_in_interval = 0.15
+
+    try:
+        list(language.run(command))
+    finally:
+        language.terminate()
+
+    assert captured
+    serialized = repr(captured)
+    assert secret not in serialized
+    assert "history-user-only-secret" not in serialized
+    assert "visible" in serialized
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Bash check-ins require the POSIX control channel")
+def test_check_in_redacts_queued_output_before_tail_bound(
+    fast_check_in, monkeypatch, live_bash
+):
+    """A long assignment is classified before the queued-output tail drops its prefix."""
+    captured = []
+
+    def fake_side_channel(interpreter, messages):
+        captured.append(messages)
+        return "<check_in><decision>wait</decision><interval>0.2</interval></check_in>"
+
+    monkeypatch.setattr(check_in, "complete_side_channel", fake_side_channel)
+    interpreter = _interpreter()
+    interpreter.llm.model = "openai/gpt-4o"
+    command = "printf 'API_KEY='; printf 'x%.0s' {1..5000}; echo; sleep 1.5"
+    language = Bash()
+    language.interpreter = interpreter
+    language.check_in_interval = 0.15
+    try:
+        list(language.run(command))
+    finally:
+        language.terminate()
+
+    assert captured
+    serialized = repr(captured)
+    assert "x" * 100 not in serialized
+    assert "API_KEY=[REDACTED]" in serialized
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Bash check-ins require the POSIX control channel")
+def test_check_in_redacts_split_pending_output_before_tail_bound(
+    fast_check_in, monkeypatch, live_bash
+):
+    """A value split across pending chunks is redacted as one complete value."""
+    captured = []
+
+    def fake_side_channel(interpreter, messages):
+        captured.append(messages)
+        return "<check_in><decision>wait</decision><interval>0.2</interval></check_in>"
+
+    monkeypatch.setattr(check_in, "complete_side_channel", fake_side_channel)
+    interpreter = _interpreter()
+    interpreter.llm.model = "openai/gpt-4o"
+    command = (
+        "printf 'API_KEY='; printf 'x%.0s' {1..3000}; sleep 0.25; "
+        "printf 'y%.0s' {1..3000}; sleep 0.5"
+    )
+    language = Bash()
+    language.interpreter = interpreter
+    language.check_in_interval = 0.15
+    try:
+        list(language.run(command))
+    finally:
+        language.terminate()
+
+    assert captured
+    serialized = repr(captured)
+    assert "x" * 100 not in serialized
+    assert "y" * 100 not in serialized
+    assert "API_KEY=[REDACTED]" in serialized
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Bash check-ins require the POSIX control channel")
+def test_check_in_redacts_each_pending_stream_before_joining(
+    fast_check_in, monkeypatch, live_bash
+):
+    """A pending stdout prefix must not hide a stderr assignment from redaction."""
+    captured = []
+
+    def fake_side_channel(interpreter, messages):
+        captured.append(messages)
+        return "<check_in><decision>wait</decision><interval>0.2</interval></check_in>"
+
+    monkeypatch.setattr(check_in, "complete_side_channel", fake_side_channel)
+    interpreter = _interpreter()
+    interpreter.llm.model = "openai/gpt-4o"
+    language = Bash()
+    language.interpreter = interpreter
+    language.check_in_interval = 0.15
+    command = (
+        "printf 'progress: '; "
+        "printf 'APP_CLIENT_ID=example-' >&2; "
+        "printf 'private-client' >&2; "
+        "sleep 0.6"
+    )
+    try:
+        list(language.run(command))
+    finally:
+        language.terminate()
+
+    assert captured
+    serialized = repr(captured)
+    assert "example-private-client" not in serialized
+    assert "APP_CLIENT_ID=[REDACTED]" in serialized
+
+
+def test_check_in_redaction_failure_fails_closed(monkeypatch):
+    """A required sanitizer failure produces a wait error, never raw context."""
+    def broken_redaction(interpreter, text):
+        raise RuntimeError("sanitizer unavailable")
+
+    monkeypatch.setattr(check_in, "_redact_for_interpreter", broken_redaction)
+    result = check_in.request_check_in(
+        _interpreter(),
+        command="echo secret",
+        language="bash",
+        output_since_last="secret output",
+        output_truncated=False,
+        elapsed=10,
+        silent=5,
+        metrics={},
+        check_number=1,
+    )
+    assert result["decision"] == "wait"
+    assert result["error"] == "RuntimeError"
+
+
+def test_terminal_stale_stream_cleanup_does_not_stop_or_clear_replacement():
+    """Draining or closing old streams must leave the replacement run tracked."""
+    class FakeLanguage:
+        name = "fake"
+
+        def __init__(self):
+            self.stop_calls = 0
+
+        def run(self, code):
+            yield {"type": "console", "format": "output", "content": f"start {code}"}
+            yield {"type": "console", "format": "output", "content": f"done {code}"}
+
+        def stop(self):
+            self.stop_calls += 1
+
+    terminal = Terminal(_interpreter())
+    language = FakeLanguage()
+    terminal._active_languages["fake"] = language
+
+    old_gen = terminal._streaming_run("fake", "old")
+    next(old_gen)
+    new_gen = terminal._streaming_run("fake", "new")
+    next(new_gen)
+
+    # Draining the stale stream must not clear ownership of the new run.
+    list(old_gen)
+    assert language in terminal._active_executions.values()
+    assert language.stop_calls == 0
+    terminal.stop()
+    assert language.stop_calls == 1
+
+    # Closing a stale suspended stream must not call stop at all.
+    old_close = terminal._streaming_run("fake", "old2")
+    next(old_close)
+    new_close = terminal._streaming_run("fake", "new2")
+    next(new_close)
+    old_close.close()
+    assert language in terminal._active_executions.values()
+    assert language.stop_calls == 1
+    new_close.close()
+
+
+def test_terminal_stop_only_targets_active_execution():
+    """Terminal.stop does not visit and stop unrelated idle language adapters."""
+    stopped = []
+
+    class FakeLanguage:
+        name = "fake"
+
+        def stop(self):
+            stopped.append(self.name)
+
+    terminal = Terminal(_interpreter())
+    first = FakeLanguage()
+    second = FakeLanguage()
+    second.name = "other"
+    terminal._active_languages = {"fake": first, "other": second}
+    terminal._active_executions = {object(): first}
+    terminal.stop()
+    assert stopped == ["fake"]
+
+
+def test_terminal_stop_interrupts_older_stream_after_other_language_finishes():
+    """A still-running language remains stoppable after another language finishes."""
+    class FakeLanguage:
+        def __init__(self, name):
+            self.name = name
+            self.stop_calls = 0
+
+        def run(self, code):
+            yield {"type": "console", "format": "output", "content": f"start {code}"}
+
+        def stop(self):
+            self.stop_calls += 1
+
+    terminal = Terminal(_interpreter())
+    python = FakeLanguage("python")
+    bash = FakeLanguage("bash")
+    terminal._active_languages = {"python": python, "bash": bash}
+
+    old_python = terminal._streaming_run("python", "hang")
+    next(old_python)
+    other = terminal._streaming_run("bash", "quick")
+    list(other)
+
+    assert python.stop_calls == 0
+    assert bash.stop_calls == 0
+    terminal.stop()
+    assert python.stop_calls == 1
+    old_python.close()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Bash check-ins require the POSIX control channel")
+def test_bash_kill_refused_when_earlier_background_job_would_lose_pipes(
+    fast_check_in, monkeypatch, tmp_path, live_bash
+):
+    """A kill that would close preserved jobs' output pipes is refused."""
+    monkeypatch.setattr(
+        check_in,
+        "complete_side_channel",
+        lambda interpreter, messages: "<check_in><decision>kill</decision></check_in>",
+    )
+    language = Bash()
+    language.interpreter = _interpreter()
+    pid_file = tmp_path / "background.pid"
+    wrote_file = tmp_path / "background.wrote"
+    background_pid = None
+    try:
+        language.check_in_interval = 0
+        command = (
+            f"(sleep 0.4; echo alive > {shlex.quote(str(wrote_file))}; "
+            f"exec sleep 30) & echo $! > {shlex.quote(str(pid_file))}"
+        )
+        list(language.run(command))
+        background_pid = int(pid_file.read_text().strip())
+        assert _pid_running(background_pid)
+
+        language.check_in_interval = 0.15
+        chunks = list(language.run("echo START; sleep 1.0; echo DONE"))
+
+        assert any(
+            isinstance(c.get("content"), str)
+            and "kill skipped: preserving earlier background jobs would close "
+            "their output pipes" in c.get("content")
+            for c in chunks
+        )
+        assert not any(
+            isinstance(c.get("content"), str)
+            and "Command killed by the model check-in" in c.get("content")
+            for c in chunks
+        )
+        assert _pid_running(background_pid), "earlier background job was killed"
+        assert wrote_file.read_text().strip() == "alive"
+    finally:
+        if background_pid is not None:
+            try:
+                if _pid_running(background_pid):
+                    psutil.Process(background_pid).kill()
+            except Exception:
+                pass
+        language.terminate()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Bash check-ins require the POSIX control channel")
+def test_bash_keyboard_interrupt_stops_running_command(live_bash):
+    """Ctrl+C unwinding through the isolated-session runner must stop the shell."""
+    language = Bash()
+    language.interpreter = _interpreter()
+    language.check_in_interval = 0
+    try:
+        generator = language.run("echo START; sleep 30")
+        next(generator)
+        old_process = language.process
+        with pytest.raises(KeyboardInterrupt):
+            generator.throw(KeyboardInterrupt)
+        assert old_process.poll() is not None, "interrupted shell kept running"
+        chunks = list(language.run("echo AFTER"))
+        assert any(
+            isinstance(c.get("content"), str) and "AFTER" in c.get("content")
+            for c in chunks
+        )
+    finally:
+        language.terminate()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Bash check-ins require the POSIX control channel")
+def test_generator_close_stops_running_command(live_bash):
+    """Closing a language generator stops its command before clearing active state."""
+    language = Bash()
+    language.interpreter = _interpreter()
+    language.check_in_interval = 0
+    try:
+        generator = language.run("echo START; sleep 30")
+        next(generator)
+        old_process = language.process
+        generator.close()
+        assert old_process.poll() is not None, "closed generator left the shell running"
+        assert language._active_run is False
+        chunks = list(language.run("echo AFTER"))
+        assert any(
+            isinstance(c.get("content"), str) and "AFTER" in c.get("content")
+            for c in chunks
+        )
+    finally:
+        language.terminate()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Bash check-ins require the POSIX control channel")
+def test_generator_close_after_block_completion_preserves_session(live_bash):
+    """Closing a stream that still has completed output must keep shell state."""
+    language = Bash()
+    language.interpreter = _interpreter()
+    language.check_in_interval = 0
+    try:
+        generator = language.run(
+            "STATE_VALUE=kept; echo FIRST; echo SECOND; echo THIRD"
+        )
+        next(generator)
+        deadline = time.monotonic() + 5
+        while not language.done.is_set() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert language.done.is_set(), "command did not complete before close"
+        old_process = language.process
+        generator.close()
+        assert language.process is old_process
+        assert old_process.poll() is None, "closing completed stream killed the shell"
+        chunks = list(language.run("echo $STATE_VALUE"))
+        assert any(
+            isinstance(c.get("content"), str) and "kept" in c.get("content")
+            for c in chunks
+        )
+    finally:
+        language.terminate()
+
+
+def test_terminal_stream_close_stops_language_before_closing_generator():
+    """The display wrapper must stop the command while its generator is still open."""
+    from interpreter.core.terminal.terminal import Terminal
+
+    class FakeLanguage:
+        name = "fake"
+
+        def __init__(self):
+            self.active = False
+            self.stopped_while_active = None
+
+        def run(self, code):
+            self.active = True
+            try:
+                yield {"type": "console", "format": "output", "content": "working"}
+                yield {"type": "console", "format": "output", "content": "done"}
+            finally:
+                self.active = False
+
+        def stop(self):
+            self.stopped_while_active = self.active
+
+    terminal = Terminal(_interpreter())
+    language = FakeLanguage()
+    terminal._active_languages["fake"] = language
+    generator = terminal._streaming_run("fake", "code")
+    next(generator)
+    generator.close()
+
+    assert language.stopped_while_active is True
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Bash check-ins require the POSIX control channel")
+def test_check_in_excludes_long_recipient_frame_before_pending_truncation(
+    fast_check_in, monkeypatch, live_bash
+):
+    """A newline-less user frame longer than the pending tail must not leak its tail."""
+    captured = []
+
+    def fake_side_channel(interpreter, messages):
+        captured.append(messages)
+        return "<check_in><decision>wait</decision><interval>0.2</interval></check_in>"
+
+    monkeypatch.setattr(check_in, "complete_side_channel", fake_side_channel)
+    command = (
+        "printf '@@@RECIPIENT:user@@@CONTENT:'; "
+        "printf 'S%.0s' {1..5000}; "
+        "printf '@@@END\\n'; sleep 0.4"
+    )
+    language = Bash()
+    language.interpreter = _interpreter()
+    language.check_in_interval = 0.15
+    try:
+        list(language.run(command))
+    finally:
+        language.terminate()
+
+    assert captured
+    assert "S" * 100 not in repr(captured)
+
+
+def test_side_channel_total_deadline_expires_during_blocking_read(monkeypatch):
+    """A stalled provider iterator raises TimeoutError at the total deadline."""
+    import litellm
+
+    seen_params = {}
+
+    def fake_completion(**kwargs):
+        seen_params.update(kwargs)
+
+        def slow_stream():
+            time.sleep(2)
+            yield {"model": "local/test", "choices": [{"delta": {"content": "late"}}]}
+
+        return slow_stream()
+
+    monkeypatch.setattr(litellm, "completion", fake_completion)
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        check_in.complete_side_channel(_interpreter(), [], timeout=0.1)
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 1.0
+    assert seen_params["timeout"] == 0.1
+    assert seen_params["max_retries"] == 0
+
+
+def test_kill_containment_false_when_enumeration_fails(monkeypatch, live_bash):
+    """An unreadable process tree must not report confirmed containment."""
+    import interpreter.core.terminal.languages.subprocess_language as subprocess_language
+
+    language = Bash()
+    language.interpreter = _interpreter()
+    language.check_in_interval = 0
+    try:
+        list(language.run("echo READY"))
+        language._active_run = True
+
+        def broken_process(*args, **kwargs):
+            raise RuntimeError("no psutil process data")
+
+        monkeypatch.setattr(psutil, "Process", broken_process)
+        assert language._kill_process_group(preserve_pids={}) is False
+    finally:
+        monkeypatch.undo()
+        language.terminate()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Bash check-ins require the POSIX control channel")
+def test_kill_skips_when_block_baseline_unavailable(
+    fast_check_in, monkeypatch, live_bash
+):
+    """An unavailable baseline must not fall back to killing earlier background jobs."""
+    monkeypatch.setattr(
+        check_in,
+        "complete_side_channel",
+        lambda interpreter, messages: "<check_in><decision>kill</decision></check_in>",
+    )
+    language = Bash()
+    language.interpreter = _interpreter()
+    language.check_in_interval = 0.15
+    monkeypatch.setattr(language, "_snapshot_descendants", lambda: None)
+    try:
+        chunks = list(language.run("echo START; sleep 0.4; echo DONE"))
+    finally:
+        language.terminate()
+
+    assert any(isinstance(c.get("content"), str) and "DONE" in c.get("content") for c in chunks)
+    assert any(
+        isinstance(c.get("content"), str) and "kill skipped" in c.get("content")
+        for c in chunks
+    )
+    assert not any(
+        isinstance(c.get("content"), str) and "Command killed by the model check-in" in c.get("content")
+        for c in chunks
+    )
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Bash check-ins require the POSIX control channel")
+def test_kill_waits_when_pipe_bytes_are_pending(
+    fast_check_in, monkeypatch, live_bash
+):
+    """Unread bytes in OS pipes count as activity and prevent a kill."""
+    monkeypatch.setattr(
+        check_in,
+        "complete_side_channel",
+        lambda interpreter, messages: "<check_in><decision>kill</decision></check_in>",
+    )
+    language = Bash()
+    language.interpreter = _interpreter()
+    language.check_in_interval = 0.15
+    monkeypatch.setattr(language, "_has_pending_pipe_output", lambda: True)
+    try:
+        chunks = list(language.run("echo START; sleep 0.4; echo DONE"))
+    finally:
+        language.terminate()
+
+    assert any(isinstance(c.get("content"), str) and "DONE" in c.get("content") for c in chunks)
+    assert not any(
+        isinstance(c.get("content"), str) and "Command killed by the model check-in" in c.get("content")
+        for c in chunks
+    )
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Bash check-ins require the POSIX control channel")
+def test_closing_stale_killed_stream_does_not_stop_replacement_shell(
+    fast_check_in, monkeypatch, live_bash
+):
+    """Closing a post-kill stale generator leaves the replacement Bash running."""
+    monkeypatch.setattr(
+        check_in,
+        "complete_side_channel",
+        lambda interpreter, messages: "<check_in><decision>kill</decision></check_in>",
+    )
+    language = Bash()
+    language.interpreter = _interpreter()
+    language.check_in_interval = 0.15
+    old_gen = language.run("echo START; sleep 30")
+    try:
+        while True:
+            chunk = next(old_gen)
+            if chunk.get("format") == "check_in":
+                break
+        assert language.process is None
+
+        language.check_in_interval = 0
+        new_gen = language.run("echo NEWSTART; sleep 0.6; echo NEWDONE")
+        while True:
+            chunk = next(new_gen)
+            if isinstance(chunk.get("content"), str) and "NEWSTART" in chunk.get("content"):
+                break
+        new_process = language.process
+        assert new_process is not None
+
+        old_gen.close()
+        assert language.process is new_process
+        assert language._active_run is True
+        assert new_process.poll() is None
+        new_chunks = list(new_gen)
+        assert any(
+            isinstance(c.get("content"), str) and "NEWDONE" in c.get("content")
+            for c in new_chunks
+        )
+    finally:
+        try:
+            old_gen.close()
+        except Exception:
+            pass
+        language.terminate()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Bash check-ins require the POSIX control channel")
+def test_completion_record_and_kill_guard_are_serialized(
+    fast_check_in, monkeypatch, live_bash
+):
+    """A silent block completing while a kill decision is pending must not be killed."""
+    record_seen = threading.Event()
+    allow_record = threading.Event()
+    original_read = os.read
+    intercepted = False
+
+    def slow_control_read(fd, size):
+        nonlocal intercepted
+        data = original_read(fd, size)
+        if (
+            not intercepted
+            and fd == getattr(language, "_control_read_fd", None)
+            and b"end\t" in data
+        ):
+            intercepted = True
+            record_seen.set()
+            threading.Timer(0.2, allow_record.set).start()
+            allow_record.wait(2)
+        return data
+
+    def fake_side_channel(interpreter, messages):
+        assert record_seen.wait(2)
+        return "<check_in><decision>kill</decision></check_in>"
+
+    language = Bash()
+    language.interpreter = _interpreter()
+    language.check_in_interval = 0.15
+    monkeypatch.setattr(check_in, "complete_side_channel", fake_side_channel)
+    monkeypatch.setattr(os, "read", slow_control_read)
+    try:
+        chunks = list(language.run("sleep 0.4; echo DONE"))
+    finally:
+        allow_record.set()
+        monkeypatch.undo()
+        language.terminate()
+
+    assert any(
+        isinstance(c.get("content"), str) and "DONE" in c.get("content")
+        for c in chunks
+    )
+    assert not any(
+        isinstance(c.get("content"), str)
+        and "Command killed by the model check-in" in c.get("content")
+        for c in chunks
+    )
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Bash check-ins require the POSIX control channel")
+def test_check_in_no_newline_chunks_keep_line_redaction_and_bounds(
+    fast_check_in, monkeypatch, live_bash
+):
+    """A line postprocessor that strips newlines must not merge secret lines."""
+    class NoNewlineBash(Bash):
+        def line_postprocessor(self, line):
+            return line.rstrip("\r\n") if line else line
+
+    captured = []
+
+    def fake_side_channel(interpreter, messages):
+        captured.append(messages)
+        return "<check_in><decision>wait</decision><interval>0.2</interval></check_in>"
+
+    monkeypatch.setattr(check_in, "complete_side_channel", fake_side_channel)
+    interpreter = _interpreter()
+    interpreter.llm.model = "openai/gpt-4o"
+    language = NoNewlineBash()
+    language.interpreter = interpreter
+    language.check_in_interval = 0.15
+    command = (
+        "printf 'API_KEY='; printf 'x%.0s' {1..5000}; echo; "
+        "echo NEXT; sleep 1.5"
+    )
+    try:
+        list(language.run(command))
+    finally:
+        language.terminate()
+
+    assert captured
+    serialized = repr(captured)
+    assert "API_KEY=[REDACTED]" in serialized
+    assert "NEXT" in serialized
+    assert "x" * 100 not in serialized
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Bash check-ins require the POSIX control channel")
+def test_check_in_disabled_skips_output_capture(monkeypatch, live_bash):
+    """Disabled check-ins must not classify or retain queued output."""
+    def fail_redaction(interpreter, text):
+        raise AssertionError("redaction called while check-ins were disabled")
+
+    monkeypatch.setattr(check_in, "redact_check_in_text", fail_redaction)
+    language = Bash()
+    language.interpreter = _interpreter()
+    language.check_in_interval = 0
+    try:
+        chunks = list(language.run("printf 'API_KEY='; printf 'x%.0s' {1..5000}; echo"))
+    finally:
+        language.terminate()
+
+    assert any(
+        isinstance(c.get("content"), str) and "API_KEY=" in c.get("content")
+        for c in chunks
+    )
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Bash check-ins require the POSIX control channel")
+def test_model_kill_teardown_does_not_touch_replacement_shell(
+    fast_check_in, monkeypatch, live_bash
+):
+    """Old kill stream cleanup must not affect a replacement session started while suspended."""
+    monkeypatch.setattr(
+        check_in,
+        "complete_side_channel",
+        lambda interpreter, messages: "<check_in><decision>kill</decision></check_in>",
+    )
+    language = Bash()
+    language.interpreter = _interpreter()
+    language.check_in_interval = 0.15
+    old_gen = language.run("echo START; sleep 30")
+    try:
+        while True:
+            chunk = next(old_gen)
+            if chunk.get("format") == "check_in":
+                break
+        assert language.process is None, "old shell should be torn down before yielding"
+
+        language.check_in_interval = 0
+        new_gen = language.run("echo NEWSTART; sleep 0.6; echo NEWDONE")
+        new_start_chunks = []
+        while True:
+            chunk = next(new_gen)
+            new_start_chunks.append(chunk)
+            if any(
+                isinstance(c.get("content"), str) and "NEWSTART" in c.get("content")
+                for c in [chunk]
+            ):
+                break
+        new_process = language.process
+        assert new_process is not None
+
+        remainder = list(old_gen)
+        assert not any(
+            isinstance(c.get("content"), str) and "NEWDONE" in c.get("content")
+            for c in remainder
+        )
+        assert not any(c.get("state_line") for c in remainder)
+        assert language.process is new_process
+        assert language._active_run is True, "old cleanup cleared the new run's active state"
+        assert new_process.poll() is None, "old cleanup killed the replacement shell"
+        new_chunks = list(new_gen)
+        assert any(
+            isinstance(c.get("content"), str) and "NEWDONE" in c.get("content")
+            for c in new_chunks
+        )
+    finally:
+        try:
+            list(old_gen)
+        except Exception:
+            pass
+        language.terminate()
+
+
+def test_ruby_selective_kill_does_not_taskkill_protected_jobs(monkeypatch):
+    """Model kills on cmd-wrapped Ruby use scoped per-PID signaling, not /T."""
+    import interpreter.core.terminal.languages.ruby as ruby_module
+    from interpreter.core.terminal.languages.subprocess_language import SubprocessLanguage
+
+    calls = []
+    monkeypatch.setattr(ruby_module.os, "name", "nt")
+    monkeypatch.setattr(
+        SubprocessLanguage,
+        "_kill_process_group",
+        lambda self, preserve_pids=None: calls.append(preserve_pids) or True,
+    )
+    monkeypatch.setattr(
+        ruby_module.subprocess,
+        "run",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("taskkill")),
+    )
+    ruby = ruby_module.Ruby()
+    ruby._launched_through_cmd = True
+    ruby.process = SimpleNamespace(pid=1234, poll=lambda: None)
+
+    assert ruby._kill_process_group(preserve_pids={99: 1.0}) is True
+    assert calls == [{99: 1.0}]
+
+def test_windows_whole_session_kill_signals_root_explicitly(monkeypatch):
+    """The Windows non-selective path must kill the root, not only its descendants."""
+    import interpreter.core.terminal.languages.subprocess_language as sl
+
+    class FakeChild:
+        pid = 202
+
+        def __init__(self):
+            self.killed = False
+
+        def kill(self):
+            self.killed = True
+
+    class FakeRoot:
+        pid = 201
+
+        def __init__(self):
+            self.polled = False
+            self.killed = False
+
+        def poll(self):
+            return 0 if self.polled else None
+
+        def kill(self):
+            self.killed = True
+            self.polled = True
+
+        def wait(self, timeout=None):
+            self.polled = True
+            return 0
+
+    child = FakeChild()
+    root = FakeRoot()
+
+    class FakeProcess:
+        def __init__(self, pid):
+            self.pid = pid
+
+        def children(self, recursive=True):
+            return [child]
+
+    monkeypatch.setattr(psutil, "Process", FakeProcess)
+    monkeypatch.setattr(
+        psutil,
+        "wait_procs",
+        lambda procs, timeout=None: ([], [p for p in procs if not p.killed]),
+    )
+    monkeypatch.setattr(sl.os, "name", "nt")
+
+    language = sl.SubprocessLanguage.__new__(sl.SubprocessLanguage)
+    language.process = root
+    assert language._kill_process_group() is True
+    assert root.killed, "root process survived the Windows whole-session kill"
+    assert child.killed
+
+
+def test_shared_stream_reader_publishes_partial_line_activity_under_lock():
+    """A newline-less partial line updates activity only while serialized with the guard."""
+    import queue
+    from interpreter.core.terminal.languages.subprocess_language import SubprocessLanguage
+
+    read_fd, write_fd = os.pipe()
+    stream = os.fdopen(read_fd, "r", encoding="utf-8")
+    outq = queue.Queue()
+    done = threading.Event()
+    language = SubprocessLanguage()
+    thread = threading.Thread(
+        target=language.handle_stream_output,
+        args=(stream, False, outq, done),
+        daemon=True,
+    )
+    thread.start()
+    try:
+        with language._state_lock:
+            os.write(write_fd, b"partial-without-newline")
+            time.sleep(0.05)
+            assert language._last_output_activity is None
+        deadline = time.monotonic() + 2
+        while language._last_output_activity is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert language._last_output_activity is not None
+        assert outq.empty(), "partial line must stay buffered until EOF/newline"
+        os.close(write_fd)
+        write_fd = None
+        thread.join(2)
+        assert not thread.is_alive()
+        assert done.is_set()
+        chunk = outq.get_nowait()
+        assert chunk["content"] == "partial-without-newline"
+    finally:
+        if write_fd is not None:
+            os.close(write_fd)
+        try:
+            stream.close()
+        except Exception:
+            pass
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Bash check-ins require the POSIX control channel")
+def test_stopped_stream_drain_does_not_read_replacement_queue(live_bash):
+    """A suspended old generator must use its own queue/done after explicit stop."""
+    language = Bash()
+    language.interpreter = _interpreter()
+    language.check_in_interval = 0
+    old_gen = language.run("echo OLDSTART; sleep 30")
+    try:
+        while True:
+            chunk = next(old_gen)
+            if isinstance(chunk.get("content"), str) and "OLDSTART" in chunk["content"]:
+                break
+        language.stop()
+        language.start_process()
+        language.output_queue.put(
+            {"type": "console", "format": "output", "content": "NEWSTART"}
+        )
+        language.done.set()
+        remainder = list(old_gen)
+        assert not any(
+            isinstance(c.get("content"), str) and "NEWSTART" in c.get("content")
+            for c in remainder
+        )
+    finally:
+        try:
+            old_gen.close()
+        except Exception:
+            pass
+        language.terminate()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Bash check-ins require the POSIX control channel")
+def test_check_in_strips_hidden_traceback_before_provider_capture(
+    fast_check_in, monkeypatch, live_bash
+):
+    """Suppressed traceback text must not leak through a check-in."""
+    captured = []
+
+    def fake_side_channel(interpreter, messages):
+        captured.append(messages)
+        return "<check_in><decision>wait</decision><interval>0.2</interval></check_in>"
+
+    monkeypatch.setattr(check_in, "complete_side_channel", fake_side_channel)
+    interpreter = _interpreter()
+    interpreter.llm.model = "openai/gpt-4o"
+    language = Bash()
+    language.interpreter = interpreter
+    language.check_in_interval = 0.12
+    command = (
+        "printf 'SECRET_%s@@@HIDE_TRACEBACK@@@User visible error' PREFIX; "
+        "sleep 0.4"
+    )
+    try:
+        list(language.run(command))
+    finally:
+        language.terminate()
+
+    assert captured
+    serialized = repr(captured)
+    assert "SECRET_PREFIX" not in serialized
+    output_sections = [
+        message["content"].split("New output since the previous check-in:\n", 1)[1]
+        for message in captured[0]
+        if message["role"] == "user"
+    ]
+    assert output_sections
+    assert "Stopping execution.\n\nUser visible error" in output_sections[0]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Bash check-ins require the POSIX control channel")
+def test_check_in_does_not_repeat_unchanged_pending_output(
+    fast_check_in, monkeypatch, live_bash
+):
+    """A pending fragment already reported is not new output on later check-ins."""
+    captured = []
+
+    def fake_side_channel(interpreter, messages):
+        captured.append(messages)
+        return "<check_in><decision>wait</decision><interval>0.12</interval></check_in>"
+
+    monkeypatch.setattr(check_in, "complete_side_channel", fake_side_channel)
+    interpreter = _interpreter()
+    interpreter.llm.model = "openai/gpt-4o"
+    language = Bash()
+    language.interpreter = interpreter
+    language.check_in_interval = 0.12
+    try:
+        list(language.run("printf 'UNIQUE_PENDING'; sleep 0.65"))
+    finally:
+        language.terminate()
+
+    assert len(captured) >= 2
+    sections = [
+        messages[1]["content"].split("New output since the previous check-in:\n", 1)[1]
+        for messages in captured
+    ]
+    assert "UNIQUE_PENDING" in sections[0]
+    assert all("UNIQUE_PENDING" not in section for section in sections[1:])
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Bash check-ins require the POSIX control channel")
+def test_check_in_wait_interval_zero_disables_future_check_ins(
+    fast_check_in, monkeypatch, live_bash
+):
+    """A wait response requesting interval 0 stops later side-channel calls."""
+    captured = []
+
+    def fake_side_channel(interpreter, messages):
+        captured.append(messages)
+        return "<check_in><decision>wait</decision><interval>0</interval></check_in>"
+
+    monkeypatch.setattr(check_in, "complete_side_channel", fake_side_channel)
+    language = Bash()
+    language.interpreter = _interpreter()
+    language.check_in_interval = 0.12
+    try:
+        list(language.run("sleep 0.55"))
+    finally:
+        language.terminate()
+
+    assert len(captured) == 1
+
+
+def test_side_channel_loads_unloaded_route_before_building_request(monkeypatch):
+    """A direct Terminal check-in must initialize route fields before sending."""
+    import litellm
+
+    seen = {}
+
+    def fake_completion(**params):
+        seen.update(params)
+        return [{"choices": [{"delta": {"content": "wait"}}]}]
+
+    llm = SimpleNamespace(
+        model="dashscope-intl/qwen-plus",
+        _is_loaded=False,
+        api_base=None,
+        api_key=None,
+        sanitize_secrets="auto",
+    )
+
+    def load():
+        seen["load_called"] = True
+        llm._is_loaded = True
+        llm.model = "dashscope/qwen-plus"
+        llm.api_base = "https://dashscope-intl.example/v1"
+        llm.api_key = "route-key"
+
+    llm.load = load
+    monkeypatch.setattr(litellm, "completion", fake_completion)
+    interpreter = SimpleNamespace(messages=[], llm=llm)
+
+    response = check_in.complete_side_channel(interpreter, [], timeout=1)
+
+    assert response == "wait"
+    assert seen["load_called"] is True
+    assert seen["model"] == "dashscope/qwen-plus"
+    assert seen["api_base"] == "https://dashscope-intl.example/v1"
+    assert seen["api_key"] == "route-key"
