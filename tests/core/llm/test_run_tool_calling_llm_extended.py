@@ -807,3 +807,41 @@ def test_open_review_body_in_later_mixed_delta_stays_a_review():
     )
 
 
+
+
+def test_execute_tool_schema_exposes_check_in_interval():
+    """The execute schema offers an optional non-negative check_in_interval."""
+    llm = _make_llm([])
+    list(run_tool_calling_llm(llm, {"messages": []}))
+    tool = build_request_tools(llm.interpreter)[0]["function"]
+    prop = tool["parameters"]["properties"]["check_in_interval"]
+    assert prop["type"] == "number"
+    assert prop["minimum"] == 0
+    assert "check_in_interval" not in tool["parameters"]["required"]
+
+
+def test_execute_tool_call_preserves_check_in_interval_on_code_message():
+    """A model-selected check_in_interval travels with the emitted code message."""
+    llm = _make_llm(
+        [
+            _chunk(
+                {
+                    "tool_calls": [
+                        _tool_call(
+                            "execute",
+                            '{"language": "python", "code": "sleep 30", "check_in_interval": 30}',
+                        )
+                    ]
+                }
+            )
+        ]
+    )
+    assert list(run_tool_calling_llm(llm, {"messages": []})) == [
+        {
+            "role": "assistant",
+            "type": "code",
+            "format": "python",
+            "content": "sleep 30",
+            "check_in_interval": 30,
+        }
+    ]

@@ -75,3 +75,52 @@ def test_respond_and_store_truncates_console_output():
         list(interpreter._respond_and_store())
 
     assert "Output truncated" in interpreter.messages[-1]["content"]
+
+
+def test_respond_and_store_passes_check_in_through_without_storing():
+    """Check-in status is yielded ephemerally and never added to conversation history."""
+    interpreter = OpenInterpreter()
+    interpreter.messages = []
+    check_in_chunk = {
+        "role": "computer",
+        "type": "console",
+        "format": "check_in",
+        "content": "[check-in after 120s] wait",
+    }
+
+    def fake_respond(_interpreter):
+        yield check_in_chunk
+
+    with mock.patch("interpreter.core.core.respond", fake_respond):
+        chunks = list(interpreter._respond_and_store())
+
+    assert chunks == [check_in_chunk]
+    assert interpreter.messages == []
+
+
+def test_respond_and_store_preserves_check_in_interval_when_merging_code():
+    """A later code delta merged into an earlier one must not lose its check-in interval."""
+    interpreter = OpenInterpreter()
+    interpreter.messages = []
+
+    def fake_respond(_interpreter):
+        yield {
+            "role": "assistant",
+            "type": "code",
+            "format": "bash",
+            "content": "echo ",
+            "check_in_interval": 30,
+        }
+        yield {
+            "role": "assistant",
+            "type": "code",
+            "format": "bash",
+            "content": "hi",
+            "check_in_interval": 30,
+        }
+
+    with mock.patch("interpreter.core.core.respond", fake_respond):
+        list(interpreter._respond_and_store())
+
+    assert interpreter.messages[-1]["content"] == "echo hi"
+    assert interpreter.messages[-1]["check_in_interval"] == 30
