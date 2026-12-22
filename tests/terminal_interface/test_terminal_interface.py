@@ -716,3 +716,304 @@ def test_seed_readline_history_from_messages_skips_without_readline(monkeypatch)
     )
 
     seed_examples.assert_not_called()
+
+
+def test_terminal_interface_caps_output_across_check_ins_and_keeps_status_ephemeral(
+    capsys,
+):
+    """Check-in segmentation shares one max_output budget and updates status in place."""
+    import interpreter.terminal_interface.terminal_interface as ti
+
+    class FakeBlock:
+        instances = []
+
+        def __init__(self, interpreter=None):
+            self.code = ""
+            self.output = ""
+            self.language = ""
+            self.margin_top = True
+            self.printed = []
+            FakeBlock.instances.append(self)
+
+        def finalize(self):
+            if self.output.strip():
+                self.printed.append(self.output)
+                self.output = ""
+
+        def refresh(self, cursor=True):
+            pass
+
+        def end(self):
+            self.finalize()
+
+        def sync_stored_code(self, code):
+            return False
+
+    interpreter = _make_interpreter()
+    interpreter.max_output = 100
+
+    def chat(message, display=False, stream=True):
+        """Stream a code block, output split by a check-in, and another check-in."""
+        yield {"type": "code", "role": "assistant", "start": True, "format": "bash"}
+        yield {"type": "console", "role": "computer", "format": "output", "content": "A" * 80}
+        yield {"type": "console", "role": "computer", "format": "check_in", "content": "working 1"}
+        yield {"type": "console", "role": "computer", "format": "output", "content": "B" * 80}
+        yield {"type": "console", "role": "computer", "format": "check_in", "content": "working 2"}
+
+    interpreter.chat = chat
+    with mock.patch.object(ti, "CodeBlock", FakeBlock):
+        list(terminal_interface(interpreter, "run"))
+
+    block = FakeBlock.instances[-1]
+    assert block.printed[0] == "A" * 80
+    assert "Output truncated" in block.printed[1]
+    assert "B" * 80 not in block.printed[1]
+    captured = capsys.readouterr().out
+    assert "\r  working 1" in captured
+    assert "\n  working 1" not in captured
+
+
+def test_check_in_status_is_truncated_to_terminal_width(capsys, monkeypatch):
+    """A long ephemeral status must stay on one terminal row."""
+    import interpreter.terminal_interface.terminal_interface as ti
+
+    interpreter = _make_interpreter()
+
+    def chat(message, display=False, stream=True):
+        yield {
+            "type": "console",
+            "role": "computer",
+            "format": "check_in",
+            "content": "x" * 50,
+        }
+
+    interpreter.chat = chat
+    monkeypatch.setattr(
+        ti.shutil,
+        "get_terminal_size",
+        lambda fallback=(80, 24): os.terminal_size((20, 24)),
+    )
+    list(terminal_interface(interpreter, "run"))
+
+    captured = capsys.readouterr().out
+    assert ("  " + "x" * 17) in captured
+    assert ("  " + "x" * 18) not in captured
+
+
+def test_plain_text_check_in_preserves_partial_output_line(capsys):
+    """An unfinished plain-text output line is terminated before status overwrites it."""
+    interpreter = _make_interpreter()
+    interpreter.plain_text_display = True
+
+    def chat(message, display=False, stream=True):
+        yield {
+            "type": "console",
+            "role": "computer",
+            "format": "output",
+            "content": "42",
+        }
+        yield {
+            "type": "console",
+            "role": "computer",
+            "format": "check_in",
+            "content": "working",
+        }
+
+    interpreter.chat = chat
+    list(terminal_interface(interpreter, "run"))
+
+    captured = capsys.readouterr().out
+    assert "42\n\r  working" in captured
+
+
+def test_check_in_status_clears_on_stream_exception(capsys):
+    """Ctrl+C or another stream error must clear the live status before unwinding."""
+    interpreter = _make_interpreter()
+
+    def chat(message, display=False, stream=True):
+        yield {
+            "type": "console",
+            "role": "computer",
+            "format": "check_in",
+            "content": "working",
+        }
+        raise RuntimeError("stream failed")
+
+    interpreter.chat = chat
+    with pytest.raises(RuntimeError, match="stream failed"):
+        list(terminal_interface(interpreter, "run"))
+
+    captured = capsys.readouterr().out
+    assert captured.endswith("\r" + " " * len("  working") + "\r")
+
+
+def test_check_in_status_replacement_and_cleanup_handle_terminal_shrink(
+    capsys, monkeypatch
+):
+    """Shrinking the terminal must not pad stale widths or leave wrapped rows."""
+    import interpreter.terminal_interface.terminal_interface as ti
+
+    interpreter = _make_interpreter()
+    columns = {"value": 80}
+
+    def chat(message, display=False, stream=True):
+        yield {
+            "type": "console",
+            "role": "computer",
+            "format": "check_in",
+            "content": "x" * 70,
+        }
+        columns["value"] = 20
+        yield {
+            "type": "console",
+            "role": "computer",
+            "format": "check_in",
+            "content": "short",
+        }
+
+    interpreter.chat = chat
+    monkeypatch.setattr(
+        ti.shutil,
+        "get_terminal_size",
+        lambda fallback=(80, 24): os.terminal_size((columns["value"], 24)),
+    )
+    list(terminal_interface(interpreter, "run"))
+
+    captured = capsys.readouterr().out
+    assert ("  " + "x" * 70) in captured
+    assert "\r  short" in captured
+    assert " " * 50 not in captured
+    assert captured.count("\x1b[2K") == 4
+    assert captured.endswith("\r" + " " * len("  short") + "\r")
+
+
+def test_check_in_status_exception_cleanup_clears_previous_rows_after_shrink(
+    capsys, monkeypatch
+):
+    """The exception path must also erase rows occupied before a resize."""
+    import interpreter.terminal_interface.terminal_interface as ti
+
+    interpreter = _make_interpreter()
+    columns = {"value": 80}
+
+    def chat(message, display=False, stream=True):
+        yield {
+            "type": "console",
+            "role": "computer",
+            "format": "check_in",
+            "content": "y" * 70,
+        }
+        columns["value"] = 20
+        raise RuntimeError("stream failed")
+
+    interpreter.chat = chat
+    monkeypatch.setattr(
+        ti.shutil,
+        "get_terminal_size",
+        lambda fallback=(80, 24): os.terminal_size((columns["value"], 24)),
+    )
+    with pytest.raises(RuntimeError, match="stream failed"):
+        list(terminal_interface(interpreter, "run"))
+
+    captured = capsys.readouterr().out
+    assert ("  " + "y" * 70) in captured
+    assert captured.count("\x1b[2K") == 4
+    assert captured.count("\x1b[1A") == 3
+
+
+def test_check_in_exhausted_budget_emits_one_truncation_notice(capsys):
+    """Chunks arriving after the shared budget is spent are hidden with one notice."""
+    import interpreter.terminal_interface.terminal_interface as ti
+
+    class FakeBlock:
+        instances = []
+
+        def __init__(self, interpreter=None):
+            self.code = ""
+            self.output = ""
+            self.language = ""
+            self.margin_top = True
+            self.printed = []
+            FakeBlock.instances.append(self)
+
+        def finalize(self):
+            if self.output.strip():
+                self.printed.append(self.output)
+                self.output = ""
+
+        def refresh(self, cursor=True):
+            pass
+
+        def end(self):
+            self.finalize()
+
+        def sync_stored_code(self, code):
+            return False
+
+    interpreter = _make_interpreter()
+    interpreter.max_output = 4
+
+    def chat(message, display=False, stream=True):
+        """Spend the whole budget, then send two hidden chunks."""
+        yield {"type": "code", "role": "assistant", "start": True, "format": "bash"}
+        yield {"type": "console", "role": "computer", "format": "output", "content": "aaaa"}
+        yield {"type": "console", "role": "computer", "format": "check_in", "content": "one"}
+        yield {"type": "console", "role": "computer", "format": "output", "content": "bbbb"}
+        yield {"type": "console", "role": "computer", "format": "output", "content": "cccc"}
+
+    interpreter.chat = chat
+    with mock.patch.object(ti, "CodeBlock", FakeBlock):
+        list(terminal_interface(interpreter, "run"))
+
+    block = FakeBlock.instances[-1]
+    shown = "\n".join(block.printed)
+    assert shown.count("Output truncated") == 1
+    assert "bbbb" not in shown
+    assert "cccc" not in shown
+
+
+def test_check_in_segmented_output_with_remaining_budget_one(capsys):
+    """A remaining output budget of one must discard the next payload segment."""
+    import interpreter.terminal_interface.terminal_interface as ti
+
+    class FakeBlock:
+        instances = []
+
+        def __init__(self, interpreter=None):
+            self.code = ""
+            self.output = ""
+            self.language = ""
+            self.margin_top = True
+            self.printed = []
+            FakeBlock.instances.append(self)
+
+        def finalize(self):
+            if self.output.strip():
+                self.printed.append(self.output)
+                self.output = ""
+
+        def refresh(self, cursor=True):
+            pass
+
+        def end(self):
+            self.finalize()
+
+        def sync_stored_code(self, code):
+            return False
+
+    interpreter = _make_interpreter()
+    interpreter.max_output = 5
+
+    def chat(message, display=False, stream=True):
+        yield {"type": "code", "role": "assistant", "start": True, "format": "bash"}
+        yield {"type": "console", "role": "computer", "format": "output", "content": "aaaa"}
+        yield {"type": "console", "role": "computer", "format": "check_in", "content": "one"}
+        yield {"type": "console", "role": "computer", "format": "output", "content": "bbbb"}
+        yield {"type": "console", "role": "computer", "format": "check_in", "content": "two"}
+
+    interpreter.chat = chat
+    with mock.patch.object(ti, "CodeBlock", FakeBlock):
+        list(terminal_interface(interpreter, "run"))
+
+    block = FakeBlock.instances[-1]
+    assert 'bbbb' not in block.printed[1]
