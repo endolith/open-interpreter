@@ -394,18 +394,21 @@ def convert_to_openai_messages(
             if function_calling:
                 if _modern_tools:
                     last_tool_call_id = f"oi-call-{_mi}"
+                    execute_arguments = {
+                        "code": message["content"],
+                        "language": message["format"],
+                    }
+                    if message.get("check_in_interval") is not None:
+                        execute_arguments["check_in_interval"] = message[
+                            "check_in_interval"
+                        ]
                     new_message["tool_calls"] = [
                         {
                             "id": last_tool_call_id,
                             "type": "function",
                             "function": {
                                 "name": "execute",
-                                "arguments": json.dumps(
-                                    {
-                                        "code": message["content"],
-                                        "language": message["format"],
-                                    }
-                                ),
+                                "arguments": json.dumps(execute_arguments),
                             },
                         }
                     ]
@@ -414,11 +417,17 @@ def convert_to_openai_messages(
                     # reject messages with NEITHER content NOR tool_calls.
                     new_message["content"] = ""
                 else:
+                    execute_arguments = {
+                        "code": message["content"],
+                        "language": message["format"],
+                    }
+                    if message.get("check_in_interval") is not None:
+                        execute_arguments["check_in_interval"] = message[
+                            "check_in_interval"
+                        ]
                     new_message["function_call"] = {
                         "name": "execute",
-                        "arguments": json.dumps(
-                            {"code": message["content"], "language": message["format"]}
-                        ),
+                        "arguments": json.dumps(execute_arguments),
                         # parsed_arguments isn't actually an OpenAI thing, it's an OI thing.
                         # but it's soo useful!
                         # "parsed_arguments": {
