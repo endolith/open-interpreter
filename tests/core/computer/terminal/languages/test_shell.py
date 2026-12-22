@@ -27,6 +27,13 @@ def test_preprocess_shell_adds_end_marker():
     assert "##end_of_execution##" in result
 
 
+def test_preprocess_shell_can_omit_end_marker_for_out_of_band_completion():
+    """A shell with a control channel must not append the in-band end marker."""
+    result = preprocess_shell("echo hi", add_end_marker=False)
+    assert "##end_of_execution##" not in result
+    assert 'echo "##active_line1##"' in result
+
+
 def test_has_multiline_commands_detects_line_continuation():
     """has_multiline_commands() detects backslash line continuations in shell scripts."""
     assert has_multiline_commands("echo hello \\\nworld")

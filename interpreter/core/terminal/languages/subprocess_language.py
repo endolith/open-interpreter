@@ -127,6 +127,35 @@ class SubprocessLanguage(BaseLanguage):
                 except Exception:
                     pass
 
+    def _prepare_popen(self, env, popen_kwargs):
+        """Hook for a language that needs extra descriptors or environment."""
+        pass
+
+    def _finish_popen_setup(self):
+        """Hook called after Popen succeeds (close parent-side descriptors)."""
+        pass
+
+    def _cleanup_popen_setup(self):
+        """Hook called when Popen fails (close any parent-side descriptors)."""
+        pass
+
+    def _start_io_threads(self, output_queue, done):
+        """Start the readers for stdout/stderr. Languages may use one monitor."""
+        self.stream_threads = [
+            threading.Thread(
+                target=self.handle_stream_output,
+                args=(self.process.stdout, False, output_queue, done),
+                daemon=True,
+            ),
+            threading.Thread(
+                target=self.handle_stream_output,
+                args=(self.process.stderr, True, output_queue, done),
+                daemon=True,
+            ),
+        ]
+        for thread in self.stream_threads:
+            thread.start()
+
     def start_process(self):
         if self.process:
             self.terminate()
@@ -146,33 +175,25 @@ class SubprocessLanguage(BaseLanguage):
             "bufsize": 0,
             "env": my_env,
         }
-        if self.binary_stdio:
-            self.process = subprocess.Popen(self.start_cmd, **popen_kwargs)
-        else:
-            self.process = subprocess.Popen(
-                self.start_cmd,
-                text=True,
-                universal_newlines=True,
-                encoding="utf-8",
-                errors="replace",
-                **popen_kwargs,
-            )
+        self._prepare_popen(my_env, popen_kwargs)
+        try:
+            if self.binary_stdio:
+                self.process = subprocess.Popen(self.start_cmd, **popen_kwargs)
+            else:
+                self.process = subprocess.Popen(
+                    self.start_cmd,
+                    text=True,
+                    universal_newlines=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    **popen_kwargs,
+                )
+        except Exception:
+            self._cleanup_popen_setup()
+            raise
+        self._finish_popen_setup()
         self._end_marker_seen = False
-        output_queue, done = self.output_queue, self.done
-        self.stream_threads = [
-            threading.Thread(
-                target=self.handle_stream_output,
-                args=(self.process.stdout, False, output_queue, done),
-                daemon=True,
-            ),
-            threading.Thread(
-                target=self.handle_stream_output,
-                args=(self.process.stderr, True, output_queue, done),
-                daemon=True,
-            ),
-        ]
-        for thread in self.stream_threads:
-            thread.start()
+        self._start_io_threads(self.output_queue, self.done)
 
     def run(self, code):
         retry_count = 0
@@ -180,12 +201,12 @@ class SubprocessLanguage(BaseLanguage):
 
         # Setup
         try:
-            code = self.preprocess_code(code)
             if self._process_is_dead():
                 # A hard exit (node process.exit, ruby syntax error killing
                 # irb, os._exit) leaves a Popen object behind. Restart instead
                 # of writing to a dead pipe and waiting for a marker forever.
                 self.start_process()
+            code = self.preprocess_code(code)
         except:
             yield {
                 "type": "console",
@@ -333,69 +354,7 @@ class SubprocessLanguage(BaseLanguage):
                 else:
                     line = raw_line
 
-                line = self.line_postprocessor(line)
-
-                if line is None:
-                    continue  # `line = None` is the postprocessor's signal to discard completely
-
-                # Program output is untrusted and can resemble a marker. Each
-                # language parses the marker itself, so a bad parse here must
-                # not be allowed to kill the reader thread: nothing would drain
-                # the pipe and run() would wait for a marker that never comes.
-                try:
-                    active_line = self.detect_active_line(line)
-                except ValueError:
-                    active_line = None
-
-                if active_line:
-                    # Sometimes there's a little extra on the same line, so be sure to send that out
-                    line = _ACTIVE_LINE_MARKER_RE.sub("", line)
-                    active_line_enabled = (
-                        os.environ.get("INTERPRETER_ACTIVE_LINE_DETECTION", "True").lower()
-                        == "true"
-                    )
-                    if active_line_enabled:
-                        output_queue.put(
-                            {
-                                "type": "console",
-                                "format": "active_line",
-                                "content": active_line,
-                            }
-                        )
-                    # The marker is usually printed on a line of its own, so what
-                    # is left after removing it is just the newline that
-                    # terminated it. A whitespace-only remainder carries no
-                    # output and would show up as a stray blank line.
-                    if line.strip():
-                        output_queue.put(
-                            {"type": "console", "format": "output", "content": line}
-                        )
-                elif self.detect_end_of_execution(line):
-                    # Both markers end the block, so both must be stripped. An
-                    # error marker that reaches the user verbatim reads as
-                    # protocol noise rather than the error itself.
-                    line = _END_OF_EXECUTION_RE.sub("", line)
-                    line = _EXECUTION_ERROR_RE.sub("", line).strip()
-                    if line:
-                        output_queue.put(
-                            {"type": "console", "format": "output", "content": line}
-                        )
-                    self._end_marker_seen = True
-                    done.set()
-                elif is_error_stream and "KeyboardInterrupt" in line:
-                    output_queue.put(
-                        {
-                            "type": "console",
-                            "format": "output",
-                            "content": "KeyboardInterrupt",
-                        }
-                    )
-                    time.sleep(0.1)
-                    done.set()
-                else:
-                    output_queue.put(
-                        {"type": "console", "format": "output", "content": line}
-                    )
+                self._handle_output_line(line, is_error_stream, output_queue, done)
         except ValueError as e:
             if "operation on closed file" in str(e):
                 if self.verbose:
@@ -408,6 +367,76 @@ class SubprocessLanguage(BaseLanguage):
             # EOF (process died, see #308) or a reader failure: without this,
             # run() waits forever for a completion marker that cannot arrive.
             done.set()
+
+    def _handle_output_line(self, line, is_error_stream, output_queue, done):
+        """Postprocess one decoded output line and enqueue its chunks.
+
+        Both the per-stream reader threads and Bash's single monitor thread use
+        this, so marker parsing and chunk shapes stay in one place.
+        """
+        line = self.line_postprocessor(line)
+
+        if line is None:
+            return  # `line = None` is the postprocessor's signal to discard completely
+
+        # Program output is untrusted and can resemble a marker. Each
+        # language parses the marker itself, so a bad parse here must
+        # not be allowed to kill the reader thread: nothing would drain
+        # the pipe and run() would wait for a marker that never comes.
+        try:
+            active_line = self.detect_active_line(line)
+        except ValueError:
+            active_line = None
+
+        if active_line:
+            # Sometimes there's a little extra on the same line, so be sure to send that out
+            line = _ACTIVE_LINE_MARKER_RE.sub("", line)
+            active_line_enabled = (
+                os.environ.get("INTERPRETER_ACTIVE_LINE_DETECTION", "True").lower()
+                == "true"
+            )
+            if active_line_enabled:
+                output_queue.put(
+                    {
+                        "type": "console",
+                        "format": "active_line",
+                        "content": active_line,
+                    }
+                )
+            # The marker is usually printed on a line of its own, so what
+            # is left after removing it is just the newline that
+            # terminated it. A whitespace-only remainder carries no
+            # output and would show up as a stray blank line.
+            if line.strip():
+                output_queue.put(
+                    {"type": "console", "format": "output", "content": line}
+                )
+        elif self.detect_end_of_execution(line):
+            # Both markers end the block, so both must be stripped. An
+            # error marker that reaches the user verbatim reads as
+            # protocol noise rather than the error itself.
+            line = _END_OF_EXECUTION_RE.sub("", line)
+            line = _EXECUTION_ERROR_RE.sub("", line).strip()
+            if line:
+                output_queue.put(
+                    {"type": "console", "format": "output", "content": line}
+                )
+            self._end_marker_seen = True
+            done.set()
+        elif is_error_stream and "KeyboardInterrupt" in line:
+            output_queue.put(
+                {
+                    "type": "console",
+                    "format": "output",
+                    "content": "KeyboardInterrupt",
+                }
+            )
+            time.sleep(0.1)
+            done.set()
+        else:
+            output_queue.put(
+                {"type": "console", "format": "output", "content": line}
+            )
 
     def _abort_stream(self, error):
         """End the turn after an unexpected reader failure, and report it.
