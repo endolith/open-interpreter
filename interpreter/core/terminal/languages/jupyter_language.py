@@ -348,9 +348,13 @@ ip.display_formatter.active_types = ['text/markdown', 'text/plain']
             pass
         self.__init__(self.interpreter)
 
-    def run(self, code):
+    def run(self, code, execution_token=None):
         blocking = _blocking_input_call(code)
         if blocking:
+            rejected = getattr(self, "_rejected_execution_tokens", None)
+            if rejected is None:
+                rejected = self._rejected_execution_tokens = set()
+            rejected.add(execution_token)
             yield {
                 "type": "console",
                 "format": "output",
@@ -780,6 +784,15 @@ ip.display_formatter.active_types = ['text/markdown', 'text/plain']
                         except queue.Empty:
                             break
                     break
+
+    def take_rejected_execution(self, run_token=None):
+        """Report and clear a refused token so Terminal can restore ownership."""
+        rejected = getattr(self, "_rejected_execution_tokens", None)
+        if rejected is None:
+            return False
+        matched = run_token in rejected
+        rejected.discard(run_token)
+        return matched
 
     def stop(self):
         self.finish_flag = True
