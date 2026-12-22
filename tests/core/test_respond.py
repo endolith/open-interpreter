@@ -260,7 +260,7 @@ def test_respond_rewrites_import_computer():
     interpreter.toolbox.import_toolbox_api = True
     captured = []
 
-    def run(lang, code, stream=False):
+    def run(lang, code, stream=False, **kwargs):
         captured.append(code)
         return iter([{"type": "console", "format": "output", "content": "ok"}])
 
@@ -283,7 +283,7 @@ def test_respond_yields_traceback_when_code_runner_fails():
     """A failing code runner yields the traceback as console output."""
     interpreter = _code_interpreter()
 
-    def run(lang, code, stream=False):
+    def run(lang, code, stream=False, **kwargs):
         raise RuntimeError("nope")
 
     interpreter.terminal.run = run
@@ -483,3 +483,50 @@ def test_loop_mode_terminates_on_empty_completions():
 
     assert calls["n"] == 2
     assert interpreter.messages[-1]["content"].strip() == "Working on it."
+
+
+def test_respond_passes_check_in_interval_to_terminal_run():
+    """The model-chosen check_in_interval is forwarded to terminal.run."""
+    interpreter = _code_interpreter()
+    interpreter.messages[0]["check_in_interval"] = 45
+    captured = {}
+
+    def run(lang, code_to_run, stream=False, **kwargs):
+        captured.update(kwargs)
+        yield {"type": "console", "format": "output", "content": "done"}
+
+    interpreter.terminal.run = run
+    list(itertools.islice(respond(interpreter), 3))
+
+    assert captured["check_in_interval"] == 45
+
+
+def test_respond_defaults_check_in_interval_for_chat_execution():
+    """Chat execution opts in to the documented 120s default when the model omits it."""
+    interpreter = _code_interpreter()
+    captured = {}
+
+    def run(lang, code_to_run, stream=False, **kwargs):
+        captured.update(kwargs)
+        yield {"type": "console", "format": "output", "content": "done"}
+
+    interpreter.terminal.run = run
+    list(itertools.islice(respond(interpreter), 3))
+
+    assert captured["check_in_interval"] == 120.0
+
+
+def test_respond_skips_check_in_interval_for_legacy_terminal_run():
+    """A custom terminal whose run() predates check-ins still executes code."""
+    interpreter = _code_interpreter()
+    captured = []
+
+    def run(lang, code_to_run, stream=False):
+        captured.append(code_to_run)
+        yield {"type": "console", "format": "output", "content": "done"}
+
+    interpreter.terminal.run = run
+    chunks = list(itertools.islice(respond(interpreter), 3))
+
+    assert captured
+    assert any("done" in c.get("content", "") for c in chunks)
