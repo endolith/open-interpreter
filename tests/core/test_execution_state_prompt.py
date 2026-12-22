@@ -35,7 +35,8 @@ class TestExecutionStatePrompt(unittest.TestCase):
         """
         execute_parameters = tool_schema["function"]["parameters"]
         self.assertEqual(
-            list(execute_parameters["properties"]), ["code", "language"]
+            list(execute_parameters["properties"]),
+            ["code", "language", "check_in_interval"],
         )
         self.assertEqual(execute_parameters["required"], ["code", "language"])
         self.assertIn(

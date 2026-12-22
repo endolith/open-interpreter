@@ -1,7 +1,8 @@
-import array
 import codecs
 import os
 import selectors
+import signal
+import sys
 import threading
 import time
 
@@ -13,6 +14,18 @@ from .subprocess_language import SubprocessLanguage
 # Keep the control descriptor above the low descriptors scripts commonly use
 # (`exec 4>/dev/null`, shell redirections, etc.).
 _CONTROL_FD_MIN = 200
+# Use a real-time signal on Linux where available so the runner does not take
+# over a caller-visible handler (USR1/URG are commonly used by shell scripts).
+# macOS lacks POSIX real-time signals, so use USR2 there and leave URG alone.
+_ABORT_SIGNAL_NAME = (
+    "RTMIN" if sys.platform.startswith("linux") and hasattr(signal, "SIGRTMIN")
+    else "USR2"
+)
+_ABORT_SIGNAL = (
+    signal.SIGRTMIN
+    if _ABORT_SIGNAL_NAME == "RTMIN"
+    else getattr(signal, "SIGUSR2", getattr(signal, "SIGURG", signal.SIGTERM))
+)
 
 
 class Bash(CwdTrackingMixin, SubprocessLanguage):
@@ -32,6 +45,9 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
     cd_unescape_backslashes = True
     # Bash has no `nul` device; redirecting to `nul` creates a literal file.
     null_device = "/dev/null"
+    # Check-ins need the POSIX out-of-band completion channel; Windows Bash
+    # keeps the marker fallback and does not run model check-ins.
+    check_in_supported = os.name == "posix"
 
     def __init__(self):
         CwdTrackingMixin.__init__(self)
@@ -45,6 +61,8 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
         self._control_fd = None
         self._monitor_stop = None
         self._last_preprocessed_body = None
+        self._pending_lock = threading.Lock()
+        self._pending_fragments = {"stdout": [], "stderr": []}
 
     def _prepare_popen(self, env, popen_kwargs):
         self._control_channel_active = False
@@ -92,11 +110,90 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
         self._control_fd = None
         self._control_channel_active = False
 
-    def _control_status_echo(self):
-        # `builtin printf` bypasses a user-defined printf function; user calls
-        # to printf are unaffected.
+    @staticmethod
+    def _ansi_c_quote(value):
+        """Quote text for Bash `$'...'` without needing a temp file."""
+        pieces = []
+        for byte in value.encode("utf-8"):
+            if byte == 0x27:
+                pieces.append("\\'")
+            elif byte == 0x5C:
+                pieces.append("\\\\")
+            elif byte == 0x0A:
+                pieces.append("\\n")
+            elif 0x20 <= byte < 0x7F:
+                pieces.append(chr(byte))
+            else:
+                pieces.append(f"\\x{byte:02x}")
+        return "".join(pieces)
+
+    def _control_block_script(self, body):
+        """Run a block as a sourced stream so top-level shell scope survives.
+
+        Sourcing preserves global `declare`/`typeset` state and positional
+        parameters, unlike a wrapper function. The payload rides a here-string
+        on a high descriptor rather than a temporary file, so it is private,
+        PATH-independent, keeps stdin on /dev/null, and does not overwrite `$!`.
+        On stop, the abort-signal trap installs a DEBUG gate that returns from
+        nested functions and finally from the sourced stream itself. A block's
+        own trap changes are preserved, and an interrupted block restores the
+        caller's previous DEBUG hook and function-tracing setting.
+        """
+        sig = _ABORT_SIGNAL_NAME
+        cleanup = (
+            "unset __oi_payload\n"
+            f'__oi_current_sig_trap="$(trap -p {sig})"\n'
+            'if [[ "$__oi_current_sig_trap" == "$__oi_installed_sig_trap" ]]; then\n'
+            f'  if [[ -n "$__oi_prev_sig_trap" ]]; then eval "$__oi_prev_sig_trap"; '
+            f"else trap - {sig}; fi\n"
+            "fi\n"
+            'if [[ -n "${__oi_aborted:-}" ]]; then\n'
+            '  if [[ -n "$__oi_prev_debug_trap" ]]; then eval "$__oi_prev_debug_trap"; '
+            "else trap - DEBUG; fi\n"
+            '  if [[ "$__oi_prev_functrace" == 1 ]]; then set -T; else set +T; fi\n'
+            "  unset __oi_aborted __oi_outer_control\n"
+            "fi\n"
+            "unset __oi_prev_sig_trap __oi_prev_debug_trap "
+            "__oi_prev_functrace __oi_installed_sig_trap __oi_current_sig_trap "
+            "__oi_prev_errexit\n"
+        )
+        suffix = (
+            "\n__oi_status=$?\n"
+            + cleanup
+            + "builtin printf 'end\\t%s\\t%s\\0' "
+            f'"$__oi_status" "$PWD" >&{self._control_fd}\n'
+        )
+        outer_control = (
+            "__oi_status=$?\n"
+            '__oi_restore_errexit=${__oi_prev_errexit:-0}\n'
+            'if [[ -n "${__oi_outer_control:-}" ]]; then\n'
+            + cleanup
+            + "  builtin printf 'end\\t%s\\t%s\\0' "
+            f'"$__oi_status" "$PWD" >&{self._control_fd}\n'
+            '  if [[ "$__oi_restore_errexit" == 1 ]]; then set -e; fi\n'
+            "  unset __oi_restore_errexit\n"
+            "fi\n"
+        )
+        gate = (
+            'if [[ -n "${BASH_SOURCE[0]:-}" ]]; then '
+            "__oi_aborted=1; __oi_outer_control=1; set +e; return 130; "
+            "else trap - DEBUG; set +T; builtin true; fi"
+        )
         return (
-            f'builtin printf \'end\\t%s\\t%s\\0\' "$?" "$PWD" >&{self._control_fd}'
+            "__oi_abort_gate='" + gate + "'\n"
+            'case $- in *e*) __oi_prev_errexit=1;; *) __oi_prev_errexit=0;; esac\n'
+            f'__oi_prev_sig_trap="$(trap -p {sig})"\n'
+            '__oi_prev_debug_trap="$(trap -p DEBUG)"\n'
+            'case $- in *T*) __oi_prev_functrace=1;; *) __oi_prev_functrace=0;; esac\n'
+            "trap 'set -T; trap \"$__oi_abort_gate\" DEBUG; return 130' "
+            + sig
+            + "\n"
+            f'__oi_installed_sig_trap="$(trap -p {sig})"\n'
+            "__oi_payload=$'"
+            + self._ansi_c_quote(body + suffix)
+            + "'\n"
+            "source /dev/fd/199 199<<<\"$__oi_payload\"\n"
+            + outer_control
         )
 
     def preprocess_code(self, code):
@@ -107,7 +204,7 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
             if not body.endswith("\n"):
                 body += "\n"
             self._last_preprocessed_body = body
-            return body + self._control_status_echo() + "\n"
+            return self._control_block_script(body)
         self._last_preprocessed_body = None
         code = preprocess_shell(code)
         end_marker = '\necho "##end_of_execution##"'
@@ -117,7 +214,7 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
         """Rebind the process-specific control suffix after a process restart."""
         body = self._last_preprocessed_body
         if self._control_channel_active and body is not None:
-            return body + self._control_status_echo() + "\n"
+            return self._control_block_script(body)
         return code
 
     def _stop_stream_threads(self):
@@ -125,7 +222,45 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
         if stop_event is not None:
             stop_event.set()
 
-    def terminate(self):
+    def _interrupt_block(self, proc, run_token, preserve_pids, done):
+        """Kill block children, then interrupt Bash itself via its abort signal."""
+        if os.name != "posix":
+            return super()._interrupt_block(
+                proc, run_token, preserve_pids, done
+            )
+        deadline = time.monotonic() + 2
+        signal_sent = False
+        while time.monotonic() < deadline:
+            if done is not None and done.is_set():
+                return True
+            if proc.poll() is not None:
+                return True
+            if not signal_sent:
+                with self._state_lock:
+                    # Send Bash's abort signal before releasing the foreground
+                    # child wait, so the block cannot run its continuation
+                    # before the shell has received the interruption. Re-sending
+                    # it while cleanup runs would abort the wrapper's own
+                    # control-record emission.
+                    if not self._owns_active_run(proc, run_token):
+                        return False
+                    try:
+                        os.kill(proc.pid, _ABORT_SIGNAL)
+                    except ProcessLookupError:
+                        return True
+                    except OSError:
+                        return False
+                    signal_sent = True
+            ownership_ok, _targets = self._signal_block_descendants_once(
+                preserve_pids, proc, run_token
+            )
+            if not ownership_ok:
+                return False
+            if done is not None and done.wait(timeout=0.1):
+                return True
+        return done is not None and done.is_set()
+
+    def terminate(self, preserve_pids=None):
         stop_event = getattr(self, "_monitor_stop", None)
         if stop_event is not None:
             stop_event.set()
@@ -133,7 +268,7 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
         for thread in list(getattr(self, "stream_threads", [])):
             if thread is not current:
                 thread.join(timeout=1)
-        super().terminate()
+        super().terminate(preserve_pids=preserve_pids)
         read_fd = getattr(self, "_control_read_fd", None)
         if read_fd is not None:
             try:
@@ -173,17 +308,16 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
         self.stream_threads = [thread]
         thread.start()
 
-    def _pending_output_bytes(self, fd):
-        """Return bytes already buffered in a pipe, or None if unavailable."""
-        try:
-            import fcntl
-            import termios
-
-            buffered = array.array("i", [0])
-            fcntl.ioctl(fd, termios.FIONREAD, buffered, True)
-            return max(0, buffered[0])
-        except Exception:
-            return None
+    def _has_pending_pipe_output(self):
+        """Whether stdout, stderr, or the control pipe has unread bytes."""
+        if super()._has_pending_pipe_output():
+            return True
+        control_fd = getattr(self, "_control_read_fd", None)
+        if control_fd is not None:
+            pending = self._pending_output_bytes(control_fd)
+            if pending is not None and pending > 0:
+                return True
+        return False
 
     def _monitor_control_session(
         self, process, control_fd, output_queue, done, stop_event
@@ -206,19 +340,26 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
                 pass
             if getattr(self, "_control_read_fd", None) == control_fd:
                 self._control_read_fd = None
-            done.set()
+            with self._state_lock:
+                done.set()
             return
 
+        with self._pending_lock:
+            self._pending_fragments = {"stdout": [], "stderr": []}
+            stdout_fragments = self._pending_fragments["stdout"]
+            stderr_fragments = self._pending_fragments["stderr"]
         streams = {
             stdout_fd: {
+                "name": "stdout",
                 "is_error": False,
                 "decoder": codecs.getincrementaldecoder("utf-8")("replace"),
-                "fragments": [],
+                "fragments": stdout_fragments,
             },
             stderr_fd: {
+                "name": "stderr",
                 "is_error": True,
                 "decoder": codecs.getincrementaldecoder("utf-8")("replace"),
-                "fragments": [],
+                "fragments": stderr_fragments,
             },
         }
         open_fds = {stdout_fd, stderr_fd, control_fd}
@@ -253,45 +394,54 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
         def finalize_stream(fd):
             state = streams[fd]
             tail = state["decoder"].decode(b"", final=True)
-            if tail:
-                state["fragments"].append(tail)
-            self._flush_output_pending(state, output_queue, done)
+            with self._pending_lock:
+                if tail:
+                    state["fragments"].append(tail)
+                pending = "".join(state["fragments"])
+                state["fragments"].clear()
             state["decoder"] = codecs.getincrementaldecoder("utf-8")("replace")
+            if pending:
+                self._handle_output_line(
+                    pending, state["is_error"], output_queue, done
+                )
 
         def consume_text(fd, text):
             if not text:
                 return
             state = streams[fd]
-            fragments = state["fragments"]
-            if "\n" not in text:
-                fragments.append(text)
-                return
-            pieces = text.split("\n")
-            first = pieces[0]
-            if fragments:
-                fragments.append(first)
-                first = "".join(fragments)
-                state["fragments"] = []
-            self._handle_output_line(
-                first + "\n", state["is_error"], output_queue, done
-            )
-            for line in pieces[1:-1]:
+            lines = []
+            with self._pending_lock:
+                fragments = state["fragments"]
+                if "\n" not in text:
+                    fragments.append(text)
+                    return
+                pieces = text.split("\n")
+                first = pieces[0]
+                if fragments:
+                    fragments.append(first)
+                    first = "".join(fragments)
+                    fragments.clear()
+                lines.append(first + "\n")
+                lines.extend(line + "\n" for line in pieces[1:-1])
+                if pieces[-1]:
+                    fragments.append(pieces[-1])
+            for line in lines:
                 self._handle_output_line(
-                    line + "\n", state["is_error"], output_queue, done
+                    line, state["is_error"], output_queue, done
                 )
-            if pieces[-1]:
-                state["fragments"] = [pieces[-1]]
 
         def read_output_fd(fd):
-            try:
-                data = os.read(fd, 4096)
-            except OSError:
-                data = b""
-            if not data:
-                unregister(fd)
-                finalize_stream(fd)
-                return
-            consume_text(fd, streams[fd]["decoder"].decode(data))
+            with self._state_lock:
+                try:
+                    data = os.read(fd, 4096)
+                except OSError:
+                    data = b""
+                if not data:
+                    unregister(fd)
+                    finalize_stream(fd)
+                    return
+                self._last_output_activity = time.monotonic()
+                consume_text(fd, streams[fd]["decoder"].decode(data))
 
         def drain_at_completion():
             for fd in (stdout_fd, stderr_fd):
@@ -319,11 +469,22 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
                         finalize_stream(fd)
                         break
                     remaining -= len(data)
+                    self._last_output_activity = time.monotonic()
                     consume_text(fd, streams[fd]["decoder"].decode(data))
+
+        def flush_open_streams():
+            # Preserve output already in the OS pipes before a stop closes
+            # the monitor; draining only the application queue would drop it.
+            drain_at_completion()
+            for fd in (stdout_fd, stderr_fd):
+                if fd in open_fds:
+                    finalize_stream(fd)
 
         try:
             while open_fds:
                 if stop_event.is_set():
+                    with self._state_lock:
+                        flush_open_streams()
                     break
                 try:
                     events = selector.select(timeout=0.1)
@@ -337,33 +498,39 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
                         pass
                     break
                 if stop_event.is_set():
+                    with self._state_lock:
+                        flush_open_streams()
                     break
                 readable = [key.fd for key, _ in events]
                 for fd in (stdout_fd, stderr_fd):
                     if fd in readable and fd in open_fds:
                         read_output_fd(fd)
                 if control_fd in readable and control_fd in open_fds:
-                    try:
-                        data = os.read(control_fd, 4096)
-                    except OSError:
-                        data = b""
-                    if not data:
-                        close_control()
-                        if not completed:
-                            control_eof_at = time.monotonic()
-                    else:
-                        control_buffer += data
-                        while b"\0" in control_buffer:
-                            record, control_buffer = control_buffer.split(b"\0", 1)
-                            if not self._handle_control_record(record):
-                                continue
-                            completed = True
-                            drain_at_completion()
-                            for fd in (stdout_fd, stderr_fd):
-                                if fd in open_fds:
-                                    finalize_stream(fd)
-                            self._end_marker_seen = True
-                            done.set()
+                    # Read the completion record and mark done under the same
+                    # lock the kill guard uses. Otherwise a silent block could
+                    # complete between the guard and the read, and be killed.
+                    with self._state_lock:
+                        try:
+                            data = os.read(control_fd, 4096)
+                        except OSError:
+                            data = b""
+                        if not data:
+                            close_control()
+                            if not completed:
+                                control_eof_at = time.monotonic()
+                        else:
+                            control_buffer += data
+                            while b"\0" in control_buffer:
+                                record, control_buffer = control_buffer.split(b"\0", 1)
+                                if not self._handle_control_record(record):
+                                    continue
+                                completed = True
+                                drain_at_completion()
+                                for fd in (stdout_fd, stderr_fd):
+                                    if fd in open_fds:
+                                        finalize_stream(fd)
+                                self._end_marker_seen = True
+                                done.set()
                 if (
                     control_eof_at is not None
                     and not control_closed
@@ -390,19 +557,22 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
             if getattr(process, "poll", lambda: None)() is None:
                 self._abort_stream(error)
         finally:
+            with self._state_lock:
+                flush_open_streams()
+                done.set()
             try:
                 selector.close()
             except Exception:
                 pass
             close_control()
-            done.set()
 
     def _flush_output_pending(self, state, output_queue, done):
-        fragments = state["fragments"]
-        if not fragments:
-            return
-        pending = "".join(fragments)
-        state["fragments"] = []
+        with self._pending_lock:
+            fragments = state["fragments"]
+            if not fragments:
+                return
+            pending = "".join(fragments)
+            fragments.clear()
         self._handle_output_line(
             pending, state["is_error"], output_queue, done
         )
