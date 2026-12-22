@@ -5,3 +5,11 @@ title: Settings
 The `interpreter.terminal` is responsible for executing code.
 
 [Click here](https://docs.openinterpreter.com/settings/all-settings#toolbox) to view `interpreter.toolbox` settings (convenience functions), or see the terminal settings for code execution configuration.
+
+## Long-running command check-ins
+
+While a subprocess-based command (implemented in the shared subprocess runner; Bash check-ins are currently POSIX-only because Windows Bash keeps the marker fallback) is still running, Open Interpreter can ask the active model whether to keep waiting or kill it. A check-in is triggered after the command has gone **120 seconds without new output**; commands that keep printing output are not interrupted.
+
+The model may set `check_in_interval` on an `execute` call to choose a different starting interval in seconds, or set it to `0` to disable check-ins for that command. During the run, a check-in gives the model a bounded tail of new output, elapsed and silent time, process-tree CPU/memory/IO, and summarized conversation history. A live one-line status is shown in the terminal, and a bounded `[Check-ins]` log is appended to the command result so the model can refer to it on later turns.
+
+Check-ins only decide whether to **wait** or **kill**; they never add a fixed timeout. On `kill`, the command's whole process group/tree is terminated, late output is drained, and the next command starts a fresh session. If the side-channel call fails or returns an unrecognized decision, Open Interpreter treats it as `wait` and leaves the command running.

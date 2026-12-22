@@ -1074,9 +1074,9 @@ def respond(interpreter):
                     break
 
                 # They may have edited the code! Grab it again
-                code = [m for m in interpreter.messages if m["type"] == "code"][-1][
-                    "content"
-                ]
+                code_message = [m for m in interpreter.messages if m["type"] == "code"][-1]
+                code = code_message["content"]
+                check_in_interval = code_message.get("check_in_interval")
 
                 # don't let it import toolbox — we handle that!
                 if interpreter.toolbox.import_toolbox_api and language == "python":
@@ -1158,7 +1158,10 @@ def respond(interpreter):
 
                 ## ↓ CODE IS RUN HERE
 
-                for line in interpreter.terminal.run(language, code, stream=True):
+                run_kwargs = {"stream": True}
+                if check_in_interval is not None:
+                    run_kwargs["check_in_interval"] = check_in_interval
+                for line in interpreter.terminal.run(language, code, **run_kwargs):
                     yield {"role": "computer", **line}
 
                 ## ↑ CODE IS RUN HERE
