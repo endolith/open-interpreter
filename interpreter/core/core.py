@@ -783,6 +783,8 @@ class OpenInterpreter:
                 return True
             if chunk["type"] == "review":
                 return True
+            if chunk.get("type") == "console" and chunk.get("format") == "check_in":
+                return True
             return False
 
         last_flag_base = None
@@ -843,6 +845,16 @@ class OpenInterpreter:
                 # Handle special chunks that don't need normal processing
                 if chunk.get("type") == "stop_live_display":
                     # Pass through to terminal interface for handling
+                    yield chunk
+                    continue
+
+                # Check-in status is an ephemeral live line, never conversation
+                # history. Pass it straight through so it cannot disturb the
+                # active code/output block flags.
+                if (
+                    chunk.get("type") == "console"
+                    and chunk.get("format") == "check_in"
+                ):
                     yield chunk
                     continue
 
@@ -958,6 +970,11 @@ class OpenInterpreter:
                             self.messages.append(chunk.copy())
                         else:
                             self.messages[-1]["content"] += chunk["content"]
+                            if chunk.get("check_in_interval") is not None:
+                                self.messages[-1].setdefault(
+                                    "check_in_interval",
+                                    chunk["check_in_interval"],
+                                )
                             if chunk.get("reasoning_content"):
                                 self.messages[-1]["reasoning_content"] = (
                                     self.messages[-1].get("reasoning_content", "")
