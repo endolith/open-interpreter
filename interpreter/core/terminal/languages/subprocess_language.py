@@ -1,18 +1,27 @@
 import os
 import queue
 import re
+import signal
 import subprocess
 import threading
 import time
 import traceback
 
 from ..base_language import BaseLanguage
+from ...utils import check_in
 
 _ACTIVE_LINE_MARKER_RE = re.compile(r"##active_line(\d+)##")
 # Block-terminating markers. Both are stripped from the line that carries them so
 # neither reaches the user as literal text.
 _END_OF_EXECUTION_RE = re.compile(r"##end_of_execution##")
 _EXECUTION_ERROR_RE = re.compile(r"##execution_error##")
+
+
+def _tree_kill_description():
+    """How _kill_process_group reaches the command's descendants."""
+    if os.name == "posix":
+        return "SIGKILL to the process group"
+    return "taskkill /T /F on the process tree"
 
 
 class SubprocessLanguage(BaseLanguage):
@@ -114,18 +123,57 @@ class SubprocessLanguage(BaseLanguage):
             self.process.stdin.write(payload)
         self.process.stdin.flush()
 
-    def terminate(self):
-        if self.process:
+    def _kill_process_group(self):
+        """SIGKILL the shell and every process it spawned.
+
+        Popen.terminate() only signals the shell itself, so a blocking child
+        (sshfs, ssh, an installer waiting on a prompt) survives and holds the
+        pipes open. Safety: never signal our own process group if
+        start_new_session failed; fall back to killing just the child.
+        """
+        proc = self.process
+        if not proc or proc.poll() is not None:
+            return
+        try:
+            if os.name == "posix":
+                pgid = os.getpgid(proc.pid)
+                if pgid != os.getpgid(0):
+                    os.killpg(pgid, signal.SIGKILL)
+                else:
+                    proc.kill()
+            else:
+                subprocess.run(
+                    ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=10,
+                    check=True,
+                )
+        except (ProcessLookupError, PermissionError, OSError, subprocess.SubprocessError):
             try:
-                self.process.terminate()
+                proc.kill()
             except Exception:
                 pass
+
+    def stop(self):
+        """Halt a running command by killing its whole process tree."""
+        self._kill_process_group()
+        self.done.set()
+
+    def terminate(self):
+        if self.process:
+            self._kill_process_group()
             for stream in (self.process.stdin, self.process.stdout, self.process.stderr):
                 try:
                     if stream:
                         stream.close()
                 except Exception:
                     pass
+            try:
+                self.process.wait(timeout=5)
+            except Exception:
+                pass
+            self.process = None
 
     def _prepare_popen(self, env, popen_kwargs):
         """Hook for a language that needs extra descriptors or environment."""
@@ -175,6 +223,12 @@ class SubprocessLanguage(BaseLanguage):
             "bufsize": 0,
             "env": my_env,
         }
+        # Give the shell its own session/process group so stop()/check-in kill
+        # reaches every descendant without risking Open Interpreter's own group.
+        if os.name == "posix":
+            popen_kwargs["start_new_session"] = True
+        else:
+            popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
         self._prepare_popen(my_env, popen_kwargs)
         try:
             if self.binary_stdio:
@@ -251,60 +305,210 @@ class SubprocessLanguage(BaseLanguage):
                     return
 
         # A process that exited is handled by the checks below. A process that
-        # stays alive but never prints the marker (a command blocked on I/O, an
-        # unterminated compound) has no escape here yet. #401 plans the periodic
-        # check-in that hands the LLM live runtime evidence (output so far,
-        # CPU/IO, elapsed) and lets it choose wait or kill; #270 is the
-        # automatic idle-timeout backstop for a hang nobody is around for.
+        # stays alive but never prints the marker is the target of the periodic
+        # model check-in; the side-channel call runs in a worker thread so
+        # output draining never blocks on the network.
+        check_in_setting = getattr(self, "check_in_interval", None)
+        check_in_interval = check_in.normalize_check_in_interval(check_in_setting)
+        interpreter = getattr(self, "interpreter", None)
+        if interpreter is None or getattr(interpreter, "llm", None) is None:
+            check_in_interval = 0.0
+        started_at = time.monotonic()
+        last_output_at = started_at
+        last_check_in_at = started_at
+        metrics_state = {
+            "time": started_at,
+            "total_cpu": 0.0,
+            "cpu_by_pid": {},
+        }
+        check_in_results = queue.Queue()
+        check_in_pending = False
+        pending_info = None
+        check_in_number = 0
+        check_in_total = 0
+        check_in_entries = []
+        output_since_check = ""
+        output_since_check_chars = 0
+        command_text = code
+
         while True:
-            if not self.output_queue.empty():
-                yield self.output_queue.get()
-            else:
-                time.sleep(0.1)
             try:
-                output = self.output_queue.get(timeout=0.3)  # Waits for 0.3 seconds
-                yield output
+                output = self.output_queue.get(timeout=0.1)
             except queue.Empty:
-                if self.done.is_set() or self._process_is_dead():
-                    # The process can die before printing the end marker (`exit`,
-                    # a fatal syntax error, a crash). Report what happened, then
-                    # drop the dead handle so the next run starts a fresh process.
-                    returncode = self._poll_process()
-                    if returncode is not None:
-                        readers_finished = self._join_stream_threads()
-                        while not self.output_queue.empty():
-                            yield self.output_queue.get()
-                        if not readers_finished:
+                output = None
+
+            if output is not None:
+                last_output_at = time.monotonic()
+                if output.get("type") == "console" and output.get("format") == "output":
+                    content = output.get("content")
+                    if isinstance(content, str) and content:
+                        output_since_check_chars += len(content)
+                        output_since_check = (output_since_check + content)[-check_in.MAX_CHECK_IN_OUTPUT_CHARS :]
+                yield output
+            elif self.done.is_set() or self._process_is_dead():
+                # The process can die before printing the end marker (`exit`,
+                # a fatal syntax error, a crash). Report what happened, then
+                # drop the dead handle so the next run starts a fresh process.
+                returncode = self._poll_process()
+                if returncode is not None:
+                    readers_finished = self._join_stream_threads()
+                    while not self.output_queue.empty():
+                        yield self.output_queue.get()
+                    if not readers_finished:
+                        yield {
+                            "type": "console",
+                            "format": "output",
+                            "content": f"\nThe {self.name} process exited while its output "
+                            "reader was still running, so some output may be missing.",
+                        }
+                    if not self._end_marker_seen:
+                        yield {
+                            "type": "console",
+                            "format": "output",
+                            "content": f"\nThe {self.name} process exited with code {returncode} "
+                            "before the end of this block. Anything after the line that ended it "
+                            "did not run, and the next block starts a new process, so state from "
+                            "this one (working directory, variables) is gone.",
+                        }
+                    self.terminate()
+                    self.process = None
+                # Try to yank 3 more times from it... maybe there's something in there...
+                # (I don't know if this actually helps. Maybe we just need to yank 1 more time)
+                for _ in range(3):
+                    if not self.output_queue.empty():
+                        yield self.output_queue.get()
+                    time.sleep(0.2)
+                break
+
+            if check_in_pending:
+                try:
+                    result = check_in_results.get_nowait()
+                except queue.Empty:
+                    result = None
+                if result is not None:
+                    check_in_pending = False
+                    # A side-channel decision that arrives after the command
+                    # finished must never kill or report on a completed block.
+                    if not (self.done.is_set() or self._process_is_dead()):
+                        decision = result.get("decision", "wait")
+                        error = result.get("error")
+                        next_interval = check_in_interval
+                        if error is None and decision == "wait":
+                            override = check_in.normalize_check_in_override(result.get("interval"))
+                            if override is not None:
+                                next_interval = override
+                                check_in_interval = override
+                        now = time.monotonic()
+                        last_check_in_at = now
+                        status = check_in.format_check_in_status(
+                            elapsed=pending_info["elapsed"],
+                            silent=pending_info["silent"],
+                            new_output_chars=pending_info["new_output_chars"],
+                            metrics=pending_info["metrics"],
+                            decision=decision,
+                            next_interval=next_interval,
+                            error=error,
+                        )
+                        yield {
+                            "type": "console",
+                            "format": "check_in",
+                            "content": status,
+                        }
+                        check_in_entries.append(
+                            check_in.format_check_in_log_entry(
+                                elapsed=pending_info["elapsed"],
+                                silent=pending_info["silent"],
+                                new_output_chars=pending_info["new_output_chars"],
+                                metrics=pending_info["metrics"],
+                                decision=decision,
+                                next_interval=next_interval,
+                                error=error,
+                            )
+                        )
+                        check_in_total += 1
+                        if len(check_in_entries) > check_in.MAX_CHECK_IN_LOG_ENTRIES:
+                            check_in_entries.pop(0)
+                        if decision == "kill":
+                            self._kill_process_group()
+                            self.done.set()
+                            # Join finite readers so late output (especially a
+                            # prompt without a trailing newline) belongs to this
+                            # command rather than leaking into the next result.
+                            join_deadline = time.monotonic() + 2
+                            for reader in self.stream_threads:
+                                reader.join(timeout=max(0.0, join_deadline - time.monotonic()))
+                            while True:
+                                try:
+                                    queued = self.output_queue.get_nowait()
+                                except queue.Empty:
+                                    break
+                                yield queued
                             yield {
                                 "type": "console",
                                 "format": "output",
-                                "content": f"\nThe {self.name} process exited while its output "
-                                "reader was still running, so some output may be missing.",
+                                "content": (
+                                    f"\n[Open Interpreter] Command killed by the model "
+                                    f"check-in after {pending_info['elapsed']:.0f}s. "
+                                    f"The command and every process it started were terminated "
+                                    f"({_tree_kill_description()}). The next command starts a "
+                                    f"fresh {self.name} session.\n"
+                                ),
                             }
-                        if not self._end_marker_seen:
-                            yield {
-                                "type": "console",
-                                "format": "output",
-                                "content": f"\nThe {self.name} process exited with code {returncode} "
-                                "before the end of this block. Anything after the line that ended it "
-                                "did not run, and the next block starts a new process, so state from "
-                                "this one (working directory, variables) is gone.",
-                            }
-                        self.terminate()
-                        self.process = None
-                    # Try to yank 3 more times from it... maybe there's something in there...
-                    # (I don't know if this actually helps. Maybe we just need to yank 1 more time)
-                    for _ in range(3):
-                        if not self.output_queue.empty():
-                            yield self.output_queue.get()
-                        time.sleep(0.2)
-                    break
+                            self.terminate()
+                            break
+
+            if (
+                check_in_interval > 0
+                and not check_in_pending
+                and not self.done.is_set()
+                and not self._process_is_dead()
+            ):
+                now = time.monotonic()
+                idle_since = max(last_output_at, last_check_in_at)
+                if now - idle_since >= check_in_interval:
+                    check_in_number += 1
+                    snapshot_output = output_since_check
+                    snapshot_chars = output_since_check_chars
+                    output_since_check = ""
+                    output_since_check_chars = 0
+                    metrics, metrics_state = check_in.collect_process_tree_metrics(self.process.pid, metrics_state)
+                    pending_info = {
+                        "elapsed": now - started_at,
+                        "silent": now - last_output_at,
+                        "new_output_chars": snapshot_chars,
+                        "metrics": metrics,
+                        "check_number": check_in_number,
+                    }
+                    payload = {
+                        "command": command_text,
+                        "language": self.name,
+                        "output_since_last": snapshot_output,
+                        "output_truncated": snapshot_chars > len(snapshot_output),
+                        "elapsed": pending_info["elapsed"],
+                        "silent": pending_info["silent"],
+                        "metrics": metrics,
+                        "check_number": check_in_number,
+                    }
+
+                    def _run_check_in(args=payload):
+                        check_in_results.put(check_in.request_check_in(interpreter, **args))
+
+                    threading.Thread(target=_run_check_in, daemon=True).start()
+                    check_in_pending = True
+                    last_check_in_at = now
+
+        if check_in_entries:
+            yield {
+                "type": "console",
+                "format": "output",
+                "content": check_in.format_check_in_log(check_in_entries, check_in_total),
+            }
 
         # Persistent shells report where they are after every command, the way
         # JupyterLanguage reports CWD/variables for Python. Opt-in via the
         # method existing, so languages without tracked state are unaffected.
         state_line = getattr(self, "_state_line", None)
-        if callable(state_line):
+        if self.process is not None and callable(state_line):
             line = state_line()
             if line:
                 yield {
@@ -338,9 +542,7 @@ class SubprocessLanguage(BaseLanguage):
         except Exception:
             return None
 
-    def handle_stream_output(
-        self, stream, is_error_stream, output_queue=None, done=None
-    ):
+    def handle_stream_output(self, stream, is_error_stream, output_queue=None, done=None):
         output_queue = self.output_queue if output_queue is None else output_queue
         done = self.done if done is None else done
         try:
@@ -391,10 +593,7 @@ class SubprocessLanguage(BaseLanguage):
         if active_line:
             # Sometimes there's a little extra on the same line, so be sure to send that out
             line = _ACTIVE_LINE_MARKER_RE.sub("", line)
-            active_line_enabled = (
-                os.environ.get("INTERPRETER_ACTIVE_LINE_DETECTION", "True").lower()
-                == "true"
-            )
+            active_line_enabled = os.environ.get("INTERPRETER_ACTIVE_LINE_DETECTION", "True").lower() == "true"
             if active_line_enabled:
                 output_queue.put(
                     {
@@ -408,9 +607,7 @@ class SubprocessLanguage(BaseLanguage):
             # terminated it. A whitespace-only remainder carries no
             # output and would show up as a stray blank line.
             if line.strip():
-                output_queue.put(
-                    {"type": "console", "format": "output", "content": line}
-                )
+                output_queue.put({"type": "console", "format": "output", "content": line})
         elif self.detect_end_of_execution(line):
             # Both markers end the block, so both must be stripped. An
             # error marker that reaches the user verbatim reads as
@@ -418,9 +615,7 @@ class SubprocessLanguage(BaseLanguage):
             line = _END_OF_EXECUTION_RE.sub("", line)
             line = _EXECUTION_ERROR_RE.sub("", line).strip()
             if line:
-                output_queue.put(
-                    {"type": "console", "format": "output", "content": line}
-                )
+                output_queue.put({"type": "console", "format": "output", "content": line})
             self._end_marker_seen = True
             done.set()
         elif is_error_stream and "KeyboardInterrupt" in line:
@@ -434,9 +629,7 @@ class SubprocessLanguage(BaseLanguage):
             time.sleep(0.1)
             done.set()
         else:
-            output_queue.put(
-                {"type": "console", "format": "output", "content": line}
-            )
+            output_queue.put({"type": "console", "format": "output", "content": line})
 
     def _abort_stream(self, error):
         """End the turn after an unexpected reader failure, and report it.
@@ -462,10 +655,7 @@ class SubprocessLanguage(BaseLanguage):
             {
                 "type": "console",
                 "format": "output",
-                "content": (
-                    f"\n[output stream stopped unexpectedly: "
-                    f"{type(error).__name__}: {error}]"
-                ),
+                "content": (f"\n[output stream stopped unexpectedly: {type(error).__name__}: {error}]"),
             }
         )
         # Ends the consumer loop. Set last, so the diagnostic above is already

@@ -20,6 +20,7 @@ from .utils.reasoning_lines import (
     strip_filler_reasoning_lines,
 )
 from .utils.stream_usage import record_stream_chunk_usage
+from ..utils.check_in import normalize_check_in_interval
 
 def _language_names(interpreter):
     """Lower-case names of the terminal's supported languages."""
@@ -163,6 +164,17 @@ tool_schema = {
                     "enum": [
                         # This will be filled dynamically with the languages OI has access to.
                     ],
+                },
+                "check_in_interval": {
+                    "type": "number",
+                    "minimum": 0,
+                    "description": (
+                        "Optional for long-running commands: seconds without new output "
+                        "before the model is asked whether to keep waiting or kill the "
+                        "command. Default 120. Set 0 to disable. Use a short interval for "
+                        "a command expected to finish quickly and a longer one for a known "
+                        "long job; a check-in may extend it."
+                    ),
                 },
             },
             "required": ["code", "language"],
@@ -1250,12 +1262,19 @@ def run_tool_calling_llm(llm, request_params):
                     if isinstance(code_value, str):
                         # Yield the full code (since we converted after stream, code variable is empty)
                         if code_value:
-                            yield {
+                            code_chunk = {
                                 "role": "assistant",
                                 "type": "code",
                                 "format": language,
                                 "content": code_value,
                             }
+                            if arguments.get("check_in_interval") is not None:
+                                code_chunk["check_in_interval"] = (
+                                    normalize_check_in_interval(
+                                        arguments["check_in_interval"]
+                                    )
+                                )
+                            yield code_chunk
                         else:
                             # Empty code - yield error as tool response
                             error_msg = "Invalid execute call: code is empty"

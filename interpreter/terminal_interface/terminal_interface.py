@@ -384,6 +384,21 @@ def terminal_interface(interpreter, message):
                     # Specialized models can emit a code review.
                     print(chunk.get("content"), end="", flush=True)
 
+                if (
+                    chunk.get("type") == "console"
+                    and chunk.get("format") == "check_in"
+                ):
+                    # Live one-line status for a long-running command; the
+                    # permanent, bounded log follows in the command result.
+                    if (
+                        active_block
+                        and not interpreter.plain_text_display
+                        and hasattr(active_block, "finalize")
+                    ):
+                        active_block.finalize()
+                    print(f"\n  {chunk.get('content', '')}", flush=True)
+                    continue
+
                 # view_image_approval: AI wants to show image(s); prompt and store result for run_tool_calling_llm
                 if chunk.get("type") == "view_image_approval":
                     paths = chunk.get("paths") or []
