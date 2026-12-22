@@ -202,6 +202,8 @@ def terminal_interface(interpreter, message):
         interactive = True
 
     active_block = None
+    check_in_status_active = False
+    check_in_status_width = 0
     # Bound in the message/code start branches; initialized here so a
     # confirmation that creates a block without a preceding start chunk
     # cannot hit an UnboundLocalError at refresh time (#248).
@@ -361,6 +363,18 @@ def terminal_interface(interpreter, message):
 
         try:
             for chunk in interpreter.chat(message, display=False, stream=True):
+                is_check_in_chunk = (
+                    chunk.get("type") == "console"
+                    and chunk.get("format") == "check_in"
+                )
+                if check_in_status_active and not is_check_in_chunk:
+                    print(
+                        f"\r{' ' * check_in_status_width}\r",
+                        end="",
+                        flush=True,
+                    )
+                    check_in_status_active = False
+                    check_in_status_width = 0
                 yield chunk
 
                 # Is this for thine eyes?
@@ -383,6 +397,35 @@ def terminal_interface(interpreter, message):
                 if chunk["type"] == "review" and chunk.get("content"):
                     # Specialized models can emit a code review.
                     print(chunk.get("content"), end="", flush=True)
+
+                if is_check_in_chunk:
+                    # Live one-line status for a long-running command; replace
+                    # it in place and keep the permanent bounded log for the
+                    # command result. Preserve the per-command output limit
+                    # across the segments flushed by a check-in.
+                    if (
+                        active_block
+                        and not interpreter.plain_text_display
+                        and hasattr(active_block, "finalize")
+                    ):
+                        already_shown = getattr(
+                            active_block, "_check_in_shown_chars", 0
+                        )
+                        pending_chars = len(getattr(active_block, "output", ""))
+                        active_block.finalize()
+                        active_block._check_in_shown_chars = min(
+                            interpreter.max_output, already_shown + pending_chars
+                        )
+                    status_line = f"  {chunk.get('content', '')}"
+                    width = max(check_in_status_width, len(status_line))
+                    print(
+                        f"\r{status_line}{' ' * (width - len(status_line))}",
+                        end="",
+                        flush=True,
+                    )
+                    check_in_status_active = True
+                    check_in_status_width = width
+                    continue
 
                 # view_image_approval: AI wants to show image(s); prompt and store result for run_tool_calling_llm
                 if chunk.get("type") == "view_image_approval":
@@ -974,17 +1017,24 @@ def terminal_interface(interpreter, message):
                 if chunk["type"] == "console":
                     render_cursor = False
                     if "format" in chunk and chunk["format"] == "output":
-                        active_block.output += "\n" + chunk["content"]
-                        active_block.output = (
-                            active_block.output.strip()
-                        )  # ^ Aesthetic choice
+                        already_shown = getattr(
+                            active_block, "_check_in_shown_chars", 0
+                        )
+                        remaining_output = max(
+                            0, interpreter.max_output - already_shown
+                        )
+                        if remaining_output > 0:
+                            active_block.output += "\n" + chunk["content"]
+                            active_block.output = (
+                                active_block.output.strip()
+                            )  # ^ Aesthetic choice
 
-                        # Truncate output
-                        active_block.output = truncate_output(
-                            active_block.output,
-                            interpreter.max_output,
-                            add_scrollbars=False,
-                        )  # ^ Notice that this doesn't add the "scrollbars" line, which I think is fine
+                            # Truncate against the command's remaining budget
+                            active_block.output = truncate_output(
+                                active_block.output,
+                                remaining_output,
+                                add_scrollbars=False,
+                            )  # ^ Notice that this doesn't add the "scrollbars" line, which I think is fine
                     if "format" in chunk and chunk["format"] == "active_line":
                         active_block.active_line = chunk["content"]
 
@@ -1063,6 +1113,15 @@ def terminal_interface(interpreter, message):
                 if active_block and not isinstance(active_block, MessageBlock):
                     # MessageBlock handles its own refresh internally
                     active_block.refresh(cursor=render_cursor)
+
+            if check_in_status_active:
+                print(
+                    f"\r{' ' * check_in_status_width}\r",
+                    end="",
+                    flush=True,
+                )
+                check_in_status_active = False
+                check_in_status_width = 0
 
             # (Sometimes -- like if they CTRL-C quickly -- active_block is still None here)
             if "active_block" in locals():

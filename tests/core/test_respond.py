@@ -483,3 +483,19 @@ def test_loop_mode_terminates_on_empty_completions():
 
     assert calls["n"] == 2
     assert interpreter.messages[-1]["content"].strip() == "Working on it."
+
+
+def test_respond_passes_check_in_interval_to_terminal_run():
+    """The model-chosen check_in_interval is forwarded to terminal.run."""
+    interpreter = _code_interpreter()
+    interpreter.messages[0]["check_in_interval"] = 45
+    captured = {}
+
+    def run(lang, code_to_run, stream=False, **kwargs):
+        captured.update(kwargs)
+        yield {"type": "console", "format": "output", "content": "done"}
+
+    interpreter.terminal.run = run
+    list(itertools.islice(respond(interpreter), 3))
+
+    assert captured["check_in_interval"] == 45

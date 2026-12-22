@@ -716,3 +716,58 @@ def test_seed_readline_history_from_messages_skips_without_readline(monkeypatch)
     )
 
     seed_examples.assert_not_called()
+
+
+def test_terminal_interface_caps_output_across_check_ins_and_keeps_status_ephemeral(
+    capsys,
+):
+    """Check-in segmentation shares one max_output budget and updates status in place."""
+    import interpreter.terminal_interface.terminal_interface as ti
+
+    class FakeBlock:
+        instances = []
+
+        def __init__(self, interpreter=None):
+            self.code = ""
+            self.output = ""
+            self.language = ""
+            self.margin_top = True
+            self.printed = []
+            FakeBlock.instances.append(self)
+
+        def finalize(self):
+            if self.output.strip():
+                self.printed.append(self.output)
+                self.output = ""
+
+        def refresh(self, cursor=True):
+            pass
+
+        def end(self):
+            self.finalize()
+
+        def sync_stored_code(self, code):
+            return False
+
+    interpreter = _make_interpreter()
+    interpreter.max_output = 100
+
+    def chat(message, display=False, stream=True):
+        """Stream a code block, output split by a check-in, and another check-in."""
+        yield {"type": "code", "role": "assistant", "start": True, "format": "bash"}
+        yield {"type": "console", "role": "computer", "format": "output", "content": "A" * 80}
+        yield {"type": "console", "role": "computer", "format": "check_in", "content": "working 1"}
+        yield {"type": "console", "role": "computer", "format": "output", "content": "B" * 80}
+        yield {"type": "console", "role": "computer", "format": "check_in", "content": "working 2"}
+
+    interpreter.chat = chat
+    with mock.patch.object(ti, "CodeBlock", FakeBlock):
+        list(terminal_interface(interpreter, "run"))
+
+    block = FakeBlock.instances[-1]
+    assert block.printed[0] == "A" * 80
+    assert "Output truncated" in block.printed[1]
+    assert "B" * 80 not in block.printed[1]
+    captured = capsys.readouterr().out
+    assert "\r  working 1" in captured
+    assert "\n  working 1" not in captured
