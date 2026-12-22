@@ -32,7 +32,9 @@ def truncate_output(data, max_output_chars=2800, add_scrollbars=False):
     # If data exceeds max length, truncate it and add message
     if len(data) > max_output_chars or needs_truncation:
         first_part = data[:chars_per_end]
-        last_part = data[-chars_per_end:]
+        # A zero-length tail slice is the whole string (data[-0:] == data[:]),
+        # so a remaining budget of one must not retain the payload.
+        last_part = data[-chars_per_end:] if chars_per_end else ""
         data = message + first_part + "\n[...]\n" + last_part
 
     return data
