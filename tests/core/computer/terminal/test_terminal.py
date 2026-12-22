@@ -248,19 +248,23 @@ def test_run_stream_true_returns_the_generator():
 
 
 def test_streaming_run_close_stops_languages():
-    """Closing a _streaming_run generator routes GeneratorExit into stop()."""
+    """Closing a _streaming_run generator stops that stream's own language."""
     terminal = Terminal(_bare_computer())
 
     def hanging_run(code):
         yield {"type": "console", "format": "output", "content": "x"}
         yield {"type": "console", "format": "output", "content": "y"}
 
-    terminal._active_languages["fake"] = SimpleNamespace(run=hanging_run)
+    stopped = []
+
+    def stop():
+        stopped.append(True)
+
+    terminal._active_languages["fake"] = SimpleNamespace(run=hanging_run, stop=stop)
     stream = terminal._streaming_run("fake", "x", display=False)
     assert next(stream)["content"] == "x"
-    with mock.patch.object(terminal, "stop") as stop:
-        stream.close()
-    stop.assert_called_once_with()
+    stream.close()
+    assert stopped == [True]
 
 
 def test_terminate_skips_none_languages_and_clears():
