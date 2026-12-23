@@ -288,7 +288,7 @@ def test_start_terminal_interface_stdin_mode_chats_with_input(monkeypatch):
     """`--stdin` reads one line and passes it straight to interpreter.chat."""
     sti, interpreter = _patch_module(monkeypatch)
     monkeypatch.setattr(sys, "argv", ["oi", "--stdin"])
-    monkeypatch.setattr("builtins.input", lambda: "hello")
+    monkeypatch.setattr("builtins.input", lambda prompt="": "hello")
 
     start_terminal_interface(interpreter)
 
