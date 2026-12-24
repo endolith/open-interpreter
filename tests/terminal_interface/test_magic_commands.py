@@ -25,7 +25,8 @@ def _interpreter(**kwargs):
         "llm": SimpleNamespace(model=TEST_LLM_MODEL),
         "display_message": mock.Mock(),
         "reset": mock.Mock(),
-        # Conversation loads, saves, and `%rename` share this lock.
+        # Real conversations share this lock with the automatic title upgrade,
+        # which can run in a background thread.
         "_conversation_lock": threading.RLock(),
     }
     base.update(kwargs)
@@ -121,18 +122,18 @@ def test_handle_load_message_starts_a_new_conversation_file(tmp_path):
         assert json.load(f)[0]["content"] == "first conversation about apples"
 
 
-def test_handle_load_message_waits_for_a_rename(tmp_path):
+def test_handle_load_message_waits_for_an_auto_title_rename(tmp_path):
     """%load_message must not hand the old file's new name to the loaded conversation.
 
-    A rename checks `conversation_filename` and moves the file while holding
-    `_conversation_lock`. If a load could replace the conversation between
-    that check and the move, the loaded messages would inherit the renamed
-    file and the next save would overwrite the conversation the user just left.
+    An automatic title request checks `conversation_filename` and moves the
+    file while holding `_conversation_lock`. If a load could replace the
+    conversation between that check and the move, the loaded messages would
+    inherit the renamed file and the next save would overwrite the conversation
+    the user just left.
     """
     interpreter = OpenInterpreter(
         conversation_history_path=str(tmp_path), conversation_history=False
     )
-    interpreter.conversation_history = True
     interpreter.offline = False
     interpreter.display_message = mock.Mock()
     observing_lock = ObservingRLock()
@@ -156,24 +157,21 @@ def test_handle_load_message_waits_for_a_rename(tmp_path):
     real_replace = os.replace
 
     def blocking_replace(src, dst, *args, **kwargs):
-        # The rename has already confirmed the file belongs to this
+        # The title upgrade has already confirmed the file belongs to this
         # conversation; hold it here so a load can try to interleave.
         replace_started.set()
         assert allow_replace.wait(5)
         return real_replace(src, dst, *args, **kwargs)
 
-    rename_done = Future()
+    upgrade_done = Future()
     load_done = Future()
 
-    def run_rename():
+    def run_upgrade():
         try:
-            rename_done.set_result(
-                interpreter.rename_conversation_file_from_llm_title(
-                    manual_title="Fresh title"
-                )
-            )
+            interpreter._maybe_upgrade_conversation_title(str(final_path))
+            upgrade_done.set_result(None)
         except BaseException as exc:
-            rename_done.set_exception(exc)
+            upgrade_done.set_exception(exc)
 
     def run_load():
         try:
@@ -182,12 +180,14 @@ def test_handle_load_message_waits_for_a_rename(tmp_path):
         except BaseException as exc:
             load_done.set_exception(exc)
 
-    rename = threading.Thread(target=run_rename)
+    upgrade = threading.Thread(target=run_upgrade)
     load = threading.Thread(target=run_load)
 
-    with mock.patch("interpreter.core.core.os.replace", side_effect=blocking_replace):
+    with mock.patch.object(
+        interpreter, "_run_llm_for_conversation_title_slug", return_value="Fresh_title"
+    ), mock.patch("interpreter.core.core.os.replace", side_effect=blocking_replace):
         try:
-            rename.start()
+            upgrade.start()
             assert replace_started.wait(5)
             load.start()
             # Observe the load's attempted acquisition instead of a timeout.
@@ -196,18 +196,42 @@ def test_handle_load_message_waits_for_a_rename(tmp_path):
             assert load.is_alive()
         finally:
             allow_replace.set()
-        rename.join(5)
+        upgrade.join(5)
         load.join(5)
 
-    rename_done.result(timeout=1)
+    upgrade_done.result(timeout=1)
     load_done.result(timeout=1)
-    assert not rename.is_alive()
+    assert not upgrade.is_alive()
     assert not load.is_alive()
     renamed_path = tmp_path / "Fresh_title__January_01_2025_12-00-00.json"
     assert renamed_path.is_file()
     assert not final_path.exists()
     assert interpreter.messages == loaded_messages
     assert interpreter.conversation_filename is None
+
+
+def test_handle_reset_allows_the_next_conversation_to_be_titled():
+    """%reset clears the one-attempt title flag with the old messages."""
+    interpreter = OpenInterpreter(conversation_history=False)
+    interpreter._conversation_title_upgraded = True
+
+    magic_commands.handle_reset(interpreter, "")
+
+    assert interpreter._conversation_title_upgraded is False
+
+
+def test_handle_load_message_allows_the_loaded_conversation_to_be_titled(tmp_path):
+    """%load_message clears the title flag because it starts a new conversation."""
+    loaded = tmp_path / "loaded.json"
+    loaded.write_text("[]", encoding="utf-8")
+    interpreter = _interpreter(
+        conversation_filename="old.json",
+        _conversation_title_upgraded=True,
+    )
+
+    magic_commands.handle_load_message(interpreter, str(loaded))
+
+    assert interpreter._conversation_title_upgraded is False
 
 
 def test_handle_verbose_toggles_flag():
@@ -1260,6 +1284,7 @@ def test_save_message_closes_temp_fd_when_fdopen_fails(tmp_path):
     assert list(tmp_path.glob(".tmp-*")) == []
     with pytest.raises(OSError):
         os.fstat(fd_holder["fd"])
+
 
 
 def test_save_message_removes_inherited_acl_from_staged_export(tmp_path):
