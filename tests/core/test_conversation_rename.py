@@ -3966,6 +3966,111 @@ def test_streaming_chat_ignores_chmod_failure_when_saving(tmp_path):
     assert json.loads(path.read_text(encoding="utf-8"))[-1]["content"] == "new"
 
 
+def test_streaming_save_transfers_acl_before_mode_and_windows_dacl(tmp_path):
+    """Replacing a transcript carries POSIX and macOS ACLs before mode and DACL."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    name = "untitled__January_01_2025_12-00-00.json"
+    path = tmp_path / name
+    path.write_text(json.dumps([]), encoding="utf-8")
+    oi.conversation_filename = name
+    oi.display_message = lambda _message: None
+    events = []
+
+    def fake_respond(_interpreter, stream_owner=None):
+        yield {"role": "assistant", "type": "message", "content": "new"}
+
+    real_chmod = os.chmod
+
+    def record_chmod(target, mode):
+        events.append(("chmod", os.fspath(target), mode))
+        return real_chmod(target, mode)
+
+    with mock.patch(
+        "interpreter.core.core._export_acl_names",
+        return_value=["system.posix_acl_access"],
+    ), mock.patch(
+        "interpreter.core.core._copy_export_acl",
+        side_effect=lambda existing, temp: events.append(
+            ("posix_acl", existing, temp)
+        ),
+    ), mock.patch(
+        "interpreter.core.core._copy_macos_export_acl",
+        side_effect=lambda existing, temp: events.append(
+            ("macos_acl", existing, temp)
+        ),
+    ), mock.patch(
+        "interpreter.core.core._copy_windows_export_dacl",
+        side_effect=lambda existing, temp: events.append(
+            ("windows_dacl", existing, temp)
+        ),
+    ), mock.patch(
+        "interpreter.core.core.os.chmod", side_effect=record_chmod
+    ), mock.patch("interpreter.core.core.respond", fake_respond):
+        list(oi._streaming_chat(message="hi", display=False))
+
+    names = [event[0] for event in events]
+    assert names == ["posix_acl", "macos_acl", "chmod", "windows_dacl"]
+    assert events[0][1] == str(path)
+    assert events[2][1] == events[0][2]
+
+
+def test_streaming_save_clears_inherited_acl_when_target_has_none(tmp_path):
+    """A new temp inode does not keep an ACL when the transcript has none."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    name = "untitled__January_01_2025_12-00-00.json"
+    path = tmp_path / name
+    path.write_text(json.dumps([]), encoding="utf-8")
+    oi.conversation_filename = name
+    oi.display_message = lambda _message: None
+
+    def fake_respond(_interpreter, stream_owner=None):
+        yield {"role": "assistant", "type": "message", "content": "new"}
+
+    with mock.patch(
+        "interpreter.core.core._export_acl_names", return_value=[]
+    ), mock.patch(
+        "interpreter.core.core._remove_export_acl"
+    ) as remove_acl, mock.patch(
+        "interpreter.core.core._copy_export_acl"
+    ) as copy_acl, mock.patch("interpreter.core.core.respond", fake_respond):
+        list(oi._streaming_chat(message="hi", display=False))
+
+    remove_acl.assert_called_once()
+    copy_acl.assert_not_called()
+
+
+def test_streaming_save_aborts_before_replace_when_acl_transfer_fails(tmp_path):
+    """An untransferable ACL fails before the existing transcript is replaced."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    name = "untitled__January_01_2025_12-00-00.json"
+    path = tmp_path / name
+    old_messages = [{"role": "user", "type": "message", "content": "old"}]
+    path.write_text(json.dumps(old_messages), encoding="utf-8")
+    oi.conversation_filename = name
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(path))
+    oi.messages = list(old_messages)
+    oi.display_message = lambda _message: None
+
+    def fake_respond(_interpreter, stream_owner=None):
+        yield {"role": "assistant", "type": "message", "content": "new"}
+
+    with mock.patch(
+        "interpreter.core.core._export_acl_names", return_value=["system.posix_acl_access"]
+    ), mock.patch(
+        "interpreter.core.core._copy_export_acl",
+        side_effect=OSError("ACL copy denied"),
+    ), mock.patch("interpreter.core.core.respond", fake_respond):
+        with pytest.raises(OSError, match="ACL copy denied"):
+            list(oi._streaming_chat(message="hi", display=False))
+
+    assert json.loads(path.read_text(encoding="utf-8")) == old_messages
+    assert list(tmp_path.glob("*.tmp")) == []
+    assert list(tmp_path.glob("*.reserve")) == []
+
+
 def test_streaming_chat_reraises_unrelated_type_error_from_responder():
     """TypeError unrelated to the stream_owner compatibility probe is not retried."""
     oi = OpenInterpreter(conversation_history=False, offline=True)
@@ -5457,7 +5562,7 @@ def test_release_reservation_helpers_handle_missing_ownership_and_deferred_flush
         side_effect=lambda **kwargs: flushed.append(kwargs),
     ):
         assert oi._release_owned_conversation_reservation(str(sentinel), b"owner") is True
-    assert flushed == [{"reservation_released": True}]
+    assert flushed == [{"reservation_released": True, "released_path": None}]
     oi._deferred_conversation_saves = None
 
 
@@ -5783,7 +5888,9 @@ def test_deferred_flush_reports_lost_reservation_and_legacy_release(tmp_path):
     oi._conversation_file_identity = oi._conversation_file_identity_at(str(path))
     key = _queue_deferred_save(oi, path)
     with mock.patch.object(oi, "_reserve_conversation_path", return_value=None):
-        oi._flush_deferred_conversation_save(key, reservation_released=True)
+        oi._flush_deferred_conversation_save(
+            key, reservation_released=True, released_path=str(path)
+        )
     assert key not in oi._deferred_conversation_saves
     assert any(
         "another writer" in call.args[0] for call in oi.display_message.call_args_list
@@ -5803,19 +5910,23 @@ def test_deferred_flush_reports_lost_reservation_and_legacy_release(tmp_path):
     assert released
 
 
-def test_deferred_flush_survives_chmod_and_temp_cleanup_errors(tmp_path):
-    """Replay ignores chmod failures and cleans temp files after replace errors."""
+def test_deferred_flush_keeps_snapshot_when_replace_fails(tmp_path):
+    """A replacement error reports the failed replay and retains the queued turn."""
     oi = OpenInterpreter(conversation_history=True, offline=True)
     oi.conversation_history_path = str(tmp_path)
+    oi.display_message = mock.Mock()
     path = tmp_path / "chat__2025.json"
     path.write_text(json.dumps([]), encoding="utf-8")
     oi.conversation_filename = path.name
     oi.messages = [{"role": "user", "type": "message", "content": "new"}]
     oi._conversation_file_identity = oi._conversation_file_identity_at(str(path))
     key = _queue_deferred_save(oi, path)
-    with mock.patch("interpreter.core.core.os.chmod", side_effect=OSError("denied")):
+    with mock.patch(
+        "interpreter.core.core.os.chmod", side_effect=OSError("denied")
+    ):
         oi._flush_deferred_conversation_save(key)
     assert json.loads(path.read_text(encoding="utf-8")) == oi.messages
+    assert key not in oi._deferred_conversation_saves
 
     key = _queue_deferred_save(oi, path)
     with mock.patch(
@@ -5823,9 +5934,154 @@ def test_deferred_flush_survives_chmod_and_temp_cleanup_errors(tmp_path):
     ), mock.patch(
         "interpreter.core.core.os.unlink", side_effect=OSError("unlink failed")
     ):
-        with pytest.raises(OSError, match="replace failed"):
-            oi._flush_deferred_conversation_save(key)
+        oi._flush_deferred_conversation_save(key)
+    assert key in oi._deferred_conversation_saves
+    assert any(
+        "replace failed" in call.args[0]
+        for call in oi.display_message.call_args_list
+    )
+
+
+def test_deferred_replay_preserves_acl_and_keeps_snapshot_on_acl_failure(tmp_path):
+    """ACL transfer runs in deferred replay and a failure leaves the turn queued."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = mock.Mock()
+    path = tmp_path / "chat__2025.json"
+    old_messages = [{"role": "user", "type": "message", "content": "old"}]
+    path.write_text(json.dumps(old_messages), encoding="utf-8")
+    oi.conversation_filename = path.name
+    oi.messages = [{"role": "user", "type": "message", "content": "new"}]
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(path))
+
+    key = _queue_deferred_save(oi, path)
+    with mock.patch(
+        "interpreter.core.core._export_acl_names",
+        return_value=["system.posix_acl_access"],
+    ), mock.patch(
+        "interpreter.core.core._copy_export_acl",
+        side_effect=OSError("ACL copy denied"),
+    ):
+        oi._flush_deferred_conversation_save(key)
+
+    assert key in oi._deferred_conversation_saves
+    assert json.loads(path.read_text(encoding="utf-8")) == old_messages
+    assert any(
+        "ACL copy denied" in call.args[0]
+        for call in oi.display_message.call_args_list
+    )
+
+    with mock.patch(
+        "interpreter.core.core._export_acl_names",
+        return_value=["system.posix_acl_access"],
+    ), mock.patch(
+        "interpreter.core.core._copy_export_acl"
+    ) as copy_acl:
+        oi._flush_deferred_conversation_save(key)
+
+    copy_acl.assert_called_once()
     assert key not in oi._deferred_conversation_saves
+    assert json.loads(path.read_text(encoding="utf-8")) == oi.messages
+
+
+def test_deferred_replay_keeps_snapshot_when_temp_creation_fails(tmp_path):
+    """A mkstemp error leaves a queued turn for retry instead of dropping it."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = mock.Mock()
+    path = tmp_path / "chat__2025.json"
+    path.write_text(json.dumps([]), encoding="utf-8")
+    oi.conversation_filename = path.name
+    oi.messages = [{"role": "user", "type": "message", "content": "new"}]
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(path))
+    key = _queue_deferred_save(oi, path)
+
+    with mock.patch(
+        "interpreter.core.core.tempfile.mkstemp",
+        side_effect=OSError("no space left"),
+    ):
+        oi._flush_deferred_conversation_save(key)
+
+    assert key in oi._deferred_conversation_saves
+    assert json.loads(path.read_text(encoding="utf-8")) == []
+    assert any(
+        "no space left" in call.args[0]
+        for call in oi.display_message.call_args_list
+    )
+
+    oi._flush_deferred_conversation_save(key)
+    assert key not in oi._deferred_conversation_saves
+    assert json.loads(path.read_text(encoding="utf-8")) == oi.messages
+
+
+def test_releasing_unrelated_export_preserves_active_deferred_snapshot(tmp_path):
+    """Releasing another path's export does not discard a deferred turn."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = mock.Mock()
+    active_name = "chat__2025.json"
+    active_path = tmp_path / active_name
+    old_messages = [{"role": "user", "type": "message", "content": "old"}]
+    active_path.write_text(json.dumps(old_messages), encoding="utf-8")
+    oi.conversation_filename = active_name
+    oi.messages = [{"role": "user", "type": "message", "content": "new"}]
+    oi._conversation_file_identity = oi._conversation_file_identity_at(
+        str(active_path)
+    )
+    other_path = tmp_path / "other.json"
+    other_path.write_text(json.dumps([]), encoding="utf-8")
+    active_reservation = oi._reserve_export_path(str(active_path))
+    other_reservation = oi._reserve_export_path(str(other_path))
+    assert active_reservation is not None and other_reservation is not None
+    key = _queue_deferred_save(oi, active_path)
+
+    assert oi._release_owned_conversation_reservation(
+        other_reservation, other_reservation.content
+    ) is True
+    assert key in oi._deferred_conversation_saves
+    assert json.loads(active_path.read_text(encoding="utf-8")) == old_messages
+
+    assert oi._release_owned_conversation_reservation(
+        active_reservation, active_reservation.content
+    ) is True
+    assert key not in oi._deferred_conversation_saves
+    assert json.loads(active_path.read_text(encoding="utf-8")) == oi.messages
+
+
+def test_export_release_reports_cleanup_success_when_replay_fails(tmp_path):
+    """A replay I/O error is reported separately from successful sentinel cleanup."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = mock.Mock()
+    path = tmp_path / "chat__2025.json"
+    old_messages = [{"role": "user", "type": "message", "content": "old"}]
+    path.write_text(json.dumps(old_messages), encoding="utf-8")
+    oi.conversation_filename = path.name
+    oi.messages = [{"role": "user", "type": "message", "content": "new"}]
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(path))
+    reservation = oi._reserve_export_path(str(path))
+    assert reservation is not None
+    key = _queue_deferred_save(oi, path)
+
+    with mock.patch(
+        "interpreter.core.core.tempfile.mkstemp",
+        side_effect=OSError("disk full"),
+    ):
+        assert oi._release_owned_conversation_reservation(
+            reservation, reservation.content
+        ) is True
+
+    assert not os.path.exists(str(reservation))
+    assert key in oi._deferred_conversation_saves
+    assert json.loads(path.read_text(encoding="utf-8")) == old_messages
+    assert any(
+        "disk full" in call.args[0]
+        for call in oi.display_message.call_args_list
+    )
+
+    oi._flush_deferred_conversation_save(key)
+    assert key not in oi._deferred_conversation_saves
+    assert json.loads(path.read_text(encoding="utf-8")) == oi.messages
 
 
 def test_manual_rename_reports_unsearchable_history_directory(tmp_path):

@@ -22,7 +22,14 @@ from datetime import datetime
 
 import psutil
 
-from ..terminal_interface.magic_commands import _conversation_rename_state
+from ..terminal_interface.magic_commands import (
+    _conversation_rename_state,
+    _copy_export_acl,
+    _copy_macos_export_acl,
+    _copy_windows_export_dacl,
+    _export_acl_names,
+    _remove_export_acl,
+)
 from ..terminal_interface.local_setup import local_setup
 from ..terminal_interface.terminal_interface import terminal_interface
 from ..terminal_interface.utils.display_markdown_message import display_markdown_message
@@ -54,6 +61,36 @@ _PENDING_CHAT_COMPLETED_OUTCOMES = 16
 def _conversation_replacement_mode(existing_stat, replacement_stat):
     """Backward-compatible wrapper around the shared replacement mode helper."""
     return replacement_file_mode(existing_stat, replacement_stat)
+
+
+def _preserve_conversation_permissions(
+    existing_path, temp_path, existing_stat, replacement_stat
+):
+    """Carry an existing transcript's ACLs onto its replacement inode.
+
+    ``os.replace`` publishes a fresh inode, so copying mode bits alone drops
+    named POSIX ACLs and native macOS or Windows ACLs. Reuse the export rules
+    (including ownership checks and clearing inherited temp ACLs) before the
+    mode copy, because an ACL mask can represent group permissions that a
+    later chmod would overwrite. ACL failures propagate before replacement;
+    mode-only chmod failures remain tolerated on filesystems without POSIX
+    permission bits.
+    """
+    if _export_acl_names(existing_path):
+        _copy_export_acl(existing_path, temp_path)
+    else:
+        _remove_export_acl(temp_path)
+    _copy_macos_export_acl(existing_path, temp_path)
+    try:
+        os.chmod(
+            temp_path,
+            _conversation_replacement_mode(existing_stat, replacement_stat),
+        )
+    except OSError:
+        pass
+    _copy_windows_export_dacl(existing_path, temp_path)
+
+
 # Slug segment before `__` + date (sanitized in code; navigator stays readable).
 _CONVERSATION_TITLE_SLUG_MAX_LEN = 80
 # Per-component filename limit: ext4, APFS, and tmpfs use 255 bytes, NTFS 255
@@ -1381,7 +1418,10 @@ class OpenInterpreter:
             )
             return False
         if getattr(self, "_deferred_conversation_saves", None):
-            self._flush_deferred_conversation_saves(reservation_released=True)
+            released_path = getattr(reservation_path, "destination", None)
+            self._flush_deferred_conversation_saves(
+                reservation_released=True, released_path=released_path
+            )
         return True
 
     def _release_rename_reservation(self, reservation_path):
@@ -1462,183 +1502,225 @@ class OpenInterpreter:
             self._conversation_save_generation(key),
         )
 
-    def _flush_deferred_conversation_saves(self, *, reservation_released=False):
+    def _flush_deferred_conversation_saves(
+        self, *, reservation_released=False, released_path=None
+    ):
         """Replay pending autosaves whose export reservation has been released."""
         pending = getattr(self, "_deferred_conversation_saves", None)
         if not pending:
             return
         for key in list(pending):
             self._flush_deferred_conversation_save(
-                key, reservation_released=reservation_released
+                key,
+                reservation_released=reservation_released,
+                released_path=released_path,
             )
 
-    def _flush_deferred_conversation_save(self, key, *, reservation_released=False):
+    def _flush_deferred_conversation_save(
+        self, key, *, reservation_released=False, released_path=None
+    ):
         """Persist one deferred snapshot to the same file after an export ends."""
         pending = getattr(self, "_deferred_conversation_saves", None)
         if not pending or key not in pending:
             return
-        with self._conversation_lock:
-            item = pending.get(key)
-            if item is None:
-                return
-            path, filename, messages, completed, lifecycle, generation = item
-            if self._conversation_owner is not None:
-                return
-            if self._conversation_save_generation(key) != generation:
-                self._discard_deferred_conversation_save(key)
-                return
-            if (
-                lifecycle is not getattr(self, "_conversation_lifecycle", None)
-                or not self.conversation_history
-                or not self.conversation_filename
-            ):
-                self._discard_deferred_conversation_save(key)
-                return
-            active_path = self._active_conversation_path()
-            if active_path is None or not same_filesystem_path(active_path, path):
-                self._discard_deferred_conversation_save(key)
-                return
-            try:
-                parent = os.path.dirname(filesystem_absolute_path(path))
-                require_traversable_directory(parent)
-            except OSError as exc:
-                self._discard_deferred_conversation_save(key)
-                self.display_message(
-                    f"> Could not save the latest conversation turn: {exc}"
+        if reservation_released and (
+            released_path is None
+            or key != self._deferred_conversation_save_key(released_path)
+        ):
+            return
+        flushing = getattr(self, "_deferred_conversation_save_flushing", None)
+        if flushing is None:
+            flushing = set()
+            self._deferred_conversation_save_flushing = flushing
+        if key in flushing:
+            return
+        flushing.add(key)
+        try:
+            with self._conversation_lock:
+                self._flush_deferred_conversation_save_locked(
+                    key,
+                    reservation_released=reservation_released,
                 )
-                return
-            final_path = os.path.join(
-                os.path.realpath(parent), os.path.basename(path)
+        finally:
+            flushing.discard(key)
+
+    def _flush_deferred_conversation_save_locked(
+        self, key, *, reservation_released=False
+    ):
+        """Replay one queued snapshot while holding the conversation lock."""
+        pending = getattr(self, "_deferred_conversation_saves", None)
+        if not pending or key not in pending:
+            return
+        try:
+            self._replay_deferred_conversation_save(
+                key, reservation_released=reservation_released
             )
-            if os.path.islink(final_path):
-                self._discard_deferred_conversation_save(key)
-                self.display_message(
-                    "> Could not save the latest conversation turn: destination "
-                    "became a symlink."
-                )
+        except Exception as exc:
+            # The queued snapshot is retained until replacement commits, so a
+            # transient I/O failure can be retried by a later save. Report the
+            # failure here instead of letting it look like reservation cleanup
+            # failed after the sentinel was already gone.
+            self.display_message(
+                f"> Could not save the latest conversation turn: {exc}"
+            )
+
+    def _replay_deferred_conversation_save(
+        self, key, *, reservation_released=False
+    ):
+        """Write one queued snapshot, retaining it until replacement commits."""
+        pending = getattr(self, "_deferred_conversation_saves", None)
+        if not pending or key not in pending:
+            return
+        item = pending.get(key)
+        if item is None:
+            return
+        path, filename, messages, completed, lifecycle, generation = item
+        if self._conversation_owner is not None:
+            return
+        if self._conversation_save_generation(key) != generation:
+            self._discard_deferred_conversation_save(key)
+            return
+        if (
+            lifecycle is not getattr(self, "_conversation_lifecycle", None)
+            or not self.conversation_history
+            or not self.conversation_filename
+        ):
+            self._discard_deferred_conversation_save(key)
+            return
+        active_path = self._active_conversation_path()
+        if active_path is None or not same_filesystem_path(active_path, path):
+            self._discard_deferred_conversation_save(key)
+            return
+        try:
+            parent = os.path.dirname(filesystem_absolute_path(path))
+            require_traversable_directory(parent)
+        except OSError as exc:
+            self._discard_deferred_conversation_save(key)
+            self.display_message(
+                f"> Could not save the latest conversation turn: {exc}"
+            )
+            return
+        final_path = os.path.join(os.path.realpath(parent), os.path.basename(path))
+        if os.path.islink(final_path):
+            self._discard_deferred_conversation_save(key)
+            self.display_message(
+                "> Could not save the latest conversation turn: destination "
+                "became a symlink."
+            )
+            return
+        reservation_path = self._reserve_conversation_path(final_path)
+        if reservation_path is None:
+            if not reservation_released:
+                # A local export still holds this path; its release will
+                # trigger another replay. Keep the snapshot queued.
                 return
-            reservation_path = self._reserve_conversation_path(final_path)
-            if reservation_path is None:
-                if not reservation_released:
-                    # A local export still holds this path; its release will
-                    # trigger another replay. Keep the snapshot queued.
-                    return
-                # The reservation we released was immediately taken by a
-                # competing writer, whose own release cannot notify this
-                # instance. Report the unsaved turn rather than dropping it at
-                # session close.
+            # The reservation we released was immediately taken by a
+            # competing writer, whose own release cannot notify this
+            # instance. Report the unsaved turn rather than dropping it at
+            # session close.
+            self._discard_deferred_conversation_save(key)
+            self.display_message(
+                "> Could not save the latest conversation turn: the "
+                "conversation file is being saved by another writer."
+            )
+            return
+        reservation_content = self._reservation_content_after_acquire(
+            reservation_path
+        )
+        try:
+            maybe_path = getattr(reservation_path, "destination", None)
+            if maybe_path:
+                final_path = maybe_path
+            on_disk = self._conversation_file_identity_at(final_path)
+            if (
+                self._conversation_file_identity is not None
+                and on_disk != self._conversation_file_identity
+            ):
+                # A recorded conversation whose path vanished was renamed
+                # or removed externally; recreating it would strand the
+                # live conversation under a second name.
                 self._discard_deferred_conversation_save(key)
                 self.display_message(
                     "> Could not save the latest conversation turn: the "
-                    "conversation file is being saved by another writer."
+                    "conversation file changed on disk."
                 )
                 return
-            reservation_content = self._reservation_content_after_acquire(
-                reservation_path
-            )
-            try:
-                maybe_path = getattr(reservation_path, "destination", None)
-                if maybe_path:
-                    final_path = maybe_path
-                on_disk = self._conversation_file_identity_at(final_path)
-                if (
-                    self._conversation_file_identity is not None
-                    and on_disk != self._conversation_file_identity
-                ):
-                    # A recorded conversation whose path vanished was renamed
-                    # or removed externally; recreating it would strand the
-                    # live conversation under a second name.
+            existing_stat = None
+            if on_disk is not None and os.path.lexists(final_path):
+                try:
+                    permission_fd = os.open(final_path, os.O_WRONLY)
+                    try:
+                        existing_stat = os.fstat(permission_fd)
+                    finally:
+                        os.close(permission_fd)
+                except OSError as exc:
                     self._discard_deferred_conversation_save(key)
                     self.display_message(
-                        "> Could not save the latest conversation turn: the "
-                        "conversation file changed on disk."
+                        f"> Could not save the latest conversation turn: {exc}"
                     )
                     return
-                existing_stat = None
-                if on_disk is not None and os.path.lexists(final_path):
-                    try:
-                        permission_fd = os.open(final_path, os.O_WRONLY)
-                        try:
-                            existing_stat = os.fstat(permission_fd)
-                        finally:
-                            os.close(permission_fd)
-                    except OSError as exc:
-                        self._discard_deferred_conversation_save(key)
-                        self.display_message(
-                            f"> Could not save the latest conversation turn: {exc}"
-                        )
-                        return
-                self._discard_deferred_conversation_save(key)
-                fd, tmp_path = tempfile.mkstemp(
-                    prefix=".tmp-",
-                    suffix=".tmp",
-                    dir=tempfile_directory(os.path.dirname(final_path)),
-                )
+            fd, tmp_path = tempfile.mkstemp(
+                prefix=".tmp-",
+                suffix=".tmp",
+                dir=tempfile_directory(os.path.dirname(final_path)),
+            )
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as file:
+                    json.dump(messages, file)
+                    file_stat = os.fstat(file.fileno())
+                new_identity = (file_stat.st_dev, file_stat.st_ino)
+                if existing_stat is not None:
+                    _preserve_conversation_permissions(
+                        final_path,
+                        tmp_path,
+                        existing_stat,
+                        file_stat,
+                    )
                 try:
-                    with os.fdopen(fd, "w", encoding="utf-8") as file:
-                        json.dump(messages, file)
-                        file_stat = os.fstat(file.fileno())
-                    new_identity = (file_stat.st_dev, file_stat.st_ino)
-                    if existing_stat is not None:
-                        try:
-                            os.chmod(
-                                tmp_path,
-                                _conversation_replacement_mode(
-                                    existing_stat, file_stat
-                                ),
-                            )
-                        except OSError:
-                            pass
-                    committed = False
-                    try:
-                        os.replace(tmp_path, final_path)
-                        tmp_path = None
-                        committed = True
-                        self._advance_conversation_save_generation(final_path)
+                    os.replace(tmp_path, final_path)
+                    tmp_path = None
+                    self._discard_deferred_conversation_save(key)
+                    self._advance_conversation_save_generation(final_path)
+                    (
+                        committed_filename,
+                        committed_directory,
+                    ) = self._conversation_commit_selectors(filename, final_path)
+                    self._set_conversation_filename(
+                        committed_filename,
+                        new_identity,
+                        directory=committed_directory,
+                    )
+                except BaseException:
+                    # Ctrl-C can land after replace published but before
+                    # selector adoption. Reconcile while the reservation is
+                    # still held so later autosaves keep the canonical path.
+                    if (
+                        self._conversation_file_identity_at(final_path)
+                        == new_identity
+                    ):
                         (
                             committed_filename,
                             committed_directory,
-                        ) = self._conversation_commit_selectors(
-                            filename, final_path
-                        )
+                        ) = self._conversation_commit_selectors(filename, final_path)
                         self._set_conversation_filename(
                             committed_filename,
                             new_identity,
                             directory=committed_directory,
                         )
-                    except BaseException:
-                        # Ctrl-C can land after replace published but before
-                        # selector adoption. Reconcile while the reservation is
-                        # still held so later autosaves keep the canonical path.
-                        if (
-                            self._conversation_file_identity_at(final_path)
-                            == new_identity
-                        ):
-                            (
-                                committed_filename,
-                                committed_directory,
-                            ) = self._conversation_commit_selectors(
-                                filename, final_path
-                            )
-                            self._set_conversation_filename(
-                                committed_filename,
-                                new_identity,
-                                directory=committed_directory,
-                            )
-                        raise
-                finally:
-                    if tmp_path is not None and os.path.exists(tmp_path):
-                        try:
-                            os.unlink(tmp_path)
-                        except OSError:
-                            pass
+                    raise
             finally:
-                if reservation_content is not None:
-                    self._release_owned_conversation_reservation(
-                        reservation_path, reservation_content
-                    )
-                else:
-                    self._release_conversation_reservation(reservation_path)
+                if tmp_path is not None and os.path.exists(tmp_path):
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+        finally:
+            if reservation_content is not None:
+                self._release_owned_conversation_reservation(
+                    reservation_path, reservation_content
+                )
+            else:
+                self._release_conversation_reservation(reservation_path)
 
     def _run_llm_for_conversation_title_slug(self, transcript, announce=False):
         """Ask the model for a title slug for `%rename`."""
@@ -2613,19 +2695,12 @@ class OpenInterpreter:
                                                 existing_stat = os.fstat(permission_fd)
                                             finally:
                                                 os.close(permission_fd)
-                                            permission_mode = (
-                                                _conversation_replacement_mode(
-                                                    existing_stat, file_stat
-                                                )
+                                            _preserve_conversation_permissions(
+                                                final_path,
+                                                tmp_path,
+                                                existing_stat,
+                                                file_stat,
                                             )
-                                            try:
-                                                os.chmod(tmp_path, permission_mode)
-                                            except OSError:
-                                                # Some filesystems (notably some
-                                                # Windows mounts) cannot represent
-                                                # POSIX mode bits; keep the save
-                                                # working after the write probe.
-                                                pass
                                         try:
                                             os.replace(tmp_path, final_path)
                                             (
