@@ -596,6 +596,34 @@ def test_load_ollama_title_startup_requests_are_bounded():
     assert 0 < show_call.kwargs["timeout"] <= 10
 
 
+def test_load_ollama_title_startup_timeouts_clamp_monotonic_rounding():
+    """A deadline subtraction that rounds above the budget stays within it."""
+    interp = _interp()
+    interp.computer.ai = SimpleNamespace(_warm_up_ollama=mock.Mock())
+    llm = Llm(interp)
+    llm.model = "ollama/llama3"
+    llm.api_base = "http://ollama:11434"
+    tags_response = mock.Mock()
+    tags_response.ok = True
+    tags_response.json.return_value = {"models": [{"name": "llama3:latest"}]}
+    show_response = mock.Mock()
+    show_response.json.return_value = {
+        "model_info": {"llama3.context_length": 8192}
+    }
+
+    with mock.patch(
+        "interpreter.core.llm.llm.time.monotonic", return_value=1e16
+    ), mock.patch(
+        "interpreter.core.llm.llm.requests.get", return_value=tags_response
+    ) as get, mock.patch(
+        "interpreter.core.llm.llm.requests.post", return_value=show_response
+    ) as post:
+        llm.load(auxiliary_title_request=True)
+
+    assert get.call_args.kwargs["timeout"] <= 10
+    assert post.call_args.kwargs["timeout"] <= 10
+
+
 def test_load_ollama_stale_show_does_not_publish_or_restore_over_selection():
     """A model chosen during /api/show loads later with only its own limits."""
     interp = _interp()
@@ -765,6 +793,108 @@ def test_fixed_litellm_completions_retries_then_raises_first_error():
             list(fixed_litellm_completions(model="gpt-4o", messages=[]))
 
     assert completion.call_count == 4
+
+
+def test_fixed_litellm_completions_single_attempt_for_auxiliary_title(monkeypatch):
+    """An auxiliary title request does not repeat a failed provider call."""
+    from interpreter.core.llm.llm import fixed_litellm_completions
+
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setattr("interpreter.core.llm.llm.litellm.api_key", None, raising=False)
+    monkeypatch.setattr(
+        "interpreter.core.llm.llm.litellm.openai_key", None, raising=False
+    )
+
+    seen = {}
+
+    def fail(**params):
+        seen.update(params)
+        raise RuntimeError("title failed")
+
+    with mock.patch(
+        "interpreter.core.llm.llm.litellm.completion", side_effect=fail
+    ) as completion:
+        with pytest.raises(RuntimeError, match="title failed"):
+            list(
+                fixed_litellm_completions(
+                    model="gpt-4o",
+                    messages=[],
+                    conversation_title_single_attempt=True,
+                )
+            )
+
+    assert completion.call_count == 1
+    assert seen["api_key"] == "x"
+    assert "conversation_title_single_attempt" not in seen
+
+
+@pytest.mark.parametrize(
+    ("model", "env_name"),
+    [
+        ("gpt-4o", "OPENAI_API_KEY"),
+        ("openrouter/deepseek/deepseek-chat", "OPENROUTER_API_KEY"),
+        ("anthropic/claude-3-5-sonnet", "ANTHROPIC_API_KEY"),
+        ("perplexity/sonar", "PERPLEXITYAI_API_KEY"),
+    ],
+)
+def test_fixed_litellm_completions_single_attempt_preserves_env_credentials(
+    monkeypatch, model, env_name
+):
+    """An environment-only provider credential is not replaced by a dummy key."""
+    from interpreter.core.llm.llm import fixed_litellm_completions
+
+    monkeypatch.setenv(env_name, "environment-test-key")
+    for attribute in ("api_key", "openai_key", "openrouter_key", "anthropic_key"):
+        monkeypatch.setattr(
+            f"interpreter.core.llm.llm.litellm.{attribute}", None, raising=False
+        )
+    seen = {}
+
+    def complete(**params):
+        seen.update(params)
+        return iter(())
+
+    with mock.patch(
+        "interpreter.core.llm.llm.litellm.completion", side_effect=complete
+    ) as completion:
+        list(
+            fixed_litellm_completions(
+                model=model,
+                messages=[],
+                conversation_title_single_attempt=True,
+            )
+        )
+
+    completion.assert_called_once()
+    assert "api_key" not in seen
+
+
+def test_fixed_litellm_completions_single_attempt_skips_bedrock_dummy_key(
+    monkeypatch,
+):
+    """Bedrock must authenticate through AWS without an injected api_key."""
+    from interpreter.core.llm.llm import fixed_litellm_completions
+
+    monkeypatch.setattr("interpreter.core.llm.llm.litellm.api_key", None, raising=False)
+    seen = {}
+
+    def complete(**params):
+        seen.update(params)
+        return iter(())
+
+    with mock.patch(
+        "interpreter.core.llm.llm.litellm.completion", side_effect=complete
+    ) as completion:
+        list(
+            fixed_litellm_completions(
+                model="bedrock/anthropic.claude-v2",
+                messages=[],
+                conversation_title_single_attempt=True,
+            )
+        )
+
+    completion.assert_called_once()
+    assert "api_key" not in seen
 
 
 def test_fixed_litellm_completions_uses_dummy_key_on_auth_error():
@@ -1138,6 +1268,7 @@ def test_auxiliary_title_request_trims_unknown_model_without_hint():
     assert trim_calls[-1]["max_tokens"] == 8000 - 2048 - system_tokens
     assert captured["params"]["max_tokens"] == 2048
     assert captured["params"]["suppress_dummy_key_notice"] is True
+    assert captured["params"]["conversation_title_single_attempt"] is True
 
 
 def test_run_shows_python_hint_when_trim_unknown_model_not_terminal():
