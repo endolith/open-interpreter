@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+REQUIREMENTS="$SCRIPT_DIR/oi-termux-requirements.txt"
+
+if [ -z "${PREFIX:-}" ] || [ ! -d "${PREFIX:-}" ] || ! command -v pkg >/dev/null 2>&1; then
+    echo "This installer is for Termux on Android. Run it inside a Termux session." >&2
+    exit 1
+fi
+
+if [ ! -f "$REPO_ROOT/pyproject.toml" ]; then
+    echo "Run this installer from an open-interpreter checkout (missing $REPO_ROOT/pyproject.toml)." >&2
+    exit 1
+fi
+
+if [ ! -f "$REQUIREMENTS" ]; then
+    echo "Missing requirements file: $REQUIREMENTS" >&2
+    exit 1
+fi
+
+cd "$REPO_ROOT"
+
+# Refresh package lists only. A full `pkg upgrade` changes the shared Termux
+# environment for all installed tools, so the guide leaves that choice to the
+# user before running this installer.
+echo "Refreshing Termux package lists..."
+pkg update -y
+
+# These packages provide prebuilt native modules where Termux has them.
+# The remaining tools are fallbacks for packages without Android wheels.
+echo "Installing Termux packages..."
+pkg install -y \
+    git \
+    python \
+    python-pip \
+    python-numpy \
+    python-pillow \
+    python-psutil \
+    python-rpds-py \
+    termux-api \
+    clang \
+    make \
+    cmake \
+    ninja \
+    patchelf \
+    pkg-config \
+    rust \
+    binutils \
+    libzmq
+
+echo "Upgrading pip and build helpers..."
+python -m pip install --upgrade pip setuptools wheel
+
+echo "Installing Open Interpreter..."
+python -m pip install -r "$REQUIREMENTS"
+
+echo
+echo "Installation complete."
+echo "Set your model provider API key, for example:"
+echo "  export OPENAI_API_KEY=\"<your-api-key>\""
+echo "Then start Open Interpreter with:"
+echo "  interpreter"
+echo
+echo "If you have not granted storage access yet, run: termux-setup-storage"
