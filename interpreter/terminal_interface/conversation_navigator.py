@@ -226,10 +226,10 @@ def conversation_navigator(interpreter):
             # Pass the data into render_past_conversation
             render_past_conversation(messages)
 
-            # Set the interpreter's settings to the loaded messages. A `%rename`
-            # may be checking `conversation_filename` in another thread while this
-            # runs, so replace the conversation's state under the same lock it
-            # takes; otherwise the rename could move the file this conversation
+            # Set the interpreter's settings to the loaded messages. An automatic title
+            # request may be checking `conversation_filename` in another thread while
+            # this runs, so replace the conversation's state under the same lock it
+            # takes; otherwise the title request could rename the file this conversation
             # just adopted, or adopt a name for the conversation being replaced.
             terminal_lock = getattr(
                 getattr(getattr(interpreter, "computer", None), "terminal", None),
@@ -283,6 +283,8 @@ def conversation_navigator(interpreter):
                                 else None
                             )
                             detached_queue = detached_queue or None
+                            # Do not run one-shot LLM rename on resumed logs (filename is already chosen on disk).
+                            interpreter._conversation_title_upgraded = True
                             interpreter._conversation_file_identity = (
                                 selected_stat.st_dev,
                                 selected_stat.st_ino,

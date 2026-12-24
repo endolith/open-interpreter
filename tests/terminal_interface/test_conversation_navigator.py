@@ -43,8 +43,16 @@ def test_conversation_navigator_loads_selected_conversation(tmp_path):
         messages=[],
         chat=mock.Mock(),
         conversation_filename=None,
+        _conversation_title_upgraded=False,
         _conversation_lock=threading.RLock(),
     )
+    seen = {}
+
+    def capture_chat():
+        seen["upgraded"] = interpreter._conversation_title_upgraded
+
+    interpreter.chat = mock.Mock(side_effect=capture_chat)
+
     with mock.patch(
         "interpreter.terminal_interface.conversation_navigator.get_storage_path",
         return_value=str(conv_dir),
@@ -60,6 +68,8 @@ def test_conversation_navigator_loads_selected_conversation(tmp_path):
 
     assert interpreter.messages == messages
     interpreter.chat.assert_called_once()
+    # A resumed conversation already has a name; auto-titling must not rename it.
+    assert seen["upgraded"] is True
 
 
 def test_conversation_navigator_loads_renamed_selection_after_refresh(tmp_path):
@@ -76,6 +86,7 @@ def test_conversation_navigator_loads_renamed_selection_after_refresh(tmp_path):
         messages=[],
         chat=mock.Mock(),
         conversation_filename=None,
+        _conversation_title_upgraded=False,
         _conversation_lock=threading.RLock(),
     )
     calls = {"n": 0}
@@ -109,9 +120,9 @@ def test_conversation_navigator_loads_renamed_selection_after_refresh(tmp_path):
 
 
 def test_conversation_navigator_waits_for_the_conversation_lock(tmp_path):
-    """Selecting a conversation must not interleave with a rename.
+    """Selecting a conversation must not interleave with an auto-title rename.
 
-    A rename checks `conversation_filename` and moves the file under
+    The title upgrade checks `conversation_filename` and moves the file under
     `_conversation_lock`. A load that replaced the conversation between those
     steps would hand the old file's new name to the conversation just loaded,
     so the next save would overwrite the one the user left.
@@ -127,6 +138,7 @@ def test_conversation_navigator_waits_for_the_conversation_lock(tmp_path):
         messages=[],
         chat=mock.Mock(),
         conversation_filename=None,
+        _conversation_title_upgraded=False,
         _conversation_lock=lock,
     )
 
@@ -216,6 +228,7 @@ def test_conversation_navigator_records_the_identity_of_the_file_it_read(tmp_pat
         messages=[],
         chat=mock.Mock(),
         conversation_filename=None,
+        _conversation_title_upgraded=False,
         _conversation_lock=threading.RLock(),
     )
     prompts = iter([{"name": "test chat... (2024)"}, None])
@@ -260,6 +273,7 @@ def test_conversation_navigator_handles_exit_folder_and_unknown_choice(tmp_path)
         messages=[],
         chat=mock.Mock(),
         conversation_filename=None,
+        _conversation_title_upgraded=False,
         _conversation_lock=threading.RLock(),
     )
 
@@ -313,6 +327,7 @@ def test_conversation_navigator_skips_entries_renamed_during_sort(tmp_path):
         messages=[],
         chat=mock.Mock(),
         conversation_filename=None,
+        _conversation_title_upgraded=False,
         _conversation_lock=threading.RLock(),
     )
     real_lstat = os.lstat
@@ -361,6 +376,7 @@ def test_conversation_navigator_uses_configured_history_path(tmp_path):
         chat=mock.Mock(),
         conversation_history_path=str(configured),
         conversation_filename=None,
+        _conversation_title_upgraded=False,
         _conversation_lock=threading.RLock(),
     )
 
@@ -391,6 +407,7 @@ def test_conversation_navigator_refreshes_when_opened_file_changed(tmp_path):
         messages=[],
         chat=mock.Mock(),
         conversation_filename=None,
+        _conversation_title_upgraded=False,
         _conversation_lock=threading.RLock(),
     )
     calls = {"n": 0}
@@ -440,6 +457,7 @@ def test_conversation_navigator_omits_symlink_entry(tmp_path):
         messages=[],
         chat=mock.Mock(),
         conversation_filename=None,
+        _conversation_title_upgraded=False,
         _conversation_lock=threading.RLock(),
     )
     shown = []
@@ -483,6 +501,7 @@ def test_conversation_navigator_keeps_selected_directory_after_cwd_change(
         chat=mock.Mock(),
         conversation_history_path="history",
         conversation_filename=None,
+        _conversation_title_upgraded=False,
         _conversation_lock=threading.RLock(),
     )
     real_load = json.load
@@ -533,6 +552,7 @@ def test_conversation_navigator_rejects_a_symlink_swapped_after_listing(tmp_path
         messages=[],
         chat=mock.Mock(),
         conversation_filename=None,
+        _conversation_title_upgraded=False,
         _conversation_lock=threading.RLock(),
     )
     prompts = {"n": 0}
@@ -588,6 +608,7 @@ def test_conversation_navigator_nofollow_after_initial_symlink_check(tmp_path):
         messages=[],
         chat=mock.Mock(),
         conversation_filename=None,
+        _conversation_title_upgraded=False,
         _conversation_lock=threading.RLock(),
     )
     prompts = {"n": 0}
@@ -667,6 +688,7 @@ def test_conversation_navigator_refreshes_nonregular_selection(tmp_path):
         messages=[],
         chat=mock.Mock(),
         conversation_filename=None,
+        _conversation_title_upgraded=False,
         _conversation_lock=threading.RLock(),
     )
     prompts = {"n": 0}
@@ -733,6 +755,7 @@ def test_conversation_navigator_closes_fd_when_fstat_rejected(tmp_path):
         messages=[],
         chat=mock.Mock(),
         conversation_filename=None,
+        _conversation_title_upgraded=False,
         _conversation_lock=threading.RLock(),
     )
     opened = []
@@ -783,6 +806,7 @@ def test_conversation_navigator_closes_fd_when_fdopen_rejected(tmp_path):
         messages=[],
         chat=mock.Mock(),
         conversation_filename=None,
+        _conversation_title_upgraded=False,
         _conversation_lock=threading.RLock(),
     )
     opened = []
@@ -845,6 +869,7 @@ def test_conversation_navigator_skips_fifo_entries(tmp_path):
         messages=[],
         chat=mock.Mock(),
         conversation_filename=None,
+        _conversation_title_upgraded=False,
         _conversation_lock=threading.RLock(),
     )
     shown = []
@@ -878,6 +903,7 @@ def test_conversation_navigator_opens_selected_history_nonblocking(tmp_path):
         messages=[],
         chat=mock.Mock(),
         conversation_filename=None,
+        _conversation_title_upgraded=False,
         _conversation_lock=threading.RLock(),
     )
     prompts = {"n": 0}
@@ -932,6 +958,7 @@ def test_conversation_navigator_keeps_resolved_directory_across_symlink_repoint(
         chat=mock.Mock(),
         conversation_history_path=str(link),
         conversation_filename=None,
+        _conversation_title_upgraded=False,
         _conversation_lock=threading.RLock(),
     )
     real_load = json.load
@@ -971,6 +998,7 @@ def _navigator_interpreter():
         messages=[],
         chat=mock.Mock(),
         conversation_filename=None,
+        _conversation_title_upgraded=False,
         _conversation_lock=threading.RLock(),
     )
 
