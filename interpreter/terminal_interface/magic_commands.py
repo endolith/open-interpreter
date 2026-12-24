@@ -14,6 +14,7 @@ from ..core.utils.filesystem_path import (
     filesystem_absolute_path,
     replacement_file_mode,
     require_traversable_directory,
+    same_filesystem_path,
     tempfile_directory,
 )
 from ..core.utils.system_debug_info import system_info
@@ -480,7 +481,7 @@ def handle_help(self, arguments):
         "%info": "Show system and interpreter information",
         "%jupyter": "Export the conversation to a Jupyter notebook file",
         "%markdown [path]": "Export the conversation to a specified Markdown path. If no path is provided, it will be saved to the Downloads folder with a generated conversation name.",
-        "%rename [title]": "Rename the saved conversation JSON on disk. With no title, the model generates one from the available transcript (up to 250,000 characters). With text, that title is sanitized into a filename and may be shortened to fit the filesystem limit.",
+        "%rename [title]": "Rename the saved conversation JSON on disk. With no title, the model generates one from the available transcript (using the same filtering as automatic titling, but it can include more of the conversation: up to 250,000 characters versus 12,000 for automatic titling). With text, that title is sanitized into a filename and may be shortened to fit the filesystem limit.",
     }
 
     base_message = ["> **Available Commands:**\n\n"]
@@ -570,6 +571,31 @@ def default_handle(self, arguments):
     handle_help(self, arguments)
 
 
+def _export_acknowledgment_path(interpreter, export_path, export_was_active):
+    """Return the path a successful export acknowledgment should name.
+
+    Releasing the export reservation can replay a deferred autosave and then
+    move that active history file to its automatic title. If the requested
+    export path no longer exists because of that title move, acknowledge the
+    adopted conversation path instead of a path that is already gone.
+    """
+    if os.path.lexists(export_path) or not export_was_active:
+        return export_path
+    active_path = getattr(interpreter, "_active_conversation_path", None)
+    if not callable(active_path):
+        return export_path
+    try:
+        current = active_path()
+    except (OSError, TypeError, ValueError):
+        return export_path
+    if current is None:
+        return export_path
+    current = os.fspath(current)
+    if os.path.isfile(current):
+        return current
+    return export_path
+
+
 def handle_save_message(self, json_path):
     if json_path == "":
         json_path = "messages.json"
@@ -610,6 +636,17 @@ def handle_save_message(self, json_path):
         return
     export_directory = os.path.realpath(export_directory)
     export_path = os.path.join(export_directory, os.path.basename(export_path))
+    export_was_active = False
+    active_path = getattr(self, "_active_conversation_path", None)
+    if callable(active_path):
+        try:
+            current_active = active_path()
+            if current_active is not None:
+                export_was_active = same_filesystem_path(
+                    current_active, export_path
+                )
+        except (OSError, TypeError, ValueError):
+            export_was_active = False
     reserve_export = getattr(self, "_reserve_export_path", reserve)
     reservation_path = None
     reservation_content = None
@@ -842,10 +879,17 @@ def handle_save_message(self, json_path):
                             f"> Could not save a deferred conversation turn: {exc}"
                         )
             finally:
+                acknowledged_path = (
+                    _export_acknowledgment_path(
+                        self, export_path, export_was_active
+                    )
+                    if export_committed
+                    else export_path
+                )
                 if release_unresolved:
                     if export_committed:
                         self.display_message(
-                            f"> Exported messages to {export_path}, but reservation "
+                            f"> Exported messages to {acknowledged_path}, but reservation "
                             f"cleanup is unresolved: {reservation_path}"
                         )
                     else:
@@ -855,7 +899,7 @@ def handle_save_message(self, json_path):
                         )
                 elif export_committed:
                     self.display_message(
-                        f"> messages json export to {export_path}"
+                        f"> messages json export to {acknowledged_path}"
                     )
 
 
@@ -866,9 +910,10 @@ def handle_load_message(self, json_path):
         json_path += ".json"
     with open(json_path, "r") as f:
         messages = json.load(f)
-    # A `%rename` may be checking `conversation_filename` in another thread.
-    # Replace the conversation's state under the same lock so a rename cannot
-    # hand the old file's new name to this conversation.
+    # An automatic title request may be checking `conversation_filename` in
+    # another thread. Replace the conversation's state under the same lock so
+    # the title request cannot hand the old file's new name to this
+    # conversation.
     terminal_lock = getattr(
         getattr(getattr(self, "computer", None), "terminal", None),
         "_run_lock",
@@ -897,6 +942,14 @@ def handle_load_message(self, json_path):
             self._conversation_owner = None
             self._conversation_lifecycle = object()
             self.responding = False
+            # The loaded messages are a new conversation for title purposes too, so
+            # drop the old conversation's tracking references and one-attempt flag.
+            # Record the loaded list as the current stream baseline so the next
+            # chat treats it as a new conversation eligible for automatic titling,
+            # unlike a Python caller assigning saved messages before resuming them.
+            self._conversation_title_upgraded = False
+            self._conversation_resumed_messages = None
+            self._conversation_last_stream_messages = self.messages
 
     self.display_message(f"> messages json loaded from {os.path.abspath(json_path)}")
 
