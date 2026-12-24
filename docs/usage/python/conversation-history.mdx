@@ -18,3 +18,7 @@ from interpreter import interpreter
 interpreter.conversation_history = False
 interpreter.chat() # Conversation history will not be saved
 ```
+
+## Automatic titles
+
+After an online conversation has saved two eligible user messages, the interpreter may automatically ask the model for a title and rename the saved JSON file, without a `%rename` command. Automatic titles are generated from only the opening words already exposed by the default filename, not from later turns or assistant replies; an explicit `%rename` without a title is what requests the broader transcript (up to 250,000 characters). The attempt is recorded before the model call, so a failed request is not retried automatically. Resumed conversations, including saved messages assigned to a fresh interpreter, are not retitled automatically. An interrupt during the optional request does not undo a saved turn or its response. Offline conversations do not make this request. Filenames remain visible to anyone who can list the history directory even when the JSON contents are private, so choose the history directory's permissions accordingly.
