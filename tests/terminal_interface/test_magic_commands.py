@@ -25,7 +25,8 @@ def _interpreter(**kwargs):
         "llm": SimpleNamespace(model=TEST_LLM_MODEL),
         "display_message": mock.Mock(),
         "reset": mock.Mock(),
-        # Conversation loads, saves, and `%rename` share this lock.
+        # Real conversations share this lock with the automatic title upgrade,
+        # which can run in a background thread.
         "_conversation_lock": threading.RLock(),
     }
     base.update(kwargs)
@@ -121,18 +122,18 @@ def test_handle_load_message_starts_a_new_conversation_file(tmp_path):
         assert json.load(f)[0]["content"] == "first conversation about apples"
 
 
-def test_handle_load_message_waits_for_a_rename(tmp_path):
+def test_handle_load_message_waits_for_an_auto_title_rename(tmp_path):
     """%load_message must not hand the old file's new name to the loaded conversation.
 
-    A rename checks `conversation_filename` and moves the file while holding
-    `_conversation_lock`. If a load could replace the conversation between
-    that check and the move, the loaded messages would inherit the renamed
-    file and the next save would overwrite the conversation the user just left.
+    An automatic title request checks `conversation_filename` and moves the
+    file while holding `_conversation_lock`. If a load could replace the
+    conversation between that check and the move, the loaded messages would
+    inherit the renamed file and the next save would overwrite the conversation
+    the user just left.
     """
     interpreter = OpenInterpreter(
         conversation_history_path=str(tmp_path), conversation_history=False
     )
-    interpreter.conversation_history = True
     interpreter.offline = False
     interpreter.display_message = mock.Mock()
     observing_lock = ObservingRLock()
@@ -141,6 +142,7 @@ def test_handle_load_message_waits_for_a_rename(tmp_path):
     final_path = tmp_path / filename
     final_path.write_text("[]", encoding="utf-8")
     interpreter.conversation_filename = filename
+    interpreter._conversation_filename_auto_allocated = True
     interpreter.messages = [
         {"role": "user", "type": "message", "content": "First"},
         {"role": "assistant", "type": "message", "content": "One"},
@@ -156,24 +158,21 @@ def test_handle_load_message_waits_for_a_rename(tmp_path):
     real_replace = os.replace
 
     def blocking_replace(src, dst, *args, **kwargs):
-        # The rename has already confirmed the file belongs to this
+        # The title upgrade has already confirmed the file belongs to this
         # conversation; hold it here so a load can try to interleave.
         replace_started.set()
         assert allow_replace.wait(5)
         return real_replace(src, dst, *args, **kwargs)
 
-    rename_done = Future()
+    upgrade_done = Future()
     load_done = Future()
 
-    def run_rename():
+    def run_upgrade():
         try:
-            rename_done.set_result(
-                interpreter.rename_conversation_file_from_llm_title(
-                    manual_title="Fresh title"
-                )
-            )
+            interpreter._maybe_upgrade_conversation_title(str(final_path))
+            upgrade_done.set_result(None)
         except BaseException as exc:
-            rename_done.set_exception(exc)
+            upgrade_done.set_exception(exc)
 
     def run_load():
         try:
@@ -182,12 +181,14 @@ def test_handle_load_message_waits_for_a_rename(tmp_path):
         except BaseException as exc:
             load_done.set_exception(exc)
 
-    rename = threading.Thread(target=run_rename)
+    upgrade = threading.Thread(target=run_upgrade)
     load = threading.Thread(target=run_load)
 
-    with mock.patch("interpreter.core.core.os.replace", side_effect=blocking_replace):
+    with mock.patch.object(
+        interpreter, "_run_llm_for_conversation_title_slug", return_value="Fresh_title"
+    ), mock.patch("interpreter.core.core.os.replace", side_effect=blocking_replace):
         try:
-            rename.start()
+            upgrade.start()
             assert replace_started.wait(5)
             load.start()
             # Observe the load's attempted acquisition instead of a timeout.
@@ -196,18 +197,214 @@ def test_handle_load_message_waits_for_a_rename(tmp_path):
             assert load.is_alive()
         finally:
             allow_replace.set()
-        rename.join(5)
+        upgrade.join(5)
         load.join(5)
 
-    rename_done.result(timeout=1)
+    upgrade_done.result(timeout=1)
     load_done.result(timeout=1)
-    assert not rename.is_alive()
+    assert not upgrade.is_alive()
     assert not load.is_alive()
     renamed_path = tmp_path / "Fresh_title__January_01_2025_12-00-00.json"
     assert renamed_path.is_file()
     assert not final_path.exists()
     assert interpreter.messages == loaded_messages
     assert interpreter.conversation_filename is None
+
+
+def test_handle_reset_allows_the_next_conversation_to_be_titled():
+    """%reset clears the one-attempt title flag with the old messages."""
+    interpreter = OpenInterpreter(conversation_history=False)
+    interpreter._conversation_title_upgraded = True
+
+    magic_commands.handle_reset(interpreter, "")
+
+    assert interpreter._conversation_title_upgraded is False
+
+
+def test_handle_load_message_allows_the_loaded_conversation_to_be_titled(tmp_path):
+    """%load_message clears the title flag because it starts a new conversation."""
+    loaded = tmp_path / "loaded.json"
+    loaded.write_text("[]", encoding="utf-8")
+    interpreter = _interpreter(
+        conversation_filename="old.json",
+        _conversation_title_upgraded=True,
+    )
+
+    magic_commands.handle_load_message(interpreter, str(loaded))
+
+    assert interpreter._conversation_title_upgraded is False
+
+
+def test_reset_clears_auto_title_tracking_references(tmp_path):
+    """reset must not retain the old transcript in title-tracking fields."""
+    interpreter = OpenInterpreter(
+        conversation_history_path=str(tmp_path), conversation_history=False
+    )
+    old_transcript = [{"role": "user", "content": "old"}]
+    interpreter._conversation_last_stream_messages = old_transcript
+    interpreter._conversation_resumed_messages = old_transcript
+
+    interpreter.reset()
+
+    assert interpreter._conversation_last_stream_messages is None
+    assert interpreter._conversation_resumed_messages is None
+
+
+def test_load_message_nonempty_import_stays_eligible_for_auto_title(tmp_path):
+    """%load_message must not classify a nonempty import as a Python resume."""
+    interpreter = OpenInterpreter(
+        conversation_history_path=str(tmp_path), conversation_history=True
+    )
+    interpreter.offline = False
+    interpreter.display_message = mock.Mock()
+    loaded_messages = [
+        {"role": "user", "type": "message", "content": "imported question one"},
+        {"role": "assistant", "type": "message", "content": "imported answer"},
+        {"role": "user", "type": "message", "content": "imported question two"},
+    ]
+    loaded = tmp_path / "loaded.json"
+    loaded.write_text(json.dumps(loaded_messages), encoding="utf-8")
+
+    magic_commands.handle_load_message(interpreter, str(loaded))
+
+    assert interpreter._conversation_title_upgraded is False
+    assert interpreter._conversation_resumed_messages is None
+    assert interpreter._conversation_last_stream_messages == loaded_messages
+    assert (
+        interpreter._conversation_last_stream_messages is interpreter.messages
+    )
+    with mock.patch.object(
+        interpreter, "_maybe_upgrade_conversation_title_after_save"
+    ) as upgrade:
+        _chat_one_turn(interpreter, "follow-up question about the import")
+    upgrade.assert_called()
+    assert interpreter._conversation_title_upgraded is False
+
+def test_save_message_acknowledges_auto_titled_adopted_path(tmp_path):
+    """An export replayed into an auto title must report the surviving path."""
+    interpreter = OpenInterpreter(
+        conversation_history=True, offline=False
+    )
+    interpreter.conversation_history_path = str(tmp_path)
+    messages = []
+    interpreter.display_message = messages.append
+    name = "chat__January_01_2025_12-00-00.json"
+    path = tmp_path / name
+    saved_messages = [
+        {"role": "user", "type": "message", "content": "first topic"},
+        {"role": "assistant", "type": "message", "content": "first answer"},
+        {"role": "user", "type": "message", "content": "second topic"},
+    ]
+    path.write_text(
+        json.dumps({"messages": saved_messages}), encoding="utf-8"
+    )
+    interpreter.conversation_filename = name
+    interpreter._conversation_filename_auto_allocated = True
+    interpreter._conversation_recorded_opening_words = "chat"
+    interpreter._conversation_filename_opening_is_user = True
+    interpreter.messages = list(saved_messages)
+    interpreter._conversation_file_identity = (
+        interpreter._conversation_file_identity_at(str(path))
+    )
+    interpreter._queue_deferred_conversation_save(
+        str(path),
+        name,
+        saved_messages,
+        completed=True,
+        lifecycle=interpreter._conversation_lifecycle,
+    )
+
+    with mock.patch.object(
+        interpreter,
+        "_run_llm_for_conversation_title_slug",
+        return_value="Model_chosen_title",
+    ):
+        magic_commands.handle_save_message(interpreter, str(path))
+
+    adopted = (
+        tmp_path / "Model_chosen_title__January_01_2025_12-00-00.json"
+    )
+    assert adopted.is_file()
+    assert not path.exists()
+    export_notices = [m for m in messages if "messages json export" in m]
+    assert len(export_notices) == 1
+    assert export_notices[0].endswith(str(adopted))
+    assert adopted.is_file()
+
+
+def test_export_acknowledgment_follows_its_own_file_across_reset_and_save(tmp_path):
+    """An export acknowledgment must not substitute a later active conversation."""
+    interpreter = OpenInterpreter(conversation_history=True, offline=False)
+    interpreter.conversation_history_path = str(tmp_path)
+    messages = []
+    interpreter.display_message = messages.append
+    name = "chat__January_01_2025_12-00-00.json"
+    path = tmp_path / name
+    saved_messages = [
+        {"role": "user", "type": "message", "content": "first topic"},
+        {"role": "assistant", "type": "message", "content": "first answer"},
+        {"role": "user", "type": "message", "content": "second topic"},
+    ]
+    path.write_text(json.dumps({"messages": saved_messages}), encoding="utf-8")
+    interpreter.conversation_filename = name
+    interpreter._conversation_filename_auto_allocated = True
+    interpreter._conversation_recorded_opening_words = "chat"
+    interpreter._conversation_filename_opening_is_user = True
+    interpreter.messages = list(saved_messages)
+    interpreter._conversation_file_identity = (
+        interpreter._conversation_file_identity_at(str(path))
+    )
+    interpreter._queue_deferred_conversation_save(
+        str(path),
+        name,
+        saved_messages,
+        completed=True,
+        lifecycle=interpreter._conversation_lifecycle,
+    )
+    other_name = "other__January_01_2025_12-00-00.json"
+    other_path = tmp_path / other_name
+    other_messages = [
+        {"role": "user", "type": "message", "content": "unrelated conversation"}
+    ]
+    swapped = {"done": False}
+    real_flush = interpreter._flush_deferred_conversation_saves
+
+    def flush_then_swap_conversation(*args, **kwargs):
+        result = real_flush(*args, **kwargs)
+        if not swapped["done"]:
+            swapped["done"] = True
+            other_path.write_text(
+                json.dumps({"messages": other_messages}), encoding="utf-8"
+            )
+            with interpreter._conversation_lock:
+                interpreter.messages = list(other_messages)
+                interpreter._conversation_lifecycle = object()
+                interpreter.conversation_filename = other_name
+                interpreter._conversation_file_identity = (
+                    interpreter._conversation_file_identity_at(str(other_path))
+                )
+                interpreter._conversation_title_upgraded = True
+        return result
+
+    with mock.patch.object(
+        interpreter,
+        "_run_llm_for_conversation_title_slug",
+        return_value="Model_chosen_title",
+    ), mock.patch.object(
+        interpreter,
+        "_flush_deferred_conversation_saves",
+        side_effect=flush_then_swap_conversation,
+    ):
+        magic_commands.handle_save_message(interpreter, str(path))
+
+    adopted = tmp_path / "Model_chosen_title__January_01_2025_12-00-00.json"
+    assert adopted.is_file()
+    assert other_path.is_file()
+    assert not path.exists()
+    export_notices = [m for m in messages if "messages json export" in m]
+    assert len(export_notices) == 1
+    assert export_notices[0].endswith(str(adopted))
+    assert not export_notices[0].endswith(str(other_path))
 
 
 def test_handle_verbose_toggles_flag():
@@ -1286,6 +1483,7 @@ def test_save_message_closes_temp_fd_when_fdopen_fails(tmp_path):
     assert list(tmp_path.glob(".tmp-*")) == []
     with pytest.raises(OSError):
         os.fstat(fd_holder["fd"])
+
 
 
 def test_save_message_removes_inherited_acl_from_staged_export(tmp_path):
