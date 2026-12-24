@@ -37,7 +37,7 @@ logger = logging.getLogger("LiteLLM")
 # the reserved completion budget, and their tests in agreement.
 AUXILIARY_TITLE_MAX_TOKENS = 2048
 
-# Generated %rename title requests must not wait forever if a local
+# Generated %rename and auto-title requests must not wait forever if a local
 # Ollama server accepts startup requests but never replies. Metadata probes
 # get a short bound; a model pull gets a separate download allowance.
 OLLAMA_TITLE_METADATA_TIMEOUT = 10
@@ -106,7 +106,7 @@ def _title_text_token_count(text, encoding):
 def _auxiliary_title_token_count(messages, encoding=_ENCODING_UNSET):
     """Count a title request, treating literal tokenizer markers as text.
 
-    Title generation must not fail or send an unchecked prompt just because
+    Automatic titling must not fail or send an unchecked prompt just because
     the selected model's encoder is unavailable. Passing encoding=None
     explicitly requests that conservative byte fallback.
     """
@@ -969,11 +969,12 @@ Continuing...
             # LiteLLM kwarg; ``fixed_litellm_completions`` pops it.
             params["preserve_keyboard_interrupt"] = True
             params["suppress_dummy_key_notice"] = True
+            params["conversation_title_single_attempt"] = True
             params["skip_execution_instructions"] = True
             # ``run_text_llm`` treats ```...``` as executable code blocks and can yield zero
             # chunks when the model returns a one-line fenced title (no newline after the
             # fence). Plain streaming maps ``delta.content`` directly to messages for
-            # ``%rename`` only.
+            # ``%rename`` / auto-title only.
             params["conversation_title_plain_stream"] = True
         elif plain_text_request:
             # Summaries are independent text completions: do not inject code
@@ -1060,7 +1061,9 @@ Continuing...
                             "Ollama metadata requests exceeded "
                             f"{OLLAMA_TITLE_METADATA_TIMEOUT} seconds"
                         )
-                    return remaining
+                    # Floating-point subtraction can round a fresh deadline a
+                    # few ulps above the configured budget on coarse clocks.
+                    return min(remaining, OLLAMA_TITLE_METADATA_TIMEOUT)
 
                 def read_metadata_json(response):
                     if not isinstance(response, requests.Response):
@@ -1332,6 +1335,88 @@ def _fill_reasoning_content(params):
             last_reasoning = None
 
 
+_PROVIDER_CREDENTIAL_ENV_NAMES = {
+    "anthropic": ("ANTHROPIC_API_KEY",),
+    "azure": ("AZURE_API_KEY", "AZURE_OPENAI_API_KEY", "AZURE_AD_TOKEN"),
+    "bedrock": (
+        "AWS_ACCESS_KEY_ID",
+        "AWS_PROFILE",
+        "AWS_WEB_IDENTITY_TOKEN_FILE",
+        "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+        "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+    ),
+    "cohere": ("COHERE_API_KEY", "CO_API_KEY"),
+    "deepseek": ("DEEPSEEK_API_KEY",),
+    "fireworks_ai": ("FIREWORKS_AI_API_KEY", "FIREWORKS_API_KEY"),
+    "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+    "google": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+    "groq": ("GROQ_API_KEY",),
+    "mistral": ("MISTRAL_API_KEY",),
+    "openai": ("OPENAI_API_KEY",),
+    "openrouter": ("OPENROUTER_API_KEY", "OR_API_KEY"),
+    "perplexity": (
+        "PERPLEXITYAI_API_KEY",
+        "PERPLEXITY_API_KEY",
+        "PPLX_API_KEY",
+    ),
+    "together_ai": ("TOGETHERAI_API_KEY", "TOGETHER_AI_TOKEN"),
+    "vertex_ai": (
+        "VERTEXAI_CREDENTIALS",
+        "VERTEX_CREDENTIALS",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "GOOGLE_API_KEY",
+    ),
+    "watsonx": ("WATSONX_APIKEY", "WATSONX_API_KEY"),
+    "xai": ("XAI_API_KEY",),
+}
+
+
+def _single_attempt_has_provider_credentials(params):
+    """Whether provider/environment configuration already supplies authentication."""
+    model = params.get("model")
+    provider = None
+    if isinstance(model, str):
+        try:
+            _, provider, _, _ = litellm.get_llm_provider(
+                model, api_base=params.get("api_base")
+            )
+        except Exception:
+            provider = model.split("/", 1)[0] if "/" in model else "openai"
+    provider = str(provider or "openai").lower()
+    if provider in {"bedrock", "vertex_ai"}:
+        # Bedrock authenticates through SigV4, a shared AWS profile, an
+        # instance role, or AWS_BEARER_TOKEN_BEDROCK; Vertex uses application
+        # default credentials or its environment service account. An explicit
+        # dummy api_key would override those credential paths.
+        return True
+    # Respect global LiteLLM credentials as well as provider-specific keys
+    # resolved from the environment or LiteLLM's secret manager.
+    if getattr(litellm, "api_key", None) or getattr(
+        litellm, f"{provider}_key", None
+    ):
+        return True
+    try:
+        if litellm.get_api_key(provider, None):
+            return True
+    except Exception:
+        pass
+    env_names = list(_PROVIDER_CREDENTIAL_ENV_NAMES.get(provider, ()))
+    derived = "".join(
+        character if character.isalnum() else "_" for character in provider
+    ).upper() + "_API_KEY"
+    if derived not in env_names:
+        env_names.append(derived)
+    for name in env_names:
+        if os.environ.get(name):
+            return True
+        try:
+            if litellm.get_secret_str(name):
+                return True
+        except Exception:
+            pass
+    return False
+
+
 def fixed_litellm_completions(**params):
     """
     Just uses a dummy API key, since we use litellm without an API key sometimes.
@@ -1342,6 +1427,7 @@ def fixed_litellm_completions(**params):
     # only that request instead of ending the whole session.
     preserve_keyboard_interrupt = params.pop("preserve_keyboard_interrupt", False)
     suppress_dummy_key_notice = params.pop("suppress_dummy_key_notice", False)
+    single_attempt = params.pop("conversation_title_single_attempt", False)
 
     if "local" in params.get("model"):
         # Kinda hacky, but this helps sometimes
@@ -1353,8 +1439,17 @@ def fixed_litellm_completions(**params):
 
     _fill_reasoning_content(params)
 
-    # Run completion
-    attempts = 4
+    # Run completion. Auxiliary titles are best-effort background work: do
+    # not repeat a provider request whose first attempt failed before chunks.
+    # Supply the compatibility dummy key before that one dispatch so an
+    # unauthenticated local endpoint still works without a second request.
+    if (
+        single_attempt
+        and not params.get("api_key")
+        and not _single_attempt_has_provider_credentials(params)
+    ):
+        params["api_key"] = "x"
+    attempts = 1 if single_attempt else 4
     first_error = None
 
     params["num_retries"] = 0
