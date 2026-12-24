@@ -344,7 +344,7 @@ uvicorn server:app --reload
 
 ## Android
 
-Покроковий посібник із встановлення Open Interpreter на вашому пристрої Android можна знайти в [репозиторії open-interpreter-termux](https://github.com/MikeBirdTech/open-interpreter-termux).
+Покроковий посібник із встановлення Open Interpreter на вашому пристрої Android можна знайти в [посібнику з Termux](integrations/termux.mdx).
 
 ## Повідомлення про безпеку
 

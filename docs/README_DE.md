@@ -344,7 +344,7 @@ Sie können auch einen integrierten Server mit WebSocket-Unterstützung und Web-
 
 ## Android
 
-Die Schritt-für-Schritt-Anleitung zur Installation von Open Interpreter auf Ihrem Android-Gerät finden Sie im [open-interpreter-termux-Repository](https://github.com/MikeBirdTech/open-interpreter-termux).
+Die Schritt-für-Schritt-Anleitung zur Installation von Open Interpreter auf Ihrem Android-Gerät finden Sie in der [Termux-Anleitung](integrations/termux.mdx).
 
 ## Sicherheitshinweis
 

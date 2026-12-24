@@ -1,0 +1,75 @@
+---
+title: Termux (Android)
+---
+
+[Termux](https://termux.dev/) gives you a Linux terminal environment on Android without root or a custom ROM. Open Interpreter's terminal interface can run there; desktop-oriented features and OS mode are not supported.
+
+## Prerequisites
+
+1. Install [Termux](https://github.com/termux/termux-app/releases) from GitHub releases or F-Droid. Do not use the Play Store version, which is outdated.
+2. Optional: install [Termux:API](https://github.com/termux/termux-api/releases) if you want Android integrations.
+3. Update Termux and install the prebuilt Python packages it provides:
+
+```bash
+pkg update -y && pkg upgrade -y
+pkg install -y python python-pip python-numpy python-pillow python-psutil python-rpds-py termux-api
+```
+
+4. Grant storage access when prompted. If the permission dialog does not appear or the command fails, run it again:
+
+```bash
+termux-setup-storage
+```
+
+## Install Open Interpreter
+
+From a clone of this repository:
+
+```bash
+git clone https://github.com/endolith/open-interpreter.git
+cd open-interpreter
+bash installers/oi-termux-installer.sh
+```
+
+The installer installs a few fallback build tools, then installs this checkout using prebuilt packages from Termux and the [Termux User Repository PyPI index](https://termux-user-repository.github.io/pypi/) wherever Android wheels exist. The corresponding requirements file is [`installers/oi-termux-requirements.txt`](https://github.com/endolith/open-interpreter/blob/classic/develop/installers/oi-termux-requirements.txt).
+
+To install the steps manually instead:
+
+```bash
+pkg install -y clang make cmake ninja patchelf pkg-config rust binutils libzmq
+python -m pip install --upgrade pip setuptools wheel
+python -m pip install --prefer-binary \
+  --extra-index-url https://termux-user-repository.github.io/pypi/ \
+  -r installers/oi-termux-requirements.txt
+```
+
+<Note>
+  Prebuilt Termux packages and Android wheels avoid compiling most native dependencies. Some packages, such as `jiter`, do not yet publish Android wheels and will still build from source; this is why Rust and a C toolchain are included. Do not use `--only-binary=:all:`, because several pure-Python packages only publish source distributions and their wheel builds are cheap.
+</Note>
+
+Avoid the `[local]` and `[os]` extras on Android unless you are prepared for large source builds; OS mode is not supported.
+
+## Configure and run
+
+Set an API key for your chosen provider, for example:
+
+```bash
+export OPENAI_API_KEY="<your-api-key>"
+```
+
+To keep it across Termux sessions, add the export line to `~/.bashrc`. Then start Open Interpreter:
+
+```bash
+interpreter
+```
+
+## Termux notes
+
+- **Config file:** `interpreter --config` may open Android's file picker and create a file under `~/Downloads`. That is not the active configuration file. Edit the file in `~/.config/Open Interpreter/` directly, for example with `nano`.
+- **External apps:** If Termux reports that it cannot open external applications, edit `~/.termux/termux.properties`, uncomment `allow-external-apps=true`, then run `termux-reload-settings`.
+- **Stopping a chat:** Press Ctrl+C. If a running command is interrupted but the chat remains open, press Ctrl+C again to exit.
+- **OS mode:** Not supported on Android.
+
+## Credits
+
+The original Termux guide was created by [@MikeBirdTech](https://github.com/MikeBirdTech) in [`MikeBirdTech/open-interpreter-termux`](https://github.com/MikeBirdTech/open-interpreter-termux). This page rewrites and updates those instructions for current Termux packages and the current dependency set.
