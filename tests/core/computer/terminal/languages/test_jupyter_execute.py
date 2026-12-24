@@ -6,6 +6,7 @@ output chunk. Neither is about the happy path, and neither was covered.
 """
 
 import queue
+import threading
 import time
 from types import SimpleNamespace
 from unittest import mock
@@ -448,6 +449,28 @@ def test_begin_run_rechecks_admission_after_execute_submission(monkeypatch):
     lang.kc.execute.assert_called_once()
     assert lang.kc.execute.call_args.args[0].endswith("x = 1")
     capture_output.assert_not_called()
+
+
+def test_listener_finalizer_exits_while_sync_call_holds_terminal_lock():
+    """A completed listener does not wait on the terminal lock held by sync_computer."""
+    lang = _language()
+    terminal_lock = threading.RLock()
+    lang.computer.terminal = SimpleNamespace(_run_lock=terminal_lock)
+    lang.kc.execute.return_value = "sync-exec"
+    lang.kc.iopub_channel.get_msg = lambda timeout=None: {
+        "header": {"msg_type": "status"},
+        "content": {"execution_state": "idle"},
+        "parent_header": {"msg_id": "sync-exec"},
+    }
+
+    with terminal_lock:
+        request = lang._execute_code("print(1)", queue.Queue())
+        listener = lang.listener_thread
+        assert listener is not None
+        listener.join(timeout=1)
+        assert not listener.is_alive()
+        assert request["finished"] is True
+        assert lang._listener_request is None
 
 
 def test_rejected_jupyter_request_leaves_current_listener_state_intact():

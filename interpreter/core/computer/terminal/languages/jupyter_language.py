@@ -108,6 +108,10 @@ class JupyterLanguage(BaseLanguage):
 
         self.listener_thread = None
         self.finish_flag = False
+        # Listener completion must not need the terminal launch lock: a
+        # synchronous request can hold that lock while waiting for a previous
+        # listener to exit. This lock only orders listener bookkeeping.
+        self._listener_state_lock = threading.RLock()
         # True only while __init__ runs the matplotlib/display warm-up.
         # The listener must not start an input-patience model call then.
         self._startup_warmup = False
@@ -304,9 +308,10 @@ import matplotlib.pyplot as plt
                         identity_changed.append(True)
                         return True
                     self.finish_flag = True
-                    previous_request = getattr(self, "_listener_request", None)
-                    if previous_request is not None:
-                        previous_request["stopped"] = True
+                    with self._listener_state_guard():
+                        previous_request = getattr(self, "_listener_request", None)
+                        if previous_request is not None:
+                            previous_request["stopped"] = True
                     signaled.append(True)
                     return True
 
@@ -347,7 +352,7 @@ import matplotlib.pyplot as plt
             try:
                 listen()
             finally:
-                with self._control_state_lock():
+                with self._listener_state_guard():
                     request["finished"] = True
                     if getattr(self, "_listener_request", None) is request:
                         self._listener_request = None
@@ -508,7 +513,8 @@ import matplotlib.pyplot as plt
                 self._listener_generation = generation
                 self._request_submitted = False
                 self._listener_started = False
-                self._listener_request = request
+                with self._listener_state_guard():
+                    self._listener_request = request
                 # A fresh flag belongs to this request. Its own preprocessing
                 # stop is preserved; a predecessor's shared flag is discarded.
                 self.finish_flag = bool(request.get("stopped", False))
@@ -561,6 +567,14 @@ import matplotlib.pyplot as plt
         if lock is None:
             lock = threading.RLock()
             self._control_lock = lock
+        return lock
+
+    def _listener_state_guard(self):
+        """Serialize listener bookkeeping without taking the terminal lock."""
+        lock = getattr(self, "_listener_state_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._listener_state_lock = lock
         return lock
 
     def _capture_output(self, message_queue):
@@ -617,7 +631,8 @@ import matplotlib.pyplot as plt
         with self._control_state_lock():
             self._stop_epoch = getattr(self, "_stop_epoch", 0) + 1
             if request is None:
-                listener_request = getattr(self, "_listener_request", None)
+                with self._listener_state_guard():
+                    listener_request = getattr(self, "_listener_request", None)
                 listener = getattr(self, "listener_thread", None)
                 if (
                     listener_request is not None
