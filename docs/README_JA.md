@@ -344,7 +344,7 @@ WebSocket サポートと Web UI を備えた組み込みサーバーは、`inte
 
 ## Android
 
-Android デバイスへの Open Interpreter のインストール手順は、[open-interpreter-termux リポジトリ](https://github.com/MikeBirdTech/open-interpreter-termux)に記載されています。
+Android デバイスへの Open Interpreter のインストール手順は、[Termux ガイド](integrations/termux.mdx)に記載されています。
 
 ## 安全に関する注意
 

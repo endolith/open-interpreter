@@ -1,0 +1,8 @@
+# Pip configuration for installing this checkout on Termux/Android.
+# The Termux User Repository index provides prebuilt Android wheels for
+# packages such as pydantic-core, tiktoken, and tokenizers.
+--extra-index-url https://termux-user-repository.github.io/pypi/
+--prefer-binary
+
+# Resolve all dependencies from this repository's pyproject.toml.
+.
