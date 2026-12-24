@@ -344,7 +344,7 @@ También puede iniciar un servidor integrado con soporte WebSocket e interfaz we
 
 ## Android
 
-La guía paso a paso para instalar Intérprete Abierto en su dispositivo Android se encuentra en el [repositorio open-interpreter-termux](https://github.com/MikeBirdTech/open-interpreter-termux).
+La guía paso a paso para instalar Intérprete Abierto en su dispositivo Android se encuentra en la [guía de Termux](integrations/termux.mdx).
 
 ## Aviso de Seguridad
 
