@@ -46,6 +46,9 @@ from .utils.truncate_output import truncate_output
 
 logger = logging.getLogger(__name__)
 
+# After this many user messages, run one extra completion to rename the JSON once
+# (isolated `llm.run` message list — leaves `interpreter.messages` unchanged).
+_CONVERSATION_AUTO_TITLE_MIN_USER_MESSAGES = 2
 # Completed non-blocking chat outcomes are retained for later wait() calls,
 # but bounded so callers that never wait do not grow memory without limit.
 _PENDING_CHAT_COMPLETED_OUTCOMES = 16
@@ -331,6 +334,7 @@ class OpenInterpreter:
         self._stream_result = threading.local()
         self.conversation_history_path = conversation_history_path
         self.conversation_filename = conversation_filename
+        self._conversation_title_upgraded = False
 
         # OS control mode related attributes
         self.os = os
@@ -1083,8 +1087,9 @@ class OpenInterpreter:
         another live writer already holds it.
 
         A sentinel that cannot be created at all raises OSError. Callers
-        decide whether that is fatal: None means "collision", distinct from
-        a genuinely unusable name.
+        decide whether that is fatal: a manual rename reports it, automatic
+        titling drops it, because None means "collision" and would send them
+        down a different path than a genuinely unusable name.
         """
         # Resolve the parent now while the path's spelling still describes
         # the directory we are creating the sentinel in. Release sites use
@@ -1477,6 +1482,7 @@ class OpenInterpreter:
         pending = getattr(self, "_deferred_conversation_saves", None)
         if not pending or key not in pending:
             return
+        saved = None
         with self._conversation_lock:
             item = pending.get(key)
             if item is None:
@@ -1606,6 +1612,7 @@ class OpenInterpreter:
                             new_identity,
                             directory=committed_directory,
                         )
+                        saved = (final_path, new_identity, messages, completed)
                     except BaseException:
                         # Ctrl-C can land after replace published but before
                         # selector adoption. Reconcile while the reservation is
@@ -1639,9 +1646,22 @@ class OpenInterpreter:
                     )
                 else:
                     self._release_conversation_reservation(reservation_path)
+        if saved is not None:
+            final_path, new_identity, saved_messages, completed = saved
+            if completed:
+                self._maybe_upgrade_conversation_title(
+                    final_path,
+                    source_identity=new_identity,
+                    saved_messages=saved_messages,
+                )
 
     def _run_llm_for_conversation_title_slug(self, transcript, announce=False):
-        """Ask the model for a title slug for `%rename`."""
+        """Ask the model for a title slug; only %rename announces it.
+
+        Automatic title upgrades happen after a turn whose caller may have
+        asked for no display, so printing there would inject unexpected stdout
+        into a display=False stream.
+        """
         title_messages = [
             {
                 "role": "system",
@@ -1889,6 +1909,7 @@ class OpenInterpreter:
                         committed = True
                         if rename_state is not None:
                             rename_state["committed"] = True
+                        self._conversation_title_upgraded = True
                     except BaseException as exc:
                         # Ctrl-C can land after os.replace moved the file but
                         # before the in-memory name and flags were updated.
@@ -1909,6 +1930,7 @@ class OpenInterpreter:
                         if committed:
                             if rename_state is not None:
                                 rename_state["committed"] = True
+                            self._conversation_title_upgraded = True
                         if isinstance(exc, KeyboardInterrupt):
                             exc.rename_committed = committed
                         raise
@@ -1939,6 +1961,232 @@ class OpenInterpreter:
                 raise cleanup_interrupt
         self.display_message(f"> Renamed saved conversation to `{new_filename}`")
         return True
+
+    def _maybe_upgrade_conversation_title(
+        self, final_path, source_identity=None, saved_messages=None
+    ):
+        """Rename the saved file to an LLM-generated title, once per conversation.
+
+        ``source_identity`` is the identity of the file this save wrote, taken
+        while the save lock was held. Another process can replace
+        ``final_path`` with a same-named file after the save, so the name alone
+        cannot prove the file still belongs to this conversation.
+        ``saved_messages`` is the snapshot committed by that save; eligibility
+        and the title transcript must come from it rather than from a live list
+        a newer stream may already have appended to.
+        """
+        try:
+            require_traversable_directory(
+                os.path.dirname(filesystem_absolute_path(final_path)) or os.curdir
+            )
+        except OSError:
+            return
+        source_directory = os.path.realpath(os.path.dirname(final_path))
+        final_path = os.path.join(source_directory, os.path.basename(final_path))
+        with self._conversation_lock:
+            if self.offline or self._conversation_title_upgraded:
+                return
+            if not self.conversation_filename or not self.conversation_filename.endswith(
+                ".json"
+            ):
+                return
+            # A concurrent load or rename may have pointed this interpreter at
+            # another file while the save was finishing. Compare the full
+            # resolved path, not just the basename, so a nested selector pair
+            # such as history + sub/chat.json still matches its committed file.
+            active_path = self._active_conversation_path()
+            if active_path is None or not same_filesystem_path(
+                active_path, final_path
+            ):
+                return
+            # If a newer turn already claimed the interpreter before this
+            # handoff began, let that turn's save handle the title instead of
+            # consuming the one-shot attempt while its stream changes state.
+            if self._conversation_owner is not None:
+                return
+            current_identity = self._conversation_regular_file_identity_at(final_path)
+            if source_identity is not None and current_identity != source_identity:
+                return
+            title_messages = self.messages if saved_messages is None else saved_messages
+            n_user = sum(
+                1
+                for m in title_messages
+                if self._is_user_message_for_conversation_title(m)
+                and isinstance(m.get("content"), str)
+            )
+            if n_user < _CONVERSATION_AUTO_TITLE_MIN_USER_MESSAGES:
+                return
+
+            date_segment = self._conversation_filename_date_segment(
+                self.conversation_filename
+            )
+            if date_segment is None:
+                return
+
+            if saved_messages is None:
+                transcript = self._conversation_auto_title_transcript()
+            else:
+                transcript = self._conversation_auto_title_transcript(
+                    messages=saved_messages
+                )
+            if not transcript:
+                return
+            source_messages = self.messages
+
+            # One attempt per conversation, whether or not it succeeds.
+            # Retrying a provider failure on every save can block chat for
+            # minutes. Claiming it under the lock stops a concurrent save from
+            # starting a second attempt while the model call below is in flight.
+            self._conversation_title_upgraded = True
+
+        slug = self._run_llm_for_conversation_title_slug(transcript)
+        if not slug:
+            return
+
+        base_filename = self._conversation_title_filename(slug, date_segment)
+        if base_filename is None or base_filename == self.conversation_filename:
+            return
+
+        collision_index = 0
+        while True:
+            if collision_index == 0:
+                new_filename = base_filename
+            else:
+                new_filename = self._conversation_title_filename(
+                    slug, date_segment, collision_index
+                )
+                if new_filename is None:
+                    return
+            collision_index += 1
+
+            new_path = os.path.join(source_directory, new_filename)
+            try:
+                reservation_path = self._reserve_conversation_path(new_path)
+            except OSError:
+                # Best-effort: the turn is already saved under its old name and
+                # a name the filesystem cannot hold will not get better on a
+                # retry. Returning keeps the upgrade attempt single-shot, so
+                # `_conversation_title_upgraded` stays set.
+                return
+            if reservation_path is None:
+                continue
+            pending_cleanup_interrupt = []
+            try:
+                try:
+                    source_reservation_path = self._reserve_conversation_path(
+                        final_path
+                    )
+                except OSError:
+                    return
+                if source_reservation_path is None:
+                    return
+                try:
+                    # The conversation may have been reset, loaded, or renamed while
+                    # the title model was running. Under the same lock those paths
+                    # take, confirm the file still belongs to this conversation
+                    # before moving it. The source sentinel keeps another save from
+                    # replacing the checked inode before os.replace.
+                    with self._conversation_lock:
+                        live_filename = self.conversation_filename
+                        if live_filename is None:
+                            return
+                        try:
+                            require_traversable_directory(
+                                os.path.dirname(
+                                    filesystem_absolute_path(
+                                        os.path.join(
+                                            self.conversation_history_path,
+                                            live_filename,
+                                        )
+                                    )
+                                )
+                                or os.curdir
+                            )
+                        except OSError:
+                            return
+                        if os.path.lexists(new_path):
+                            continue
+                        active_path = self._active_conversation_path()
+                        if active_path is None or not same_filesystem_path(
+                            active_path, final_path
+                        ):
+                            return
+                        if self.messages is not source_messages:
+                            return
+                        current_identity = (
+                            self._conversation_regular_file_identity_at(final_path)
+                        )
+                        if (
+                            source_identity is not None
+                            and current_identity != source_identity
+                        ):
+                            return
+                        committed = False
+                        try:
+                            try:
+                                os.replace(final_path, new_path)
+                            except OSError:
+                                return
+                            self._set_conversation_filename(
+                                new_filename,
+                                current_identity,
+                                directory=source_directory,
+                            )
+                            committed = True
+                        except BaseException as exc:
+                            # Ctrl-C can land after os.replace moved the file
+                            # but before the in-memory name was adopted. Verify
+                            # the destination identity while both reservations
+                            # are held and adopt the committed name before
+                            # propagating the interrupt.
+                            if not committed and not os.path.lexists(final_path):
+                                moved_identity = (
+                                    self._conversation_regular_file_identity_at(
+                                        new_path
+                                    )
+                                )
+                                if moved_identity == current_identity:
+                                    self._set_conversation_filename(
+                                        new_filename,
+                                        moved_identity,
+                                        directory=source_directory,
+                                    )
+                                    committed = True
+                            if isinstance(exc, KeyboardInterrupt):
+                                exc.rename_committed = committed
+                            raise
+                    return
+                finally:
+                    cleanup_error, source_interrupt = (
+                        self._release_rename_reservation(source_reservation_path)
+                    )
+                    if cleanup_error is not None:
+                        # The automatic upgrade runs after a turn whose caller may
+                        # have asked for no display, so a display_message here
+                        # would be swallowed with the rest of the stream. Log the
+                        # failure so the leftover sentinel is still diagnosable.
+                        logger.warning(
+                            "Conversation rename left its reservation in place: %s",
+                            cleanup_error,
+                        )
+                    if source_interrupt is not None:
+                        pending_cleanup_interrupt.append(source_interrupt)
+            finally:
+                destination_error, destination_interrupt = (
+                    self._release_rename_reservation(reservation_path)
+                )
+                if destination_error is not None:
+                    logger.warning(
+                        "Conversation rename left its reservation in place: %s",
+                        destination_error,
+                    )
+                if destination_interrupt is not None:
+                    pending_cleanup_interrupt.append(destination_interrupt)
+                if (
+                    pending_cleanup_interrupt
+                    and sys.exc_info()[0] is None
+                ):
+                    raise pending_cleanup_interrupt[0]
 
     def chat(self, message=None, display=True, stream=False, blocking=True):
         try:
@@ -2092,8 +2340,8 @@ class OpenInterpreter:
             )
         # Pathological: 100 conversations with the same opening words in one
         # second. Fall back to a guaranteed-unique temp name rather than
-        # reusing a reserved path. Keep a date segment so the name follows the
-        # normal conversation filename shape.
+        # reusing a reserved path. Keep a date segment so the name stays
+        # eligible for the automatic title upgrade.
         while True:
             fd, reservation_path = tempfile.mkstemp(
                 prefix=f".{first_few_words}_",
@@ -2297,6 +2545,10 @@ class OpenInterpreter:
             completed = False
             save_allowed = True
             response_started = False
+            saved_filename = None
+            saved_path = None
+            saved_identity = None
+            saved_messages = None
             respond_iter = None
             try:
                 # This is where it all happens!
@@ -2676,6 +2928,13 @@ class OpenInterpreter:
                                     finally:
                                         if os.path.exists(tmp_path):
                                             os.unlink(tmp_path)
+                                    saved_filename = self.conversation_filename
+                                    saved_path = os.path.join(
+                                        os.path.realpath(os.path.dirname(final_path)),
+                                        os.path.basename(final_path),
+                                    )
+                                    saved_identity = file_identity
+                                    saved_messages = list(self.messages)
                                 except BaseException:
                                     # Only a name this call allocated and never
                                     # committed is unowned; an established name still
@@ -2741,6 +3000,12 @@ class OpenInterpreter:
                     result_holder["messages"] = stream_owner.result_messages
                 else:
                     self._stream_result.messages = stream_owner.result_messages
+            if completed and self.conversation_history and saved_path is not None:
+                self._maybe_upgrade_conversation_title(
+                    saved_path,
+                    source_identity=saved_identity,
+                    saved_messages=saved_messages,
+                )
             return
 
         raise Exception(
@@ -3103,6 +3368,9 @@ class OpenInterpreter:
                 self._conversation_owner = None
                 self._conversation_lifecycle = object()
                 self.responding = False
+                # The title flag belongs to the conversation whose messages were just
+                # dropped; the next conversation should be eligible for an auto title.
+                self._conversation_title_upgraded = False
                 reset_result = self._conversation_reset_locked(previous_lifecycle)
             self.computer.terminate()  # Terminates all languages
             self.computer._has_imported_computer_api = False  # Flag reset

@@ -36,7 +36,7 @@ logger = logging.getLogger("LiteLLM")
 # the reserved completion budget, and their tests in agreement.
 AUXILIARY_TITLE_MAX_TOKENS = 2048
 
-# Generated %rename title requests must not wait forever if a local
+# Generated %rename and auto-title requests must not wait forever if a local
 # Ollama server accepts startup requests but never replies. Metadata probes
 # get a short bound; a model pull gets a separate download allowance.
 OLLAMA_TITLE_METADATA_TIMEOUT = 10
@@ -105,7 +105,7 @@ def _title_text_token_count(text, encoding):
 def _auxiliary_title_token_count(messages, encoding=_ENCODING_UNSET):
     """Count a title request, treating literal tokenizer markers as text.
 
-    Title generation must not fail or send an unchecked prompt just because
+    Automatic titling must not fail or send an unchecked prompt just because
     the selected model's encoder is unavailable. Passing encoding=None
     explicitly requests that conservative byte fallback.
     """
@@ -906,7 +906,7 @@ Continuing...
             # ``run_text_llm`` treats ```...``` as executable code blocks and can yield zero
             # chunks when the model returns a one-line fenced title (no newline after the
             # fence). Plain streaming maps ``delta.content`` directly to messages for
-            # ``%rename`` only.
+            # ``%rename`` / auto-title only.
             params["conversation_title_plain_stream"] = True
         elif plain_text_request:
             # Summaries are independent text completions: do not inject code
