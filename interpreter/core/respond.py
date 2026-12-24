@@ -102,13 +102,22 @@ class ResponseWriteTracker:
             )
 
     @staticmethod
-    def _shift_foreign_spans(message, key, position, old_length, new_length):
+    def _shift_foreign_spans(
+        message,
+        key,
+        position,
+        old_length,
+        new_length,
+        exclude_tracker=None,
+    ):
         """Keep other active trackers' append offsets after this removal."""
         shift = new_length - old_length
         if not shift:
             return
         removed_end = position + old_length
         for tracker in tuple(_RESPONSE_WRITE_TRACKERS):
+            if tracker is exclude_tracker:
+                continue
             operations = []
             for operation in tracker._operations:
                 if (
@@ -151,7 +160,12 @@ class ResponseWriteTracker:
                         if updated != current:
                             message[key] = updated
                             self._shift_foreign_spans(
-                                message, key, start, len(delta), 0
+                                message,
+                                key,
+                                start,
+                                len(delta),
+                                0,
+                                exclude_tracker=self,
                             )
                 elif operation[0] == "replace":
                     _, message, key, old_value, new_value = operation
@@ -171,6 +185,7 @@ class ResponseWriteTracker:
                                 0,
                                 len(new_value),
                                 len(old_value),
+                                exclude_tracker=self,
                             )
             for message, snapshot in self._originals:
                 if isinstance(message, dict) and isinstance(snapshot, dict):

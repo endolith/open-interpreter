@@ -2114,6 +2114,32 @@ def test_response_write_tracker_does_not_delete_shifted_foreign_text():
     assert transcript == [message]
 
 
+def test_response_write_tracker_does_not_rescan_own_operations_on_undo():
+    """Undo skips its own journal while shifting other writers' append offsets."""
+    class CountingOperations(list):
+        def __init__(self, values=()):
+            super().__init__(values)
+            self.iterations = 0
+
+        def __iter__(self):
+            self.iterations += 1
+            return super().__iter__()
+
+    message = {"role": "assistant", "type": "message", "content": "base"}
+    tracker = ResponseWriteTracker()
+    tracker._operations = CountingOperations()
+    tracker.message_appended(message, "content", 4, "a")
+    message["content"] += "a"
+    tracker.message_appended(message, "content", 5, "b")
+    message["content"] += "b"
+    tracker._operations.iterations = 0
+
+    tracker.undo([message])
+
+    assert message["content"] == "base"
+    assert tracker._operations.iterations == 0
+
+
 def test_provider_failure_rolls_back_replaced_compacted_transcript():
     """Rollback removes failed output from the live transcript after list replacement."""
     interpreter = OpenInterpreter(conversation_history=False, offline=True)
