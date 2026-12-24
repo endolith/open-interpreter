@@ -344,7 +344,7 @@ uvicorn server:app --reload
 
 ## Android
 
-在 Android 设备上安装 Open Interpreter 的分步指南可在 [open-interpreter-termux 仓库](https://github.com/MikeBirdTech/open-interpreter-termux) 中找到。
+在 Android 设备上安装 Open Interpreter 的分步指南可在 [Termux 指南](integrations/termux.mdx) 中找到。
 
 ## 安全提示
 

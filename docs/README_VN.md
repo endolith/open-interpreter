@@ -344,7 +344,7 @@ Bạn cũng có thể khởi động máy chủ tích hợp với hỗ trợ Web
 
 ## Android
 
-Hướng dẫn từng bước cài đặt Open Interpreter trên thiết bị Android có trong [kho open-interpreter-termux](https://github.com/MikeBirdTech/open-interpreter-termux).
+Hướng dẫn từng bước cài đặt Open Interpreter trên thiết bị Android có trong [hướng dẫn Termux](integrations/termux.mdx).
 
 ## Lưu ý an toàn
 
