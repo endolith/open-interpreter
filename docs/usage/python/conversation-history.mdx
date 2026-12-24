@@ -18,7 +18,3 @@ from interpreter import interpreter
 interpreter.conversation_history = False
 interpreter.chat() # Conversation history will not be saved
 ```
-
-## Automatic titles
-
-After an online conversation has saved two eligible user messages, the interpreter may automatically ask the model for a title and rename the saved JSON file, without a `%rename` command. The attempt is recorded before the model call, so a failed request is not retried automatically. Offline conversations do not make this request.

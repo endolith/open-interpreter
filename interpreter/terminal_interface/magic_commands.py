@@ -333,7 +333,7 @@ def handle_help(self, arguments):
         "%info": "Show system and interpreter information",
         "%jupyter": "Export the conversation to a Jupyter notebook file",
         "%markdown [path]": "Export the conversation to a specified Markdown path. If no path is provided, it will be saved to the Downloads folder with a generated conversation name.",
-        "%rename [title]": "Rename the saved conversation JSON on disk. With no title, the model generates one from the available transcript (using the same filtering as automatic titling, but it can include more of the conversation: up to 250,000 characters versus 12,000 for automatic titling). With text, that title is sanitized into a filename and may be shortened to fit the filesystem limit.",
+        "%rename [title]": "Rename the saved conversation JSON on disk. With no title, the model generates one from the available transcript (up to 250,000 characters). With text, that title is sanitized into a filename and may be shortened to fit the filesystem limit.",
     }
 
     base_message = ["> **Available Commands:**\n\n"]
@@ -700,10 +700,9 @@ def handle_load_message(self, json_path):
         json_path += ".json"
     with open(json_path, "r") as f:
         messages = json.load(f)
-    # An automatic title request may be checking `conversation_filename` in
-    # another thread. Replace the conversation's state under the same lock so
-    # the title request cannot hand the old file's new name to this
-    # conversation.
+    # A `%rename` may be checking `conversation_filename` in another thread.
+    # Replace the conversation's state under the same lock so a rename cannot
+    # hand the old file's new name to this conversation.
     terminal_lock = getattr(
         getattr(getattr(self, "computer", None), "terminal", None),
         "_run_lock",
@@ -732,9 +731,6 @@ def handle_load_message(self, json_path):
             self._conversation_owner = None
             self._conversation_lifecycle = object()
             self.responding = False
-            # The loaded messages are a new conversation for title purposes too, so
-            # the old conversation's one-attempt flag must not suppress its title.
-            self._conversation_title_upgraded = False
 
     self.display_message(f"> messages json loaded from {os.path.abspath(json_path)}")
 

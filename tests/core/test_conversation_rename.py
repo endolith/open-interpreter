@@ -181,30 +181,6 @@ def test_rename_with_llm_title_rejected_offline(interpreter_with_conversation_fi
     assert not oi.rename_conversation_file_from_llm_title()
 
 
-def test_maybe_upgrade_conversation_title_after_enough_user_messages(
-    interpreter_with_conversation_file,
-):
-    """Auto-title runs once enough real user messages exist after a save."""
-    oi = interpreter_with_conversation_file
-    oi.offline = False
-    oi.messages = [
-        {"role": "user", "type": "message", "content": "First"},
-        {"role": "assistant", "type": "message", "content": "One"},
-        {"role": "user", "type": "message", "content": "Second"},
-    ]
-    final_path = os.path.join(
-        oi.conversation_history_path, oi.conversation_filename
-    )
-
-    with mock.patch.object(
-        oi, "_run_llm_for_conversation_title_slug", return_value="Auto_title"
-    ):
-        oi._maybe_upgrade_conversation_title(final_path)
-
-    assert oi.conversation_filename == "Auto_title__January_01_2025_12-00-00.json"
-    assert oi._conversation_title_upgraded is True
-
-
 def test_manual_rename_does_not_overwrite_another_conversation(
     interpreter_with_conversation_file,
 ):
@@ -279,150 +255,6 @@ def test_manual_rename_rechecks_the_destination_after_reserving(
     assert not os.path.exists(sentinels[0])
 
 
-def test_auto_title_skips_when_source_is_reserved(interpreter_with_conversation_file):
-    """Automatic titling must not move a source another writer has reserved."""
-    oi = interpreter_with_conversation_file
-    oi.offline = False
-    oi.messages = [
-        {"role": "user", "type": "message", "content": "First"},
-        {"role": "assistant", "type": "message", "content": "One"},
-        {"role": "user", "type": "message", "content": "Second"},
-    ]
-    final_path = os.path.join(oi.conversation_history_path, oi.conversation_filename)
-    source_sentinel = final_path + ".reserve"
-    with open(source_sentinel, "w", encoding="utf-8") as f:
-        f.write("")
-
-    with mock.patch.object(
-        oi, "_run_llm_for_conversation_title_slug", return_value="Auto_title"
-    ):
-        oi._maybe_upgrade_conversation_title(final_path)
-
-    assert oi.conversation_filename == "untitled__January_01_2025_12-00-00.json"
-    assert os.path.isfile(final_path)
-    assert os.path.isfile(source_sentinel)
-    assert not os.path.exists(
-        os.path.join(
-            oi.conversation_history_path,
-            "Auto_title__January_01_2025_12-00-00.json",
-        )
-    )
-    assert not os.path.exists(
-        os.path.join(
-            oi.conversation_history_path,
-            "Auto_title__January_01_2025_12-00-00.json.reserve",
-        )
-    )
-
-
-def test_manual_rename_marks_title_upgraded(interpreter_with_conversation_file):
-    """A manual rename opts the conversation out of later automatic retitling."""
-    oi = interpreter_with_conversation_file
-
-    assert oi.rename_conversation_file_from_llm_title(manual_title="My title")
-    assert oi._conversation_title_upgraded is True
-
-
-def test_auto_title_is_attempted_once_even_when_it_fails(
-    interpreter_with_conversation_file,
-):
-    """A failed title request is not retried on every save."""
-    oi = interpreter_with_conversation_file
-    oi.offline = False
-    oi.messages = [
-        {"role": "user", "type": "message", "content": "First"},
-        {"role": "assistant", "type": "message", "content": "One"},
-        {"role": "user", "type": "message", "content": "Second"},
-    ]
-    final_path = os.path.join(oi.conversation_history_path, oi.conversation_filename)
-
-    with mock.patch.object(
-        oi, "_run_llm_for_conversation_title_slug", side_effect=["", "Recovered_title"]
-    ) as generate:
-        oi._maybe_upgrade_conversation_title(final_path)
-        oi._maybe_upgrade_conversation_title(final_path)
-
-        assert generate.call_count == 1
-        assert oi._conversation_title_upgraded is True
-
-        # The one-attempt flag only blocks another automatic attempt. A bare
-        # %rename can still recover manually with a fresh model title.
-        assert oi.rename_conversation_file_from_llm_title() is True
-
-    assert generate.call_count == 2
-    assert oi.conversation_filename == (
-        "Recovered_title__January_01_2025_12-00-00.json"
-    )
-    assert os.path.isfile(os.path.join(oi.conversation_history_path, oi.conversation_filename))
-    assert not os.path.exists(final_path)
-
-
-def test_auto_title_chooses_a_free_filename(interpreter_with_conversation_file):
-    """Automatic rename must not overwrite a conversation with the same slug and time."""
-    oi = interpreter_with_conversation_file
-    oi.offline = False
-    oi.messages = [
-        {"role": "user", "type": "message", "content": "First"},
-        {"role": "assistant", "type": "message", "content": "One"},
-        {"role": "user", "type": "message", "content": "Second"},
-    ]
-    final_path = os.path.join(oi.conversation_history_path, oi.conversation_filename)
-    collision = os.path.join(
-        oi.conversation_history_path,
-        "Auto_title__January_01_2025_12-00-00.json",
-    )
-    with open(collision, "w", encoding="utf-8") as f:
-        f.write("{}")
-
-    with mock.patch.object(
-        oi, "_run_llm_for_conversation_title_slug", return_value="Auto_title"
-    ):
-        oi._maybe_upgrade_conversation_title(final_path)
-
-    assert (
-        oi.conversation_filename
-        == "Auto_title__January_01_2025_12-00-00_1.json"
-    )
-    assert os.path.isfile(collision)
-
-
-def test_auto_title_skips_a_reserved_destination(
-    interpreter_with_conversation_file,
-):
-    """Automatic titling takes the next suffix instead of another stream's path."""
-    oi = interpreter_with_conversation_file
-    oi.offline = False
-    oi.messages = [
-        {"role": "user", "type": "message", "content": "First"},
-        {"role": "assistant", "type": "message", "content": "One"},
-        {"role": "user", "type": "message", "content": "Second"},
-    ]
-    final_path = os.path.join(oi.conversation_history_path, oi.conversation_filename)
-    reserved_filename = "Auto_title__January_01_2025_12-00-00.json"
-    sentinel = os.path.join(
-        oi.conversation_history_path, reserved_filename + ".reserve"
-    )
-    with open(sentinel, "w", encoding="utf-8") as f:
-        f.write("")
-
-    with mock.patch.object(
-        oi, "_run_llm_for_conversation_title_slug", return_value="Auto_title"
-    ):
-        oi._maybe_upgrade_conversation_title(final_path)
-
-    assert (
-        oi.conversation_filename
-        == "Auto_title__January_01_2025_12-00-00_1.json"
-    )
-    assert os.path.isfile(sentinel)
-    assert not os.path.exists(
-        os.path.join(oi.conversation_history_path, reserved_filename)
-    )
-    assert os.path.isfile(
-        os.path.join(oi.conversation_history_path, oi.conversation_filename)
-    )
-
-
 def test_run_llm_title_uses_plain_stream_and_skips_reasoning(
     interpreter_with_conversation_file,
 ):
@@ -456,42 +288,6 @@ def test_run_llm_title_returns_empty_on_provider_error(
     oi.llm.run.side_effect = RuntimeError("provider down")
 
     assert oi._run_llm_for_conversation_title_slug("User: Hello") == ""
-
-
-def test_maybe_upgrade_does_nothing_without_a_titleable_transcript(
-    interpreter_with_conversation_file,
-):
-    """Auto-title is skipped when there are too few qualifying messages."""
-    oi = interpreter_with_conversation_file
-    oi.offline = False
-    oi.messages = [{"role": "assistant", "type": "message", "content": "Only me"}]
-
-    with mock.patch.object(oi, "_run_llm_for_conversation_title_slug") as generate:
-        oi._maybe_upgrade_conversation_title(
-            os.path.join(oi.conversation_history_path, oi.conversation_filename)
-        )
-
-    generate.assert_not_called()
-
-
-def test_maybe_upgrade_does_nothing_for_legacy_filename(
-    interpreter_with_conversation_file,
-):
-    """Auto-title requires the filename to retain its timestamp segment."""
-    oi = interpreter_with_conversation_file
-    oi.offline = False
-    oi.conversation_filename = "untitled.json"
-    oi.messages = [
-        {"role": "user", "type": "message", "content": "First"},
-        {"role": "user", "type": "message", "content": "Second"},
-    ]
-
-    with mock.patch.object(oi, "_run_llm_for_conversation_title_slug") as generate:
-        oi._maybe_upgrade_conversation_title(
-            os.path.join(oi.conversation_history_path, oi.conversation_filename)
-        )
-
-    generate.assert_not_called()
 
 
 def test_run_llm_title_returns_empty_for_reasoning_only_output(
@@ -546,117 +342,6 @@ def test_rename_legacy_filename_gets_a_timestamp(
 
     assert oi.conversation_filename.startswith("Title__")
     assert oi.conversation_filename.endswith(".json")
-
-
-def test_auto_title_skips_missing_filename(interpreter_with_conversation_file):
-    """Auto-title is a no-op when no conversation filename is set."""
-    oi = interpreter_with_conversation_file
-    oi.offline = False
-    oi.conversation_filename = None
-
-    with mock.patch.object(oi, "_run_llm_for_conversation_title_slug") as generate:
-        oi._maybe_upgrade_conversation_title("ignored.json")
-
-    generate.assert_not_called()
-
-
-def test_auto_title_skips_empty_transcript(interpreter_with_conversation_file):
-    """Auto-title is a no-op when the transcript trims to nothing."""
-    oi = interpreter_with_conversation_file
-    oi.offline = False
-    oi.messages = [
-        {"role": "user", "type": "message", "content": "First"},
-        {"role": "user", "type": "message", "content": "Second"},
-    ]
-
-    with mock.patch.object(oi, "_conversation_auto_title_transcript", return_value=""):
-        with mock.patch.object(oi, "_run_llm_for_conversation_title_slug") as generate:
-            oi._maybe_upgrade_conversation_title(
-                os.path.join(oi.conversation_history_path, oi.conversation_filename)
-            )
-
-    generate.assert_not_called()
-
-
-def test_auto_title_skips_when_generated_slug_matches_current(
-    interpreter_with_conversation_file,
-):
-    """The auto-title path does not replace an already matching filename."""
-    oi = interpreter_with_conversation_file
-    oi.offline = False
-    oi.messages = [
-        {"role": "user", "type": "message", "content": "First"},
-        {"role": "user", "type": "message", "content": "Second"},
-    ]
-
-    with mock.patch.object(
-        oi, "_run_llm_for_conversation_title_slug", return_value="untitled"
-    ):
-        oi._maybe_upgrade_conversation_title(
-            os.path.join(oi.conversation_history_path, oi.conversation_filename)
-        )
-
-    assert oi.conversation_filename == "untitled__January_01_2025_12-00-00.json"
-    assert oi._conversation_title_upgraded is True
-
-
-def test_streaming_chat_saves_and_titles_after_normal_completion(tmp_path):
-    """A completed stream saves the JSON and then runs the title upgrade."""
-    oi = OpenInterpreter(conversation_history=True, offline=False)
-    oi.conversation_history_path = str(tmp_path)
-    oi.conversation_filename = "untitled__January_01_2025_12-00-00.json"
-    oi.display_message = lambda _message: None
-
-    def respond():
-        yield {"type": "message", "content": "reply"}
-
-    oi._respond_and_store = respond
-    snapshots = []
-
-    def require_saved_snapshot(final_path, source_identity=None, saved_messages=None):
-        # Reading at invocation proves the save ran before the title request.
-        assert saved_messages is not oi.messages
-        with open(final_path, encoding="utf-8") as f:
-            snapshots.append(json.load(f))
-        snapshots.append(json.loads(json.dumps(saved_messages)))
-
-    oi._maybe_upgrade_conversation_title = mock.Mock(
-        side_effect=require_saved_snapshot
-    )
-
-    list(oi._streaming_chat(message="hi", display=False))
-
-    path = tmp_path / oi.conversation_filename
-    assert path.is_file()
-    assert json.loads(path.read_text(encoding="utf-8"))
-    assert snapshots == [json.loads(json.dumps(oi.messages))] * 2
-    oi._maybe_upgrade_conversation_title.assert_called_once_with(
-        str(path),
-        source_identity=oi._conversation_file_identity,
-        saved_messages=oi.messages,
-    )
-
-
-def test_streaming_chat_saves_but_does_not_title_an_interrupted_stream(tmp_path):
-    """Closing the stream early still saves, but skips the blocking title request."""
-    oi = OpenInterpreter(conversation_history=True, offline=False)
-    oi.conversation_history_path = str(tmp_path)
-    oi.conversation_filename = "untitled__January_01_2025_12-00-00.json"
-    oi.display_message = lambda _message: None
-
-    def respond():
-        yield {"type": "message", "content": "first"}
-        yield {"type": "message", "content": "second"}
-
-    oi._respond_and_store = respond
-    oi._maybe_upgrade_conversation_title = mock.Mock()
-
-    stream = oi._streaming_chat(message="hi", display=False)
-    next(stream)
-    stream.close()
-
-    assert (tmp_path / oi.conversation_filename).is_file()
-    oi._maybe_upgrade_conversation_title.assert_not_called()
 
 
 def test_streaming_chat_cleans_up_temp_file_when_save_fails(tmp_path):
@@ -848,8 +533,8 @@ def test_run_llm_title_ignores_chunks_without_content(
     assert oi._run_llm_for_conversation_title_slug("User: Hello") == "Title"
 
 
-def test_streaming_chat_without_history_skips_save_and_title(tmp_path):
-    """Disabling conversation history bypasses disk persistence and title upgrade."""
+def test_streaming_chat_without_history_skips_save(tmp_path):
+    """Disabling conversation history bypasses disk persistence."""
     oi = OpenInterpreter(conversation_history=False, offline=False)
     oi.conversation_history_path = str(tmp_path)
     oi.display_message = lambda _message: None
@@ -858,11 +543,9 @@ def test_streaming_chat_without_history_skips_save_and_title(tmp_path):
         yield {"type": "message", "content": "reply"}
 
     oi._respond_and_store = respond
-    oi._maybe_upgrade_conversation_title = mock.Mock()
 
     list(oi._streaming_chat(message="hi", display=False))
 
-    oi._maybe_upgrade_conversation_title.assert_not_called()
     assert list(tmp_path.iterdir()) == []
 
 
@@ -933,25 +616,6 @@ def test_manual_rename_reports_os_error(interpreter_with_conversation_file):
     assert oi.conversation_filename == "untitled__January_01_2025_12-00-00.json"
 
 
-def test_auto_title_ignores_os_error(interpreter_with_conversation_file):
-    """A failed automatic rename is best-effort and does not fail the chat."""
-    oi = interpreter_with_conversation_file
-    oi.offline = False
-    oi.messages = [
-        {"role": "user", "type": "message", "content": "First"},
-        {"role": "user", "type": "message", "content": "Second"},
-    ]
-    final_path = os.path.join(oi.conversation_history_path, oi.conversation_filename)
-    with mock.patch.object(
-        oi, "_run_llm_for_conversation_title_slug", return_value="Auto_title"
-    ):
-        with mock.patch(
-            "interpreter.core.core.os.replace", side_effect=OSError("locked")
-        ):
-            oi._maybe_upgrade_conversation_title(final_path)
-    assert oi.conversation_filename == "untitled__January_01_2025_12-00-00.json"
-
-
 def test_manual_rename_reports_an_unusable_destination_name(
     interpreter_with_conversation_file,
 ):
@@ -983,46 +647,8 @@ def test_manual_rename_reports_an_unusable_destination_name(
     assert os.path.isfile(old_path)
 
 
-def test_auto_title_ignores_an_unusable_destination_name(
-    interpreter_with_conversation_file,
-):
-    """Auto-titling drops an unusable name instead of failing the saved turn.
-
-    Automatic titling runs after the turn was already saved, and `None` from
-    the reservation means "another writer holds this name", which the caller
-    answers by moving to the next collision suffix. An OSError is a different
-    condition: retrying cannot help, so the upgrade must return on the first
-    attempt rather than spin through ever-longer suffixed names.
-    """
-    oi = interpreter_with_conversation_file
-    oi.offline = False
-    oi.messages = [
-        {"role": "user", "type": "message", "content": "First"},
-        {"role": "user", "type": "message", "content": "Second"},
-    ]
-    final_path = os.path.join(oi.conversation_history_path, oi.conversation_filename)
-    calls = []
-
-    def unusable_name(_path):
-        calls.append(_path)
-        if len(calls) > 5:
-            raise AssertionError("auto-title retried an unusable filename")
-        raise OSError(errno.ENAMETOOLONG, "File name too long")
-
-    with mock.patch.object(
-        oi, "_run_llm_for_conversation_title_slug", return_value="Auto_title"
-    ):
-        with mock.patch.object(oi, "_reserve_conversation_path", side_effect=unusable_name):
-            oi._maybe_upgrade_conversation_title(final_path)
-
-    assert len(calls) == 1
-    assert oi.conversation_filename == "untitled__January_01_2025_12-00-00.json"
-    assert os.path.isfile(final_path)
-    assert oi._conversation_title_upgraded is True
-
-
 def test_image_user_messages_are_not_title_eligible():
-    """Image turns never count toward auto-titling or leak base64 into the prompt."""
+    """Image turns never enter the title transcript or leak base64 into the prompt."""
     oi = OpenInterpreter()
     oi.messages = [
         {"role": "user", "type": "message", "content": "What is this?"},
@@ -1042,7 +668,6 @@ def test_image_user_messages_are_not_title_eligible():
     assert "BASE64BLOB" not in transcript
 
 
-
 def test_non_string_user_content_is_not_title_eligible():
     """Dict/list/None content is excluded before the transcript calls .strip()."""
     oi = OpenInterpreter()
@@ -1058,22 +683,6 @@ def test_non_string_user_content_is_not_title_eligible():
 
     transcript = oi._conversation_auto_title_transcript()
     assert "ok" in transcript
-
-
-def test_title_generation_only_announces_for_an_explicit_rename():
-    """Automatic title upgrades stay silent; %rename shows the progress note."""
-    oi = OpenInterpreter()
-    shown = []
-    oi.display_message = shown.append
-    oi.llm = mock.MagicMock()
-    oi.llm.run.return_value = iter([{"content": "A title"}])
-
-    assert oi._run_llm_for_conversation_title_slug("transcript") == "A_title"
-    assert shown == []
-
-    oi._run_llm_for_conversation_title_slug("transcript", announce=True)
-    assert len(shown) == 1
-    assert "Generating" in shown[0]
 
 
 def test_manual_rename_announces_title_generation(
@@ -1095,27 +704,6 @@ def test_manual_rename_announces_title_generation(
     assert oi.rename_conversation_file_from_llm_title()
 
     assert any("Generating" in message for message in shown)
-
-
-def test_automatic_title_upgrade_stays_silent(interpreter_with_conversation_file):
-    """Auto-title after a completed turn must not print into a display=False stream."""
-    oi = interpreter_with_conversation_file
-    oi.offline = False
-    oi.messages = [
-        {"role": "user", "type": "message", "content": "First"},
-        {"role": "assistant", "type": "message", "content": "One"},
-        {"role": "user", "type": "message", "content": "Second"},
-    ]
-    final_path = os.path.join(oi.conversation_history_path, oi.conversation_filename)
-    shown = []
-    oi.display_message = shown.append
-    oi.llm = mock.Mock()
-    oi.llm.run.return_value = [{"content": "Auto title"}]
-
-    oi._maybe_upgrade_conversation_title(final_path)
-
-    assert shown == []
-    assert oi.conversation_filename == "Auto_title__January_01_2025_12-00-00.json"
 
 
 def test_initial_filename_reserves_an_existing_name(tmp_path):
@@ -1290,7 +878,7 @@ def test_naming_falls_back_to_a_temp_name_when_every_candidate_is_reserved(tmp_p
     assert Path(raced["path"]).read_text(encoding="utf-8") == "raced"
     assert oi.conversation_filename != os.path.basename(raced["path"])
     # The fallback keeps the fixed date suffix before .json even when the
-    # random component contains "__", so automatic titling still accepts it.
+    # random component contains "__".
     assert oi.conversation_filename.endswith(f"__{date}.json")
     assert "ab__cd12" in oi.conversation_filename
     assert (
@@ -1388,7 +976,7 @@ def test_conversation_title_filename_fits_the_reserve_sentinel(tmp_path):
 def test_conversation_title_filename_budgets_collision_suffixes(tmp_path):
     """A collision suffix is budgeted against the same filename limit.
 
-    Automatic titling appends `_{n}` when the name is taken. A slug that
+    Collision handling appends `_{n}` when the name is taken. A slug that
     already consumes the byte budget must shrink further to leave room for
     that suffix and the sentinel.
     """
@@ -1481,40 +1069,13 @@ def test_rename_fits_an_over_long_utf8_title(tmp_path):
     assert list(tmp_path.glob("*.reserve")) == []
 
 
-def test_auto_title_fits_an_over_long_utf8_title(interpreter_with_conversation_file):
-    """Automatic titling fits a long CJK title instead of dropping the rename.
-
-    The automatic path treats `OSError` from the reservation as best-effort
-    and keeps the old name. An over-long UTF-8 title must therefore be fitted
-    at construction time, not left to fail after the turn was saved.
-    """
-    oi = interpreter_with_conversation_file
-    oi.offline = False
-    oi.messages = [
-        {"role": "user", "type": "message", "content": "First"},
-        {"role": "user", "type": "message", "content": "Second"},
-    ]
-    final_path = os.path.join(oi.conversation_history_path, oi.conversation_filename)
-
-    with mock.patch.object(
-        oi, "_run_llm_for_conversation_title_slug", return_value="中" * 80
-    ):
-        oi._maybe_upgrade_conversation_title(final_path)
-
-    assert oi.conversation_filename != "untitled__January_01_2025_12-00-00.json"
-    assert oi.conversation_filename.startswith("中")
-    assert len(oi.conversation_filename.encode("utf-8")) <= 255
-    assert len([n for n in os.listdir(oi.conversation_history_path) if n.endswith(".json")]) == 1
-    assert oi._conversation_title_upgraded is True
-
-
 def test_messages_addressed_to_another_recipient_are_not_title_eligible():
     """Output for a terminal or computer is not what the user or model said.
 
     The normal provider request drops messages whose recipient is not the
     assistant. Title generation must apply the same rule, or a Python caller's
     history sends terminal and tool output to the provider inside the title
-    prompt and inflates the user-message count that gates auto-titling.
+    prompt.
     """
     oi = OpenInterpreter()
     terminal_output = {
@@ -1662,89 +1223,6 @@ def test_rename_reports_a_sentinel_that_cannot_be_removed(
     assert oi.conversation_filename == new_filename
     assert os.path.isfile(os.path.join(oi.conversation_history_path, new_filename))
     assert any("reservation could not be removed" in message for message in shown)
-
-
-def test_auto_title_logs_a_sentinel_that_cannot_be_removed(
-    interpreter_with_conversation_file, caplog
-):
-    """An automatic title rename still reports a stranded reservation.
-
-    The upgrade runs after a turn whose caller may have asked for no display,
-    so a `display_message` here would be swallowed with the rest of the stream.
-    The committed rename must stand, but the leftover sentinel has to stay
-    diagnosable, so the failure goes to the module logger instead.
-    """
-    oi = interpreter_with_conversation_file
-    oi.offline = False
-    oi.display_message = mock.Mock()
-    oi.messages = [
-        {"role": "user", "type": "message", "content": "First"},
-        {"role": "assistant", "type": "message", "content": "One"},
-        {"role": "user", "type": "message", "content": "Second"},
-    ]
-    final_path = os.path.join(oi.conversation_history_path, oi.conversation_filename)
-    real_unlink = os.unlink
-
-    def failing_unlink(path, *args, **kwargs):
-        if str(path).endswith(".reserve"):
-            raise PermissionError("read-only directory")
-        return real_unlink(path, *args, **kwargs)
-
-    with mock.patch("interpreter.core.core.os.unlink", side_effect=failing_unlink):
-        with mock.patch.object(
-            oi, "_run_llm_for_conversation_title_slug", return_value="Fresh_title"
-        ):
-            with caplog.at_level(logging.WARNING, logger="interpreter.core.core"):
-                oi._maybe_upgrade_conversation_title(final_path)
-
-    new_filename = "Fresh_title__January_01_2025_12-00-00.json"
-    assert oi.conversation_filename == new_filename
-    assert os.path.isfile(os.path.join(oi.conversation_history_path, new_filename))
-    # A display message would be lost in the no-display turn this runs after.
-    oi.display_message.assert_not_called()
-    assert any(
-        record.levelno == logging.WARNING
-        and "left its reservation in place" in record.getMessage()
-        for record in caplog.records
-    )
-
-
-def test_auto_title_does_not_rename_a_conversation_that_was_reset(
-    interpreter_with_conversation_file,
-):
-    """A reset during the title request must win over the stale completion.
-
-    The filename check and the move share the lock `reset()` takes, so the
-    returned title cannot rename the old file or hand its name to the new
-    conversation's next save.
-    """
-    oi = interpreter_with_conversation_file
-    oi.offline = False
-    oi.computer = mock.Mock()
-    oi.messages = [
-        {"role": "user", "type": "message", "content": "First"},
-        {"role": "assistant", "type": "message", "content": "One"},
-        {"role": "user", "type": "message", "content": "Second"},
-    ]
-    final_path = os.path.join(oi.conversation_history_path, oi.conversation_filename)
-
-    def reset_then_title(_transcript):
-        oi.reset()
-        return "Stale title"
-
-    with mock.patch.object(
-        oi, "_run_llm_for_conversation_title_slug", side_effect=reset_then_title
-    ):
-        oi._maybe_upgrade_conversation_title(final_path)
-
-    assert oi.conversation_filename is None
-    assert os.path.isfile(final_path)
-    assert not os.path.exists(
-        os.path.join(
-            oi.conversation_history_path, "Stale_title__January_01_2025_12-00-00.json"
-        )
-    )
-    assert [n for n in os.listdir(oi.conversation_history_path) if n.endswith(".reserve")] == []
 
 
 def test_reset_mid_stream_releases_the_reservation(tmp_path):
@@ -2016,84 +1494,6 @@ def test_rename_rejected_when_another_conversation_is_loaded_during_the_title_re
     )
 
 
-def test_maybe_upgrade_skips_a_conversation_it_did_not_save(
-    interpreter_with_conversation_file,
-):
-    """Entry checks reject a swapped name or file without spending a model call.
-
-    A save issues its title request with the name and identity of the file it
-    wrote. If a load or another save has since pointed the interpreter
-    elsewhere, the request must return before calling the model and without
-    claiming the one-shot upgrade.
-    """
-    oi = interpreter_with_conversation_file
-    oi.offline = False
-    oi.messages = [
-        {"role": "user", "type": "message", "content": "One"},
-        {"role": "user", "type": "message", "content": "Two"},
-        {"role": "user", "type": "message", "content": "Three"},
-        {"role": "user", "type": "message", "content": "Four"},
-    ]
-    final_path = os.path.join(oi.conversation_history_path, oi.conversation_filename)
-
-    with mock.patch.object(oi, "_run_llm_for_conversation_title_slug") as generate:
-        oi.conversation_filename = "other__January_01_2025_12-00-00.json"
-        oi._maybe_upgrade_conversation_title(final_path, source_identity=None)
-
-        oi.conversation_filename = os.path.basename(final_path)
-        oi._maybe_upgrade_conversation_title(final_path, source_identity=(0, 0))
-
-        generate.assert_not_called()
-        assert oi._conversation_title_upgraded is False
-
-
-def test_maybe_upgrade_does_not_rename_a_file_replaced_during_the_title_request(
-    interpreter_with_conversation_file,
-):
-    """The post-model check must not move a file replaced while the model ran.
-
-    The name can still match after another process replaces the path with a
-    same-named file; only the inode identity proves the file is the one this
-    save wrote. Without the check the upgrade would rename the other
-    conversation's log and leave this one pointing at a file it does not own.
-    """
-    oi = interpreter_with_conversation_file
-    oi.offline = False
-    oi.messages = [
-        {"role": "user", "type": "message", "content": "Plan a trip"},
-        {"role": "assistant", "type": "message", "content": "Sure"},
-        {"role": "user", "type": "message", "content": "Book the hotel"},
-    ]
-    final_path = os.path.join(oi.conversation_history_path, oi.conversation_filename)
-    source_identity = oi._conversation_file_identity_at(final_path)
-    assert source_identity is not None
-
-    def replace_then_title(transcript, announce=False):
-        decoy = os.path.join(oi.conversation_history_path, "decoy.tmp")
-        with open(decoy, "w", encoding="utf-8") as f:
-            json.dump({"messages": ["theirs"]}, f)
-        os.replace(decoy, final_path)
-        return "Trip_planning"
-
-    with mock.patch.object(
-        oi, "_run_llm_for_conversation_title_slug", side_effect=replace_then_title
-    ):
-        oi._maybe_upgrade_conversation_title(final_path, source_identity=source_identity)
-
-    with open(final_path, encoding="utf-8") as f:
-        assert json.load(f) == {"messages": ["theirs"]}
-    assert oi.conversation_filename == "untitled__January_01_2025_12-00-00.json"
-    assert not os.path.exists(
-        os.path.join(
-            oi.conversation_history_path,
-            "Trip_planning__January_01_2025_12-00-00.json",
-        )
-    )
-    assert not any(
-        name.endswith(".reserve") for name in os.listdir(oi.conversation_history_path)
-    )
-
-
 def _decoy_replacement_for(should_intercept):
     """Swap a decoy file over the destination right after a committing replace.
 
@@ -2124,8 +1524,7 @@ def test_replacement_name_measures_only_the_basename(tmp_path):
     """A replacement name must be bounded by its component, not its full path.
 
     PC_NAME_MAX limits the basename; counting the history directory would
-    reject a sibling that fits and force the undated mkstemp fallback, which
-    can no longer be auto-titled.
+    reject a sibling that fits and force the undated mkstemp fallback.
     """
     history_dir = tmp_path / ("d" * 100)
     history_dir.mkdir()
@@ -2226,47 +1625,6 @@ def test_manual_rename_records_the_identity_of_the_moved_file(
         for name in os.listdir(oi.conversation_history_path)
         if name.endswith(".reserve")
     ]
-
-
-def test_auto_title_records_the_identity_of_the_moved_file(
-    interpreter_with_conversation_file,
-):
-    """An automatic title move must record the inode it moved, not the name.
-
-    The title prompt runs unlocked; if another process swaps the destination
-    between the move and the state update, re-statting the path would hand
-    this conversation the other file's identity.
-    """
-    oi = interpreter_with_conversation_file
-    oi.offline = False
-    oi.messages = [
-        {"role": "user", "type": "message", "content": "First"},
-        {"role": "assistant", "type": "message", "content": "One"},
-        {"role": "user", "type": "message", "content": "Second"},
-    ]
-    final_path = os.path.join(oi.conversation_history_path, oi.conversation_filename)
-    source_identity = oi._conversation_file_identity_at(final_path)
-    assert source_identity is not None
-    new_name = "Fresh_title__January_01_2025_12-00-00.json"
-    replace, captured = _decoy_replacement_for(
-        lambda dst: os.path.basename(dst) == new_name
-    )
-
-    with mock.patch.object(
-        oi, "_run_llm_for_conversation_title_slug", return_value="Fresh_title"
-    ):
-        with mock.patch("interpreter.core.core.os.replace", side_effect=replace):
-            oi._maybe_upgrade_conversation_title(
-                final_path, source_identity=source_identity
-            )
-
-    assert oi.conversation_filename == new_name
-    assert oi._conversation_title_upgraded is True
-    assert captured["committed"] != captured["decoy"]
-    assert oi._conversation_file_identity == captured["committed"]
-    new_path = os.path.join(oi.conversation_history_path, new_name)
-    with open(new_path, encoding="utf-8") as f:
-        assert json.load(f) == {"messages": ["decoy"]}
 
 
 def test_streaming_chat_rejects_an_overlapping_stream(tmp_path):
@@ -2472,34 +1830,6 @@ def test_closing_a_discarded_stream_does_not_overwrite_a_loaded_conversation(tmp
     assert list(conv_dir.glob("*.reserve")) == []
 
 
-def test_maybe_upgrade_rejects_title_when_same_file_is_resumed(
-    interpreter_with_conversation_file,
-):
-    """Resuming the saved file opts out even if its name and inode still match."""
-    oi = interpreter_with_conversation_file
-    oi.offline = False
-    oi.messages = [
-        {"role": "user", "type": "message", "content": "One"},
-        {"role": "user", "type": "message", "content": "Two"},
-        {"role": "user", "type": "message", "content": "Three"},
-        {"role": "user", "type": "message", "content": "Four"},
-    ]
-    final_path = os.path.join(oi.conversation_history_path, oi.conversation_filename)
-
-    def resume_then_title(transcript, announce=False):
-        oi.messages = [{"role": "user", "type": "message", "content": "Resumed"}]
-        oi._conversation_title_upgraded = True
-        return "New_title"
-
-    with mock.patch.object(
-        oi, "_run_llm_for_conversation_title_slug", side_effect=resume_then_title
-    ):
-        oi._maybe_upgrade_conversation_title(final_path)
-
-    assert oi.conversation_filename == "untitled__January_01_2025_12-00-00.json"
-    assert os.path.isfile(final_path)
-
-
 def test_rejected_overlapping_chat_leaves_responding_for_owner(
     interpreter_with_conversation_file,
 ):
@@ -2645,8 +1975,8 @@ def test_streaming_save_moves_reservation_when_cwd_changes(tmp_path, monkeypatch
     assert Path(oi.conversation_history_path) == dir_b / "history"
 
 
-def test_streaming_chat_cancelled_turn_skips_title(tmp_path):
-    """A quota cancellation from respond skips the title request for that turn."""
+def test_streaming_chat_cancelled_turn_skips_save(tmp_path):
+    """A quota cancellation from respond leaves no saved conversation for that turn."""
     import litellm
 
     oi = OpenInterpreter(conversation_history=True, offline=False)
@@ -2657,7 +1987,6 @@ def test_streaming_chat_cancelled_turn_skips_title(tmp_path):
         {"role": "user", "type": "message", "content": "first"},
         {"role": "assistant", "type": "message", "content": "reply"},
     ]
-    oi._maybe_upgrade_conversation_title = mock.Mock()
 
     def quota_error(messages):
         raise litellm.exceptions.RateLimitError(
@@ -2670,7 +1999,6 @@ def test_streaming_chat_cancelled_turn_skips_title(tmp_path):
     ):
         list(oi._streaming_chat(message="second", display=False))
     assert not (tmp_path / oi.conversation_filename).exists()
-    oi._maybe_upgrade_conversation_title.assert_not_called()
     assert oi.responding is False
 
 
@@ -3188,44 +2516,6 @@ def test_manual_rename_rechecks_destination_after_source_reservation(
     ] == []
 
 
-def test_auto_title_reports_source_reservation_error(
-    interpreter_with_conversation_file,
-):
-    """Automatic titling aborts when the source sentinel cannot be created."""
-    oi = interpreter_with_conversation_file
-    oi.offline = False
-    oi.messages = [
-        {"role": "user", "type": "message", "content": "First"},
-        {"role": "assistant", "type": "message", "content": "One"},
-        {"role": "user", "type": "message", "content": "Second"},
-    ]
-    final_path = os.path.join(oi.conversation_history_path, oi.conversation_filename)
-    real_reserve = oi._reserve_conversation_path
-
-    def reserve(path):
-        if path == final_path:
-            raise OSError(errno.EROFS, "read-only directory")
-        return real_reserve(path)
-
-    with mock.patch.object(oi, "_reserve_conversation_path", side_effect=reserve):
-        with mock.patch.object(
-            oi, "_run_llm_for_conversation_title_slug", return_value="Auto_title"
-        ):
-            oi._maybe_upgrade_conversation_title(final_path)
-
-    assert os.path.isfile(final_path)
-    assert oi.conversation_filename == "untitled__January_01_2025_12-00-00.json"
-    assert not (
-        Path(oi.conversation_history_path)
-        / "Auto_title__January_01_2025_12-00-00.json"
-    ).exists()
-    assert [
-        path
-        for path in Path(oi.conversation_history_path).iterdir()
-        if path.name.endswith(".reserve")
-    ] == []
-
-
 def test_failed_dict_turn_without_role_restores_role_and_skips_save(tmp_path):
     """A failed dict turn restores the caller's dict and saves nothing."""
     oi = OpenInterpreter(conversation_history=True, offline=True)
@@ -3246,7 +2536,6 @@ def test_failed_dict_turn_without_role_restores_role_and_skips_save(tmp_path):
     assert oi.conversation_filename is None
     assert oi._conversation_owner is None
     assert list(tmp_path.iterdir()) == []
-
 
 
 def test_streaming_retarget_to_reserved_destination_uses_sibling(tmp_path):
@@ -3343,44 +2632,6 @@ def test_stale_stream_cannot_append_to_replacement_conversation(tmp_path):
     assert all("from A" not in m.get("content", "") for m in saved)
 
 
-def test_auto_title_eligibility_uses_saved_snapshot(tmp_path):
-    """Unsaved user turns from a newer stream must not make an older save title."""
-    oi = OpenInterpreter(conversation_history=True, offline=False)
-    oi.conversation_history_path = str(tmp_path)
-    oi.display_message = lambda _message: None
-    name = "untitled__January_01_2025_12-00-00.json"
-    path = tmp_path / name
-    path.write_text(json.dumps([]), encoding="utf-8")
-    oi.conversation_filename = name
-    oi.messages = [
-        {"role": "user", "type": "message", "content": "First saved"},
-        {"role": "user", "type": "message", "content": "Second saved"},
-        {"role": "user", "type": "message", "content": "Third unsaved"},
-    ]
-    saved_snapshot = [oi.messages[0]]
-    with mock.patch.object(
-        oi, "_run_llm_for_conversation_title_slug"
-    ) as generate:
-        oi._maybe_upgrade_conversation_title(
-            str(path), saved_messages=saved_snapshot
-        )
-    generate.assert_not_called()
-    assert oi._conversation_title_upgraded is False
-
-    with mock.patch.object(
-        oi, "_run_llm_for_conversation_title_slug", return_value="Actual_title"
-    ) as generate:
-        oi._maybe_upgrade_conversation_title(
-            str(path), saved_messages=list(oi.messages[:2])
-        )
-    generate.assert_called_once()
-    prompt = generate.call_args.args[0]
-    assert "First saved" in prompt
-    assert "Second saved" in prompt
-    assert "Third unsaved" not in prompt
-    assert oi._conversation_title_upgraded is True
-
-
 def test_streaming_chat_responding_tracks_claimed_stream_lifecycle():
     """responding turns on only when a stream claims ownership and clears on close."""
     oi = OpenInterpreter(conversation_history=False, offline=True)
@@ -3405,8 +2656,8 @@ def test_streaming_chat_responding_tracks_claimed_stream_lifecycle():
     assert oi.responding is False
 
 
-def test_streaming_budget_failure_skips_title_but_next_turn_titles(tmp_path):
-    """A budget-failed save stays untitled and does not consume the one-shot title."""
+def test_streaming_budget_failure_then_next_turn_saves(tmp_path):
+    """A budget-failed turn saves nothing; a later successful turn saves normally."""
     import litellm
 
     oi = OpenInterpreter(conversation_history=True, offline=False)
@@ -3425,17 +2676,12 @@ def test_streaming_budget_failure_skips_title_but_next_turn_titles(tmp_path):
     list(oi._streaming_chat(message=first_turn, display=False))
     assert oi.conversation_filename is None
     assert list(tmp_path.glob("*.json")) == []
-    assert oi._conversation_title_upgraded is False
 
     oi.llm.run = lambda messages: iter(
         [{"type": "message", "content": "finished"}]
     )
-    with mock.patch.object(
-        oi, "_run_llm_for_conversation_title_slug", return_value="Budget_recovery"
-    ):
-        list(oi._streaming_chat(message="Third", display=False))
-    assert oi._conversation_title_upgraded is True
-    assert oi.conversation_filename.startswith("Budget_recovery__")
+    list(oi._streaming_chat(message="Third", display=False))
+    assert oi.conversation_filename is not None
     assert (tmp_path / oi.conversation_filename).is_file()
 
 
@@ -3585,26 +2831,6 @@ def test_stale_reservation_reaper_handles_recheck_and_unlink_errors(tmp_path):
     ):
         assert oi._clear_stale_reservation(str(sentinel)) is False
     assert sentinel.is_file()
-
-
-def test_auto_title_skips_when_new_owner_claimed_before_handoff(
-    interpreter_with_conversation_file,
-):
-    """A newer ownership claim prevents an older save from consuming the title flag."""
-    oi = interpreter_with_conversation_file
-    oi.offline = False
-    oi.messages = [
-        {"role": "user", "type": "message", "content": "First"},
-        {"role": "user", "type": "message", "content": "Second"},
-    ]
-    oi._conversation_owner = object()
-    final_path = os.path.join(oi.conversation_history_path, oi.conversation_filename)
-    with mock.patch.object(
-        oi, "_run_llm_for_conversation_title_slug"
-    ) as generate:
-        oi._maybe_upgrade_conversation_title(final_path)
-    generate.assert_not_called()
-    assert oi._conversation_title_upgraded is False
 
 
 def test_chat_swallows_generator_exit():
@@ -3764,41 +2990,6 @@ def test_rename_rejects_directory_change_while_generating_title(
     assert list(Path(oi.conversation_history_path).glob("*.reserve")) == []
 
 
-def test_auto_title_rejects_directory_change_while_generating_title(tmp_path):
-    """Auto-title must not move an already-saved file to a different history directory."""
-    oi = OpenInterpreter(conversation_history=True, offline=False)
-    oi.conversation_history_path = str(tmp_path)
-    oi.display_message = lambda _message: None
-    name = "untitled__January_01_2025_12-00-00.json"
-    path = tmp_path / name
-    original = [{"role": "user", "type": "message", "content": "saved"}]
-    path.write_text(json.dumps(original), encoding="utf-8")
-    oi.conversation_filename = name
-    oi.messages = [
-        {"role": "user", "type": "message", "content": "First saved"},
-        {"role": "user", "type": "message", "content": "Second saved"},
-    ]
-    other_directory = tmp_path / "other"
-    other_directory.mkdir()
-
-    def switch_directory(_transcript):
-        oi.conversation_history_path = str(other_directory)
-        return "New_title"
-
-    with mock.patch.object(
-        oi, "_run_llm_for_conversation_title_slug", side_effect=switch_directory
-    ):
-        oi._maybe_upgrade_conversation_title(
-            str(path), saved_messages=list(oi.messages)
-        )
-
-    assert path.is_file()
-    assert json.loads(path.read_text(encoding="utf-8")) == original
-    assert oi.conversation_filename == name
-    assert list(other_directory.iterdir()) == []
-    assert list(tmp_path.glob("*.reserve")) == []
-
-
 def test_rename_reconciles_interrupt_after_file_move(
     interpreter_with_conversation_file,
 ):
@@ -3825,7 +3016,6 @@ def test_rename_reconciles_interrupt_after_file_move(
         magic_commands._conversation_rename_state.reset(token)
 
     assert state["committed"] is True
-    assert oi._conversation_title_upgraded is True
     assert oi.conversation_filename.startswith("New_title__")
     assert not old_path.exists()
     assert (Path(oi.conversation_history_path) / oi.conversation_filename).is_file()
@@ -3846,27 +3036,6 @@ def test_respond_and_store_checks_accepted_token_before_starting(tmp_path):
 
     respond.assert_not_called()
     assert oi.messages == [{"role": "user", "type": "message", "content": "live"}]
-
-
-def test_blocking_chat_returns_captured_turn_after_replacement_starts(tmp_path):
-    """A replacement turn during title work must not change chat()'s returned messages."""
-    oi = OpenInterpreter(conversation_history=True, offline=True)
-    oi.conversation_history_path = str(tmp_path)
-    oi.display_message = lambda _message: None
-
-    def fake_respond(_interpreter, stream_owner=None):
-        yield {"role": "assistant", "type": "message", "content": "from A"}
-
-    def replace_during_title(*_args, **_kwargs):
-        oi.messages = [{"role": "user", "type": "message", "content": "from B"}]
-        oi.last_messages_count = 0
-
-    with mock.patch("interpreter.core.core.respond", fake_respond), mock.patch.object(
-        oi, "_maybe_upgrade_conversation_title", side_effect=replace_during_title
-    ):
-        result = oi.chat(message="A", display=False)
-
-    assert result == [{"role": "assistant", "type": "message", "content": "from A"}]
 
 
 def test_established_save_failure_leaves_previous_snapshot_intact(tmp_path):
@@ -4108,43 +3277,6 @@ def test_streaming_chat_reconciles_interrupt_after_atomic_replace(tmp_path):
     assert not list(tmp_path.glob("*.tmp"))
 
 
-def test_auto_title_reconciles_interrupt_after_move(
-    interpreter_with_conversation_file,
-):
-    """Ctrl-C after automatic os.replace adopts the generated filename and identity."""
-    oi = interpreter_with_conversation_file
-    oi.offline = False
-    oi.messages = [
-        {"role": "user", "type": "message", "content": "First"},
-        {"role": "assistant", "type": "message", "content": "One"},
-        {"role": "user", "type": "message", "content": "Second"},
-    ]
-    old_path = Path(oi.conversation_history_path) / oi.conversation_filename
-    real_replace = os.replace
-
-    def replace_then_interrupt(source, destination):
-        real_replace(source, destination)
-        raise KeyboardInterrupt
-
-    with mock.patch.object(
-        oi, "_run_llm_for_conversation_title_slug", return_value="Auto_title"
-    ), mock.patch(
-        "interpreter.core.core.os.replace", side_effect=replace_then_interrupt
-    ):
-        with pytest.raises(KeyboardInterrupt):
-            oi._maybe_upgrade_conversation_title(str(old_path))
-
-    new_path = Path(oi.conversation_history_path) / oi.conversation_filename
-    assert oi.conversation_filename.startswith("Auto_title__")
-    assert not old_path.exists()
-    assert new_path.is_file()
-    assert oi._conversation_file_identity == (
-        new_path.stat().st_dev,
-        new_path.stat().st_ino,
-    )
-    assert list(Path(oi.conversation_history_path).glob("*.reserve")) == []
-
-
 def test_stale_reservation_reaper_lock_serializes_concurrent_reapers(tmp_path):
     """A live process-lifetime lock makes a second reaper wait, even after a dead owner."""
     if os.name == "nt":
@@ -4334,7 +3466,6 @@ def test_streaming_failed_reply_after_assistant_chunk_is_not_persisted(tmp_path,
     oi.conversation_filename = name
     oi.messages = list(old_snapshot)
     oi.display_message = lambda _message: None
-    oi._maybe_upgrade_conversation_title = mock.Mock()
 
     def run(messages):
         yield {"type": "message", "content": "partial reply"}
@@ -4350,66 +3481,7 @@ def test_streaming_failed_reply_after_assistant_chunk_is_not_persisted(tmp_path,
 
     assert any(chunk.get("content") == "partial reply" for chunk in chunks)
     assert json.loads(path.read_text(encoding="utf-8")) == {"messages": old_snapshot}
-    oi._maybe_upgrade_conversation_title.assert_not_called()
     assert oi.responding is False
-
-
-def test_wait_returns_joined_turn_result_after_replacement_starts(tmp_path):
-    """wait() returns A's result before successor B closes even while B is responding."""
-    oi = OpenInterpreter(conversation_history=True, offline=True)
-    oi.conversation_history_path = str(tmp_path)
-    oi.display_message = lambda _message: None
-    title_entered = threading.Event()
-    allow_title = threading.Event()
-
-    def block_title(*args, **kwargs):
-        title_entered.set()
-        assert allow_title.wait(5)
-
-    stream_b = None
-    waiter = None
-    result = {}
-    wait_done = threading.Event()
-    completed_before_close = False
-
-    def wait_for_result():
-        result["value"] = oi.wait()
-        wait_done.set()
-
-    try:
-        with mock.patch(
-            "interpreter.core.core.respond",
-            lambda *args, **kwargs: iter(
-                [{"role": "assistant", "type": "message", "content": "from A"}]
-            ),
-        ), mock.patch.object(
-            oi, "_maybe_upgrade_conversation_title", side_effect=block_title
-        ):
-            oi.chat(message="A", display=False, blocking=False)
-            assert title_entered.wait(5)
-            stream_b = oi.chat(stream=True, message="B", display=False)
-            first_b = next(stream_b)
-            assert first_b.get("start") is True
-            assert oi.responding is True
-            allow_title.set()
-            waiter = threading.Thread(target=wait_for_result, daemon=True)
-            waiter.start()
-            try:
-                completed_before_close = wait_done.wait(5)
-            finally:
-                stream_b.close()
-                waiter.join(5)
-    finally:
-        allow_title.set()
-        if stream_b is not None:
-            stream_b.close()
-        if waiter is not None:
-            waiter.join(5)
-
-    assert completed_before_close, "wait() must not block on successor B"
-    assert result["value"] == [
-        {"role": "assistant", "type": "message", "content": "from A"}
-    ]
 
 
 def test_respond_and_store_checks_ownership_before_pending_confirmation():
@@ -4555,62 +3627,8 @@ def test_manual_rename_rejects_symlink_inserted_during_title(tmp_path):
     assert list(tmp_path.glob("*.reserve")) == []
 
 
-def test_auto_title_rejects_symlink_inserted_during_title(tmp_path):
-    """Automatic rename refuses a symlink substituted for the saved regular file."""
-    name = "Chat__January_01_2025_12-00-00.json"
-    original = tmp_path / name
-    target = tmp_path / "target.json"
-    original.write_text(json.dumps({"messages": []}), encoding="utf-8")
-    try:
-        os.link(original, target)
-    except OSError as error:
-        if error.errno in {
-            errno.EPERM,
-            errno.EACCES,
-            errno.ENOTSUP,
-            errno.EOPNOTSUPP,
-            errno.EXDEV,
-        }:
-            pytest.skip("hard links unavailable on this filesystem")
-        raise
-    oi = OpenInterpreter(conversation_history=True, offline=False)
-    oi.conversation_history_path = str(tmp_path)
-    oi.conversation_filename = name
-    oi.messages = [
-        {"role": "user", "type": "message", "content": "First"},
-        {"role": "user", "type": "message", "content": "Second"},
-    ]
-    oi.display_message = lambda _message: None
-    source_identity = oi._conversation_file_identity_at(str(original))
-
-    def replace_with_symlink(_transcript, **_kwargs):
-        original.unlink()
-        try:
-            original.symlink_to(target.name)
-        except (OSError, NotImplementedError):
-            pytest.skip("symlinks unavailable on this platform")
-        return "Fresh_title"
-
-    with mock.patch.object(
-        oi,
-        "_run_llm_for_conversation_title_slug",
-        side_effect=replace_with_symlink,
-    ):
-        oi._maybe_upgrade_conversation_title(
-            str(original),
-            source_identity=source_identity,
-            saved_messages=oi.messages,
-        )
-
-    assert original.is_symlink()
-    assert target.is_file()
-    assert oi.conversation_filename == name
-    assert not (tmp_path / "Fresh_title__January_01_2025_12-00-00.json").exists()
-    assert list(tmp_path.glob("*.reserve")) == []
-
-
 @pytest.mark.parametrize("failure", ["budget", "quota"])
-def test_failed_reply_partial_is_discarded_before_next_save_and_title(
+def test_failed_reply_partial_is_discarded_before_next_save(
     tmp_path, failure
 ):
     """A budget/quota failure keeps the user turn but drops the partial model reply."""
@@ -4648,35 +3666,21 @@ def test_failed_reply_partial_is_discarded_before_next_save_and_title(
     oi.llm.run = lambda messages: iter(
         [{"type": "message", "content": "successful reply"}]
     )
-    captured = {}
-
-    def title_transcript(transcript, announce=False):
-        captured["transcript"] = transcript
-        captured["announce"] = announce
-        return "Recovered_title"
-
-    with mock.patch.object(
-        oi, "_run_llm_for_conversation_title_slug", side_effect=title_transcript
-    ):
-        list(oi._streaming_chat(message="successful turn", display=False))
+    list(oi._streaming_chat(message="successful turn", display=False))
 
     saved = json.loads(
         (tmp_path / oi.conversation_filename).read_text(encoding="utf-8")
     )
     assert all("partial bad reply" not in m.get("content", "") for m in saved)
     assert any(m.get("content") == "successful reply" for m in saved)
-    assert "partial bad reply" not in captured["transcript"]
-    assert "successful reply" in captured["transcript"]
-    assert captured["announce"] is False
 
 
-def test_streaming_interrupted_turn_saves_partial_reply_without_title(tmp_path):
-    """A user interrupt persists the partial turn but skips automatic titling."""
+def test_streaming_interrupted_turn_saves_partial_reply(tmp_path):
+    """A user interrupt persists the partial turn."""
     oi = OpenInterpreter(conversation_history=True, offline=False)
     oi.conversation_history_path = str(tmp_path)
     oi.conversation_filename = "untitled__January_01_2025_12-00-00.json"
     oi.display_message = lambda _message: None
-    oi._maybe_upgrade_conversation_title = mock.Mock()
 
     def interrupted(_interpreter, stream_owner=None):
         yield {"role": "assistant", "type": "message", "content": "partial"}
@@ -4690,7 +3694,6 @@ def test_streaming_interrupted_turn_saves_partial_reply_without_title(tmp_path):
     assert path.is_file()
     saved = json.loads(path.read_text(encoding="utf-8"))
     assert [m["content"] for m in saved] == ["user text", "partial"]
-    oi._maybe_upgrade_conversation_title.assert_not_called()
 
 
 def test_early_close_closes_responder_before_saving(tmp_path):
@@ -5473,7 +4476,6 @@ def test_nested_conversation_filename_saves_repeatedly_without_duplication(tmp_p
     oi.conversation_history_path = str(history)
     oi.conversation_filename = os.path.join("sub", "chat.json")
     oi.display_message = lambda _message: None
-    oi._conversation_title_upgraded = True
 
     def reply(_interpreter, stream_owner=None):
         return iter([{"role": "assistant", "type": "message", "content": "reply"}])
@@ -5494,36 +4496,6 @@ def test_nested_conversation_filename_saves_repeatedly_without_duplication(tmp_p
         "second",
         "reply",
     ]
-
-
-def test_nested_conversation_selector_gets_an_auto_title_and_records_parent(tmp_path):
-    """A history + sub/file selector is eligible and keeps its actual parent."""
-    sub = tmp_path / "sub"
-    sub.mkdir()
-    name = "untitled__January_01_2025_12-00-00.json"
-    path = sub / name
-    path.write_text(json.dumps([]), encoding="utf-8")
-    oi = OpenInterpreter(conversation_history=True, offline=False)
-    oi.conversation_history_path = str(tmp_path)
-    oi.conversation_filename = os.path.join("sub", name)
-    oi.display_message = lambda _message: None
-    oi.messages = [
-        {"role": "user", "type": "message", "content": "First"},
-        {"role": "assistant", "type": "message", "content": "One"},
-        {"role": "user", "type": "message", "content": "Second"},
-    ]
-
-    with mock.patch.object(
-        oi, "_run_llm_for_conversation_title_slug", return_value="Fresh_title"
-    ):
-        oi._maybe_upgrade_conversation_title(str(path))
-
-    new_name = "Fresh_title__January_01_2025_12-00-00.json"
-    assert oi.conversation_filename == new_name
-    assert oi.conversation_history_path == str(sub)
-    assert (sub / new_name).is_file()
-    assert not path.exists()
-    assert oi._conversation_title_upgraded is True
 
 
 def test_save_preserves_link_dotdot_filesystem_resolution(tmp_path):
@@ -5916,65 +4888,6 @@ def test_manual_rename_pins_directory_across_history_symlink_repoint(tmp_path):
     assert list(second.glob("*.reserve")) == []
 
 
-def test_automatic_title_save_uses_directory_pinned_before_repoint(tmp_path):
-    """A history symlink repointed during auto-titling must not move the other file."""
-    first = tmp_path / "first"
-    second = tmp_path / "second"
-    first.mkdir()
-    second.mkdir()
-    name = "untitled__January_01_2025_12-00-00.json"
-    first_file = first / name
-    first_file.write_text(json.dumps({"messages": []}), encoding="utf-8")
-    try:
-        os.link(first_file, second / name)
-        link = tmp_path / "history"
-        link.symlink_to(first, target_is_directory=True)
-    except (OSError, NotImplementedError) as exc:
-        pytest.skip(f"symlinks/hardlinks unavailable on this platform: {exc}")
-    oi = OpenInterpreter(conversation_history=True, offline=False)
-    oi.conversation_history_path = str(link)
-    oi.conversation_filename = name
-    oi.messages = [
-        {"role": "user", "type": "message", "content": "First question"},
-        {"role": "user", "type": "message", "content": "Second question"},
-    ]
-    oi.display_message = lambda _message: None
-    oi._respond_and_store = lambda: iter(
-        [{"role": "assistant", "type": "message", "content": "reply"}]
-    )
-    first_stat = first_file.stat()
-    oi._conversation_file_identity = (first_stat.st_dev, first_stat.st_ino)
-
-    real_upgrade = oi._maybe_upgrade_conversation_title
-    upgrade_calls = {"n": 0}
-
-    def repoint_before_upgrade(saved_path, **kwargs):
-        upgrade_calls["n"] += 1
-        # Point at the newly committed inode, then retarget the history symlink
-        # before the title helper itself resolves its source directory.
-        second_file = second / name
-        second_file.unlink()
-        os.link(saved_path, second_file)
-        link.unlink()
-        link.symlink_to(second, target_is_directory=True)
-        return real_upgrade(saved_path, **kwargs)
-
-    with mock.patch.object(
-        oi, "_maybe_upgrade_conversation_title", side_effect=repoint_before_upgrade
-    ), mock.patch.object(
-        oi, "_run_llm_for_conversation_title_slug", return_value="Fresh_title"
-    ) as generate:
-        list(oi._streaming_chat(message="Third question", display=False))
-
-    assert upgrade_calls["n"] == 1
-    generate.assert_not_called()
-    assert first_file.is_file()
-    assert (second / name).is_file()
-    assert oi.conversation_filename == name
-    assert not (first / "Fresh_title__January_01_2025_12-00-00.json").exists()
-    assert not (second / "Fresh_title__January_01_2025_12-00-00.json").exists()
-
-
 def test_autosave_rejects_untraversable_parent_before_normalizing(tmp_path):
     """A missing selector component cannot collapse away during autosave."""
     selector = os.path.join("missing", "..", "chat.json")
@@ -6044,7 +4957,6 @@ def test_reservation_metadata_write_interrupt_leaves_stream_clean(tmp_path):
     assert not list(tmp_path.glob("*.json"))
     assert oi._conversation_owner is None
     assert oi.responding is False
-
 
 
 def test_autosave_defers_to_export_reservation_without_retargeting(tmp_path):
@@ -6608,23 +5520,6 @@ def test_reservation_matches_destination_handles_missing_and_samefile(tmp_path):
         assert oi._reservation_matches_destination(
             str(tmp_path / "held.reserve"), str(first), str(second)
         ) is False
-
-
-def test_auto_title_upgrade_returns_when_destination_directory_is_unsearchable(tmp_path):
-    """An unsearchable title parent exits before trying to reserve a target name."""
-    oi = OpenInterpreter(conversation_history=True, offline=True)
-    with mock.patch(
-        "interpreter.core.core.require_traversable_directory",
-        side_effect=OSError("gone"),
-    ):
-        assert (
-            oi._maybe_upgrade_conversation_title(
-                str(tmp_path / "conversation.json"),
-                source_identity=None,
-                saved_messages=[],
-            )
-            is None
-        )
 
 
 def test_stale_reservation_lock_failure_closes_fd_and_cleanup_error_is_tolerated(tmp_path):
