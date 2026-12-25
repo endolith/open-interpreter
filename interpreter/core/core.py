@@ -28,6 +28,7 @@ from ..terminal_interface.magic_commands import (
     _copy_macos_export_acl,
     _copy_windows_export_dacl,
     _export_acl_names,
+    _export_security_snapshot,
     _remove_export_acl,
 )
 from ..terminal_interface.local_setup import local_setup
@@ -61,6 +62,37 @@ _PENDING_CHAT_COMPLETED_OUTCOMES = 16
 def _conversation_replacement_mode(existing_stat, replacement_stat):
     """Backward-compatible wrapper around the shared replacement mode helper."""
     return replacement_file_mode(existing_stat, replacement_stat)
+
+
+def _conversation_policy_matches(
+    path, expected_identity, expected_stat, expected_security_snapshot
+):
+    """Return whether an existing file still has the policy copied to temp.
+
+    The replacement inode carries an ACL copy; if an administrator revokes or
+    edits that policy (or replaces/chowns/chmods the source) while the temp
+    file is being prepared, publishing would resurrect the earlier grants.
+    """
+    try:
+        current_stat = os.stat(path)
+        current_snapshot = _export_security_snapshot(path)
+    except OSError:
+        return False
+    if not stat.S_ISREG(current_stat.st_mode):
+        return False
+    if (current_stat.st_dev, current_stat.st_ino) != expected_identity:
+        return False
+    if stat.S_IMODE(current_stat.st_mode) != stat.S_IMODE(expected_stat.st_mode):
+        return False
+    if (
+        getattr(current_stat, "st_uid", None),
+        getattr(current_stat, "st_gid", None),
+    ) != (
+        getattr(expected_stat, "st_uid", None),
+        getattr(expected_stat, "st_gid", None),
+    ):
+        return False
+    return current_snapshot == expected_security_snapshot
 
 
 def _preserve_conversation_permissions(
@@ -902,17 +934,43 @@ class OpenInterpreter:
                 return first_few_words
         return "untitled"
 
-    def _conversation_filename_byte_budget(self):
-        """Return the conversation directory's per-component filename limit.
+    @staticmethod
+    def _filename_byte_budget_for_directory(directory):
+        """Return a directory's per-component filename limit.
 
         ext4, APFS, and tmpfs count 255 bytes and NTFS 255 UTF-16 units, so a
         UTF-8 byte budget is safe on every supported platform. `os.pathconf`
         only exists on Unix; Windows gets the standard 255-unit limit.
         """
         try:
-            return os.pathconf(self.conversation_history_path, "PC_NAME_MAX")
+            return os.pathconf(directory or os.curdir, "PC_NAME_MAX")
         except (AttributeError, OSError, ValueError):
             return _CONVERSATION_FILENAME_MAX_BYTES
+
+    def _conversation_filename_byte_budget(self):
+        """Return the conversation directory's per-component filename limit."""
+        return self._filename_byte_budget_for_directory(
+            self.conversation_history_path
+        )
+
+    def _conversation_filename_budget_for_path(self, path):
+        """Return the limit for a path, keeping history-budget overrides scoped.
+
+        A path inside the history directory uses the conversation budget
+        (including callers/tests that override it); an export or pinned target
+        elsewhere uses that destination directory's own NAME_MAX.
+        """
+        directory = os.path.dirname(path) or os.curdir
+        history = getattr(self, "conversation_history_path", None)
+        try:
+            same_directory = history is not None and same_filesystem_path(
+                history, directory
+            )
+        except OSError:
+            same_directory = False
+        if same_directory:
+            return self._conversation_filename_byte_budget()
+        return self._filename_byte_budget_for_directory(directory)
 
     @staticmethod
     def _conversation_filename_date_segment(filename):
@@ -966,7 +1024,9 @@ class OpenInterpreter:
         save fail on the reservation suffix.
         """
         reservation_path = path + ".reserve"
-        name_max = self._conversation_filename_byte_budget()
+        # Exports can target a directory with a different NAME_MAX than the
+        # history directory; size the sentinel for the destination itself.
+        name_max = self._conversation_filename_budget_for_path(path)
         if len(os.path.basename(reservation_path).encode("utf-8")) <= name_max:
             return reservation_path
         prefix = ".oi-reserve-"
@@ -1290,7 +1350,7 @@ class OpenInterpreter:
         )
         if date_segment is None:
             date_segment = datetime.now().strftime("%B_%d_%Y_%H-%M-%S")
-        name_max = self._conversation_filename_byte_budget()
+        name_max = self._conversation_filename_budget_for_path(final_path)
         for index in range(2, 102):
             candidate = f"{stem}_{index}.json"
             # The filesystem limit applies to the name component only, not to
@@ -1646,6 +1706,8 @@ class OpenInterpreter:
                 )
                 return
             existing_stat = None
+            existing_identity = None
+            existing_security_snapshot = None
             if on_disk is not None and os.path.lexists(final_path):
                 try:
                     permission_fd = os.open(final_path, os.O_WRONLY)
@@ -1653,6 +1715,11 @@ class OpenInterpreter:
                         existing_stat = os.fstat(permission_fd)
                     finally:
                         os.close(permission_fd)
+                    existing_identity = (
+                        existing_stat.st_dev,
+                        existing_stat.st_ino,
+                    )
+                    existing_security_snapshot = _export_security_snapshot(final_path)
                 except OSError as exc:
                     self._discard_deferred_conversation_save(key)
                     self.display_message(
@@ -1676,6 +1743,16 @@ class OpenInterpreter:
                         existing_stat,
                         file_stat,
                     )
+                    if not _conversation_policy_matches(
+                        final_path,
+                        existing_identity,
+                        existing_stat,
+                        existing_security_snapshot,
+                    ):
+                        raise OSError(
+                            "Conversation file permissions changed during save; "
+                            "not overwriting it."
+                        )
                 try:
                     os.replace(tmp_path, final_path)
                     tmp_path = None
@@ -2681,6 +2758,9 @@ class OpenInterpreter:
                                             if replacement_filename is not None
                                             else selected_filename
                                         )
+                                        existing_identity = None
+                                        existing_stat = None
+                                        existing_security_snapshot = None
                                         if os.path.lexists(final_path):
                                             # Match the plain open(..., "w")
                                             # contract: replacing a directory
@@ -2695,11 +2775,30 @@ class OpenInterpreter:
                                                 existing_stat = os.fstat(permission_fd)
                                             finally:
                                                 os.close(permission_fd)
+                                            existing_identity = (
+                                                existing_stat.st_dev,
+                                                existing_stat.st_ino,
+                                            )
+                                            existing_security_snapshot = (
+                                                _export_security_snapshot(final_path)
+                                            )
                                             _preserve_conversation_permissions(
                                                 final_path,
                                                 tmp_path,
                                                 existing_stat,
                                                 file_stat,
+                                            )
+                                        if existing_identity is not None and not (
+                                            _conversation_policy_matches(
+                                                final_path,
+                                                existing_identity,
+                                                existing_stat,
+                                                existing_security_snapshot,
+                                            )
+                                        ):
+                                            raise OSError(
+                                                "Conversation file permissions changed "
+                                                "during save; not overwriting it."
                                             )
                                         try:
                                             os.replace(tmp_path, final_path)

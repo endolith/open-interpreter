@@ -1038,6 +1038,32 @@ def test_save_message_refuses_read_only_destination(tmp_path):
         path.chmod(0o644)
 
 
+def test_save_message_aborts_when_acl_changes_after_copy(tmp_path):
+    """A revoked ACL during export is not restored by publishing the staged copy."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    path = tmp_path / "export.json"
+    path.write_text("old", encoding="utf-8")
+    snapshots = iter([("grant",), ("revoked",)])
+
+    with mock.patch.object(
+        magic_commands,
+        "_export_security_snapshot",
+        side_effect=lambda _path: next(snapshots),
+    ), mock.patch.object(magic_commands.os, "replace") as replace:
+        magic_commands.handle_save_message(interpreter, str(path))
+
+    assert path.read_text(encoding="utf-8") == "old"
+    replace.assert_not_called()
+    assert any(
+        "permissions changed during export" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
+    assert list(tmp_path.glob(".tmp-*")) == []
+    assert list(tmp_path.glob("*.reserve")) == []
+
+
 def test_save_message_partial_dump_failure_preserves_existing_target(tmp_path):
     """A failed JSON dump leaves the previous export intact and removes its temp file."""
     interpreter = OpenInterpreter(conversation_history=False, offline=True)
@@ -2157,6 +2183,32 @@ def test_macos_acl_copy_reports_unreadable_acl_and_ownership_mismatch(
     with pytest.raises(OSError, match="Cannot transfer macOS export ACL"):
         magic_commands._copy_macos_export_acl(str(existing), str(staged))
     assert libc.acl_free.call_count == 2
+
+
+def test_resolve_export_path_preserves_case_for_distinct_symlinks(tmp_path):
+    """Case-distinct symlinks on a case-sensitive Windows directory are not a loop."""
+    first = str(tmp_path / "Alias.json")
+    second = str(tmp_path / "alias.json")
+    target = str(tmp_path / "target.json")
+    links = {first: "alias.json", second: "target.json"}
+
+    def islink(path):
+        return path in links
+
+    with mock.patch.object(magic_commands.os.path, "islink", side_effect=islink), \
+         mock.patch.object(
+             magic_commands.os, "readlink", side_effect=lambda path: links[path]
+         ), \
+         mock.patch.object(
+             magic_commands.os.path, "realpath", side_effect=lambda path: path
+         ), \
+         mock.patch.object(
+             magic_commands.os.path, "normcase", side_effect=str.lower
+         ), \
+         mock.patch.object(
+             magic_commands, "require_traversable_directory", lambda _path: None
+         ):
+        assert magic_commands._resolve_export_path(first) == target
 
 
 def test_resolve_export_path_rejects_symlink_loop(tmp_path):

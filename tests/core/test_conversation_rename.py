@@ -4071,6 +4071,35 @@ def test_streaming_save_aborts_before_replace_when_acl_transfer_fails(tmp_path):
     assert list(tmp_path.glob("*.reserve")) == []
 
 
+def test_streaming_save_aborts_when_acl_policy_changes_during_save(tmp_path):
+    """A concurrent ACL revocation is not undone by publishing the staged mode/ACL."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    name = "untitled__January_01_2025_12-00-00.json"
+    path = tmp_path / name
+    old_messages = [{"role": "user", "type": "message", "content": "old"}]
+    path.write_text(json.dumps(old_messages), encoding="utf-8")
+    oi.conversation_filename = name
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(path))
+    oi.messages = list(old_messages)
+    oi.display_message = lambda _message: None
+
+    def fake_respond(_interpreter, stream_owner=None):
+        yield {"role": "assistant", "type": "message", "content": "new"}
+
+    snapshots = iter([("reader-granted",), ("reader-revoked",)])
+    with mock.patch(
+        "interpreter.core.core._export_security_snapshot",
+        side_effect=lambda _path: next(snapshots),
+    ), mock.patch("interpreter.core.core.respond", fake_respond):
+        with pytest.raises(OSError, match="permissions changed during save"):
+            list(oi._streaming_chat(message="hi", display=False))
+
+    assert json.loads(path.read_text(encoding="utf-8")) == old_messages
+    assert list(tmp_path.glob("*.tmp")) == []
+    assert list(tmp_path.glob("*.reserve")) == []
+
+
 def test_streaming_chat_reraises_unrelated_type_error_from_responder():
     """TypeError unrelated to the stream_owner compatibility probe is not retried."""
     oi = OpenInterpreter(conversation_history=False, offline=True)
@@ -5609,6 +5638,29 @@ def test_release_rename_reservation_handles_legacy_errors_and_double_interrupt(t
     assert isinstance(interrupt, KeyboardInterrupt)
 
 
+def test_reservation_uses_export_directory_filename_limit(tmp_path):
+    """An export sentinel honors its destination directory's NAME_MAX, not history's."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    history = tmp_path / "history"
+    export_dir = tmp_path / "export"
+    history.mkdir()
+    export_dir.mkdir()
+    oi.conversation_history_path = str(history)
+    path = export_dir / "long_conversation_name_123456.json"
+    limits = {str(history): 255, str(export_dir): 30}
+
+    with mock.patch(
+        "interpreter.core.core.os.pathconf",
+        side_effect=lambda directory, _name: limits[os.fspath(directory)],
+    ):
+        reservation = oi._conversation_reservation_path(str(path))
+
+    basename = os.path.basename(reservation)
+    assert basename != path.name + ".reserve"
+    assert basename.startswith(".oi-reserve-")
+    assert len(basename.encode("utf-8")) <= 30
+
+
 def test_reservation_matches_destination_handles_missing_and_samefile(tmp_path):
     """Destination matching rejects absent reserved paths and accepts hardlink identities."""
     oi = OpenInterpreter(conversation_history=True, offline=True)
@@ -5980,6 +6032,43 @@ def test_deferred_replay_preserves_acl_and_keeps_snapshot_on_acl_failure(tmp_pat
         oi._flush_deferred_conversation_save(key)
 
     copy_acl.assert_called_once()
+    assert key not in oi._deferred_conversation_saves
+    assert json.loads(path.read_text(encoding="utf-8")) == oi.messages
+
+
+def test_deferred_replay_keeps_snapshot_when_acl_policy_changes(tmp_path):
+    """Deferred replay rejects a changed source ACL and can retry once stable."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = mock.Mock()
+    path = tmp_path / "chat__2025.json"
+    old_messages = [{"role": "user", "type": "message", "content": "old"}]
+    path.write_text(json.dumps(old_messages), encoding="utf-8")
+    oi.conversation_filename = path.name
+    oi.messages = [{"role": "user", "type": "message", "content": "new"}]
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(path))
+
+    key = _queue_deferred_save(oi, path)
+    snapshots = iter([("reader-granted",), ("reader-revoked",)])
+    with mock.patch(
+        "interpreter.core.core._export_security_snapshot",
+        side_effect=lambda _path: next(snapshots),
+    ):
+        oi._flush_deferred_conversation_save(key)
+
+    assert key in oi._deferred_conversation_saves
+    assert json.loads(path.read_text(encoding="utf-8")) == old_messages
+    assert any(
+        "permissions changed during save" in call.args[0]
+        for call in oi.display_message.call_args_list
+    )
+
+    with mock.patch(
+        "interpreter.core.core._export_security_snapshot",
+        return_value=("reader-revoked",),
+    ):
+        oi._flush_deferred_conversation_save(key)
+
     assert key not in oi._deferred_conversation_saves
     assert json.loads(path.read_text(encoding="utf-8")) == oi.messages
 

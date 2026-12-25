@@ -176,15 +176,162 @@ def _copy_macos_export_acl(existing_path, temp_path):
         acl_free(acl)
 
 
+def _macos_export_acl_snapshot(path):
+    """Return a comparable native macOS ACL representation."""
+    if sys.platform != "darwin":
+        return b""
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    acl_get_file = libc.acl_get_file
+    acl_get_file.argtypes = [ctypes.c_char_p, ctypes.c_uint]
+    acl_get_file.restype = ctypes.c_void_p
+    acl_to_text = libc.acl_to_text
+    acl_to_text.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ssize_t)]
+    acl_to_text.restype = ctypes.c_void_p
+    acl_free = libc.acl_free
+    acl_free.argtypes = [ctypes.c_void_p]
+    acl_free.restype = ctypes.c_int
+    ACL_TYPE_EXTENDED = 0x00000100
+    ctypes.set_errno(0)
+    acl = acl_get_file(os.fsencode(path), ACL_TYPE_EXTENDED)
+    if not acl:
+        error = ctypes.get_errno()
+        if error in (0, errno.ENOENT, errno.ENODATA, errno.ENOTSUP, errno.EINVAL):
+            return b""
+        raise OSError(error, "Cannot read macOS export ACL", path)
+    try:
+        length = ctypes.c_ssize_t()
+        ctypes.set_errno(0)
+        text = acl_to_text(acl, ctypes.byref(length))
+        if not text:
+            raise OSError(
+                ctypes.get_errno() or errno.EIO,
+                "Cannot serialize macOS export ACL",
+                path,
+            )
+        try:
+            return ctypes.string_at(
+                text, length.value if length.value >= 0 else None
+            )
+        finally:
+            acl_free(text)
+    finally:
+        acl_free(acl)
+
+
+def _windows_export_dacl_snapshot(path):
+    """Return a comparable SDDL string for a Windows DACL."""
+    if os.name != "nt":
+        return ""
+    import ctypes
+    from ctypes import wintypes
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    pointer = ctypes.POINTER(ctypes.c_void_p)
+    advapi32.GetNamedSecurityInfoW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        pointer,
+        pointer,
+        pointer,
+        pointer,
+        pointer,
+    ]
+    advapi32.GetNamedSecurityInfoW.restype = wintypes.DWORD
+    convert = advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW
+    convert.argtypes = [
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.LPWSTR),
+        ctypes.POINTER(wintypes.ULONG),
+    ]
+    convert.restype = wintypes.BOOL
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+
+    owner = ctypes.c_void_p()
+    group = ctypes.c_void_p()
+    dacl = ctypes.c_void_p()
+    sacl = ctypes.c_void_p()
+    descriptor = ctypes.c_void_p()
+    dacl_security_information = 0x00000004
+    error = advapi32.GetNamedSecurityInfoW(
+        str(path),
+        1,  # SE_FILE_OBJECT
+        dacl_security_information,
+        ctypes.byref(owner),
+        ctypes.byref(group),
+        ctypes.byref(dacl),
+        ctypes.byref(sacl),
+        ctypes.byref(descriptor),
+    )
+    if error:
+        raise ctypes.WinError(error)
+    try:
+        sddl = wintypes.LPWSTR()
+        length = wintypes.ULONG()
+        if not convert(
+            descriptor,
+            1,  # SDDL_REVISION_1
+            dacl_security_information,
+            ctypes.byref(sddl),
+            ctypes.byref(length),
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            return sddl.value or ""
+        finally:
+            kernel32.LocalFree(sddl)
+    finally:
+        kernel32.LocalFree(descriptor)
+
+
+def _export_security_snapshot(path):
+    """Capture the ACL policy that must still match before publication.
+
+    A replacement publishes a fresh inode, so a policy copied to the staged
+    file would restore grants an administrator revoked after the copy. Compare
+    this snapshot immediately before ``os.replace`` as well as mode/identity
+    checks to reject that overwrite instead of reviving the old policy.
+    """
+    snapshot = []
+    getxattr = getattr(os, "getxattr", None)
+    if getxattr is not None:
+        values = []
+        for name in sorted(_export_acl_names(path)):
+            try:
+                try:
+                    value = getxattr(path, name, follow_symlinks=False)
+                except TypeError:
+                    value = getxattr(path, name)
+            except OSError as exc:
+                if exc.errno == errno.ENODATA:
+                    continue
+                raise
+            values.append((name, value))
+        snapshot.append(("posix", tuple(values)))
+    if sys.platform == "darwin":
+        snapshot.append(("macos", _macos_export_acl_snapshot(path)))
+    if os.name == "nt":
+        snapshot.append(("windows", _windows_export_dacl_snapshot(path)))
+    return tuple(snapshot)
+
+
 def _resolve_export_path(path):
     """Follow leaf symlinks after validating each target parent spelling."""
     target = filesystem_absolute_path(path)
     seen = set()
     while os.path.islink(target):
-        key = os.path.normcase(target)
-        if key in seen:
+        # Keep the exact spelling in the loop key: normcase collapses paths on
+        # case-sensitive Windows directories too. Bound the walk as the OS does
+        # so a case-insensitive cycle that alternates spelling still ends.
+        if target in seen or len(seen) >= 64:
             raise OSError(errno.ELOOP, "Too many levels of symbolic links", target)
-        seen.add(key)
+        seen.add(target)
         link_target = os.readlink(target)
         if not os.path.isabs(link_target):
             link_target = os.path.join(os.path.dirname(target), link_target)
@@ -469,6 +616,7 @@ def handle_save_message(self, json_path):
     temp_path = None
     staged_identity = None
     existing_identity = None
+    existing_security_snapshot = None
     release_unresolved = False
     export_committed = False
     try:
@@ -517,6 +665,9 @@ def handle_save_message(self, json_path):
                     # and copy ACLs before mode so an ACL mask is not mistaken
                     # for the owning group's mode grant on non-Windows hosts.
                     try:
+                        existing_security_snapshot = _export_security_snapshot(
+                            export_path
+                        )
                         existing_acl_names = _export_acl_names(export_path)
                         if not existing_acl_names:
                             _remove_export_acl(temp_path)
@@ -569,11 +720,26 @@ def handle_save_message(self, json_path):
                     )
                     return
                 if existing_stat is not None and current_identity is not None:
+                    try:
+                        current_security_snapshot = _export_security_snapshot(
+                            export_path
+                        )
+                    except OSError:
+                        current_security_snapshot = object()
                     if (
                         current_stat is None
                         or not stat.S_ISREG(current_stat.st_mode)
                         or stat.S_IMODE(current_stat.st_mode)
                         != stat.S_IMODE(existing_stat.st_mode)
+                        or (
+                            getattr(current_stat, "st_uid", None),
+                            getattr(current_stat, "st_gid", None),
+                        )
+                        != (
+                            getattr(existing_stat, "st_uid", None),
+                            getattr(existing_stat, "st_gid", None),
+                        )
+                        or current_security_snapshot != existing_security_snapshot
                     ):
                         self.display_message(
                             "> Export target permissions changed during export; not overwriting it."
