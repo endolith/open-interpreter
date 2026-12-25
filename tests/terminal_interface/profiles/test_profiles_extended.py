@@ -202,7 +202,7 @@ def test_remove_interpreter_keeps_unrelated_import_from():
 # ---------------------------------------------------------------------------
 
 
-def test_apply_profile_skips_migration_on_no(profile_env):
+def test_apply_profile_skips_migration_on_no(profile_env, tty):
     """apply_profile() with a version mismatch and a 'n' answer skips loading
     and appends the version trailer."""
     path = os.path.join(profile_env["profile_dir"], "default.yaml")
@@ -217,7 +217,7 @@ def test_apply_profile_skips_migration_on_no(profile_env):
     assert "version: 0.2.5" in open(path).read()
 
 
-def test_apply_profile_migrates_and_rewrites_gpt4(profile_env):
+def test_apply_profile_migrates_and_rewrites_gpt4(profile_env, tty):
     """apply_profile() with 'y' migrates the app directory and rewrites a
     gpt-4 default.yaml to gpt-4.1."""
     path = os.path.join(profile_env["profile_dir"], "default.yaml")
@@ -235,7 +235,7 @@ def test_apply_profile_migrates_and_rewrites_gpt4(profile_env):
     assert "gpt-4.1" in open(path).read()
 
 
-def test_apply_profile_skips_default_yaml_rewrite_for_other_file(profile_env):
+def test_apply_profile_skips_default_yaml_rewrite_for_other_file(profile_env, tty):
     """apply_profile() migrates but does not rewrite the file for non-default
     profile paths."""
     path = os.path.join(profile_env["profile_dir"], "other.yaml")
@@ -252,7 +252,7 @@ def test_apply_profile_skips_default_yaml_rewrite_for_other_file(profile_env):
     assert "version: 0.2.0" in open(path).read()
 
 
-def test_apply_profile_rewrites_gpt4_turbo_preview(profile_env):
+def test_apply_profile_rewrites_gpt4_turbo_preview(profile_env, tty):
     """apply_profile() rewrites gpt-4-turbo-preview to gpt-4.1 in default.yaml."""
     path = os.path.join(profile_env["profile_dir"], "default.yaml")
     with open(path, "w") as f:
@@ -301,7 +301,7 @@ def test_apply_profile_filters_computer_languages(profile_env):
     assert [l.name for l in interpreter.terminal.languages] == ["javascript"]
 
 
-def test_apply_profile_raises_when_llm_not_dict(profile_env):
+def test_apply_profile_raises_when_llm_not_dict(profile_env, tty):
     """apply_profile() propagates the error when profile['llm'] is not a dict
     during the model-rewrite (the bare except/raise preserves the original)."""
     path = os.path.join(profile_env["profile_dir"], "default.yaml")
@@ -418,7 +418,7 @@ def test_reset_profile_skips_non_default_yaml(profile_env, monkeypatch):
     )
 
 
-def test_reset_profile_without_a_name_resets_default_yaml(profile_env, monkeypatch):
+def test_reset_profile_without_a_name_resets_default_yaml(profile_env, monkeypatch, tty):
     """reset_profile() with no name resets the default profiles.
 
     `interpreter --reset_profile` passes no name, which arrives here as None.
@@ -448,7 +448,7 @@ def test_reset_profile_without_a_name_resets_default_yaml(profile_env, monkeypat
     assert not os.path.exists(os.path.join(profile_env["profile_dir"], "fast.yaml"))
 
 
-def test_reset_profile_interactive_no(profile_env, monkeypatch):
+def test_reset_profile_interactive_no(profile_env, monkeypatch, tty):
     """reset_profile() does not overwrite when the user answers 'n'."""
     _set_defaults(profile_env["defaults_dir"], {"default.yaml": "offline: True\n"}, monkeypatch)
     target = os.path.join(profile_env["profile_dir"], "default.yaml")
@@ -462,7 +462,7 @@ def test_reset_profile_interactive_no(profile_env, monkeypatch):
     assert open(target).read().strip() == "auto_run: True"
 
 
-def test_reset_profile_interactive_yes_trashes_and_copies(profile_env, monkeypatch):
+def test_reset_profile_interactive_yes_trashes_and_copies(profile_env, monkeypatch, tty):
     """reset_profile() moves the old file to trash and copies the default on 'y'."""
     _set_defaults(profile_env["defaults_dir"], {"default.yaml": "offline: True\n"}, monkeypatch)
     target = os.path.join(profile_env["profile_dir"], "default.yaml")
