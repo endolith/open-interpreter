@@ -942,6 +942,13 @@ Continuing...
             and _openrouter_supports_parameter(model, "temperature") is not False
         ):
             params["temperature"] = self.temperature
+        # Ollama sizes its KV cache from `num_ctx`, which Open Interpreter never
+        # sent, so the model ran at the server's own default context regardless of
+        # `context_window` - while OI trimmed messages to `context_window`. When
+        # `context_window` is the larger of the two the request silently overflows
+        # what the server actually allocated. Send both so they agree.
+        if self.context_window and re.match(r"^ollama(_chat)?/", model or ""):
+            params.setdefault("num_ctx", self.context_window)
 
         if auxiliary_title_request:
             # Avoid huge reasoning streams and hung streams with no wall clock (OpenRouter etc.).
