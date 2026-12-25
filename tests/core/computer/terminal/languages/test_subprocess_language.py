@@ -212,6 +212,9 @@ def test_handle_stream_output_signals_done_when_the_stream_ends_without_a_marker
     """
     lang = EchoLanguage()
     stream = StringIO("partial output\n")
+    from types import SimpleNamespace
+
+    lang.process = SimpleNamespace(stdout=stream, wait=lambda timeout=None: 0)
 
     lang.handle_stream_output(stream, is_error_stream=False)
 
