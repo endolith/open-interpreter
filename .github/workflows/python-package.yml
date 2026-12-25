@@ -193,6 +193,7 @@ jobs:
         run: |
           uv pip install --system -e ".[server,dev,web]"
           pytest -m "not integration and not darwin_ci" -q -rs \
+            --timeout=120 \
             --junitxml=test-results.xml \
             --cov=interpreter \
             --cov-branch \
