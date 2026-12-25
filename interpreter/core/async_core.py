@@ -432,10 +432,11 @@ class AsyncInterpreter(OpenInterpreter):
                 except TypeError as fallback_exc:
                     if "stream_owner" not in str(fallback_exc):
                         raise
-            elif "stream_owner" in message:
-                return self._respond_and_store()
-            else:
+            elif "stream_owner" not in message:
                 raise
+        # Both keyword shapes are unsupported: fall back to the original
+        # no-argument hook, still without adopting an existing response token.
+        return self._respond_and_store()
 
     def respond(
         self,

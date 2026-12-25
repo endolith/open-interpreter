@@ -3287,9 +3287,16 @@ def test_ownerless_respond_and_store_retries_legacy_signatures():
             TypeError("unexpected keyword argument 'conversation_lifecycle'")
             if attempt == 1
             else TypeError("unexpected keyword argument 'stream_owner'")
+            if attempt == 2
+            else "legacy"
         ),
     )
-    assert interpreter._ownerless_respond_and_store(lifecycle) is None
+    assert interpreter._ownerless_respond_and_store(lifecycle) == "legacy"
+    assert calls == [
+        {"stream_owner": None, "conversation_lifecycle": lifecycle},
+        {"stream_owner": None},
+        {},
+    ]
 
     calls = []
     interpreter._respond_and_store = make_respond(
