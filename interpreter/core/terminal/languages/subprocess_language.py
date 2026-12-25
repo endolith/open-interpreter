@@ -628,6 +628,11 @@ class SubprocessLanguage(BaseLanguage):
 
     def terminate(self, preserve_pids=None):
         if self.process:
+            # Stop the reader threads before the process can be replaced.
+            # Closing a reader's stream does not unblock the Windows
+            # PeekNamedPipe poll loop, and a leftover thread polling a closed
+            # descriptor can reuse a new process's pipe and steal its output.
+            self._stop_stream_threads()
             self._kill_process_group(preserve_pids=preserve_pids)
             for stream in (self.process.stdin, self.process.stdout, self.process.stderr):
                 try:
@@ -635,6 +640,7 @@ class SubprocessLanguage(BaseLanguage):
                         stream.close()
                 except Exception:
                     pass
+            self._join_stream_threads()
             try:
                 self.process.wait(timeout=5)
             except Exception:
@@ -1520,9 +1526,13 @@ class SubprocessLanguage(BaseLanguage):
                     decoder = io.IncrementalNewlineDecoder(decoder, translate=True)
                 fragments = []
                 while True:
+                    if getattr(stream, "closed", False):
+                        break
                     if not self._stream_ready_for_read(fd):
                         continue
                     with self._state_lock:
+                        if getattr(stream, "closed", False):
+                            break
                         try:
                             data = os.read(fd, 4096)
                         except OSError:

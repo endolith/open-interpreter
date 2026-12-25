@@ -299,10 +299,6 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
         stop_event = getattr(self, "_monitor_stop", None)
         if stop_event is not None:
             stop_event.set()
-        current = threading.current_thread()
-        for thread in list(getattr(self, "stream_threads", [])):
-            if thread is not current:
-                thread.join(timeout=1)
         super().terminate(preserve_pids=preserve_pids)
         read_fd = getattr(self, "_control_read_fd", None)
         if read_fd is not None:
