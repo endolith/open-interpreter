@@ -659,18 +659,28 @@ class Terminal:
                     runtime_stream = runtime.begin_run(code, admission)
                     runtime_iterator = iter(runtime_stream)
                 else:
-                    # A custom language overriding run() keeps its own hook. The
-                    # callable is entered under the lock so a reset cannot land
-                    # between the ownership check and eager dispatch. A generator
-                    # body does not start on call, so keep its token revocable
-                    # until iteration actually begins.
+                    # A custom language overriding run() keeps its own hook.
+                    # Call it outside the launch lock: a blocking custom run hook
+                    # must not prevent reset/stop from acquiring the lock and
+                    # cancelling the runtime. Verify ownership immediately before
+                    # and after the call. A generator body does not start on
+                    # call, so keep its token revocable until iteration begins.
                     with self._run_lock:
                         if not admission._is_current_locked():
                             return
-                        runtime_stream = runtime.run(code)
-                        if inspect.isgenerator(runtime_stream):
-                            deferred_activation = True
-                        else:
+                    runtime_stream = runtime.run(code)
+                    if inspect.isgenerator(runtime_stream):
+                        deferred_activation = True
+                    else:
+                        with self._run_lock:
+                            if not admission._is_current_locked():
+                                close_stream = getattr(runtime_stream, "close", None)
+                                if callable(close_stream):
+                                    try:
+                                        close_stream()
+                                    except Exception:
+                                        pass
+                                return
                             admission._activate_locked()
                     runtime_iterator = iter(runtime_stream)
                     if deferred_activation:

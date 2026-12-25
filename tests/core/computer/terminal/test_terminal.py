@@ -1144,6 +1144,49 @@ def test_custom_run_generator_keeps_predecessor_until_first_chunk():
     stop.assert_called_once_with()
 
 
+def test_custom_run_blocks_outside_launch_lock_and_reset_revokes_it():
+    """A blocking eager custom run hook cannot hold the lock reset needs."""
+    terminal = Terminal(computer=_bare_computer())
+    entered = threading.Event()
+    release = threading.Event()
+    stop = mock.Mock()
+    terminate = mock.Mock()
+
+    class Runtime:
+        def __init__(self):
+            self.stop = stop
+            self.terminate = terminate
+
+        def run(self, code):
+            entered.set()
+            assert release.wait(2)
+            return iter(
+                [{"type": "console", "format": "output", "content": "late"}]
+            )
+
+    terminal._active_languages["custom"] = Runtime()
+    results = []
+    worker = threading.Thread(
+        target=lambda: results.append(
+            list(terminal._streaming_run("custom", "x", display=False))
+        )
+    )
+    worker.start()
+    assert entered.wait(2)
+
+    reset_thread = threading.Thread(target=terminal.terminate)
+    reset_thread.start()
+    reset_thread.join(2)
+    assert not reset_thread.is_alive()
+    terminate.assert_called_once_with()
+
+    release.set()
+    worker.join(2)
+    assert not worker.is_alive()
+    assert results == [[]]
+    stop.assert_not_called()
+
+
 def test_python_setup_is_reselected_when_flags_clear_before_consumption():
     """Setup cleared after run() returns is reselected for the consuming runtime."""
     computer = _bare_computer()
