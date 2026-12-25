@@ -1796,6 +1796,121 @@ def test_copy_macos_export_acl_treats_empty_acl_as_noop(monkeypatch):
     libc.acl_free.assert_not_called()
 
 
+def test_macos_export_acl_snapshot_serializes_native_acl(monkeypatch):
+    """The macOS security snapshot compares native ACL text across copies."""
+    import ctypes
+
+    libc = mock.MagicMock()
+    libc.acl_get_file.return_value = 123
+    libc.acl_free.return_value = 0
+
+    def serialize(_acl, length_ref):
+        length_ref._obj.value = 9
+        return 456
+
+    libc.acl_to_text.side_effect = serialize
+    monkeypatch.setattr(magic_commands.sys, "platform", "darwin")
+    monkeypatch.setattr(ctypes, "CDLL", lambda *args, **kwargs: libc)
+    monkeypatch.setattr(ctypes, "set_errno", lambda value: None)
+    monkeypatch.setattr(ctypes, "get_errno", lambda: 0)
+    monkeypatch.setattr(
+        ctypes, "string_at", lambda ptr, length=None: b"user:alice" if length else b"all"
+    )
+
+    assert magic_commands._macos_export_acl_snapshot("existing") == b"user:alice"
+    assert libc.acl_get_file.call_args.args == (b"existing", 0x100)
+    assert libc.acl_free.call_args_list[0].args == (456,)
+    assert libc.acl_free.call_args_list[1].args == (123,)
+
+
+def test_macos_export_acl_snapshot_ignores_absent_acl(monkeypatch):
+    """A platform reporting no native ACL serializes as an empty snapshot."""
+    import ctypes
+
+    libc = mock.MagicMock()
+    libc.acl_get_file.return_value = None
+    monkeypatch.setattr(magic_commands.sys, "platform", "darwin")
+    monkeypatch.setattr(ctypes, "CDLL", lambda *args, **kwargs: libc)
+    monkeypatch.setattr(ctypes, "set_errno", lambda value: None)
+    monkeypatch.setattr(ctypes, "get_errno", lambda: magic_commands.errno.ENODATA)
+
+    assert magic_commands._macos_export_acl_snapshot("existing") == b""
+    libc.acl_free.assert_not_called()
+
+
+def test_macos_export_acl_snapshot_reports_serialization_errors(monkeypatch):
+    """Unexpected native ACL errors fail instead of comparing empty snapshots."""
+    import ctypes
+
+    libc = mock.MagicMock()
+    libc.acl_get_file.return_value = None
+    monkeypatch.setattr(magic_commands.sys, "platform", "darwin")
+    monkeypatch.setattr(ctypes, "CDLL", lambda *args, **kwargs: libc)
+    monkeypatch.setattr(ctypes, "set_errno", lambda value: None)
+    monkeypatch.setattr(ctypes, "get_errno", lambda: magic_commands.errno.EACCES)
+    with pytest.raises(OSError):
+        magic_commands._macos_export_acl_snapshot("existing")
+
+    libc.acl_get_file.return_value = 123
+    libc.acl_to_text.return_value = None
+    monkeypatch.setattr(ctypes, "get_errno", lambda: 0)
+    with pytest.raises(OSError):
+        magic_commands._macos_export_acl_snapshot("existing")
+
+
+def test_windows_export_dacl_snapshot_serializes_sddl(monkeypatch):
+    """The Windows security snapshot captures the DACL as SDDL."""
+    import ctypes
+
+    advapi32 = mock.MagicMock()
+    kernel32 = mock.MagicMock()
+    advapi32.GetNamedSecurityInfoW.return_value = 0
+    kernel32.LocalFree.return_value = 0
+
+    def convert(_descriptor, revision, info, sddl_ref, _length_ref):
+        sddl_ref._obj.value = "D:(A;;FA;;;SY)"
+        return 1
+
+    advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW.side_effect = convert
+    monkeypatch.setattr(magic_commands.os, "name", "nt")
+    monkeypatch.setattr(
+        ctypes,
+        "WinDLL",
+        lambda *args, **kwargs: advapi32 if "advapi" in args[0] else kernel32,
+        raising=False,
+    )
+
+    assert magic_commands._windows_export_dacl_snapshot("existing") == "D:(A;;FA;;;SY)"
+    assert kernel32.LocalFree.call_count == 2
+
+
+def test_windows_export_dacl_snapshot_reports_win32_failures(monkeypatch):
+    """Win32 failures while reading the DACL raise and still free descriptors."""
+    import ctypes
+
+    advapi32 = mock.MagicMock()
+    kernel32 = mock.MagicMock()
+    advapi32.GetNamedSecurityInfoW.return_value = 5
+    monkeypatch.setattr(magic_commands.os, "name", "nt")
+    monkeypatch.setattr(
+        ctypes,
+        "WinDLL",
+        lambda *args, **kwargs: advapi32 if "advapi" in args[0] else kernel32,
+        raising=False,
+    )
+    monkeypatch.setattr(ctypes, "WinError", lambda code: OSError(f"win32 {code}"), raising=False)
+    with pytest.raises(OSError):
+        magic_commands._windows_export_dacl_snapshot("existing")
+    kernel32.LocalFree.assert_not_called()
+
+    advapi32.GetNamedSecurityInfoW.return_value = 0
+    advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW.return_value = 0
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: 123, raising=False)
+    with pytest.raises(OSError):
+        magic_commands._windows_export_dacl_snapshot("existing")
+    kernel32.LocalFree.assert_called_once()
+
+
 def test_save_message_refuses_native_macos_acl_transfer_failure(tmp_path):
     """A native ACL failure stops publication instead of dropping grants."""
     interpreter = OpenInterpreter(conversation_history=False, offline=True)
