@@ -2496,6 +2496,7 @@ def test_ollama_metadata_deadline_is_shared_and_bounds_parsing():
 def test_ollama_metadata_deadline_covers_a_stalled_response_body():
     """A response whose body never finishes times out inside load()."""
     import threading
+    import time
 
     import requests
     from interpreter.core.llm import llm as llm_module
@@ -2504,17 +2505,22 @@ def test_ollama_metadata_deadline_covers_a_stalled_response_body():
     interp.computer.ai = SimpleNamespace(_warm_up_ollama=mock.Mock())
     llm = Llm(interp)
     llm.model = "ollama/llama3"
-    llm.api_base = "http://ollama:11434"
+    endpoint = "http://ollama-stalled-body:11434"
+    llm.api_base = endpoint
     release = threading.Event()
     entered = threading.Event()
+    finished = threading.Event()
     response = requests.Response()
     response.status_code = 200
     response.encoding = "utf-8"
 
     def stalled_body(chunk_size=8192):
         entered.set()
-        assert release.wait(5)
-        yield b"{}"
+        try:
+            assert release.wait(5)
+            yield b"{}"
+        finally:
+            finished.set()
 
     response.iter_content = stalled_body
 
@@ -2536,6 +2542,14 @@ def test_ollama_metadata_deadline_covers_a_stalled_response_body():
         assert entered.is_set()
     finally:
         release.set()
+    assert finished.wait(5)
+    deadline = time.monotonic() + 5
+    while (
+        endpoint in llm_module._OLLAMA_METADATA_IN_FLIGHT
+        and time.monotonic() < deadline
+    ):
+        time.sleep(0.01)
+    assert endpoint not in llm_module._OLLAMA_METADATA_IN_FLIGHT
 
 
 def test_load_ollama_timeout_preserves_limits_set_while_tags_pending():
