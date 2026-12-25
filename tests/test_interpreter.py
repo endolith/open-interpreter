@@ -1630,8 +1630,8 @@ def test_multiple_instances():
 def test_hello_world():
     """Integration: LLM replies with exactly 'Hello, World!' and no code execution.
 
-    Thinking models also attach reasoning_content, so compare the fields that
-    define the reply rather than requiring an exact dict.
+    Thinking models may emit reasoning messages alongside the reply, so ignore
+    those and compare only the fields that define the assistant message.
     """
 
     hello_world_response = "Hello, World!"
@@ -1639,11 +1639,12 @@ def test_hello_world():
     hello_world_message = f"Please reply with just the words {hello_world_response} and nothing else. Do not run code. No confirmation just the text."
 
     messages = interpreter.chat(hello_world_message)
+    reply_messages = [m for m in messages if m.get("format") != "reasoning"]
 
-    assert len(messages) == 1
-    assert messages[0]["role"] == "assistant"
-    assert messages[0]["type"] == "message"
-    assert messages[0]["content"] == hello_world_response
+    assert len(reply_messages) == 1
+    assert reply_messages[0]["role"] == "assistant"
+    assert reply_messages[0]["type"] == "message"
+    assert reply_messages[0]["content"] == hello_world_response
 
 
 @pytest.mark.integration
