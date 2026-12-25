@@ -5649,9 +5649,10 @@ def test_reservation_uses_export_directory_filename_limit(tmp_path):
     path = export_dir / "long_conversation_name_123456.json"
     limits = {str(history): 255, str(export_dir): 30}
 
-    with mock.patch(
-        "interpreter.core.core.os.pathconf",
-        side_effect=lambda directory, _name: limits[os.fspath(directory)],
+    with mock.patch.object(
+        oi,
+        "_filename_byte_budget_for_directory",
+        side_effect=lambda directory: limits[os.fspath(directory)],
     ):
         reservation = oi._conversation_reservation_path(str(path))
 
