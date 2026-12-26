@@ -453,3 +453,34 @@ def test_effective_launcher_classpath_expands_argument_files_in_order(
     # dropping the fallback classpath.
     monkeypatch.setenv("JDK_JAVA_OPTIONS", f"@{tmp_path / 'missing.args'}")
     assert _effective_launcher_classpath() == "fallback.jar"
+
+
+def test_java_argument_files_decode_quoted_escapes_only(tmp_path):
+    """@argfiles decode quoted backslash escapes; JDK_JAVA_OPTIONS keeps them literal."""
+    from interpreter.core.computer.terminal.languages.java import (
+        _split_java_options,
+    )
+
+    assert _split_java_options(r'-cp "lib\\dir"', argfile=True) == [
+        "-cp",
+        "lib\\dir".replace("\\\\", "\\"),
+    ]
+    assert _split_java_options("-Dfoo=\"a\\nb\"", argfile=True) == [
+        "-Dfoo=a\nb"
+    ]
+    assert _split_java_options(r'-cp "lib\\dir"', argfile=False) == [
+        "-cp",
+        r"lib\\dir",
+    ]
+    argfile = tmp_path / "options.args"
+    argfile.write_text(r'-cp "C:\\Program Files\\Lib"' + "\n", encoding="utf-8")
+    import os
+    from unittest import mock
+    from interpreter.core.computer.terminal.languages.java import (
+        _effective_launcher_classpath,
+    )
+
+    with mock.patch.dict(os.environ, {"CLASSPATH": ""}, clear=False):
+        os.environ.pop("CLASSPATH", None)
+        os.environ["JDK_JAVA_OPTIONS"] = f"@{argfile}"
+        assert _effective_launcher_classpath() == r"C:\Program Files\Lib"

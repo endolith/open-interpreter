@@ -66,7 +66,8 @@ def _split_java_options(text, *, argfile=False):
 
     Quotes group whitespace, adjacent quoted pieces join the same token, and
     backslashes are ordinary path characters rather than shell escapes. Java
-    argument files additionally treat an unquoted ``#`` as a line comment.
+    argument files additionally treat an unquoted ``#`` as a line comment and
+    decode backslash escapes inside quotes.
     """
     tokens = []
     token = []
@@ -79,6 +80,22 @@ def _split_java_options(text, *, argfile=False):
         if quote is not None:
             if char == quote:
                 quote = None
+            elif argfile and char == "\\":
+                # Java argument files decode escapes inside quotes; the
+                # environment variable's parser keeps them literal.
+                if index + 1 < length:
+                    escaped = text[index + 1]
+                    token.append(
+                        {
+                            "n": "\n",
+                            "r": "\r",
+                            "t": "\t",
+                            "f": "\f",
+                        }.get(escaped, escaped)
+                    )
+                    index += 1
+                else:
+                    token.append("\\")
             else:
                 token.append(char)
             started = True
