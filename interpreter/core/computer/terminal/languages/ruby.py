@@ -42,7 +42,11 @@ ensure
 end
 """
         #print(processed_code)
-        return processed_code, len(processed_code.split("\n"))
+        return processed_code, self.echoed_input_line_count(processed_code)
+
+    def echoed_input_line_count(self, processed_code):
+        """Return the number of echoed lines for a Ruby submission."""
+        return len(processed_code.split("\n"))
 
     def line_postprocessor(self, line):
         if self._consume_echoed_input_line():

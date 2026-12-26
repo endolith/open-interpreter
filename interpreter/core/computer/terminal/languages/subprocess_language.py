@@ -61,6 +61,31 @@ class SubprocessLanguage(BaseLanguage):
         """Return processed code and optional echoed-input line count metadata."""
         return self.preprocess_code(code), None
 
+    def echoed_input_line_count(self, processed_code):
+        """Return how many processed lines the runtime echoes back, if known."""
+        return None
+
+    def _prepare_submission(self, code):
+        """Prepare code while preserving whichever preprocessing hook is overridden.
+
+        ``prepare_code`` also carries echo-count metadata for R/Ruby. A subclass
+        that overrides only ``preprocess_code`` must still get virtual dispatch,
+        so choose the more-derived hook and derive metadata from the processed
+        output when possible.
+        """
+        mro = type(self).__mro__
+        preprocess_owner = next(
+            cls for cls in mro if "preprocess_code" in cls.__dict__
+        )
+        prepare_owner = next(cls for cls in mro if "prepare_code" in cls.__dict__)
+        if (
+            prepare_owner is not SubprocessLanguage
+            and mro.index(prepare_owner) <= mro.index(preprocess_owner)
+        ):
+            return self.prepare_code(code)
+        processed = self.preprocess_code(code)
+        return processed, self.echoed_input_line_count(processed)
+
     def _echoed_input_state(self):
         counts = getattr(self, "_echoed_input_counts", None)
         if counts is None:
@@ -163,12 +188,7 @@ class SubprocessLanguage(BaseLanguage):
         run instead of leaving a stale consumer able to spawn one afterward.
         """
         try:
-            prepare_code = getattr(type(self), "prepare_code", None)
-            if prepare_code is not None and prepare_code is not SubprocessLanguage.prepare_code:
-                code, echoed_line_count = self.prepare_code(code)
-            else:
-                code = self.preprocess_code(code)
-                echoed_line_count = None
+            code, echoed_line_count = self._prepare_submission(code)
 
             def start_if_missing():
                 if self.process is None:

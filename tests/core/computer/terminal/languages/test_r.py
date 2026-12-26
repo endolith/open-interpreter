@@ -76,3 +76,25 @@ def test_r_detect_end_of_execution():
     assert r_lang.detect_end_of_execution("##end_of_execution##") is True
     assert r_lang.detect_end_of_execution("##execution_error##") is True
     assert r_lang.detect_end_of_execution("still running") is False
+
+
+def test_r_subclass_preprocess_override_is_preserved(monkeypatch):
+    """A subclass overriding only preprocess_code still transforms begin_run input."""
+    class SubstitutingR(R):
+        def preprocess_code(self, code):
+            return super().preprocess_code(code.replace("VALUE", "1"))
+
+    lang = SubstitutingR()
+    lang.process = object()
+    seen = {}
+
+    def capture(code, admission, *, echoed_line_count=None):
+        seen["code"] = code
+        seen["echoed"] = echoed_line_count
+        return iter(())
+
+    monkeypatch.setattr(lang, "_stream_processed_code", capture)
+    assert list(lang.begin_run("print(VALUE)", None)) == []
+    assert "print(1)" in seen["code"]
+    assert "VALUE" not in seen["code"]
+    assert seen["echoed"] > 0

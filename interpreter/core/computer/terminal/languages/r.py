@@ -42,7 +42,11 @@ cat("##end_of_execution##\\n");
 """
         # R echoes all code back, so the reader filters this many lines once
         # the submission is accepted.
-        return processed_code, len(processed_code.split("\n")) - 1
+        return processed_code, self.echoed_input_line_count(processed_code)
+
+    def echoed_input_line_count(self, processed_code):
+        """Return the number of echoed lines for an R submission."""
+        return len(processed_code.split("\n")) - 1
 
     def line_postprocessor(self, line):
         if self._consume_echoed_input_line():

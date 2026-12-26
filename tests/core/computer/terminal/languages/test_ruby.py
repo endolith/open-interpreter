@@ -98,3 +98,25 @@ def test_ruby_line_postprocessor_consumes_exactly_the_code_line_count():
     else:
         assert after_first == remaining[1:]
         assert after_second == remaining[1:]
+
+
+def test_ruby_subclass_preprocess_override_is_preserved(monkeypatch):
+    """A Ruby subclass overriding only preprocess_code still transforms begin_run input."""
+    class SubstitutingRuby(Ruby):
+        def preprocess_code(self, code):
+            return super().preprocess_code(code.replace("VALUE", "1"))
+
+    lang = SubstitutingRuby()
+    lang.process = object()
+    seen = {}
+
+    def capture(code, admission, *, echoed_line_count=None):
+        seen["code"] = code
+        seen["echoed"] = echoed_line_count
+        return iter(())
+
+    monkeypatch.setattr(lang, "_stream_processed_code", capture)
+    assert list(lang.begin_run("puts VALUE", None)) == []
+    assert "puts 1" in seen["code"]
+    assert "VALUE" not in seen["code"]
+    assert seen["echoed"] > 0
