@@ -551,6 +551,38 @@ def test_reset_during_output_retrieval_drops_stale_channel_frame(ws_pair):
 
 
 
+def test_parked_output_retry_does_not_send_after_lifecycle_change(ws_pair, monkeypatch):
+    """A retry sleeps across reset without sending the parked frame on a second attempt."""
+    import interpreter.core.async_core as async_core
+
+    client, interp, _ = ws_pair
+    stale = {"role": "assistant", "type": "message", "content": "stale parked"}
+    interp.unsent_messages.append(stale)
+    rotated = threading.Event()
+    calls = {"stale": 0}
+    real_dumps = async_core.json.dumps
+
+    def fail_then_rotate(value, *args, **kwargs):
+        if value is stale:
+            calls["stale"] += 1
+            if calls["stale"] == 1:
+                with interp._conversation_lock:
+                    interp._conversation_lifecycle = object()
+                    interp.unsent_messages.clear()
+                rotated.set()
+                raise RuntimeError("send interrupted")
+        return real_dumps(value, *args, **kwargs)
+
+    monkeypatch.setattr(async_core.json, "dumps", fail_then_rotate)
+    with client.websocket_connect("/") as ws:
+        _handshake(ws)
+        assert rotated.wait(5)
+        time.sleep(0.05)
+
+    assert calls["stale"] == 1
+    assert stale not in interp.unsent_messages
+
+
 def test_reset_notifies_client_and_drops_blocked_provider_output(ws_pair):
     """A reset during blocked provider work tells the client and excludes stale output."""
     client, interp, _ = ws_pair

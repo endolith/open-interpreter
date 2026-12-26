@@ -645,6 +645,28 @@ def test_reset_and_close_detached_output_queue_tolerate_none_and_errors():
     AsyncInterpreter._close_detached_output_queue(None)
 
 
+def test_detached_output_queue_shutdown_preserves_queued_sentinel():
+    """Janus 2 queues drain queued items through non-immediate shutdown, not close()."""
+    class JanusTwoQueue:
+        sync_q = SimpleNamespace(put=mock.Mock())
+
+        def __init__(self):
+            self.shutdown_calls = []
+            self.close_calls = []
+
+        def shutdown(self, immediate=False):
+            self.shutdown_calls.append(immediate)
+
+        def close(self):
+            self.close_calls.append(True)
+
+    queue = JanusTwoQueue()
+    AsyncInterpreter._close_detached_output_queue(queue)
+    assert queue.sync_q.put.call_count == 1
+    assert queue.shutdown_calls == [False]
+    assert queue.close_calls == []
+
+
 def test_overlapping_resets_close_their_own_detached_output_queues():
     """Concurrent resets keep per-call detached queues instead of sharing one slot."""
     import janus

@@ -178,7 +178,14 @@ class AsyncInterpreter(OpenInterpreter):
         except Exception:
             pass
         try:
-            queue.close()
+            # Janus 2's close() is shutdown(immediate=True), which drains the
+            # sentinel before a parked getter can read it. A non-immediate
+            # shutdown wakes the getter and keeps queued items readable first.
+            shutdown = getattr(type(queue), "shutdown", None)
+            if callable(shutdown):
+                shutdown(queue, immediate=False)
+            else:
+                queue.close()
         except Exception:
             pass
 
@@ -1081,7 +1088,9 @@ def create_router(async_interpreter):
                             if async_interpreter.debug:
                                 print("This was unsent, sending it again:", output)
 
-                            success = await send_message(output)
+                            success = await send_message(
+                                output, source_lifecycle=sent_lifecycle
+                            )
                             if success:
                                 # A reset can clear the parked queue (or enqueue a
                                 # replacement turn) while the acknowledgement is in
@@ -1165,7 +1174,13 @@ def create_router(async_interpreter):
                             "\n\n--- (ERROR ABOVE WILL BE SENT WHEN POSSIBLE) ---\n\n"
                         )
 
-            async def send_message(output, source_queue=None):
+            lifecycle_unset = object()
+
+            async def send_message(
+                output,
+                source_queue=None,
+                source_lifecycle=lifecycle_unset,
+            ):
                 retry_lock = getattr(async_interpreter, "_conversation_lock", None)
                 if isinstance(output, dict) and "id" in output:
                     id = output["id"]
@@ -1182,9 +1197,25 @@ def create_router(async_interpreter):
 
                     if websocket.client_state != WebSocketState.CONNECTED:
                         return False
-                    if source_queue is not None:
+                    if (
+                        source_queue is not None
+                        or source_lifecycle is not lifecycle_unset
+                    ):
                         with retry_lock or contextlib.nullcontext():
-                            if async_interpreter.output_queue is not source_queue:
+                            if (
+                                source_queue is not None
+                                and async_interpreter.output_queue is not source_queue
+                            ):
+                                return False
+                            if (
+                                source_lifecycle is not lifecycle_unset
+                                and getattr(
+                                    async_interpreter,
+                                    "_conversation_lifecycle",
+                                    None,
+                                )
+                                is not source_lifecycle
+                            ):
                                 return False
 
                     try:
