@@ -203,6 +203,7 @@ _PLAIN_TEXT_RUN = contextvars.ContextVar("oi_plain_text_run", default=_ENCODING_
 _OLLAMA_LOADING_LIMITS = contextvars.ContextVar("oi_ollama_loading_limits", default=None)
 _OLLAMA_WARMUP_PING = contextvars.ContextVar("oi_ollama_warmup_ping", default=False)
 _OLLAMA_METADATA_IN_FLIGHT = set()
+_OLLAMA_METADATA_OWNERS = {}
 _OLLAMA_METADATA_IN_FLIGHT_LOCK = threading.Lock()
 
 
@@ -250,25 +251,37 @@ def _run_with_metadata_deadline(callback, timeout=None, *, endpoint_key=None):
     settles. At most one unresolved worker per endpoint is allowed so repeated
     title attempts cannot accumulate them; once it settles a retry may start.
     """
-    def release_endpoint():
-        if endpoint_key is not None:
-            with _OLLAMA_METADATA_IN_FLIGHT_LOCK:
-                _OLLAMA_METADATA_IN_FLIGHT.discard(endpoint_key)
+    owner_token = object()
+
+    def claim_endpoint_locked():
+        if endpoint_key in _OLLAMA_METADATA_IN_FLIGHT:
+            raise _OllamaMetadataContention(
+                _OLLAMA_METADATA_CONTENTION_MESSAGE
+            )
+        _OLLAMA_METADATA_OWNERS[endpoint_key] = owner_token
+        _OLLAMA_METADATA_IN_FLIGHT.add(endpoint_key)
+
+    def release_owned_endpoint_locked():
+        if (
+            endpoint_key is not None
+            and _OLLAMA_METADATA_OWNERS.get(endpoint_key) is owner_token
+        ):
+            _OLLAMA_METADATA_IN_FLIGHT.discard(endpoint_key)
+            _OLLAMA_METADATA_OWNERS.pop(endpoint_key, None)
 
     if timeout is None:
-        if endpoint_key is not None:
-            with _OLLAMA_METADATA_IN_FLIGHT_LOCK:
-                if endpoint_key in _OLLAMA_METADATA_IN_FLIGHT:
-                    raise _OllamaMetadataContention(
-                        _OLLAMA_METADATA_CONTENTION_MESSAGE
-                    )
-                _OLLAMA_METADATA_IN_FLIGHT.add(endpoint_key)
+        if endpoint_key is None:
+            return callback()
         try:
+            with _OLLAMA_METADATA_IN_FLIGHT_LOCK:
+                claim_endpoint_locked()
             return callback()
         finally:
-            release_endpoint()
+            with _OLLAMA_METADATA_IN_FLIGHT_LOCK:
+                release_owned_endpoint_locked()
 
     result = {}
+    state = {"registered": False, "active": False, "cancelled": False}
     # Keep the done event on the module attribute tests can observe; the
     # startup gate is an internal lifecycle primitive and must not be swapped
     # for a completion observer.
@@ -282,14 +295,19 @@ def _run_with_metadata_deadline(callback, timeout=None, *, endpoint_key=None):
         # start() raises after the OS created it must not run callback work
         # after the caller has already moved on.
         proceed.wait()
-        if cancelled.is_set():
-            return
+        with _OLLAMA_METADATA_IN_FLIGHT_LOCK:
+            if state["cancelled"]:
+                return
+            state["active"] = True
         try:
             result["value"] = callback()
         except BaseException as exc:
             result["error"] = exc
         finally:
-            release_endpoint()
+            with _OLLAMA_METADATA_IN_FLIGHT_LOCK:
+                state["active"] = False
+                state["registered"] = False
+                release_owned_endpoint_locked()
             done.set()
 
     def start_worker():
@@ -297,33 +315,39 @@ def _run_with_metadata_deadline(callback, timeout=None, *, endpoint_key=None):
         worker.start()
 
     try:
-        if endpoint_key is not None:
-            with _OLLAMA_METADATA_IN_FLIGHT_LOCK:
+        with _OLLAMA_METADATA_IN_FLIGHT_LOCK:
+            if endpoint_key is not None:
                 if endpoint_key in _OLLAMA_METADATA_IN_FLIGHT:
                     raise _OllamaMetadataContention(
                         _OLLAMA_METADATA_CONTENTION_MESSAGE
                     )
-                start_worker()
-                # Record ownership only after the thread has actually started.
-                # If Thread construction or start fails, including an
-                # interrupted start after the OS thread was created, leaving no
-                # reservation lets a retry proceed while the cancelled worker
-                # exits without running callback.
-                _OLLAMA_METADATA_IN_FLIGHT.add(endpoint_key)
-        else:
             start_worker()
+            if endpoint_key is not None:
+                # Record ownership before mutating the shared sets: if an
+                # interrupt lands during registration, cleanup still knows
+                # whether this invocation owns the reservation.
+                state["registered"] = True
+                _OLLAMA_METADATA_OWNERS[endpoint_key] = owner_token
+                _OLLAMA_METADATA_IN_FLIGHT.add(endpoint_key)
+        proceed.set()
+        if not done.wait(timeout):
+            raise requests.Timeout(
+                f"Ollama metadata request exceeded {timeout} seconds"
+            )
+        if "error" in result:
+            raise result["error"]
+        return result["value"]
     except BaseException:
-        cancelled.set()
+        # Cancel an un-handed-off worker and release only its own reservation.
+        # If the worker is already active, its callback owns the reservation
+        # until its finally block settles the endpoint.
+        with _OLLAMA_METADATA_IN_FLIGHT_LOCK:
+            state["cancelled"] = True
+            if not state["active"] and state["registered"]:
+                state["registered"] = False
+                release_owned_endpoint_locked()
         proceed.set()
         raise
-    proceed.set()
-    if not done.wait(timeout):
-        raise requests.Timeout(
-            f"Ollama metadata request exceeded {timeout} seconds"
-        )
-    if "error" in result:
-        raise result["error"]
-    return result["value"]
 
 class SuppressDebugFilter(logging.Filter):
     def filter(self, record):

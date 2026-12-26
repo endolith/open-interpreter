@@ -2786,6 +2786,59 @@ def test_metadata_deadline_cancels_worker_when_start_interrupts_after_launch():
     )
     assert endpoint not in llm_module._OLLAMA_METADATA_IN_FLIGHT
 
+def test_metadata_deadline_releases_registration_when_handoff_interrupts():
+    """Interrupting proceed.set() cancels the worker without leaking its endpoint."""
+    import threading
+    import time
+
+    from interpreter.core.llm import llm as llm_module
+
+    endpoint = "http://interrupted-handoff:11434"
+    callbacks = []
+
+    class InterruptingEvent:
+        def __init__(self):
+            self._event = threading.Event()
+            self._set_calls = 0
+
+        def wait(self, timeout=None):
+            return self._event.wait(timeout)
+
+        def is_set(self):
+            return self._event.is_set()
+
+        def set(self):
+            self._set_calls += 1
+            if self._set_calls == 1:
+                raise KeyboardInterrupt("handoff interrupted")
+            self._event.set()
+
+    events = []
+
+    def make_event():
+        event = InterruptingEvent() if not events else threading.Event()
+        events.append(event)
+        return event
+
+    with mock.patch.object(llm_module, "_MetadataEvent", make_event):
+        with pytest.raises(KeyboardInterrupt, match="handoff interrupted"):
+            llm_module._run_with_metadata_deadline(
+                lambda: callbacks.append("called"), timeout=1, endpoint_key=endpoint
+            )
+
+    deadline = time.monotonic() + 2
+    while endpoint in llm_module._OLLAMA_METADATA_IN_FLIGHT and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert callbacks == []
+    assert endpoint not in llm_module._OLLAMA_METADATA_IN_FLIGHT
+    assert (
+        llm_module._run_with_metadata_deadline(
+            lambda: "retry", timeout=1, endpoint_key=endpoint
+        )
+        == "retry"
+    )
+
+
 def test_metadata_deadline_rejects_overlapping_endpoint_work():
     """A second metadata request for an endpoint with unresolved work times out."""
     from interpreter.core.llm import llm as llm_module
