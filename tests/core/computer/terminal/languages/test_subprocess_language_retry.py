@@ -652,19 +652,12 @@ def test_windows_full_pipe_error_reverts_echo_filter_only_once(monkeypatch):
             raise outcome
         return outcome
 
-    monkeypatch.setattr(subprocess_language.os, "name", "nt")
-    monkeypatch.setattr(subprocess_language.os, "dup", lambda fd: 99)
-    monkeypatch.setattr(subprocess_language.os, "close", lambda fd: None)
-    monkeypatch.setattr(
-        subprocess_language.os, "get_blocking", lambda fd: True, raising=False
-    )
-    monkeypatch.setattr(
-        subprocess_language.os,
-        "set_blocking",
-        lambda fd, blocking: None,
-        raising=False,
-    )
-    monkeypatch.setattr(subprocess_language.os, "write", write)
+    subprocess_language, proxy = _use_os_proxy(monkeypatch, name="nt")
+    proxy.dup = lambda fd: 99
+    proxy.close = lambda fd: None
+    proxy.get_blocking = lambda fd: True
+    proxy.set_blocking = lambda fd, blocking: None
+    proxy.write = write
     monkeypatch.setattr(lang, "_wait_writable", lambda fd, timeout: waits.append(fd))
     assert lang._write_submission(
         "echo hi",
@@ -1014,6 +1007,32 @@ def test_write_submission_returns_false_when_admission_revokes_midwrite(monkeypa
 
     monkeypatch.setattr(subprocess_language.os, "write", partial_write)
     assert lang._write_submission("abc", Admission()) is False
+
+
+def test_stream_processed_code_reports_unavailable_windows_nonblocking_pipes(
+    monkeypatch,
+):
+    """Windows Python 3.11 reports unsupported nonblocking pipes instead of a silent no-op."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    subprocess_language, proxy = _use_os_proxy(monkeypatch, name="nt")
+    monkeypatch.delattr(proxy, "set_blocking")
+    lang = _language()
+    stdin = _Stdin()
+    lang.process = SimpleNamespace(stdin=stdin)
+
+    class Admission:
+        def _is_current_locked(self):
+            return True
+
+        def is_current(self):
+            return True
+
+    chunks = list(lang._stream_processed_code("echo hi", Admission()))
+    assert len(chunks) == 1
+    assert chunks[0]["type"] == "console"
+    assert "Python 3.12" in chunks[0]["content"]
+    assert stdin.writes == []
 
 
 def test_wait_writable_uses_select_without_poll(monkeypatch):

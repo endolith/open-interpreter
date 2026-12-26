@@ -513,6 +513,26 @@ class SubprocessLanguage(BaseLanguage):
                             revert_echo_filter if echoed_line_count else None
                         ),
                     ):
+                        is_current = getattr(admission, "is_current", None)
+                        if callable(is_current) and is_current():
+                            if os.name == "nt" and not hasattr(
+                                os, "set_blocking"
+                            ):
+                                detail = (
+                                    "Windows Python 3.11 does not support "
+                                    "non-blocking pipe writes; use Python 3.12 "
+                                    "or newer for cancellable stdin submission."
+                                )
+                            else:
+                                detail = (
+                                    "stdin could not be prepared for a "
+                                    "cancellable write."
+                                )
+                            yield {
+                                "type": "console",
+                                "format": "output",
+                                "content": f"Could not submit code: {detail}",
+                            }
                         return
                 break
             except Exception:
