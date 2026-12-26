@@ -885,6 +885,10 @@ def test_save_message_ignores_temp_unlink_failure_after_replace_error(tmp_path):
 
     assert not path.exists()
     assert list(tmp_path.glob("*.reserve")) == []
+    assert any(
+        "Could not remove temporary export file" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
 
 
 def test_save_message_releases_reservation_if_content_read_is_interrupted(tmp_path):
@@ -1037,6 +1041,72 @@ def test_save_message_refuses_read_only_destination(tmp_path):
         assert list(tmp_path.glob(".tmp-*")) == []
     finally:
         path.chmod(0o644)
+
+
+def test_save_message_refuses_windows_read_only_destination(tmp_path, monkeypatch):
+    """Windows read-only targets are refused before any staged write."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    path = tmp_path / "readonly.json"
+    path.write_text("old", encoding="utf-8")
+    path.chmod(0o444)
+    replace = mock.Mock()
+
+    class WindowsOS:
+        name = "nt"
+
+        def __getattr__(self, name):
+            if name == "replace":
+                return replace
+            return getattr(os, name)
+
+    try:
+        monkeypatch.setattr(magic_commands, "os", WindowsOS())
+        magic_commands.handle_save_message(interpreter, str(path))
+        replace.assert_not_called()
+        assert path.read_text(encoding="utf-8") == "old"
+        assert any(
+            "read-only" in call.args[0]
+            for call in interpreter.display_message.call_args_list
+        )
+    finally:
+        path.chmod(0o644)
+
+
+def test_save_message_clears_windows_read_only_temp_before_cleanup(tmp_path, monkeypatch):
+    """Failed replacement clears the read-only bit before deleting the staged file."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    path = tmp_path / "export.json"
+    path.write_text("old", encoding="utf-8")
+    real_os_name = os.name
+    real_unlink = os.unlink
+
+    def fail_after_making_temp_read_only(source, destination):
+        os.chmod(source, 0o444)
+        os.name = "nt"
+        raise OSError("replace failed")
+
+    def windows_unlink(target, *args, **kwargs):
+        if stat.S_IMODE(os.stat(target).st_mode) & stat.S_IWRITE == 0:
+            raise PermissionError("read-only temp")
+        return real_unlink(target, *args, **kwargs)
+
+    monkeypatch.setattr(magic_commands.os, "replace", fail_after_making_temp_read_only)
+    monkeypatch.setattr(magic_commands.os, "unlink", windows_unlink)
+    try:
+        with pytest.raises(OSError, match="replace failed"):
+            magic_commands.handle_save_message(interpreter, str(path))
+    finally:
+        os.name = real_os_name
+    assert list(tmp_path.glob(".tmp-*")) == []
+    assert path.read_text(encoding="utf-8") == "old"
+    assert not any(
+        "Could not remove temporary export file" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
 
 
 def test_save_message_aborts_when_acl_changes_after_copy(tmp_path):

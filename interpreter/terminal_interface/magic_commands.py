@@ -838,7 +838,12 @@ def handle_save_message(self, json_path):
                         )
                         return
                     existing_identity = (existing_stat.st_dev, existing_stat.st_ino)
-                    if os.name != "nt" and not os.access(export_path, os.W_OK):
+                    read_only = (
+                        not (existing_stat.st_mode & stat.S_IWRITE)
+                        if os.name == "nt"
+                        else not os.access(export_path, os.W_OK)
+                    )
+                    if read_only:
                         self.display_message(
                             "> Export target is read-only; not overwriting it."
                         )
@@ -961,10 +966,23 @@ def handle_save_message(self, json_path):
                     raise
         finally:
             if temp_path is not None and os.path.exists(temp_path):
+                cleanup_error = None
+                if os.name == "nt":
+                    try:
+                        temp_mode = os.stat(temp_path).st_mode
+                        if not temp_mode & stat.S_IWRITE:
+                            os.chmod(temp_path, stat.S_IMODE(temp_mode) | stat.S_IWRITE)
+                    except OSError as exc:
+                        cleanup_error = exc
                 try:
                     os.unlink(temp_path)
-                except OSError:
-                    pass
+                except OSError as exc:
+                    cleanup_error = cleanup_error or exc
+                if cleanup_error is not None:
+                    self.display_message(
+                        f"> Could not remove temporary export file {temp_path}: "
+                        f"{cleanup_error}"
+                    )
     finally:
         try:
             if reservation_path is not None:
