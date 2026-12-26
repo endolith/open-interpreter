@@ -1049,6 +1049,35 @@ def test_run_admission_guards_callbacks_until_active_dispatch():
     assert called == ["current", "active"]
 
 
+def test_active_run_admission_survives_parent_token_revocation_after_dispatch():
+    """A dispatched child can still cancel after its predecessor token is revoked."""
+    terminal = Terminal(computer=_bare_computer())
+    runtime = object()
+    token = object()
+    parent_token = object()
+    parent = _LaunchGuard(terminal, "x", runtime, parent_token)
+    admission = _RunAdmission(
+        terminal, "x", runtime, token, parent_guard=parent
+    )
+    terminal._pending_run_tokens["x"] = {
+        token: runtime,
+        parent_token: runtime,
+    }
+    terminal._active_languages["x"] = runtime
+
+    admission._activate_locked()
+    assert terminal._active_run_tokens["x"] is token
+    assert admission.is_current()
+
+    # Conversation replacement may revoke the predecessor after the child has
+    # already dispatched. Active cancellation must still target the child.
+    terminal._pending_run_tokens["x"].pop(parent_token, None)
+    assert not admission.is_current()
+    cancelled = []
+    assert admission.run_if_active(lambda: cancelled.append(True))
+    assert cancelled == [True]
+
+
 def test_run_admission_activation_preserves_waiting_launches_for_setup():
     """Setup dispatch keeps waiting blocks; user dispatch supersedes them."""
     terminal = Terminal(computer=_bare_computer())
