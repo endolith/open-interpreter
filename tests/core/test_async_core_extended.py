@@ -705,6 +705,48 @@ def test_detached_output_queue_shutdown_schedules_wait_closed_cleanup():
     asyncio.run(scenario())
 
 
+def test_detached_output_queue_real_janus_cleans_tasks_without_warnings():
+    """A real Janus reset drains notifier tasks with no pending-task warnings."""
+    import gc
+    import warnings
+    import weakref
+
+    import janus
+
+    import interpreter.core.async_core as async_core
+
+    async def scenario():
+        queue = janus.Queue()
+        parked = asyncio.create_task(queue.async_q.get())
+        await asyncio.sleep(0)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            AsyncInterpreter._close_detached_output_queue(queue)
+            assert await asyncio.wait_for(parked, 1) is async_core._OUTPUT_QUEUE_RESET
+            for _ in range(20):
+                if (
+                    not async_core._DETACHED_QUEUE_CLEANUP_TASKS
+                    and not list(getattr(queue, "_pending", ()))
+                ):
+                    break
+                await asyncio.sleep(0)
+            assert async_core._DETACHED_QUEUE_CLEANUP_TASKS == set()
+            assert not list(getattr(queue, "_pending", ()))
+            assert queue.closed is True
+            queue_ref = weakref.ref(queue)
+            del queue
+            gc.collect()
+            await asyncio.sleep(0)
+            assert queue_ref() is None
+        messages = [str(warning.message).lower() for warning in caught]
+        assert not any(
+            "pending" in message or "destroyed" in message or "never awaited" in message
+            for message in messages
+        )
+
+    asyncio.run(scenario())
+
+
 def test_overlapping_resets_close_their_own_detached_output_queues():
     """Concurrent resets keep per-call detached queues instead of sharing one slot."""
     import janus
