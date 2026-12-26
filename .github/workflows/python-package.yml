@@ -183,6 +183,26 @@ jobs:
           path: coverage.xml
           if-no-files-found: error
 
+  test-windows-python311:
+    name: Windows Python 3.11 submission compatibility
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
+        with:
+          enable-cache: true
+          cache-dependency-glob: pyproject.toml
+      - name: Verify Windows Python 3.11 diagnostic
+        shell: bash
+        run: |
+          uv pip install --system -e ".[server,dev]"
+          pytest tests/core/computer/terminal/languages/test_subprocess_language_retry.py -q -rs \
+            -k "without_set_blocking"
+
   test-macos:
     name: macOS
     # As above for macOS; darwin_ci marks the AppleScript and platform-specific

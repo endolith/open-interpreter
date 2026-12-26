@@ -13,6 +13,7 @@ which is why it had no test.
 import errno
 import os
 import queue
+import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -1007,6 +1008,36 @@ def test_write_submission_returns_false_when_admission_revokes_midwrite(monkeypa
 
     monkeypatch.setattr(subprocess_language.os, "write", partial_write)
     assert lang._write_submission("abc", Admission()) is False
+
+
+@pytest.mark.windows_ci
+@pytest.mark.skipif(
+    not (sys.platform == "win32" and not hasattr(os, "set_blocking")),
+    reason="requires Windows Python without os.set_blocking (Python 3.11)",
+)
+def test_real_windows_python_without_set_blocking_reports_diagnostic():
+    """A real Windows Python 3.11 terminal submission reports unsupported pipes."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    class Stdin:
+        encoding = "utf-8"
+        errors = "strict"
+
+        def fileno(self):
+            raise AssertionError("descriptor should not be touched without set_blocking")
+
+    class Admission:
+        def _is_current_locked(self):
+            return True
+
+        def is_current(self):
+            return True
+
+    lang = subprocess_language.SubprocessLanguage()
+    lang.process = SimpleNamespace(stdin=Stdin())
+    chunks = list(lang._stream_processed_code("print('x')", Admission()))
+    assert len(chunks) == 1
+    assert "Python 3.12" in chunks[0]["content"]
 
 
 def test_stream_processed_code_reports_unavailable_windows_nonblocking_pipes(
