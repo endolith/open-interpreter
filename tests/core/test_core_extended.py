@@ -817,3 +817,40 @@ def test_wait_restores_claimed_outcomes_when_final_lock_is_interrupted():
 
     assert list(oi._pending_chat_accepted_outcomes) == [done]
     assert oi.wait() == reply
+
+
+
+def test_wait_keeps_joined_worker_outcome_when_transfer_is_interrupted():
+    """A joined worker outcome survives an interrupt while removing its stored stores."""
+    from collections import deque
+
+    oi = OpenInterpreter(conversation_history=False, offline=True)
+    oi.responding = False
+    reply = [{"role": "assistant", "type": "message", "content": "joined"}]
+
+    class InterruptingDeque(deque):
+        def __iter__(self):
+            if getattr(self, "interrupt_next", False):
+                self.interrupt_next = False
+                raise KeyboardInterrupt
+            return super().__iter__()
+
+    class Worker:
+        def join(self):
+            oi._pending_chat_accepted_outcomes.interrupt_next = True
+
+    pending = {
+        "sequence": 1,
+        "accepted": True,
+        "thread": Worker(),
+        "record": {"result": reply},
+    }
+    oi._pending_chat_sequence = 1
+    oi._pending_chat_workers = [pending]
+    with mock.patch("interpreter.core.core.deque", InterruptingDeque):
+        with pytest.raises(KeyboardInterrupt):
+            oi.wait()
+
+        assert oi._pending_chat_workers == []
+        assert pending in list(oi._pending_chat_accepted_outcomes)
+        assert oi.wait() == reply

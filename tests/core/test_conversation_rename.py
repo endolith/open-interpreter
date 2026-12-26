@@ -5371,6 +5371,13 @@ def test_deferred_flush_discards_untraversable_and_symlink_destinations(tmp_path
     target = tmp_path / "target.json"
     target.write_text(json.dumps([]), encoding="utf-8")
     link = tmp_path / "link.json"
+    probe = tmp_path / "probe-link.json"
+    try:
+        probe.symlink_to(target)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"symlinks unavailable on this platform: {exc}")
+    else:
+        probe.unlink()
     link.symlink_to(target)
     oi.conversation_filename = link.name
     key = _queue_deferred_save(oi, link)
@@ -5944,10 +5951,14 @@ def test_deferred_flush_reports_lost_reservation_and_legacy_release(tmp_path):
         oi._flush_deferred_conversation_save(
             key, reservation_released=True, released_path=str(path)
         )
-    assert key not in oi._deferred_conversation_saves
+    assert key in oi._deferred_conversation_saves
     assert any(
         "another writer" in call.args[0] for call in oi.display_message.call_args_list
     )
+    # Once the competing writer releases, a later replay delivers the turn.
+    oi._flush_deferred_conversation_save(key)
+    assert key not in oi._deferred_conversation_saves
+    assert json.loads(path.read_text(encoding="utf-8")) == oi.messages
 
     oi.display_message = mock.Mock()
     key = _queue_deferred_save(oi, path)

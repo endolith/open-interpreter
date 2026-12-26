@@ -568,6 +568,13 @@ class OpenInterpreter:
                 in_flight_joined.append(entry)
             with self._pending_chat_lock:
                 joined_ids = {id(entry) for entry in in_flight_joined}
+                # Claim joined entries before removing their stored copies so
+                # an interrupt during the transfer can restore every outcome.
+                claimed_outcomes.extend(
+                    entry
+                    for entry in in_flight_joined
+                    if all(id(entry) != id(claimed) for claimed in claimed_outcomes)
+                )
                 self._pending_chat_workers = [
                     entry
                     for entry in self._pending_chat_workers
@@ -595,7 +602,7 @@ class OpenInterpreter:
                 completed_ids = {id(entry) for entry in claimed_outcomes}
                 claimed_outcomes.extend(
                     entry
-                    for entry in newly_completed + in_flight_joined
+                    for entry in newly_completed
                     if id(entry) not in completed_ids
                 )
                 # Update dedupe as entries are added so duplicates among the
@@ -1670,19 +1677,14 @@ class OpenInterpreter:
             return
         reservation_path = self._reserve_conversation_path(final_path)
         if reservation_path is None:
-            if not reservation_released:
-                # A local export still holds this path; its release will
-                # trigger another replay. Keep the snapshot queued.
-                return
-            # The reservation we released was immediately taken by a
-            # competing writer, whose own release cannot notify this
-            # instance. Report the unsaved turn rather than dropping it at
-            # session close.
-            self._discard_deferred_conversation_save(key)
-            self.display_message(
-                "> Could not save the latest conversation turn: the "
-                "conversation file is being saved by another writer."
-            )
+            # A local export or another writer holds this path. Keep the
+            # completed snapshot queued; the next release or save retries it
+            # instead of dropping the only copy of the turn.
+            if reservation_released:
+                self.display_message(
+                    "> Could not save the latest conversation turn yet: the "
+                    "conversation file is being saved by another writer."
+                )
             return
         reservation_content = self._reservation_content_after_acquire(
             reservation_path
