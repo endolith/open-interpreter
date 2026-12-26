@@ -281,7 +281,11 @@ def _run_with_metadata_deadline(callback, timeout=None, *, endpoint_key=None):
             done.set()
 
     worker = threading.Thread(target=target, daemon=True)
-    worker.start()
+    try:
+        worker.start()
+    except BaseException:
+        release_endpoint()
+        raise
     if not done.wait(timeout):
         raise requests.Timeout(
             f"Ollama metadata request exceeded {timeout} seconds"

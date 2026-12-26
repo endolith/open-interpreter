@@ -2669,6 +2669,40 @@ def test_auxiliary_title_excerpt_accepts_exact_full_prompt_budget():
     ) == []
 
 
+def test_metadata_deadline_releases_endpoint_when_worker_start_fails():
+    """A worker that cannot start must release the endpoint reservation for retry."""
+    from interpreter.core.llm import llm as llm_module
+
+    endpoint = "http://worker-start-failure:11434"
+    import threading
+
+    class FailingThread:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            raise RuntimeError("start failed")
+
+    with mock.patch.object(
+        llm_module,
+        "threading",
+        SimpleNamespace(Thread=FailingThread, Event=threading.Event),
+    ):
+        with pytest.raises(RuntimeError, match="start failed"):
+            llm_module._run_with_metadata_deadline(
+                lambda: "never", timeout=1, endpoint_key=endpoint
+            )
+
+    assert endpoint not in llm_module._OLLAMA_METADATA_IN_FLIGHT
+    assert (
+        llm_module._run_with_metadata_deadline(
+            lambda: "retry", timeout=1, endpoint_key=endpoint
+        )
+        == "retry"
+    )
+    assert endpoint not in llm_module._OLLAMA_METADATA_IN_FLIGHT
+
+
 def test_metadata_deadline_rejects_overlapping_endpoint_work():
     """A second metadata request for an endpoint with unresolved work times out."""
     from interpreter.core.llm import llm as llm_module
