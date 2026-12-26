@@ -1486,14 +1486,19 @@ class OpenInterpreter:
         """
         if not reservation_path or content is None:
             return False
-        if self._reservation_file_content(reservation_path) != content:
+        current_content = self._reservation_file_content(reservation_path)
+        if current_content == content:
+            error = self._release_conversation_reservation(reservation_path)
+            if error is not None:
+                logger.warning(
+                    "Conversation save left its reservation in place: %s", error
+                )
+                return False
+        elif current_content is not None or os.path.lexists(reservation_path):
             return False
-        error = self._release_conversation_reservation(reservation_path)
-        if error is not None:
-            logger.warning(
-                "Conversation save left its reservation in place: %s", error
-            )
-            return False
+        # A Ctrl-C can land after our unlink already succeeded. The path is
+        # gone in that case (possibly recreated as a successor's sentinel,
+        # which the checks above reject), so this cleanup is complete.
         if getattr(self, "_deferred_conversation_saves", None):
             released_path = getattr(reservation_path, "destination", None)
             self._flush_deferred_conversation_saves(

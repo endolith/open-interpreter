@@ -2169,6 +2169,46 @@ def test_save_message_retries_interrupted_reservation_release_once(tmp_path):
     assert list(tmp_path.glob("*.reserve")) == []
 
 
+def test_save_message_treats_release_interrupt_after_unlink_as_cleanup(tmp_path):
+    """Ctrl-C after the owned sentinel was unlinked still reports cleanup complete."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    interpreter._deferred_conversation_saves = {"pending": object()}
+    path = tmp_path / "export.json"
+    path.write_text("old", encoding="utf-8")
+    real_release = interpreter._release_owned_conversation_reservation
+    attempts = []
+
+    def unlink_then_interrupt(reservation, content):
+        attempts.append((reservation, content))
+        result = real_release(reservation, content)
+        if len(attempts) == 1:
+            raise KeyboardInterrupt
+        return result
+
+    with mock.patch.object(
+        interpreter,
+        "_flush_deferred_conversation_saves",
+        return_value=None,
+    ) as flush, mock.patch.object(
+        interpreter,
+        "_release_owned_conversation_reservation",
+        side_effect=unlink_then_interrupt,
+    ):
+        with pytest.raises(KeyboardInterrupt):
+            magic_commands.handle_save_message(interpreter, str(path))
+
+    assert len(attempts) == 2
+    assert json.loads(path.read_text(encoding="utf-8")) == interpreter.messages
+    assert list(tmp_path.glob("*.reserve")) == []
+    assert flush.call_count >= 1
+    assert not any(
+        "cleanup is unresolved" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
+
+
 def test_save_message_adopts_export_identity_through_case_insensitive_alias(tmp_path):
     """An export spelled differently adopts when the active name resolves its new inode."""
     name = "Chat__January_01_2025_12-00-00.json"
