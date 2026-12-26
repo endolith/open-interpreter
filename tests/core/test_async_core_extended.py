@@ -388,6 +388,26 @@ def test_stale_respond_worker_preserves_successor_state():
     ] == [cancelled_message, complete_message]
 
 
+def test_keyboard_interrupt_during_respond_releases_owned_iterator():
+    """Ctrl-C from a provider iterator clears only that worker's response state."""
+    async_i = AsyncInterpreter(offline=True)
+    async_i.output_queue = mock.MagicMock()
+    async_i.auto_run = False
+
+    class InterruptingStream:
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            raise KeyboardInterrupt
+
+    async_i._respond_and_store = lambda *_args, **_kwargs: InterruptingStream()
+    with pytest.raises(KeyboardInterrupt):
+        async_i.respond()
+    assert async_i._respond_iterator is None
+    assert async_i._respond_iterator_owner is None
+
+
 def test_reset_rotates_queue_when_a_worker_is_cancelled():
     """A cancelled worker settles into its old queue, not the successor's."""
     async_i = AsyncInterpreter(offline=True)

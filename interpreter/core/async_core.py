@@ -530,6 +530,14 @@ class AsyncInterpreter(OpenInterpreter):
                     except StopIteration:
                         self._reset_respond_iterator(worker)
                         break
+                    except BaseException:
+                        # Ctrl-C can escape next() without entering the
+                        # Exception handler below. Release only this worker's
+                        # iterator/approval so a successor keeps its own.
+                        with conversation_lock or contextlib.nullcontext():
+                            self._cancel_pending_approval(worker)
+                            self._reset_respond_iterator(worker)
+                        raise
 
                     if not stream_is_current():
                         self._cancel_pending_approval(worker)
