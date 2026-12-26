@@ -6323,3 +6323,63 @@ def test_manual_rename_rekeys_deferred_snapshot_to_new_path(
     assert json.loads(new_path.read_text(encoding="utf-8")) == messages
     old_key = oi._deferred_conversation_save_key(str(old_path))
     assert old_key not in oi._deferred_conversation_saves
+
+
+def test_rename_deferred_migration_survives_interrupt_after_install(tmp_path):
+    """A migration stopped before popping the source leaves both replayable."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    old_path = str(tmp_path / "old.json")
+    new_path = str(tmp_path / "new.json")
+    messages = [{"role": "user", "type": "message", "content": "latest"}]
+    lifecycle = getattr(oi, "_conversation_lifecycle", None)
+    old_key = oi._deferred_conversation_save_key(old_path)
+    oi._queue_deferred_conversation_save(
+        old_path, "old.json", messages, completed=True, lifecycle=lifecycle
+    )
+
+    class InterruptingPopDict(dict):
+        fail = True
+
+        def pop(self, key, default=None):
+            if self.fail:
+                self.fail = False
+                raise KeyboardInterrupt
+            return super().pop(key, default)
+
+    pending = InterruptingPopDict(oi._deferred_conversation_saves)
+    oi._deferred_conversation_saves = pending
+    with pytest.raises(KeyboardInterrupt):
+        oi._migrate_deferred_conversation_save(
+            old_path, new_path, "new.json"
+        )
+    new_key = oi._deferred_conversation_save_key(new_path)
+    assert old_key in pending
+    assert new_key in pending
+    oi._migrate_deferred_conversation_save(
+        old_path, new_path, "new.json"
+    )
+    assert old_key not in pending
+    assert new_key in pending
+
+
+def test_conversation_title_filename_uses_destination_directory_budget(tmp_path):
+    """A nested rename trims to its destination directory's NAME_MAX."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    nested = tmp_path / "nested"
+    nested.mkdir()
+    date_segment = "September_30_2026_23-59-59"
+    with mock.patch.object(
+        oi,
+        "_filename_byte_budget_for_directory",
+        side_effect=lambda directory: 48
+        if os.path.realpath(directory) == os.path.realpath(nested)
+        else 255,
+    ):
+        filename = oi._conversation_title_filename(
+            "A very long title " * 10,
+            date_segment,
+            directory=str(nested),
+        )
+    assert filename is not None
+    assert len((filename + ".reserve").encode("utf-8")) <= 48

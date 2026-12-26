@@ -68,18 +68,18 @@ def _preserve_staged_ownership(existing_stat, temp_path):
     writer. Masking mode bits narrows access but still transfers ownership,
     so try to keep both POSIX ids and refuse publication when that fails.
     """
+    temp_stat = os.stat(temp_path)
     if os.name == "nt":
-        return
+        return temp_stat
     existing_uid = getattr(existing_stat, "st_uid", None)
     existing_gid = getattr(existing_stat, "st_gid", None)
     if existing_uid is None or existing_gid is None:
-        return
-    temp_stat = os.stat(temp_path)
+        return temp_stat
     if (
         getattr(temp_stat, "st_uid", None) == existing_uid
         and getattr(temp_stat, "st_gid", None) == existing_gid
     ):
-        return
+        return temp_stat
     chown = getattr(os, "chown", None)
     if chown is None:
         raise OSError(
@@ -108,6 +108,7 @@ def _preserve_staged_ownership(existing_stat, temp_path):
             "did not preserve its ownership",
             temp_path,
         )
+    return preserved_stat
 
 
 def _copy_export_acl(existing_path, temp_path):
@@ -746,7 +747,9 @@ def handle_save_message(self, json_path):
                         existing_security_snapshot = _export_security_snapshot(
                             export_path
                         )
-                        _preserve_staged_ownership(existing_stat, temp_path)
+                        temp_stat = _preserve_staged_ownership(
+                            existing_stat, temp_path
+                        )
                         existing_acl_names = _export_acl_names(export_path)
                         if not existing_acl_names:
                             _remove_export_acl(temp_path)

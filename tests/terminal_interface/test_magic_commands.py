@@ -2469,3 +2469,51 @@ def test_copy_macos_export_acl_verifies_ignored_delete_left_no_acl(monkeypatch):
     with pytest.raises(OSError, match="Inherited macOS export ACL remains"):
         magic_commands._copy_macos_export_acl("existing.json", "staged.json")
     libc.acl_free.assert_called_once_with(123)
+
+
+def test_save_message_uses_refreshed_owner_stat_for_replacement_mode(tmp_path):
+    """Restoring ownership refreshes the stat before choosing permissions."""
+    if os.name == "nt":
+        pytest.skip("POSIX ownership applies on Unix hosts")
+    from types import SimpleNamespace
+
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    path = tmp_path / "export.json"
+    path.write_text("old", encoding="utf-8")
+    os.chmod(path, 0o660)
+    existing = os.stat(path)
+    real_stat = magic_commands.os.stat
+    state = {
+        "uid": existing.st_uid + 1,
+        "gid": existing.st_gid + 1,
+    }
+
+    def fake_chown(target, uid, gid):
+        state["uid"] = uid
+        state["gid"] = gid
+
+    def fake_stat(target, *args, **kwargs):
+        info = real_stat(target, *args, **kwargs)
+        if os.path.basename(str(target)).startswith(".tmp-"):
+            return SimpleNamespace(
+                st_mode=info.st_mode,
+                st_uid=state["uid"],
+                st_gid=state["gid"],
+                st_dev=info.st_dev,
+                st_ino=info.st_ino,
+            )
+        return info
+
+    with mock.patch.object(
+        magic_commands.os, "stat", side_effect=fake_stat
+    ), mock.patch.object(
+        magic_commands.os, "chown", side_effect=fake_chown
+    ):
+        magic_commands.handle_save_message(interpreter, str(path))
+    assert stat.S_IMODE(os.stat(path).st_mode) == 0o660
+    assert not any(
+        "not overwriting" in call.args[0] or "could not be preserved" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )

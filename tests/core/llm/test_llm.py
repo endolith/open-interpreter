@@ -2714,6 +2714,9 @@ def test_auxiliary_context_falls_back_to_plain_text_contextvar():
 
     with mock.patch(
         "interpreter.core.llm.llm.run_text_llm", side_effect=capture_text
+    ), mock.patch(
+        "interpreter.core.llm.llm.tt.trim",
+        side_effect=lambda msgs, **kwargs: msgs,
     ):
         with llm_module._plain_text_request_context():
             assert list(llm._run_with_auxiliary_context(messages, None)) == []

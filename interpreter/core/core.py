@@ -109,7 +109,7 @@ def _preserve_conversation_permissions(
     mode-only chmod failures remain tolerated on filesystems without POSIX
     permission bits.
     """
-    _preserve_staged_ownership(existing_stat, temp_path)
+    replacement_stat = _preserve_staged_ownership(existing_stat, temp_path)
     if _export_acl_names(existing_path):
         _copy_export_acl(existing_path, temp_path)
     else:
@@ -997,7 +997,9 @@ class OpenInterpreter:
             return None
         return date_segment
 
-    def _conversation_title_filename(self, slug, date_segment, collision_index=0):
+    def _conversation_title_filename(
+        self, slug, date_segment, collision_index=0, *, directory=None
+    ):
         """Build a title's JSON filename, trimmed to fit the filesystem.
 
         The slug is the only part of a conversation filename that varies, so
@@ -1005,15 +1007,19 @@ class OpenInterpreter:
         `.reserve` sentinel created beside the JSON would push the name past
         the per-component limit. Trimming by UTF-8 length rather than by
         character count is what keeps a CJK title from failing with
-        `ENAMETOOLONG` although its character count looks short.
+        `ENAMETOOLONG` although its character count looks short. A rename
+        passes the source directory so a nested transcript follows that
+        directory's limit rather than the history root's.
         """
         collision_suffix = "" if collision_index == 0 else f"_{collision_index}"
         fixed = f"__{date_segment}{collision_suffix}.json"
-        available = (
-            self._conversation_filename_byte_budget()
-            - len(fixed.encode("utf-8"))
-            - len(".reserve")
-        )
+        if directory is None:
+            name_max = self._conversation_filename_byte_budget()
+        else:
+            name_max = self._conversation_filename_budget_for_path(
+                os.path.join(directory, "conversation.json")
+            )
+        available = name_max - len(fixed.encode("utf-8")) - len(".reserve")
         encoded = slug.encode("utf-8")
         if len(encoded) > available:
             slug = encoded[: max(available, 0)].decode("utf-8", "ignore")
@@ -1584,7 +1590,7 @@ class OpenInterpreter:
         if not pending:
             return
         old_key = self._deferred_conversation_save_key(old_path)
-        item = pending.pop(old_key, None)
+        item = pending.get(old_key)
         if item is None:
             return
         path, filename, messages, completed, lifecycle, generation = item
@@ -1597,6 +1603,10 @@ class OpenInterpreter:
             lifecycle,
             self._conversation_save_generation(new_key),
         )
+        # Install the destination copy before removing the old key: an
+        # interrupt between these dict operations must leave a retryable
+        # snapshot rather than dropping the completed turn.
+        pending.pop(old_key, None)
 
     def _flush_deferred_conversation_saves(
         self, *, reservation_released=False, released_path=None
@@ -1976,7 +1986,9 @@ class OpenInterpreter:
         if date_segment is None:
             date_segment = datetime.now().strftime("%B_%d_%Y_%H-%M-%S")
 
-        new_filename = self._conversation_title_filename(slug, date_segment)
+        new_filename = self._conversation_title_filename(
+            slug, date_segment, directory=source_directory
+        )
         if new_filename is None:
             self.display_message(
                 "> Could not derive a valid filename from that title within the filesystem component limit."

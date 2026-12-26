@@ -12,6 +12,14 @@ from interpreter.core.computer.terminal.languages.java import (
 _VALID_CLASS = "class Hello { public static void main(String[] args) {} }"
 
 
+def _argfile_option(path, *, nested=False):
+    """Quote a generated @argfile path for the matching Java parser."""
+    value = str(path)
+    if nested:
+        value = value.replace("\\", "\\\\").replace('"', '\\"')
+    return f'@"{value}"'
+
+
 def test_preprocess_java_adds_markers():
     """preprocess_java() injects active-line and end-of-execution markers into Java code."""
     code = preprocess_java("System.out.println(1);")
@@ -441,21 +449,28 @@ def test_effective_launcher_classpath_expands_argument_files_in_order(
     first = tmp_path / "first.args"
     first.write_text("# leading comment\n-cp from-file.jar\n", encoding="utf-8")
     second = tmp_path / "second.args"
-    second.write_text(f'@{first}\n-cp "last path.jar"\n', encoding="utf-8")
+    second.write_text(
+        f'{_argfile_option(first, nested=True)}\n-cp "last path.jar"\n',
+        encoding="utf-8",
+    )
     monkeypatch.setenv("CLASSPATH", "fallback.jar")
-    monkeypatch.setenv("JDK_JAVA_OPTIONS", f"@{second}")
+    monkeypatch.setenv("JDK_JAVA_OPTIONS", _argfile_option(second))
     assert _effective_launcher_classpath() == "last path.jar"
 
-    monkeypatch.setenv("JDK_JAVA_OPTIONS", f'-cp direct.jar @{first}')
+    monkeypatch.setenv(
+        "JDK_JAVA_OPTIONS", f"-cp direct.jar {_argfile_option(first)}"
+    )
     assert _effective_launcher_classpath() == "from-file.jar"
 
     # Missing or unreadable argument files remain literal options rather than
     # dropping the fallback classpath.
-    monkeypatch.setenv("JDK_JAVA_OPTIONS", f"@{tmp_path / 'missing.args'}")
+    monkeypatch.setenv(
+        "JDK_JAVA_OPTIONS", _argfile_option(tmp_path / "missing.args")
+    )
     assert _effective_launcher_classpath() == "fallback.jar"
 
 
-def test_java_argument_files_decode_quoted_escapes_only(tmp_path):
+def test_java_argument_files_decode_quoted_escapes_only(tmp_path, monkeypatch):
     """@argfiles decode quoted backslash escapes; JDK_JAVA_OPTIONS keeps them literal."""
     from interpreter.core.computer.terminal.languages.java import (
         _split_java_options,
@@ -463,9 +478,9 @@ def test_java_argument_files_decode_quoted_escapes_only(tmp_path):
 
     assert _split_java_options(r'-cp "lib\\dir"', argfile=True) == [
         "-cp",
-        "lib\\dir".replace("\\\\", "\\"),
+        r"lib\dir",
     ]
-    assert _split_java_options("-Dfoo=\"a\\nb\"", argfile=True) == [
+    assert _split_java_options('-Dfoo="a\\nb"', argfile=True) == [
         "-Dfoo=a\nb"
     ]
     assert _split_java_options(r'-cp "lib\\dir"', argfile=False) == [
@@ -474,13 +489,6 @@ def test_java_argument_files_decode_quoted_escapes_only(tmp_path):
     ]
     argfile = tmp_path / "options.args"
     argfile.write_text(r'-cp "C:\\Program Files\\Lib"' + "\n", encoding="utf-8")
-    import os
-    from unittest import mock
-    from interpreter.core.computer.terminal.languages.java import (
-        _effective_launcher_classpath,
-    )
-
-    with mock.patch.dict(os.environ, {"CLASSPATH": ""}, clear=False):
-        os.environ.pop("CLASSPATH", None)
-        os.environ["JDK_JAVA_OPTIONS"] = f"@{argfile}"
-        assert _effective_launcher_classpath() == r"C:\Program Files\Lib"
+    monkeypatch.delenv("CLASSPATH", raising=False)
+    monkeypatch.setenv("JDK_JAVA_OPTIONS", _argfile_option(argfile))
+    assert _effective_launcher_classpath() == r"C:\Program Files\Lib"
