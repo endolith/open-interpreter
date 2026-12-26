@@ -61,27 +61,31 @@ class ResponseWriteTracker:
 
     def commit_request(self):
         """Keep writes from a completed provider request out of later rollback."""
-        self.created.clear()
-        self._operations.clear()
-        self._originals.clear()
-        self._original_ids.clear()
+        with _RESPONSE_WRITE_TRACKERS_LOCK:
+            self.created.clear()
+            self._operations.clear()
+            self._originals.clear()
+            self._original_ids.clear()
 
     def _created_by_this_request(self, message):
-        return self.created.get(id(message)) is message
+        with _RESPONSE_WRITE_TRACKERS_LOCK:
+            return self.created.get(id(message)) is message
 
     def message_created(self, message):
-        self.created[id(message)] = message
+        with _RESPONSE_WRITE_TRACKERS_LOCK:
+            self.created[id(message)] = message
 
     def message_modified(self, message):
         """Legacy shallow snapshot hook for callers that mutate without deltas."""
-        message_id = id(message)
-        if (
-            self._created_by_this_request(message)
-            or self._original_ids.get(message_id) is message
-        ):
-            return
-        self._original_ids[message_id] = message
-        self._originals.append((message, dict(message) if isinstance(message, dict) else message))
+        with _RESPONSE_WRITE_TRACKERS_LOCK:
+            message_id = id(message)
+            if (
+                self._created_by_this_request(message)
+                or self._original_ids.get(message_id) is message
+            ):
+                return
+            self._original_ids[message_id] = message
+            self._originals.append((message, dict(message) if isinstance(message, dict) else message))
 
     def message_appended(self, message, key, start, delta):
         """Record a suffix append from the current provider request."""

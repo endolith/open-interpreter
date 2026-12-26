@@ -2289,3 +2289,38 @@ def test_loop_compaction_preserves_transcript_identity_for_current_response():
     assert interpreter.messages is original_messages
     assert original_messages[-1]["content"] == "The task is complete"
     assert all(message["content"] != "Proceed." for message in original_messages)
+
+
+def test_response_write_tracker_commit_holds_tracker_lock():
+    """commit_request waits for the journal lock so undo cannot see half-cleared state."""
+    from interpreter.core import respond as respond_module
+
+    tracker = ResponseWriteTracker()
+    message = {"role": "assistant", "type": "message", "content": "partial"}
+    tracker.message_appended(message, "content", 0, "partial")
+    tracker.message_created(message)
+    observing_lock = ObservingRLock()
+    entered = threading.Event()
+    release = threading.Event()
+
+    def hold_lock():
+        with observing_lock:
+            entered.set()
+            release.wait(5)
+
+    holder = threading.Thread(target=hold_lock)
+    holder.start()
+    assert entered.wait(5)
+    with mock.patch.object(
+        respond_module, "_RESPONSE_WRITE_TRACKERS_LOCK", observing_lock
+    ):
+        committer = threading.Thread(target=tracker.commit_request)
+        committer.start()
+        try:
+            assert observing_lock.attempted.wait(5)
+        finally:
+            release.set()
+        committer.join(5)
+        holder.join(5)
+    assert tracker._operations == []
+    assert tracker.created == {}
