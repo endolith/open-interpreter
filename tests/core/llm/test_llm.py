@@ -767,6 +767,32 @@ def test_fixed_litellm_completions_retries_then_raises_first_error():
     assert completion.call_count == 4
 
 
+def test_fixed_litellm_completions_single_attempt_for_auxiliary_title():
+    """An auxiliary title request does not repeat a failed provider call."""
+    from interpreter.core.llm.llm import fixed_litellm_completions
+
+    seen = {}
+
+    def fail(**params):
+        seen.update(params)
+        raise RuntimeError("title failed")
+
+    with mock.patch(
+        "interpreter.core.llm.llm.litellm.completion", side_effect=fail
+    ) as completion:
+        with pytest.raises(RuntimeError, match="title failed"):
+            list(
+                fixed_litellm_completions(
+                    model="gpt-4o",
+                    messages=[],
+                    conversation_title_single_attempt=True,
+                )
+            )
+
+    assert completion.call_count == 1
+    assert "conversation_title_single_attempt" not in seen
+
+
 def test_fixed_litellm_completions_uses_dummy_key_on_auth_error():
     """A missing API key triggers one retry with a dummy key."""
     from interpreter.core.llm.llm import fixed_litellm_completions
@@ -1138,6 +1164,7 @@ def test_auxiliary_title_request_trims_unknown_model_without_hint():
     assert trim_calls[-1]["max_tokens"] == 8000 - 2048 - system_tokens
     assert captured["params"]["max_tokens"] == 2048
     assert captured["params"]["suppress_dummy_key_notice"] is True
+    assert captured["params"]["conversation_title_single_attempt"] is True
 
 
 def test_run_shows_python_hint_when_trim_unknown_model_not_terminal():
