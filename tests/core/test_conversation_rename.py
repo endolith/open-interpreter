@@ -6201,3 +6201,125 @@ def test_manual_rename_reports_unsearchable_history_directory(tmp_path):
             is False
         )
     assert any("Could not rename conversation file" in message for message in messages)
+
+
+def test_deferred_flush_guard_serializes_with_conversation_lock(tmp_path):
+    """The flushing guard stays under the lock until the replay finishes."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    key = oi._deferred_conversation_save_key(str(tmp_path / "chat.json"))
+    oi._deferred_conversation_saves = {key: None}
+    entered = threading.Event()
+    release = threading.Event()
+    second_started = threading.Event()
+    calls = []
+
+    def blocked_locked(K, **kwargs):
+        calls.append(K)
+        entered.set()
+        assert release.wait(5)
+
+    with mock.patch.object(
+        oi, "_flush_deferred_conversation_save_locked", side_effect=blocked_locked
+    ):
+        first = threading.Thread(target=lambda: oi._flush_deferred_conversation_save(key))
+        first.start()
+        assert entered.wait(5)
+
+        def run_second():
+            second_started.set()
+            oi._flush_deferred_conversation_save(key)
+
+        second = threading.Thread(target=run_second)
+        second.start()
+        assert second_started.wait(5)
+        second.join(0.2)
+        assert second.is_alive()
+        release.set()
+        first.join(5)
+        second.join(5)
+    assert calls == [key, key]
+
+
+def test_autosave_applies_permissions_before_writing_staged_bytes(
+    interpreter_with_conversation_file,
+):
+    """Existing transcript policy is applied to the empty temp file before JSON."""
+    from interpreter.core import core as core_module
+
+    oi = interpreter_with_conversation_file
+    path = Path(oi.conversation_history_path) / oi.conversation_filename
+    observed = []
+    original = core_module._preserve_conversation_permissions
+
+    def observe(existing, temp, existing_stat, replacement_stat):
+        observed.append(Path(temp).read_bytes())
+        return original(existing, temp, existing_stat, replacement_stat)
+
+    oi._respond_and_store = lambda: iter(
+        [{"type": "message", "content": "reply"}]
+    )
+    with mock.patch.object(
+        core_module, "_preserve_conversation_permissions", side_effect=observe
+    ):
+        list(oi._streaming_chat(message="hello", display=False))
+    assert observed == [b""]
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert any(message.get("content") == "hello" for message in saved)
+
+
+def test_deferred_replay_applies_permissions_before_writing_staged_bytes(
+    interpreter_with_conversation_file,
+):
+    """Deferred replay also prepares the empty temp inode before transcript bytes."""
+    from interpreter.core import core as core_module
+
+    oi = interpreter_with_conversation_file
+    path = Path(oi.conversation_history_path) / oi.conversation_filename
+    messages = [{"role": "user", "type": "message", "content": "latest"}]
+    observed = []
+    original = core_module._preserve_conversation_permissions
+
+    def observe(existing, temp, existing_stat, replacement_stat):
+        observed.append(Path(temp).read_bytes())
+        return original(existing, temp, existing_stat, replacement_stat)
+
+    key = oi._deferred_conversation_save_key(str(path))
+    oi._queue_deferred_conversation_save(
+        str(path),
+        path.name,
+        messages,
+        completed=True,
+        lifecycle=getattr(oi, "_conversation_lifecycle", None),
+    )
+    with mock.patch.object(
+        core_module, "_preserve_conversation_permissions", side_effect=observe
+    ):
+        oi._flush_deferred_conversation_save(key)
+    assert observed == [b""]
+    assert json.loads(path.read_text(encoding="utf-8")) == messages
+
+
+def test_manual_rename_rekeys_deferred_snapshot_to_new_path(
+    interpreter_with_conversation_file,
+):
+    """A renamed transcript replays its queued completed turn under the new path."""
+    oi = interpreter_with_conversation_file
+    old_path = Path(oi.conversation_history_path) / oi.conversation_filename
+    new_name = "Some_title_here__January_01_2025_12-00-00.json"
+    new_path = old_path.with_name(new_name)
+    messages = [{"role": "user", "type": "message", "content": "latest turn"}]
+    oi._queue_deferred_conversation_save(
+        str(old_path),
+        old_path.name,
+        messages,
+        completed=True,
+        lifecycle=getattr(oi, "_conversation_lifecycle", None),
+    )
+
+    assert oi.rename_conversation_file_from_llm_title(
+        manual_title="Some title here!"
+    )
+    assert oi.conversation_filename == new_name
+    assert json.loads(new_path.read_text(encoding="utf-8")) == messages
+    old_key = oi._deferred_conversation_save_key(str(old_path))
+    assert old_key not in oi._deferred_conversation_saves

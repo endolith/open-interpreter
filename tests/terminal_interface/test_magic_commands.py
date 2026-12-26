@@ -2381,3 +2381,91 @@ def test_copy_macos_export_acl_removal_failure_aborts_before_exposure(monkeypatc
     monkeypatch.setattr(magic_commands.sys, "platform", "darwin")
     with pytest.raises(OSError, match="Cannot clear inherited macOS export ACL"):
         magic_commands._copy_macos_export_acl("existing.json", "staged.json")
+
+
+def test_save_message_refuses_replacing_another_owners_acl_free_file(tmp_path):
+    """Replacing an ACL-free file from another owner cannot transfer ownership."""
+    if os.name == "nt":
+        pytest.skip("POSIX ownership replacement applies on Unix hosts")
+    from types import SimpleNamespace
+
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    path = tmp_path / "export.json"
+    path.write_text("old", encoding="utf-8")
+    real_stat = magic_commands.os.stat
+
+    def changed_temp_owner(target, *args, **kwargs):
+        info = real_stat(target, *args, **kwargs)
+        if os.path.basename(str(target)).startswith(".tmp-"):
+            return SimpleNamespace(
+                st_mode=info.st_mode,
+                st_uid=getattr(info, "st_uid", 0) + 1,
+                st_gid=getattr(info, "st_gid", 0),
+                st_dev=info.st_dev,
+                st_ino=info.st_ino,
+            )
+        return info
+
+    with mock.patch.object(
+        magic_commands.os, "stat", side_effect=changed_temp_owner
+    ), mock.patch.object(
+        magic_commands.os, "chown", side_effect=PermissionError("denied")
+    ):
+        magic_commands.handle_save_message(interpreter, str(path))
+    assert path.read_text(encoding="utf-8") == "old"
+    assert any(
+        "ownership" in call.args[0] and "not overwriting" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
+    assert list(tmp_path.glob(".tmp-*")) == []
+
+
+def test_save_message_prepares_staged_permissions_before_writing(tmp_path):
+    """An export permission check sees the staged temp file before transcript bytes."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    path = tmp_path / "export.json"
+    path.write_text("old", encoding="utf-8")
+    observed = []
+    original = magic_commands._preserve_staged_ownership
+
+    def observe(existing_stat, temp_path):
+        observed.append(open(temp_path, "rb").read())
+        return original(existing_stat, temp_path)
+
+    with mock.patch.object(
+        magic_commands, "_preserve_staged_ownership", side_effect=observe
+    ):
+        magic_commands.handle_save_message(interpreter, str(path))
+    assert observed == [b""]
+    assert json.loads(path.read_text(encoding="utf-8")) == interpreter.messages
+
+
+def test_copy_macos_export_acl_verifies_ignored_delete_left_no_acl(monkeypatch):
+    """Ignored ACL deletion is confirmed by reading the staged inode back."""
+    import ctypes
+
+    state = {"errno": 0}
+    libc = mock.MagicMock()
+
+    def get_acl(path, kind):
+        state["errno"] = errno.ENOENT if path == b"existing.json" else 0
+        return None if path == b"existing.json" else 123
+
+    libc.acl_get_file.side_effect = get_acl
+    libc.acl_delete_file_np.side_effect = lambda path, kind: (
+        state.__setitem__("errno", errno.ENOTSUP) or -1
+    )
+    libc.acl_free.return_value = 0
+    monkeypatch.setattr(magic_commands.sys, "platform", "darwin")
+    monkeypatch.setattr(ctypes, "CDLL", lambda *args, **kwargs: libc)
+    monkeypatch.setattr(
+        ctypes, "set_errno", lambda value: state.__setitem__("errno", value)
+    )
+    monkeypatch.setattr(ctypes, "get_errno", lambda: state["errno"])
+    with pytest.raises(OSError, match="Inherited macOS export ACL remains"):
+        magic_commands._copy_macos_export_acl("existing.json", "staged.json")
+    libc.acl_free.assert_called_once_with(123)

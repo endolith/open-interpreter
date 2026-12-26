@@ -61,6 +61,55 @@ def _remove_export_acl(path):
             raise
 
 
+def _preserve_staged_ownership(existing_stat, temp_path):
+    """Keep an existing destination owner on its replacement inode.
+
+    A replacement of another owner's file creates an inode owned by the
+    writer. Masking mode bits narrows access but still transfers ownership,
+    so try to keep both POSIX ids and refuse publication when that fails.
+    """
+    if os.name == "nt":
+        return
+    existing_uid = getattr(existing_stat, "st_uid", None)
+    existing_gid = getattr(existing_stat, "st_gid", None)
+    if existing_uid is None or existing_gid is None:
+        return
+    temp_stat = os.stat(temp_path)
+    if (
+        getattr(temp_stat, "st_uid", None) == existing_uid
+        and getattr(temp_stat, "st_gid", None) == existing_gid
+    ):
+        return
+    chown = getattr(os, "chown", None)
+    if chown is None:
+        raise OSError(
+            errno.EPERM,
+            "Export target belongs to different file ownership; cannot "
+            "preserve its ownership on the staged replacement",
+            temp_path,
+        )
+    try:
+        chown(temp_path, existing_uid, existing_gid)
+    except OSError as exc:
+        raise OSError(
+            exc.errno or errno.EPERM,
+            "Export target belongs to different file ownership; cannot "
+            "preserve its ownership on the staged replacement",
+            temp_path,
+        ) from exc
+    preserved_stat = os.stat(temp_path)
+    if (
+        getattr(preserved_stat, "st_uid", None) != existing_uid
+        or getattr(preserved_stat, "st_gid", None) != existing_gid
+    ):
+        raise OSError(
+            errno.EPERM,
+            "Export target belongs to different file ownership; replacement "
+            "did not preserve its ownership",
+            temp_path,
+        )
+
+
 def _copy_export_acl(existing_path, temp_path):
     """Preserve named ACL grants when an export replaces an existing file.
 
@@ -151,6 +200,32 @@ def _copy_macos_export_acl(existing_path, temp_path):
                             "Cannot clear inherited macOS export ACL",
                             temp_path,
                         )
+            # Ignored delete errors (or a missing delete primitive) are not
+            # proof that staging is ACL-free: confirm by reading it back.
+            ctypes.set_errno(0)
+            staged_acl = acl_get_file(
+                os.fsencode(temp_path), ACL_TYPE_EXTENDED
+            )
+            if staged_acl:
+                acl_free(staged_acl)
+                raise OSError(
+                    errno.EPERM,
+                    "Inherited macOS export ACL remains on staged file",
+                    temp_path,
+                )
+            staged_error = ctypes.get_errno()
+            if staged_error not in (
+                0,
+                errno.ENOENT,
+                errno.ENODATA,
+                errno.ENOTSUP,
+                errno.EINVAL,
+            ):
+                raise OSError(
+                    staged_error,
+                    "Cannot verify inherited macOS export ACL removal",
+                    temp_path,
+                )
             return
         raise OSError(error, "Cannot read macOS export ACL", existing_path)
     try:
@@ -671,6 +746,7 @@ def handle_save_message(self, json_path):
                         existing_security_snapshot = _export_security_snapshot(
                             export_path
                         )
+                        _preserve_staged_ownership(existing_stat, temp_path)
                         existing_acl_names = _export_acl_names(export_path)
                         if not existing_acl_names:
                             _remove_export_acl(temp_path)
@@ -690,6 +766,7 @@ def handle_save_message(self, json_path):
                         return
                 else:
                     _remove_export_acl(temp_path)
+                    _copy_macos_export_acl(export_path, temp_path)
                 with os.fdopen(fd_owned, "w", encoding="utf-8") as f:
                     fd_owned = None
                     json.dump(self.messages, f, indent=2)

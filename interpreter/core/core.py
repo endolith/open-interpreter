@@ -29,6 +29,7 @@ from ..terminal_interface.magic_commands import (
     _copy_windows_export_dacl,
     _export_acl_names,
     _export_security_snapshot,
+    _preserve_staged_ownership,
     _remove_export_acl,
 )
 from ..terminal_interface.local_setup import local_setup
@@ -108,6 +109,7 @@ def _preserve_conversation_permissions(
     mode-only chmod failures remain tolerated on filesystems without POSIX
     permission bits.
     """
+    _preserve_staged_ownership(existing_stat, temp_path)
     if _export_acl_names(existing_path):
         _copy_export_acl(existing_path, temp_path)
     else:
@@ -1569,6 +1571,33 @@ class OpenInterpreter:
             self._conversation_save_generation(key),
         )
 
+    def _migrate_deferred_conversation_save(
+        self, old_path, new_path, new_filename
+    ):
+        """Re-key a queued completed turn when rename moves its transcript.
+
+        Rename holds both path reservations, so the moved file cannot be
+        replayed under the old path until the new reservation releases; keeping
+        the snapshot under the new key makes that release persist the turn.
+        """
+        pending = getattr(self, "_deferred_conversation_saves", None)
+        if not pending:
+            return
+        old_key = self._deferred_conversation_save_key(old_path)
+        item = pending.pop(old_key, None)
+        if item is None:
+            return
+        path, filename, messages, completed, lifecycle, generation = item
+        new_key = self._deferred_conversation_save_key(new_path)
+        pending[new_key] = (
+            new_path,
+            new_filename,
+            messages,
+            completed,
+            lifecycle,
+            self._conversation_save_generation(new_key),
+        )
+
     def _flush_deferred_conversation_saves(
         self, *, reservation_released=False, released_path=None
     ):
@@ -1595,21 +1624,21 @@ class OpenInterpreter:
             or key != self._deferred_conversation_save_key(released_path)
         ):
             return
-        flushing = getattr(self, "_deferred_conversation_save_flushing", None)
-        if flushing is None:
-            flushing = set()
-            self._deferred_conversation_save_flushing = flushing
-        if key in flushing:
-            return
-        flushing.add(key)
-        try:
-            with self._conversation_lock:
+        with self._conversation_lock:
+            flushing = getattr(self, "_deferred_conversation_save_flushing", None)
+            if flushing is None:
+                flushing = set()
+                self._deferred_conversation_save_flushing = flushing
+            if key in flushing:
+                return
+            flushing.add(key)
+            try:
                 self._flush_deferred_conversation_save_locked(
                     key,
                     reservation_released=reservation_released,
                 )
-        finally:
-            flushing.discard(key)
+            finally:
+                flushing.discard(key)
 
     def _flush_deferred_conversation_save_locked(
         self, key, *, reservation_released=False
@@ -1734,27 +1763,35 @@ class OpenInterpreter:
                 dir=tempfile_directory(os.path.dirname(final_path)),
             )
             try:
+                try:
+                    file_stat = os.fstat(fd)
+                    if existing_stat is not None:
+                        _preserve_conversation_permissions(
+                            final_path,
+                            tmp_path,
+                            existing_stat,
+                            file_stat,
+                        )
+                    else:
+                        _remove_export_acl(tmp_path)
+                        _copy_macos_export_acl(final_path, tmp_path)
+                except BaseException:
+                    os.close(fd)
+                    raise
                 with os.fdopen(fd, "w", encoding="utf-8") as file:
                     json.dump(messages, file)
                     file_stat = os.fstat(file.fileno())
                 new_identity = (file_stat.st_dev, file_stat.st_ino)
-                if existing_stat is not None:
-                    _preserve_conversation_permissions(
-                        final_path,
-                        tmp_path,
-                        existing_stat,
-                        file_stat,
+                if existing_stat is not None and not _conversation_policy_matches(
+                    final_path,
+                    existing_identity,
+                    existing_stat,
+                    existing_security_snapshot,
+                ):
+                    raise OSError(
+                        "Conversation file permissions changed during save; "
+                        "not overwriting it."
                     )
-                    if not _conversation_policy_matches(
-                        final_path,
-                        existing_identity,
-                        existing_stat,
-                        existing_security_snapshot,
-                    ):
-                        raise OSError(
-                            "Conversation file permissions changed during save; "
-                            "not overwriting it."
-                        )
                 try:
                     os.replace(tmp_path, final_path)
                     tmp_path = None
@@ -2047,6 +2084,9 @@ class OpenInterpreter:
                             current_identity,
                             directory=source_directory,
                         )
+                        self._migrate_deferred_conversation_save(
+                            old_path, new_path, new_filename
+                        )
                         committed = True
                         if rename_state is not None:
                             rename_state["committed"] = True
@@ -2065,6 +2105,9 @@ class OpenInterpreter:
                                     new_filename,
                                     moved_identity,
                                     directory=source_directory,
+                                )
+                                self._migrate_deferred_conversation_save(
+                                    old_path, new_path, new_filename
                                 )
                                 committed = True
                         if committed:
@@ -2746,6 +2789,55 @@ class OpenInterpreter:
                                         ),
                                     )
                                     try:
+                                        try:
+                                            file_stat = os.fstat(fd)
+                                            target_filename = (
+                                                replacement_filename
+                                                if replacement_filename is not None
+                                                else selected_filename
+                                            )
+                                            existing_identity = None
+                                            existing_stat = None
+                                            existing_security_snapshot = None
+                                            if os.path.lexists(final_path):
+                                                # Match the plain open(..., "w")
+                                                # contract: replacing a directory
+                                                # entry must not bypass write access
+                                                # to the existing conversation file,
+                                                # and preserve its mode on the new
+                                                # inode before writing any bytes.
+                                                permission_fd = os.open(
+                                                    final_path, os.O_WRONLY
+                                                )
+                                                try:
+                                                    existing_stat = os.fstat(
+                                                        permission_fd
+                                                    )
+                                                finally:
+                                                    os.close(permission_fd)
+                                                existing_identity = (
+                                                    existing_stat.st_dev,
+                                                    existing_stat.st_ino,
+                                                )
+                                                existing_security_snapshot = (
+                                                    _export_security_snapshot(
+                                                        final_path
+                                                    )
+                                                )
+                                                _preserve_conversation_permissions(
+                                                    final_path,
+                                                    tmp_path,
+                                                    existing_stat,
+                                                    file_stat,
+                                                )
+                                            else:
+                                                _remove_export_acl(tmp_path)
+                                                _copy_macos_export_acl(
+                                                    final_path, tmp_path
+                                                )
+                                        except BaseException:
+                                            os.close(fd)
+                                            raise
                                         with os.fdopen(
                                             fd, "w", encoding="utf-8"
                                         ) as f:
@@ -2755,41 +2847,6 @@ class OpenInterpreter:
                                             file_stat.st_dev,
                                             file_stat.st_ino,
                                         )
-                                        target_filename = (
-                                            replacement_filename
-                                            if replacement_filename is not None
-                                            else selected_filename
-                                        )
-                                        existing_identity = None
-                                        existing_stat = None
-                                        existing_security_snapshot = None
-                                        if os.path.lexists(final_path):
-                                            # Match the plain open(..., "w")
-                                            # contract: replacing a directory
-                                            # entry must not bypass write access
-                                            # to the existing conversation file,
-                                            # and preserve its mode on the new
-                                            # inode.
-                                            permission_fd = os.open(
-                                                final_path, os.O_WRONLY
-                                            )
-                                            try:
-                                                existing_stat = os.fstat(permission_fd)
-                                            finally:
-                                                os.close(permission_fd)
-                                            existing_identity = (
-                                                existing_stat.st_dev,
-                                                existing_stat.st_ino,
-                                            )
-                                            existing_security_snapshot = (
-                                                _export_security_snapshot(final_path)
-                                            )
-                                            _preserve_conversation_permissions(
-                                                final_path,
-                                                tmp_path,
-                                                existing_stat,
-                                                file_stat,
-                                            )
                                         if existing_identity is not None and not (
                                             _conversation_policy_matches(
                                                 final_path,
