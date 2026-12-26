@@ -304,8 +304,8 @@ def test_dispatch_admitted_uses_dispatch_and_legacy_fallback():
     assert events[-2:] == ["legacy", "legacy-called"]
 
 
-def test_write_submission_falls_back_without_a_usable_fileno(monkeypatch):
-    """Submission uses ordinary write/flush when nonblocking descriptors are absent."""
+def test_write_submission_fails_revocable_launch_without_a_usable_fileno(monkeypatch):
+    """Only legacy launches use buffered writes when no pinned descriptor exists."""
     from interpreter.core.computer.terminal.languages import subprocess_language
 
     lang = _language()
@@ -330,23 +330,30 @@ def test_write_submission_falls_back_without_a_usable_fileno(monkeypatch):
     assert lang.process.stdin.writes == ["code\n"]
 
     lang.process.stdin = _Stdin(fileno_error=ValueError("closed"))
-    assert lang._write_submission("code", SimpleNamespace(is_current=lambda: True)) is True
-    assert lang.process.stdin.writes == ["code\n"]
+    assert lang._write_submission("code", SimpleNamespace(is_current=lambda: True)) is False
+    assert lang.process.stdin.writes == []
 
     monkeypatch.delattr(subprocess_language.os, "set_blocking", raising=False)
     lang.process.stdin = _Stdin()
-    assert lang._write_submission("code", SimpleNamespace(is_current=lambda: True)) is True
-    assert lang.process.stdin.writes == ["code\n"]
+    assert lang._write_submission("code", SimpleNamespace(is_current=lambda: True)) is False
+    assert lang.process.stdin.writes == []
 
 
-def test_write_submission_falls_back_when_blocking_state_probe_fails(monkeypatch):
-    """A get_blocking failure uses the ordinary buffered write path."""
+def test_buffered_fallback_rejects_revocation_between_setup_and_write(monkeypatch):
+    """A revocable launch must not buffer after nonblocking setup fails."""
     from interpreter.core.computer.terminal.languages import subprocess_language
+
+    class RevokedAfterSetup:
+        checks = 0
+
+        def _is_current_locked(self):
+            self.checks += 1
+            return self.checks == 1
 
     lang = _language()
     stdin = _Stdin()
     lang.process = SimpleNamespace(stdin=stdin)
-
+    admission = RevokedAfterSetup()
     observed = []
 
     def observe_get_blocking(fd):
@@ -357,9 +364,10 @@ def test_write_submission_falls_back_when_blocking_state_probe_fails(monkeypatch
     monkeypatch.setattr(subprocess_language.os, "close", lambda fd: None)
     monkeypatch.setattr(subprocess_language.os, "get_blocking", observe_get_blocking, raising=False)
     monkeypatch.setattr(subprocess_language.os, "set_blocking", lambda fd, blocking: None, raising=False)
-    assert lang._write_submission("code", SimpleNamespace(is_current=lambda: True)) is True
+    assert lang._write_submission("code", admission) is False
     assert observed == [7]
-    assert stdin.writes == ["code\n"]
+    assert admission.checks == 1
+    assert stdin.writes == []
 
 
 def test_write_submission_handles_partial_blocked_and_interrupted_writes(monkeypatch):
@@ -829,8 +837,8 @@ def test_buffered_submission_rechecks_owner_before_clearing_done(monkeypatch):
     assert lang.done.is_set()
 
 
-def test_buffered_submission_revocation_after_write_raises(monkeypatch):
-    """Buffered bytes cannot activate a launch revoked between write and activation."""
+def test_buffered_submission_never_writes_for_revocable_launch(monkeypatch):
+    """Without a pinned descriptor a revocable launch writes no buffered bytes."""
     from interpreter.core.computer.terminal.languages import subprocess_language
 
     lang = _language()
@@ -854,10 +862,12 @@ def test_buffered_submission_revocation_after_write_raises(monkeypatch):
         lambda fd: (_ for _ in ()).throw(AssertionError("must not probe fd")),
         raising=False,
     )
-    with pytest.raises(OSError, match="launch was revoked"):
-        lang._write_submission("code", RevokedAtActivation(), clear_done=True)
-    assert stdin.writes == ["code\n"]
-    assert stdin.flush_count == 1
+    admission = RevokedAtActivation()
+    assert lang._write_submission("code", admission, clear_done=True) is False
+    assert admission.checks == 1
+    assert stdin.writes == []
+    assert stdin.flush_count == 0
+    assert lang.done.is_set()
 
 
 def test_write_submission_interrupt_after_partial_write_discards_process(monkeypatch):
@@ -899,8 +909,8 @@ def test_write_submission_interrupt_after_partial_write_discards_process(monkeyp
     lang.start_process.assert_called_once_with()
 
 
-def test_write_submission_buffers_without_fileno_and_rejects_noninteger_fd():
-    """Stdin doubles without a usable descriptor fall back to buffered writes."""
+def test_write_submission_rejects_revocable_launch_without_valid_fileno():
+    """Missing or non-integer filenodes fail safely instead of buffering."""
     from interpreter.core.computer.terminal.languages import subprocess_language
 
     class Admission:
@@ -910,14 +920,14 @@ def test_write_submission_buffers_without_fileno_and_rejects_noninteger_fd():
     stdin = SimpleNamespace(write=mock.Mock(), flush=mock.Mock())
     lang = _language()
     lang.process = SimpleNamespace(stdin=stdin)
-    assert lang._write_submission("x", Admission()) is True
-    assert stdin.write.call_args.args == ("x\n",)
+    assert lang._write_submission("x", Admission()) is False
+    stdin.write.assert_not_called()
 
     lang = _language()
     stdin = _Stdin(fileno_value="bad")
     lang.process = SimpleNamespace(stdin=stdin)
-    assert lang._write_submission("x", Admission()) is True
-    assert stdin.writes == ["x\n"]
+    assert lang._write_submission("x", Admission()) is False
+    assert stdin.writes == []
 
 
 def test_write_submission_requires_stdin_and_survives_close_failure(monkeypatch):
@@ -1019,7 +1029,7 @@ def test_wait_writable_uses_select_without_poll(monkeypatch):
 
 
 def test_write_submission_without_admission_and_dup_failure(monkeypatch):
-    """Unmanaged writes work directly; failed dup falls back to buffered writes."""
+    """Unmanaged writes work directly; failed dup fails a revocable launch."""
     from interpreter.core.computer.terminal.languages import subprocess_language
 
     class Admission:
@@ -1037,12 +1047,12 @@ def test_write_submission_without_admission_and_dup_failure(monkeypatch):
     monkeypatch.setattr(
         subprocess_language.os, "dup", mock.Mock(side_effect=OSError("no fds"))
     )
-    assert lang._write_submission("fallback", Admission()) is True
-    assert stdin.writes[-1] == "fallback\n"
+    assert lang._write_submission("fallback", Admission()) is False
+    assert stdin.writes == ["direct\n"]
 
 
-def test_write_submission_survives_descriptor_mode_and_close_failures(monkeypatch):
-    """Failures probing or closing a pinned descriptor use the buffered path."""
+def test_write_submission_fails_when_descriptor_mode_setup_fails(monkeypatch):
+    """A revocable launch refuses buffered output if nonblocking setup fails."""
     from interpreter.core.computer.terminal.languages import subprocess_language
 
     class Admission:
@@ -1064,8 +1074,8 @@ def test_write_submission_survives_descriptor_mode_and_close_failures(monkeypatc
         "close",
         mock.Mock(side_effect=OSError("already closed")),
     )
-    assert lang._write_submission("buffered", Admission()) is True
-    assert stdin.writes == ["buffered\n"]
+    assert lang._write_submission("buffered", Admission()) is False
+    assert stdin.writes == []
 
 
 def test_write_submission_retries_full_windows_pipe_without_losing_done(monkeypatch):

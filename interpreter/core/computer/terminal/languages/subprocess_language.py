@@ -300,13 +300,10 @@ class SubprocessLanguage(BaseLanguage):
                     raise OSError("stdin is not available")
 
                 def buffered_submission():
-                    if admitted is True and (
-                        callable(getattr(admission, "_is_current_locked", None))
-                        or callable(getattr(admission, "is_current", None))
-                    ):
-                        current, _ = self._admitted_locked(admission, lambda: None)
-                        if current is False:
-                            return False
+                    # Reachable only for legacy admissions without ownership
+                    # checks. A revocable launch must keep its pinned descriptor:
+                    # buffered stdin.write() would release the lifecycle lock
+                    # before writing, letting revocation race accepted bytes.
                     if clear_done:
                         self.done.clear()
                     installed_filter = False
@@ -320,15 +317,6 @@ class SubprocessLanguage(BaseLanguage):
                             on_write_aborted()
                         raise
                     stdin.flush()
-                    activate_locked = getattr(admission, "_activate_locked", None)
-                    if admitted is True and callable(activate_locked):
-                        activated, _ = self._admitted_locked(
-                            admission, activate_locked
-                        )
-                        if activated is False:
-                            raise OSError(
-                                "stdin submission is unavailable: launch was revoked"
-                            )
                     return True
 
                 if admitted is None:
@@ -344,12 +332,15 @@ class SubprocessLanguage(BaseLanguage):
 
                 owned_fd = holder.get("fd")
                 if owned_fd is None:
-                    return buffered_submission()
+                    # Admission was checked under the lifecycle lock, but the
+                    # buffered fallback would run after releasing it. Fail the
+                    # launch instead of writing bytes a revocation cannot undo.
+                    return False
                 try:
                     was_blocking = os.get_blocking(owned_fd)
                     os.set_blocking(owned_fd, False)
                 except (AttributeError, OSError):
-                    return buffered_submission()
+                    return False
 
                 encoding = getattr(stdin, "encoding", None) or "utf-8"
                 errors = getattr(stdin, "errors", None) or "replace"
