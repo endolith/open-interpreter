@@ -33,6 +33,11 @@ class SubprocessLanguage(BaseLanguage):
         # replace a running block's filter.
         self._echoed_input_counts = deque()
         self._echoed_input_lock = threading.Lock()
+        # Each replacement process gets fresh echo bookkeeping. Reader threads
+        # carry their own generation so an old reader cannot consume a new
+        # submission's echo count while its pipe drains.
+        self._process_generation = 0
+        self._reader_local = threading.local()
 
     def detect_active_line(self, line):
         return None
@@ -79,7 +84,19 @@ class SubprocessLanguage(BaseLanguage):
             if counts and counts[-1] == count:
                 counts.pop()
 
+    def _clear_echoed_input_lines(self):
+        counts, lock = self._echoed_input_state()
+        with lock:
+            counts.clear()
+
     def _consume_echoed_input_line(self):
+        reader_local = getattr(self, "_reader_local", None)
+        reader_generation = getattr(reader_local, "generation", None)
+        if (
+            reader_generation is not None
+            and reader_generation != getattr(self, "_process_generation", 0)
+        ):
+            return False
         counts, lock = self._echoed_input_state()
         with lock:
             while counts:
@@ -96,6 +113,7 @@ class SubprocessLanguage(BaseLanguage):
         return False
 
     def terminate(self):
+        self._clear_echoed_input_lines()
         if self.process:
             self.process.terminate()
             self.process.stdin.close()
@@ -105,6 +123,9 @@ class SubprocessLanguage(BaseLanguage):
         if self.process:
             self.terminate()
 
+        self._process_generation = getattr(self, "_process_generation", 0) + 1
+        self._clear_echoed_input_lines()
+        process_generation = self._process_generation
         my_env = os.environ.copy()
         my_env["PYTHONIOENCODING"] = "utf-8"
         self.process = subprocess.Popen(
@@ -122,12 +143,12 @@ class SubprocessLanguage(BaseLanguage):
         self.stream_threads = [
             threading.Thread(
                 target=self.handle_stream_output,
-                args=(self.process.stdout, False),
+                args=(self.process.stdout, False, process_generation),
                 daemon=True,
             ),
             threading.Thread(
                 target=self.handle_stream_output,
-                args=(self.process.stderr, True),
+                args=(self.process.stderr, True, process_generation),
                 daemon=True,
             ),
         ]
@@ -588,7 +609,10 @@ class SubprocessLanguage(BaseLanguage):
             return None
         return self.process.poll()
 
-    def handle_stream_output(self, stream, is_error_stream):
+    def handle_stream_output(self, stream, is_error_stream, generation=None):
+        reader_local = getattr(self, "_reader_local", None)
+        if reader_local is not None and generation is not None:
+            reader_local.generation = generation
         try:
             for line in iter(stream.readline, ""):
                 if self.verbose:

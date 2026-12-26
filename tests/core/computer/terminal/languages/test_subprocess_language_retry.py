@@ -676,6 +676,7 @@ def test_buffered_submission_rechecks_owner_before_clearing_done(monkeypatch):
         subprocess_language.os,
         "get_blocking",
         lambda fd: (_ for _ in ()).throw(AssertionError("must not probe fd")),
+        raising=False,
     )
     assert lang._write_submission("code", admission, clear_done=True) is False
     assert stdin.writes == []
@@ -706,6 +707,7 @@ def test_buffered_submission_revocation_after_write_raises(monkeypatch):
         subprocess_language.os,
         "get_blocking",
         lambda fd: (_ for _ in ()).throw(AssertionError("must not probe fd")),
+        raising=False,
     )
     with pytest.raises(OSError, match="launch was revoked"):
         lang._write_submission("code", RevokedAtActivation(), clear_done=True)
@@ -910,6 +912,7 @@ def test_write_submission_survives_descriptor_mode_and_close_failures(monkeypatc
         subprocess_language.os,
         "get_blocking",
         mock.Mock(side_effect=OSError("unsupported")),
+        raising=False,
     )
     monkeypatch.setattr(
         subprocess_language.os,
@@ -990,3 +993,77 @@ def test_echoed_input_queue_lazily_initializes_and_skips_zero_counts():
     lang._echoed_input_counts.append(0)
     assert lang._consume_echoed_input_line() is False
     assert list(lang._echoed_input_counts) == []
+
+
+def test_process_restart_clears_echo_counts_and_retires_old_readers(monkeypatch):
+    """A replacement reader cannot consume successor echo counts from an old process."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+    from tests.helpers import ObservingRLock
+
+    lang = _language()
+    lang._process_generation = 0
+    lang._reader_local = threading.local()
+    lang._echoed_input_counts = __import__("collections").deque()
+    lang._echoed_input_lock = threading.Lock()
+    old_stdout = SimpleNamespace(readline=lambda: "")
+    old_stderr = SimpleNamespace(readline=lambda: "")
+    new_process = SimpleNamespace(
+        stdout=old_stdout, stderr=old_stderr, stdin=mock.Mock()
+    )
+    threads = []
+
+    class RecordingThread:
+        def __init__(self, target=None, args=(), daemon=None):
+            self.target = target
+            self.args = args
+            self.daemon = daemon
+            threads.append(self)
+
+        def start(self):
+            return None
+
+    monkeypatch.setattr(
+        subprocess_language, "threading",
+        SimpleNamespace(
+            Thread=RecordingThread,
+            local=threading.local,
+            Lock=lambda: ObservingRLock(),
+        ),
+    )
+    monkeypatch.setattr(
+        subprocess_language.subprocess,
+        "Popen",
+        lambda *args, **kwargs: new_process,
+    )
+    lang._queue_echoed_input_lines(3)
+    assert list(lang._echoed_input_counts) == [3]
+
+    SubprocessLanguage.start_process(lang)
+
+    assert list(lang._echoed_input_counts) == []
+    lang._queue_echoed_input_lines(2)
+    lang._reader_local.generation = 0
+    assert lang._consume_echoed_input_line() is False
+    assert list(lang._echoed_input_counts) == [2]
+    lang._reader_local.generation = lang._process_generation
+    assert lang._consume_echoed_input_line() is True
+    assert list(lang._echoed_input_counts) == [1]
+
+
+def test_terminate_clears_residual_echo_counts_for_partial_submission():
+    """Killing a process discards echo counts left by a partially accepted block."""
+    lang = _language()
+    lang._echoed_input_counts = __import__("collections").deque()
+    lang._echoed_input_lock = threading.Lock()
+    process = SimpleNamespace(
+        terminate=mock.Mock(),
+        stdin=mock.Mock(),
+        stdout=mock.Mock(),
+    )
+    lang.process = process
+    lang._queue_echoed_input_lines(4)
+
+    lang.terminate()
+
+    assert list(lang._echoed_input_counts) == []
+    process.terminate.assert_called_once_with()
