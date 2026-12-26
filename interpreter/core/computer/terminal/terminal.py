@@ -190,6 +190,9 @@ class _RunAdmission:
             self._previous_run_token = terminal._active_run_tokens.get(
                 self._language
             )
+            terminal._run_predecessors[self._run_token] = (
+                self._previous_run_token
+            )
             self._activated = True
         terminal._active_run_tokens[self._language] = self._run_token
 
@@ -344,6 +347,9 @@ class Terminal:
         # Run tokens whose consuming streams are still open, so a completed
         # successor can restore a still-live predecessor's cancellation owner.
         self._live_run_tokens = set()
+        # Predecessor links survive a run finishing so a later successor can
+        # walk past a closed run to the nearest still-live cancellation owner.
+        self._run_predecessors = {}
 
     def sudo_install(self, package):
         try:
@@ -740,12 +746,14 @@ class Terminal:
                         previous = (
                             admission._previous_run_token
                             if admission is not None
-                            else None
+                            else self._run_predecessors.get(run_token)
                         )
-                        if (
+                        while (
                             previous is not None
-                            and previous in self._live_run_tokens
+                            and previous not in self._live_run_tokens
                         ):
+                            previous = self._run_predecessors.get(previous)
+                        if previous is not None:
                             self._active_run_tokens[language] = previous
                         else:
                             self._active_run_tokens.pop(language, None)
@@ -760,6 +768,18 @@ class Terminal:
                     if removed_claim:
                         self._initialization_condition.notify_all()
                     self._live_run_tokens.discard(run_token)
+                    reachable = set()
+                    for live_token in self._live_run_tokens:
+                        token = live_token
+                        while (
+                            token is not None
+                            and token not in reachable
+                        ):
+                            reachable.add(token)
+                            token = self._run_predecessors.get(token)
+                    for token in list(self._run_predecessors):
+                        if token not in reachable:
+                            self._run_predecessors.pop(token, None)
 
         return _PreparedRun(consume(), discard_pending)
 

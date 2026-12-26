@@ -864,6 +864,45 @@ def test_predecessor_token_survives_successor_interrupt_before_dispatch():
     runtime.stop.assert_called_once_with()
 
 
+def test_completed_middle_run_restores_nearest_live_predecessor():
+    """Closing C after B already closed still restores A's cancellation owner."""
+    terminal = Terminal(computer=_bare_computer())
+
+    class Runtime:
+        def __init__(self):
+            self.stop = mock.Mock()
+
+        def begin_run(self, code, admission):
+            def stream():
+                admission.dispatch(lambda: None)
+                yield {"type": "console", "format": "output", "content": code}
+
+            return stream()
+
+    runtime = Runtime()
+    terminal._active_languages["fake"] = runtime
+    stream_a = terminal._streaming_run("fake", "a", display=False)
+    assert next(stream_a)["content"] == "a"
+    token_a = terminal._active_run_tokens["fake"]
+    stream_b = terminal._streaming_run("fake", "b", display=False)
+    assert next(stream_b)["content"] == "b"
+    token_b = terminal._active_run_tokens["fake"]
+    stream_c = terminal._streaming_run("fake", "c", display=False)
+    assert next(stream_c)["content"] == "c"
+    token_c = terminal._active_run_tokens["fake"]
+    assert len({token_a, token_b, token_c}) == 3
+
+    stream_b.close()
+    assert terminal._active_run_tokens["fake"] is token_c
+    stream_c.close()
+    assert terminal._active_run_tokens["fake"] is token_a
+    stream_a.close()
+    assert "fake" not in terminal._active_run_tokens
+    # Closing C stops C while A is still live, then closing the restored A
+    # stops it too; losing the predecessor would skip the second stop.
+    assert runtime.stop.call_count == 2
+
+
 def test_initializer_flag_marks_completion_only_after_callback_returns():
     """The completed flag stays false and in-progress until the initializer finishes."""
     computer = _bare_computer(import_skills=True)

@@ -668,6 +668,51 @@ def test_jupyter_ctrl_c_before_submission_preserves_predecessor():
     assert lang.finish_flag is True
 
 
+def test_jupyter_interrupted_successor_preserves_pending_predecessor_stop():
+    """A stop during A's preprocess survives B starting and being interrupted."""
+    lang = _language()
+    started = threading.Event()
+    release = threading.Event()
+
+    def preprocess(code):
+        if code == "A":
+            started.set()
+            assert release.wait(5)
+            raise KeyboardInterrupt
+        raise KeyboardInterrupt
+
+    lang.preprocess_code = preprocess
+    gen_a = lang._run("A", None)
+    errors = []
+
+    def run_a():
+        try:
+            next(gen_a)
+        except KeyboardInterrupt:
+            pass
+        except BaseException as exc:  # pragma: no cover - asserted below
+            errors.append(exc)
+
+    thread_a = threading.Thread(target=run_a)
+    thread_a.start()
+    assert started.wait(5)
+    request_a = lang._starting_request
+    assert request_a is not None
+
+    with pytest.raises(KeyboardInterrupt):
+        next(lang._run("B", None))
+    assert lang._starting_requests == [request_a]
+    assert lang._starting_request is request_a
+
+    lang.stop()
+    assert request_a["stopped"] is True
+    release.set()
+    thread_a.join(5)
+    assert not thread_a.is_alive()
+    assert errors == []
+    assert not lang._starting_requests
+
+
 def test_jupyter_new_request_clears_previous_stop_flag():
     """A new request owns a fresh finish flag even after a stop of the old listener."""
     lang = _language()

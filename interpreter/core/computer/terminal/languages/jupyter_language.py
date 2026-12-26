@@ -94,6 +94,7 @@ class JupyterLanguage(BaseLanguage):
     _listener_generation = 0
     _listener_request = None
     _starting_request = None
+    _starting_requests = None
 
     def __init__(self, computer):
         self.computer = computer
@@ -216,7 +217,17 @@ import matplotlib.pyplot as plt
         request = {"finished": False, "stopped": False}
         state_lock = self._control_state_lock()
         with state_lock:
+            # Keep every live pre-dispatch request so an interrupted successor
+            # cannot erase a stop meant for an older request that is still
+            # starting. ``_starting_request`` remains the newest entry for
+            # callers that only inspect the legacy slot.
             self._starting_request = request
+            starting_requests = getattr(self, "_starting_requests", None)
+            if starting_requests is None:
+                starting_requests = []
+                self._starting_requests = starting_requests
+            if request not in starting_requests:
+                starting_requests.append(request)
             if admission is None:
                 self.finish_flag = False
         try:
@@ -251,8 +262,16 @@ import matplotlib.pyplot as plt
                 yield from self._capture_output(message_queue)
             finally:
                 with self._control_state_lock():
+                    starting_requests = getattr(self, "_starting_requests", None)
+                    if starting_requests is not None:
+                        starting_requests[:] = [
+                            item for item in starting_requests if item is not request
+                        ]
                     if getattr(self, "_starting_request", None) is request:
-                        self._starting_request = None
+                        if starting_requests:
+                            self._starting_request = starting_requests[-1]
+                        else:
+                            self._starting_request = None
         except GeneratorExit:
             raise  # gotta pass this up!
         except KeyboardInterrupt:
@@ -632,6 +651,7 @@ import matplotlib.pyplot as plt
         with self._control_state_lock():
             self._stop_epoch = getattr(self, "_stop_epoch", 0) + 1
             if request is None:
+                targets = []
                 with self._listener_state_guard():
                     listener_request = getattr(self, "_listener_request", None)
                 listener = getattr(self, "listener_thread", None)
@@ -644,10 +664,18 @@ import matplotlib.pyplot as plt
                         or not getattr(self, "_listener_started", False)
                     )
                 ):
-                    request = listener_request
-                else:
-                    request = getattr(self, "_starting_request", None)
-            if request is not None:
+                    targets.append(listener_request)
+                starting_requests = getattr(self, "_starting_requests", None)
+                if starting_requests:
+                    targets.extend(starting_requests)
+                legacy_request = getattr(self, "_starting_request", None)
+                if legacy_request is not None and not any(
+                    target is legacy_request for target in targets
+                ):
+                    targets.append(legacy_request)
+                for target in targets:
+                    target["stopped"] = True
+            else:
                 request["stopped"] = True
             self.finish_flag = True
 
