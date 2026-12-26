@@ -1011,14 +1011,14 @@ def test_save_message_rejects_leaf_symlink_created_during_dump(tmp_path):
     interpreter.display_message = mock.Mock()
     interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
     path = tmp_path / "messages.json"
-    path.write_text("old", encoding="utf-8")
     backup = tmp_path / "backup.json"
     real_dump = json.dump
+    probe = tmp_path / "symlink-probe"
     try:
-        path.symlink_to(backup)
+        probe.symlink_to(backup)
     except (OSError, NotImplementedError) as exc:
         pytest.skip(f"symlinks unavailable on this platform: {exc}")
-    path.unlink()
+    probe.unlink()
     path.write_text("old", encoding="utf-8")
 
     def replace_with_symlink(value, handle, *args, **kwargs):
