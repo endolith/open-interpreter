@@ -430,15 +430,23 @@ class AsyncInterpreter(OpenInterpreter):
                 if queue is not self.output_queue:
                     continue
                 raise
-            if output is _OUTPUT_QUEUE_RESET or queue is not self.output_queue:
+            if output is _OUTPUT_QUEUE_RESET:
+                # Surface the reset to transports that must settle the old
+                # turn for their client. Plain output() callers retry on the
+                # replacement channel below.
+                return output, queue
+            if queue is not self.output_queue:
                 # Reset detached this turn's queue. Drop anything already
                 # queued on it and wait on the replacement channel instead.
                 continue
             return output, queue
 
     async def output(self):
-        output, _queue = await self._output_with_channel()
-        return output
+        while True:
+            output, _queue = await self._output_with_channel()
+            if output is _OUTPUT_QUEUE_RESET:
+                continue
+            return output
 
     def _ownerless_respond_and_store(self, conversation_lifecycle=None):
         """Start an ownerless stored response without adopting another turn's token."""
@@ -1114,6 +1122,18 @@ def create_router(async_interpreter):
                             else:
                                 output = await async_interpreter.output()
                                 source_queue = async_interpreter.output_queue
+                            if output is _OUTPUT_QUEUE_RESET:
+                                # The old turn's queue detached during reset.
+                                # Settle it for this client before consuming
+                                # anything from the successor channel, and do
+                                # not park a terminal frame for a later turn.
+                                if websocket.client_state == WebSocketState.CONNECTED:
+                                    # Copies keep the shared terminal payloads
+                                    # free of per-socket acknowledgement ids.
+                                    await send_message(dict(cancelled_message))
+                                    if websocket.client_state == WebSocketState.CONNECTED:
+                                        await send_message(dict(complete_message))
+                                continue
                             try:
                                 success = await send_message(output, source_queue)
                             except asyncio.CancelledError:

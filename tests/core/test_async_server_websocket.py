@@ -9,6 +9,7 @@ through TestClient.websocket_connect.
 
 import asyncio
 import json
+import threading
 import time
 from unittest import mock
 
@@ -547,3 +548,59 @@ def test_reset_during_output_retrieval_drops_stale_channel_frame(ws_pair):
         assert delivered == [
             {"role": "assistant", "type": "message", "content": "fresh"}
         ]
+
+
+
+def test_reset_notifies_client_and_drops_blocked_provider_output(ws_pair):
+    """A reset during blocked provider work tells the client and excludes stale output."""
+    client, interp, _ = ws_pair
+    # Use the real transport output path and input method; the fixture replaces
+    # both to keep unrelated websocket tests inert.
+    delattr(interp, "output")
+    delattr(interp, "input")
+    # Queue/lifecycle behavior is under test; language shutdown is irrelevant.
+    interp.computer.terminate = mock.Mock()
+    provider_started = threading.Event()
+    release_provider = threading.Event()
+
+    def blocked_response(*args, **kwargs):
+        def chunks():
+            provider_started.set()
+            assert release_provider.wait(5)
+            yield {
+                "role": "assistant",
+                "type": "message",
+                "content": "stale old turn",
+            }
+
+        return chunks()
+
+    with mock.patch.object(
+        interp, "_respond_and_store", side_effect=blocked_response
+    ):
+        with client.websocket_connect("/") as ws:
+            _handshake(ws)
+            asyncio.run(interp.input({"role": "user", "type": "message", "end": True}))
+            assert provider_started.wait(5)
+
+            interp.reset()
+            first = ws.receive_json()
+            second = ws.receive_json()
+            assert [first, second] == [
+                {"role": "server", "type": "status", "content": "cancelled"},
+                {"role": "server", "type": "status", "content": "complete"},
+            ]
+
+            release_provider.set()
+            worker = interp.respond_thread
+            assert worker is not None
+            worker.join(5)
+            assert not worker.is_alive()
+
+            fresh = {
+                "role": "assistant",
+                "type": "message",
+                "content": "fresh successor",
+            }
+            interp.output_queue.sync_q.put(fresh)
+            assert ws.receive_json() == fresh
