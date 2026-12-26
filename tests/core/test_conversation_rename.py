@@ -5300,7 +5300,7 @@ def _queue_deferred_save(oi, path, *, completed=True):
 
 
 def test_deferred_flush_reconciles_interrupt_after_replace(tmp_path):
-    """Ctrl-C after os.replace in deferred replay adopts the committed selectors."""
+    """Ctrl-C after os.replace adopts selectors and retires the queued snapshot."""
     oi = OpenInterpreter(conversation_history=True, offline=True)
     oi.conversation_history_path = str(tmp_path)
     path = tmp_path / "chat__2025.json"
@@ -5326,6 +5326,11 @@ def test_deferred_flush_reconciles_interrupt_after_replace(tmp_path):
         path.stat().st_ino,
     )
     assert json.loads(path.read_text(encoding="utf-8")) == oi.messages
+    assert key not in oi._deferred_conversation_saves
+    newer_export = [{"role": "user", "type": "message", "content": "newer export"}]
+    path.write_text(json.dumps(newer_export), encoding="utf-8")
+    oi._flush_deferred_conversation_save(key)
+    assert json.loads(path.read_text(encoding="utf-8")) == newer_export
     assert not list(tmp_path.glob("*.tmp"))
     assert not list(tmp_path.glob("*.reserve"))
 
@@ -6360,6 +6365,38 @@ def test_rename_deferred_migration_survives_interrupt_after_install(tmp_path):
     )
     assert old_key not in pending
     assert new_key in pending
+
+
+def test_rename_discards_deferred_save_superseded_before_migration(tmp_path):
+    """Renaming must not revive a snapshot that a newer committed save replaced."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    old_path = tmp_path / "old.json"
+    new_path = tmp_path / "new.json"
+    earlier = [{"role": "user", "type": "message", "content": "earlier"}]
+    newer = earlier + [
+        {"role": "user", "type": "message", "content": "newer turn"},
+        {"role": "assistant", "type": "message", "content": "newer reply"},
+    ]
+    old_path.write_text(json.dumps({"messages": earlier}), encoding="utf-8")
+    lifecycle = getattr(oi, "_conversation_lifecycle", None)
+    oi._queue_deferred_conversation_save(
+        str(old_path), old_path.name, {"messages": earlier},
+        completed=True, lifecycle=lifecycle,
+    )
+    oi._advance_conversation_save_generation(str(old_path))
+    old_path.write_text(json.dumps({"messages": newer}), encoding="utf-8")
+    os.replace(old_path, new_path)
+
+    oi._migrate_deferred_conversation_save(
+        str(old_path), str(new_path), new_path.name
+    )
+
+    old_key = oi._deferred_conversation_save_key(str(old_path))
+    new_key = oi._deferred_conversation_save_key(str(new_path))
+    assert old_key not in oi._deferred_conversation_saves
+    assert new_key not in oi._deferred_conversation_saves
+    oi._flush_deferred_conversation_saves()
+    assert json.loads(new_path.read_text(encoding="utf-8")) == {"messages": newer}
 
 
 def test_conversation_title_filename_uses_destination_directory_budget(tmp_path):

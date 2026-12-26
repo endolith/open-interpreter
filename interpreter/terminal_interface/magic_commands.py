@@ -61,7 +61,7 @@ def _remove_export_acl(path):
             raise
 
 
-def _preserve_staged_ownership(existing_stat, temp_path):
+def _preserve_staged_ownership(existing_stat, temp_path, existing_path=None):
     """Keep an existing destination owner on its replacement inode.
 
     A replacement of another owner's file creates an inode owned by the
@@ -70,7 +70,14 @@ def _preserve_staged_ownership(existing_stat, temp_path):
     """
     temp_stat = os.stat(temp_path)
     if os.name == "nt":
-        return temp_stat
+        if existing_path is None:
+            raise OSError(
+                errno.EPERM,
+                "Export target ownership cannot be checked without its path",
+                temp_path,
+            )
+        _preserve_windows_staged_owner(existing_path, temp_path)
+        return os.stat(temp_path)
     existing_uid = getattr(existing_stat, "st_uid", None)
     existing_gid = getattr(existing_stat, "st_gid", None)
     if existing_uid is None or existing_gid is None:
@@ -300,7 +307,7 @@ def _macos_export_acl_snapshot(path):
 
 
 def _windows_export_dacl_snapshot(path):
-    """Return a comparable SDDL string for a Windows DACL."""
+    """Return a comparable SDDL string for a Windows owner and DACL."""
     if os.name != "nt":
         return ""
     import ctypes
@@ -337,11 +344,13 @@ def _windows_export_dacl_snapshot(path):
     dacl = ctypes.c_void_p()
     sacl = ctypes.c_void_p()
     descriptor = ctypes.c_void_p()
+    owner_security_information = 0x00000001
     dacl_security_information = 0x00000004
+    security_information = owner_security_information | dacl_security_information
     error = advapi32.GetNamedSecurityInfoW(
         str(path),
         1,  # SE_FILE_OBJECT
-        dacl_security_information,
+        security_information,
         ctypes.byref(owner),
         ctypes.byref(group),
         ctypes.byref(dacl),
@@ -356,7 +365,7 @@ def _windows_export_dacl_snapshot(path):
         if not convert(
             descriptor,
             1,  # SDDL_REVISION_1
-            dacl_security_information,
+            security_information,
             ctypes.byref(sddl),
             ctypes.byref(length),
         ):
@@ -420,6 +429,100 @@ def _resolve_export_path(path):
             os.path.realpath(target_parent), os.path.basename(link_target)
         )
     return target
+
+
+def _preserve_windows_staged_owner(existing_path, temp_path):
+    """Keep a Windows destination owner on the staged replacement file.
+
+    A fresh staged inode belongs to the writer, so copying only the DACL would
+    let that writer own the replacement and retain the owner's right to change
+    its protections. Preserve and verify the original owner SID before any
+    transcript bytes or DACL are copied, and refuse publication if Windows
+    rejects the transfer.
+    """
+    if os.name != "nt":
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    pointer = ctypes.POINTER(ctypes.c_void_p)
+    advapi32.GetNamedSecurityInfoW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        pointer,
+        pointer,
+        pointer,
+        pointer,
+        pointer,
+    ]
+    advapi32.GetNamedSecurityInfoW.restype = wintypes.DWORD
+    advapi32.SetNamedSecurityInfoW.argtypes = [
+        wintypes.LPWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    advapi32.SetNamedSecurityInfoW.restype = wintypes.DWORD
+    advapi32.EqualSid.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    advapi32.EqualSid.restype = wintypes.BOOL
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+    owner_security_information = 0x00000001
+
+    def read_owner(path):
+        owner = ctypes.c_void_p()
+        descriptor = ctypes.c_void_p()
+        error = advapi32.GetNamedSecurityInfoW(
+            str(path),
+            1,  # SE_FILE_OBJECT
+            owner_security_information,
+            ctypes.byref(owner),
+            None,
+            None,
+            None,
+            ctypes.byref(descriptor),
+        )
+        if error:
+            raise ctypes.WinError(error)
+        return owner, descriptor
+
+    existing_owner, existing_descriptor = read_owner(existing_path)
+    try:
+        temp_owner, temp_descriptor = read_owner(temp_path)
+        try:
+            if not advapi32.EqualSid(existing_owner, temp_owner):
+                error = advapi32.SetNamedSecurityInfoW(
+                    str(temp_path),
+                    1,
+                    owner_security_information,
+                    existing_owner,
+                    None,
+                    None,
+                    None,
+                )
+                if error:
+                    raise ctypes.WinError(error)
+                verified_owner, verified_descriptor = read_owner(temp_path)
+                try:
+                    if not advapi32.EqualSid(existing_owner, verified_owner):
+                        raise OSError(
+                            errno.EPERM,
+                            "Export target belongs to different file ownership; "
+                            "replacement did not preserve its ownership",
+                            temp_path,
+                        )
+                finally:
+                    kernel32.LocalFree(verified_descriptor)
+        finally:
+            kernel32.LocalFree(temp_descriptor)
+    finally:
+        kernel32.LocalFree(existing_descriptor)
 
 
 def _copy_windows_export_dacl(existing_path, temp_path):
@@ -748,7 +851,7 @@ def handle_save_message(self, json_path):
                             export_path
                         )
                         temp_stat = _preserve_staged_ownership(
-                            existing_stat, temp_path
+                            existing_stat, temp_path, export_path
                         )
                         existing_acl_names = _export_acl_names(export_path)
                         if not existing_acl_names:

@@ -1870,6 +1870,97 @@ def test_macos_export_acl_snapshot_reports_serialization_errors(monkeypatch):
         magic_commands._macos_export_acl_snapshot("existing")
 
 
+@pytest.mark.parametrize("same_owner", [False, True])
+def test_preserve_windows_staged_owner_sets_and_verifies_owner(
+    monkeypatch, same_owner
+):
+    """Windows replacement preserves the destination owner before publication."""
+    import ctypes
+    from types import SimpleNamespace
+
+    advapi32 = mock.MagicMock()
+    kernel32 = mock.MagicMock()
+    state = {"staged_owner": 11 if same_owner else 22}
+
+    def security_info(path, _kind, _info, owner_ref, _group, _dacl, _sacl, sd_ref):
+        if path == "existing":
+            owner_ref._obj.value = 11
+        elif path == "staged":
+            owner_ref._obj.value = state["staged_owner"]
+        else:
+            raise AssertionError(path)
+        sd_ref._obj.value = 100
+        return 0
+
+    def set_owner(path, _kind, info, owner, _group, _dacl, _sacl):
+        assert path == "staged"
+        assert info == 1
+        state["staged_owner"] = owner.value
+        return 0
+
+    advapi32.GetNamedSecurityInfoW.side_effect = security_info
+    advapi32.SetNamedSecurityInfoW.side_effect = set_owner
+    advapi32.EqualSid.side_effect = lambda left, right: left.value == right.value
+    monkeypatch.setattr(magic_commands.os, "name", "nt")
+    monkeypatch.setattr(
+        ctypes,
+        "WinDLL",
+        lambda *args, **kwargs: advapi32 if "advapi" in args[0] else kernel32,
+        raising=False,
+    )
+    monkeypatch.setattr(ctypes, "WinError", lambda code: OSError(str(code)), raising=False)
+    monkeypatch.setattr(
+        magic_commands.os,
+        "stat",
+        lambda path: SimpleNamespace(st_uid=11 if state["staged_owner"] == 11 else 22),
+    )
+
+    magic_commands._preserve_staged_ownership(
+        SimpleNamespace(st_uid=11), "staged", "existing"
+    )
+
+    assert state["staged_owner"] == 11
+    assert advapi32.SetNamedSecurityInfoW.call_count == (0 if same_owner else 1)
+    assert kernel32.LocalFree.call_count == (2 if same_owner else 3)
+
+
+def test_preserve_windows_staged_owner_refuses_failed_transfer(monkeypatch):
+    """A rejected Windows owner transfer aborts before any transcript is written."""
+    import ctypes
+    from types import SimpleNamespace
+
+    advapi32 = mock.MagicMock()
+    kernel32 = mock.MagicMock()
+    owners = {"existing": 11, "staged": 22}
+
+    def security_info(path, _kind, _info, owner_ref, _group, _dacl, _sacl, sd_ref):
+        owner_ref._obj.value = owners[path]
+        sd_ref._obj.value = 100
+        return 0
+
+    advapi32.GetNamedSecurityInfoW.side_effect = security_info
+    advapi32.SetNamedSecurityInfoW.return_value = 5
+    advapi32.EqualSid.side_effect = lambda left, right: left.value == right.value
+    monkeypatch.setattr(magic_commands.os, "name", "nt")
+    monkeypatch.setattr(
+        ctypes,
+        "WinDLL",
+        lambda *args, **kwargs: advapi32 if "advapi" in args[0] else kernel32,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        ctypes, "WinError", lambda code: OSError(f"win32 {code}"), raising=False
+    )
+    monkeypatch.setattr(
+        magic_commands.os, "stat", lambda path: SimpleNamespace(st_uid=22)
+    )
+    with pytest.raises(OSError, match="win32 5"):
+        magic_commands._preserve_staged_ownership(
+            SimpleNamespace(st_uid=11), "staged", "existing"
+        )
+    assert kernel32.LocalFree.call_count == 2
+
+
 def test_windows_export_dacl_snapshot_serializes_sddl(monkeypatch):
     """The Windows security snapshot captures the DACL as SDDL."""
     import ctypes
@@ -1879,8 +1970,11 @@ def test_windows_export_dacl_snapshot_serializes_sddl(monkeypatch):
     advapi32.GetNamedSecurityInfoW.return_value = 0
     kernel32.LocalFree.return_value = 0
 
+    seen = {}
+
     def convert(_descriptor, revision, info, sddl_ref, _length_ref):
-        sddl_ref._obj.value = "D:(A;;FA;;;SY)"
+        seen["info"] = info
+        sddl_ref._obj.value = "O:BAG:SYD:(A;;FA;;;SY)"
         return 1
 
     advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW.side_effect = convert
@@ -1892,7 +1986,12 @@ def test_windows_export_dacl_snapshot_serializes_sddl(monkeypatch):
         raising=False,
     )
 
-    assert magic_commands._windows_export_dacl_snapshot("existing") == "D:(A;;FA;;;SY)"
+    assert (
+        magic_commands._windows_export_dacl_snapshot("existing")
+        == "O:BAG:SYD:(A;;FA;;;SY)"
+    )
+    assert advapi32.GetNamedSecurityInfoW.call_args.args[2] == 5
+    assert seen["info"] == 5
     assert kernel32.LocalFree.call_count == 2
 
 
@@ -2432,9 +2531,9 @@ def test_save_message_prepares_staged_permissions_before_writing(tmp_path):
     observed = []
     original = magic_commands._preserve_staged_ownership
 
-    def observe(existing_stat, temp_path):
+    def observe(existing_stat, temp_path, *args, **kwargs):
         observed.append(open(temp_path, "rb").read())
-        return original(existing_stat, temp_path)
+        return original(existing_stat, temp_path, *args, **kwargs)
 
     with mock.patch.object(
         magic_commands, "_preserve_staged_ownership", side_effect=observe

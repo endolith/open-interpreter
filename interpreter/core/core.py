@@ -109,7 +109,9 @@ def _preserve_conversation_permissions(
     mode-only chmod failures remain tolerated on filesystems without POSIX
     permission bits.
     """
-    replacement_stat = _preserve_staged_ownership(existing_stat, temp_path)
+    replacement_stat = _preserve_staged_ownership(
+        existing_stat, temp_path, existing_path
+    )
     if _export_acl_names(existing_path):
         _copy_export_acl(existing_path, temp_path)
     else:
@@ -1594,6 +1596,12 @@ class OpenInterpreter:
         if item is None:
             return
         path, filename, messages, completed, lifecycle, generation = item
+        if self._conversation_save_generation(old_key) != generation:
+            # A newer committed save already superseded this snapshot.  Re-keying
+            # it with the destination generation would make the stale turn look
+            # current again and let replay overwrite that newer transcript.
+            self._discard_deferred_conversation_save(old_key)
+            return
         new_key = self._deferred_conversation_save_key(new_path)
         pending[new_key] = (
             new_path,
@@ -1824,6 +1832,10 @@ class OpenInterpreter:
                         self._conversation_file_identity_at(final_path)
                         == new_identity
                     ):
+                        # The replacement committed before the interruption, so
+                        # the queued snapshot must not remain eligible to replay
+                        # over a later export on this path.
+                        self._discard_deferred_conversation_save(key)
                         (
                             committed_filename,
                             committed_directory,
