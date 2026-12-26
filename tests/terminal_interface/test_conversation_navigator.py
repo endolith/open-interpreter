@@ -1321,6 +1321,13 @@ def test_conversation_navigator_rejects_symlink_swapped_during_render(tmp_path):
     path.write_text(json.dumps([{"role": "user", "type": "message", "content": "hi"}]))
     other = tmp_path / "target.json"
     other.write_text(json.dumps([{"role": "user", "type": "message", "content": "bad"}]))
+    probe = tmp_path / "probe-link.json"
+    try:
+        probe.symlink_to(other)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"symlinks unavailable on this platform: {exc}")
+    else:
+        probe.unlink()
     interpreter = _navigator_interpreter()
     prompts = iter([{"name": "chat... (2024)"}, None])
     swapped = False

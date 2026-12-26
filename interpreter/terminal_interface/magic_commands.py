@@ -143,6 +143,9 @@ def _copy_macos_export_acl(existing_path, temp_path):
                         errno.ENOTSUP,
                         errno.EINVAL,
                     ):
+                        # Ignored codes mean there is no removable native ACL.
+                        # Any real failure aborts before publication/rename, so
+                        # the staged inode cannot expose an inherited grant.
                         raise OSError(
                             remove_error,
                             "Cannot clear inherited macOS export ACL",

@@ -1,3 +1,4 @@
+import errno
 import json
 import os
 import stat
@@ -1373,7 +1374,18 @@ def test_save_message_refuses_fifo_export_target(tmp_path):
     interpreter.display_message = mock.Mock()
     interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
     path = tmp_path / "pipe.json"
-    os.mkfifo(path)
+    try:
+        os.mkfifo(path)
+    except (AttributeError, NotImplementedError) as exc:
+        pytest.skip(f"FIFO creation unavailable on this platform: {exc}")
+    except OSError as exc:
+        if exc.errno not in {
+            errno.EPERM,
+            errno.ENOSYS,
+            getattr(errno, "EOPNOTSUPP", errno.ENOSYS),
+        }:
+            raise
+        pytest.skip(f"FIFO creation unsupported by this filesystem: {exc}")
 
     magic_commands.handle_save_message(interpreter, str(path))
 
@@ -2337,3 +2349,35 @@ def test_resolve_export_path_rejects_symlink_loop(tmp_path):
         pytest.skip(f"symlinks unavailable: {exc}")
     with pytest.raises(OSError, match="Too many levels"):
         magic_commands._resolve_export_path(str(link))
+
+
+def test_copy_macos_export_acl_removal_failure_aborts_before_exposure(monkeypatch):
+    """A real native-ACL removal failure raises instead of publishing the export.
+
+    Unsupported/absent ACL errors are ignored because the platform reports no
+    removable extended ACL. Any other error propagates, so staging never reaches
+    the rename/publication step with an unexpected inherited grant.
+    """
+    import sys
+    from types import SimpleNamespace
+
+    from interpreter.terminal_interface import magic_commands
+
+    libc = SimpleNamespace()
+    libc.acl_get_file = mock.Mock(return_value=None)
+    libc.acl_set_file = mock.Mock(return_value=0)
+    libc.acl_free = mock.Mock(return_value=0)
+    libc.acl_delete_file_np = mock.Mock(return_value=-1)
+    fake_ctypes = SimpleNamespace(
+        CDLL=mock.Mock(return_value=libc),
+        c_char_p=object,
+        c_uint=object,
+        c_void_p=object,
+        c_int=object,
+        set_errno=mock.Mock(),
+        get_errno=mock.Mock(side_effect=[errno.ENOENT, 5]),
+    )
+    monkeypatch.setitem(sys.modules, "ctypes", fake_ctypes)
+    monkeypatch.setattr(magic_commands.sys, "platform", "darwin")
+    with pytest.raises(OSError, match="Cannot clear inherited macOS export ACL"):
+        magic_commands._copy_macos_export_acl("existing.json", "staged.json")
