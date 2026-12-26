@@ -755,6 +755,33 @@ def test_wait_restores_claimed_outcomes_when_join_is_interrupted():
     assert worker.calls == 2
 
 
+def test_wait_restores_claimed_outcomes_when_current_thread_lookup_fails():
+    """A failure before joining starts must not discard already-claimed outcomes."""
+    oi = OpenInterpreter(conversation_history=False, offline=True)
+    oi.responding = False
+    reply = [{"role": "assistant", "type": "message", "content": "kept"}]
+    done = {
+        "sequence": 1,
+        "accepted": True,
+        "thread": object(),
+        "record": {"result": reply},
+    }
+    oi._pending_chat_sequence = 1
+    oi._pending_chat_accepted_outcomes = deque(
+        [done], maxlen=_PENDING_CHAT_COMPLETED_OUTCOMES
+    )
+
+    with mock.patch(
+        "interpreter.core.core.threading.current_thread",
+        side_effect=RuntimeError("thread lookup failed"),
+    ):
+        with pytest.raises(RuntimeError, match="thread lookup failed"):
+            oi.wait()
+
+    assert list(oi._pending_chat_accepted_outcomes) == [done]
+    assert oi.wait() == reply
+
+
 def test_retired_outcomes_keep_highest_sequence_when_older_finishes_last():
     """Out-of-order retirements retain the newest launch rather than newest completion."""
     oi = OpenInterpreter(conversation_history=False, offline=True)

@@ -561,9 +561,9 @@ class OpenInterpreter:
                     self._restore_pending_chat_outcomes_locked(claimed_outcomes)
             raise
 
-        current_thread = threading.current_thread()
-        in_flight_joined = []
         try:
+            current_thread = threading.current_thread()
+            in_flight_joined = []
             for entry in pending_workers:
                 worker = entry["thread"]
                 if worker is current_thread:
