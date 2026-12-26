@@ -10,6 +10,7 @@ That recovery is invisible in normal operation and load-bearing when it triggers
 which is why it had no test.
 """
 
+import errno
 import os
 import queue
 import threading
@@ -521,6 +522,150 @@ def test_write_submission_pins_pipe_descriptor_and_closes_own_copy(monkeypatch):
     assert calls["write"] == [(99, b"echo hi\n")]
     assert calls["blocking"] == [(99, False), (99, True)]
     assert calls["close"] == [99]
+
+
+def _admission():
+    """A live admission double that supports direct and dispatch checks."""
+    return SimpleNamespace(
+        is_current=lambda: True,
+        _is_current_locked=lambda: True,
+        run_if_current=lambda callback: callback() or True,
+        dispatch=lambda callback: callback() or True,
+    )
+
+
+def test_write_submission_cleans_up_descriptor_when_setup_is_interrupted(monkeypatch):
+    """Ctrl-C during descriptor mode setup still restores and closes the pinned fd."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    lang = _language()
+    lang.process = SimpleNamespace(stdin=_Stdin(fileno_value=7))
+    closed = []
+    modes = []
+
+    def interrupted_get_blocking(fd):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(subprocess_language.os, "dup", lambda fd: 99)
+    monkeypatch.setattr(
+        subprocess_language.os, "close", lambda fd: closed.append(fd)
+    )
+    monkeypatch.setattr(
+        subprocess_language.os, "get_blocking", interrupted_get_blocking, raising=False
+    )
+    monkeypatch.setattr(
+        subprocess_language.os,
+        "set_blocking",
+        lambda fd, blocking: modes.append((fd, blocking)),
+        raising=False,
+    )
+    with pytest.raises(KeyboardInterrupt):
+        lang._write_submission("echo hi", _admission())
+    assert closed == [99]
+    assert modes == []
+
+
+def test_write_submission_restores_blocking_mode_if_setup_is_interrupted(monkeypatch):
+    """Ctrl-C after switching to nonblocking restores the original mode before closing."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    lang = _language()
+    lang.process = SimpleNamespace(stdin=_Stdin(fileno_value=7))
+    closed = []
+    modes = []
+
+    def set_blocking(fd, blocking):
+        modes.append((fd, blocking))
+        if not blocking:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(subprocess_language.os, "dup", lambda fd: 99)
+    monkeypatch.setattr(
+        subprocess_language.os, "close", lambda fd: closed.append(fd)
+    )
+    monkeypatch.setattr(
+        subprocess_language.os, "get_blocking", lambda fd: True, raising=False
+    )
+    monkeypatch.setattr(
+        subprocess_language.os, "set_blocking", set_blocking, raising=False
+    )
+    with pytest.raises(KeyboardInterrupt):
+        lang._write_submission("echo hi", _admission())
+    assert closed == [99]
+    assert modes == [(99, False), (99, True)]
+
+
+def test_write_submission_cleanup_error_does_not_replace_interrupt(monkeypatch):
+    """A partial write interrupted by Ctrl-C discards the process without masking it."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    lang = _language()
+    lang.process = SimpleNamespace(stdin=_Stdin(fileno_value=7))
+    lang.start_process = mock.Mock(side_effect=OSError("restart failed"))
+    outcomes = iter([2, KeyboardInterrupt()])
+
+    def interrupted_write(fd, data):
+        outcome = next(outcomes)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(subprocess_language.os, "dup", lambda fd: 99)
+    monkeypatch.setattr(subprocess_language.os, "close", lambda fd: None)
+    monkeypatch.setattr(
+        subprocess_language.os, "get_blocking", lambda fd: True, raising=False
+    )
+    monkeypatch.setattr(
+        subprocess_language.os,
+        "set_blocking",
+        lambda fd, blocking: None,
+        raising=False,
+    )
+    monkeypatch.setattr(subprocess_language.os, "write", interrupted_write)
+    with pytest.raises(KeyboardInterrupt):
+        lang._write_submission("echo hi", _admission())
+    lang.start_process.assert_called_once_with()
+
+
+def test_windows_full_pipe_error_reverts_echo_filter_only_once(monkeypatch):
+    """A Windows ENOSPC pipe report does not invoke the echo rollback hook twice."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    lang = _language()
+    lang.process = SimpleNamespace(stdin=_Stdin(fileno_value=7))
+    payload = b"echo hi\n"
+    outcomes = iter([OSError(errno.ENOSPC, "pipe full"), len(payload)])
+    waits = []
+    aborted = []
+
+    def write(fd, data):
+        outcome = next(outcomes)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(subprocess_language.os, "name", "nt")
+    monkeypatch.setattr(subprocess_language.os, "dup", lambda fd: 99)
+    monkeypatch.setattr(subprocess_language.os, "close", lambda fd: None)
+    monkeypatch.setattr(
+        subprocess_language.os, "get_blocking", lambda fd: True, raising=False
+    )
+    monkeypatch.setattr(
+        subprocess_language.os,
+        "set_blocking",
+        lambda fd, blocking: None,
+        raising=False,
+    )
+    monkeypatch.setattr(subprocess_language.os, "write", write)
+    monkeypatch.setattr(lang, "_wait_writable", lambda fd, timeout: waits.append(fd))
+    assert lang._write_submission(
+        "echo hi",
+        _admission(),
+        on_write_started=lambda: None,
+        on_write_aborted=lambda: aborted.append(True),
+    ) is True
+    assert aborted == [True]
+    assert waits == [99]
 
 
 def test_write_submission_activates_only_after_bytes_accepted(monkeypatch):

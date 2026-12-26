@@ -267,6 +267,8 @@ class SubprocessLanguage(BaseLanguage):
             self._stdin_write_lock = write_lock
         with write_lock:
             holder = {}
+            owned_fd = None
+            was_blocking = None
 
             def acquire_writer_handle():
                 stdin = getattr(self.process, "stdin", None)
@@ -284,75 +286,71 @@ class SubprocessLanguage(BaseLanguage):
                 try:
                     # Pin the pipe with our own descriptor under the lifecycle
                     # lock, so reset cannot close/reuse the integer we write to.
-                    holder["fd"] = os.dup(fd)
+                    pinned_fd = os.dup(fd)
+                    holder["fd"] = pinned_fd
                 except OSError:
                     return
 
-            admitted, _ = self._admitted_locked(admission, acquire_writer_handle)
-            if admitted is False:
-                return False
-            stdin = holder.get("stdin", getattr(self.process, "stdin", None))
-            if stdin is None:
-                raise OSError("stdin is not available")
+            try:
+                admitted, _ = self._admitted_locked(admission, acquire_writer_handle)
+                if admitted is False:
+                    return False
+                stdin = holder.get("stdin", getattr(self.process, "stdin", None))
+                if stdin is None:
+                    raise OSError("stdin is not available")
 
-            def buffered_submission():
-                if admitted is True and (
-                    callable(getattr(admission, "_is_current_locked", None))
-                    or callable(getattr(admission, "is_current", None))
-                ):
-                    current, _ = self._admitted_locked(admission, lambda: None)
-                    if current is False:
-                        return False
-                if clear_done:
-                    self.done.clear()
-                installed_filter = False
-                try:
-                    if on_write_started is not None:
-                        on_write_started()
-                        installed_filter = True
-                    stdin.write(data)
-                except BaseException:
-                    if installed_filter and on_write_aborted is not None:
-                        on_write_aborted()
-                    raise
-                stdin.flush()
-                activate_locked = getattr(admission, "_activate_locked", None)
-                if admitted is True and callable(activate_locked):
-                    activated, _ = self._admitted_locked(
-                        admission, activate_locked
-                    )
-                    if activated is False:
-                        raise OSError(
-                            "stdin submission is unavailable: launch was revoked"
+                def buffered_submission():
+                    if admitted is True and (
+                        callable(getattr(admission, "_is_current_locked", None))
+                        or callable(getattr(admission, "is_current", None))
+                    ):
+                        current, _ = self._admitted_locked(admission, lambda: None)
+                        if current is False:
+                            return False
+                    if clear_done:
+                        self.done.clear()
+                    installed_filter = False
+                    try:
+                        if on_write_started is not None:
+                            on_write_started()
+                            installed_filter = True
+                        stdin.write(data)
+                    except BaseException:
+                        if installed_filter and on_write_aborted is not None:
+                            on_write_aborted()
+                        raise
+                    stdin.flush()
+                    activate_locked = getattr(admission, "_activate_locked", None)
+                    if admitted is True and callable(activate_locked):
+                        activated, _ = self._admitted_locked(
+                            admission, activate_locked
                         )
-                return True
+                        if activated is False:
+                            raise OSError(
+                                "stdin submission is unavailable: launch was revoked"
+                            )
+                    return True
 
-            if admitted is None:
-                # Legacy admission doubles may expose only dispatch().
-                dispatch = getattr(admission, "dispatch", None)
-                if callable(dispatch):
-                    return dispatch(buffered_submission)
-                if callable(getattr(admission, "is_current", None)):
-                    if not admission.is_current():
-                        return False
+                if admitted is None:
+                    # Legacy admission doubles may expose only dispatch().
+                    dispatch = getattr(admission, "dispatch", None)
+                    if callable(dispatch):
+                        return dispatch(buffered_submission)
+                    if callable(getattr(admission, "is_current", None)):
+                        if not admission.is_current():
+                            return False
+                        return buffered_submission()
                     return buffered_submission()
-                return buffered_submission()
 
-            owned_fd = holder.get("fd")
-            if owned_fd is not None:
+                owned_fd = holder.get("fd")
+                if owned_fd is None:
+                    return buffered_submission()
                 try:
                     was_blocking = os.get_blocking(owned_fd)
                     os.set_blocking(owned_fd, False)
                 except (AttributeError, OSError):
-                    try:
-                        os.close(owned_fd)
-                    except OSError:
-                        pass
-                    owned_fd = None
-            if owned_fd is None:
-                return buffered_submission()
+                    return buffered_submission()
 
-            try:
                 encoding = getattr(stdin, "encoding", None) or "utf-8"
                 errors = getattr(stdin, "errors", None) or "replace"
                 payload = memoryview(data.encode(encoding, errors))
@@ -375,6 +373,7 @@ class SubprocessLanguage(BaseLanguage):
                     except OSError as exc:
                         if installed_now and on_write_aborted is not None:
                             on_write_aborted()
+                            installed_now = False
                             filter_installed = False
                         if os.name == "nt" and exc.errno in (
                             errno.EAGAIN,
@@ -392,6 +391,7 @@ class SubprocessLanguage(BaseLanguage):
                     except BaseException:
                         if installed_now and on_write_aborted is not None:
                             on_write_aborted()
+                            installed_now = False
                             filter_installed = False
                         if offset == 0 and clear_done and previous_done:
                             self.done.set()
@@ -399,6 +399,7 @@ class SubprocessLanguage(BaseLanguage):
                     if written == 0 and os.name == "nt":
                         if installed_now and on_write_aborted is not None:
                             on_write_aborted()
+                            installed_now = False
                             filter_installed = False
                         # A full Windows pipe can report zero bytes without an
                         # exception. Treat it like EAGAIN so the caller waits
@@ -411,6 +412,7 @@ class SubprocessLanguage(BaseLanguage):
                     if written <= 0:
                         if installed_now and on_write_aborted is not None:
                             on_write_aborted()
+                            installed_now = False
                             filter_installed = False
                         if offset == 0 and clear_done and previous_done:
                             self.done.set()
@@ -450,20 +452,30 @@ class SubprocessLanguage(BaseLanguage):
                         # Ctrl-C after bytes reached the pipe leaves the command
                         # partially typed on stdin. Discard that process so the
                         # next submission starts from a clean prompt.
-                        self._dispatch_admitted(
-                            admission, self.start_process, activate=False
-                        )
+                        try:
+                            self._dispatch_admitted(
+                                admission, self.start_process, activate=False
+                            )
+                        except BaseException:
+                            # Cleanup must not replace the original interrupt or
+                            # let the outer retry loop resubmit cancelled code.
+                            pass
                     raise
                 return True
             finally:
-                try:
-                    os.set_blocking(owned_fd, was_blocking)
-                except OSError:
-                    pass
-                try:
-                    os.close(owned_fd)
-                except OSError:
-                    pass
+                fd_to_close = (
+                    owned_fd if owned_fd is not None else holder.get("fd")
+                )
+                if fd_to_close is not None:
+                    if was_blocking is not None:
+                        try:
+                            os.set_blocking(fd_to_close, was_blocking)
+                        except OSError:
+                            pass
+                    try:
+                        os.close(fd_to_close)
+                    except OSError:
+                        pass
 
     def _stream_processed_code(
         self, code, admission, *, echoed_line_count=None
