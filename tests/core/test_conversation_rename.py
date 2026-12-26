@@ -6505,3 +6505,98 @@ def test_conversation_title_filename_uses_destination_directory_budget(tmp_path)
         )
     assert filename is not None
     assert len((filename + ".reserve").encode("utf-8")) <= 48
+
+
+def test_allocate_filename_releases_reservation_on_interrupted_final_check(tmp_path):
+    """Ctrl-C at the post-reservation existence check must not leak the sentinel."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    real_lexists = os.path.lexists
+    candidate_checks = 0
+
+    def interrupted_lexists(path):
+        nonlocal candidate_checks
+        if str(path).endswith(".json"):
+            candidate_checks += 1
+            if candidate_checks == 2:
+                raise KeyboardInterrupt
+        return real_lexists(path)
+
+    with mock.patch(
+        "interpreter.core.core.os.path.lexists", side_effect=interrupted_lexists
+    ):
+        with pytest.raises(KeyboardInterrupt):
+            oi._allocate_conversation_filename()
+
+    assert not list(tmp_path.glob("*.reserve"))
+
+
+def test_allocate_filename_fallback_releases_reservation_on_interrupted_check(tmp_path):
+    """The mkstemp filename fallback releases its sentinel if the final check is interrupted."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    real_lexists = os.path.lexists
+
+    def interrupted_lexists(path):
+        if str(path).endswith(".json"):
+            raise KeyboardInterrupt
+        return real_lexists(path)
+
+    with mock.patch.object(
+        oi, "_reserve_conversation_path", return_value=None
+    ), mock.patch(
+        "interpreter.core.core.os.path.lexists", side_effect=interrupted_lexists
+    ):
+        with pytest.raises(KeyboardInterrupt):
+            oi._allocate_conversation_filename()
+
+    assert not list(tmp_path.glob("*.reserve"))
+
+
+def test_replacement_releases_reservation_on_interrupted_final_check(tmp_path):
+    """Ctrl-C at the numbered replacement check must release its sentinel."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    final_path = tmp_path / "conversation__January_01_2025_12-00-00.json"
+    candidate = tmp_path / "conversation__January_01_2025_12-00-00_2.json"
+    real_lexists = os.path.lexists
+    candidate_checks = 0
+
+    def interrupted_lexists(path):
+        nonlocal candidate_checks
+        if Path(path) == candidate:
+            candidate_checks += 1
+            if candidate_checks == 2:
+                raise KeyboardInterrupt
+        return real_lexists(path)
+
+    with mock.patch(
+        "interpreter.core.core.os.path.lexists", side_effect=interrupted_lexists
+    ):
+        with pytest.raises(KeyboardInterrupt):
+            oi._reserve_replacement_conversation(str(final_path))
+
+    assert not list(tmp_path.glob("*.reserve"))
+
+
+def test_replacement_fallback_releases_reservation_on_interrupted_check(tmp_path):
+    """The mkstemp replacement fallback releases its sentinel if interrupted."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    final_path = tmp_path / "conversation__January_01_2025_12-00-00.json"
+    real_lexists = os.path.lexists
+
+    def interrupted_lexists(path):
+        if str(path).endswith(".json"):
+            raise KeyboardInterrupt
+        return real_lexists(path)
+
+    with mock.patch.object(
+        oi, "_conversation_filename_byte_budget", return_value=10
+    ), mock.patch(
+        "interpreter.core.core.os.path.lexists", side_effect=interrupted_lexists
+    ):
+        with pytest.raises(KeyboardInterrupt):
+            oi._reserve_replacement_conversation(str(final_path))
+
+    assert not list(tmp_path.glob("*.reserve"))

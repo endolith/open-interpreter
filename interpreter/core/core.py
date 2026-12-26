@@ -1391,14 +1391,22 @@ class OpenInterpreter:
                 break
             if reserved is None:
                 continue
-            if os.path.lexists(candidate):
-                content = getattr(reserved, "content", None)
-                if content is not None:
-                    self._release_owned_conversation_reservation(reserved, content)
-                else:
-                    self._release_conversation_reservation(reserved)
-                continue
-            return getattr(reserved, "destination", candidate), reserved
+            try:
+                if os.path.lexists(candidate):
+                    content = getattr(reserved, "content", None)
+                    if content is not None:
+                        self._release_owned_conversation_reservation(
+                            reserved, content
+                        )
+                    else:
+                        self._release_conversation_reservation(reserved)
+                    continue
+                return getattr(reserved, "destination", candidate), reserved
+            except BaseException:
+                self._abandon_conversation_reservation(
+                    reserved, getattr(reserved, "content", None)
+                )
+                raise
         # Pathological: every numbered sibling is taken. A short mkstemp prefix
         # cannot push the name past the filesystem's per-component limit.
         # Reserve room for the fixed prefix, random component, and suffixes
@@ -1432,10 +1440,39 @@ class OpenInterpreter:
                 os.path.basename(reserved)[: -len(".reserve")],
             )
             reserved = _ReservedConversationPath(reserved, content, candidate_path)
-            if os.path.lexists(candidate_path):
-                self._release_owned_conversation_reservation(reserved, content)
+            try:
+                if os.path.lexists(candidate_path):
+                    self._release_owned_conversation_reservation(reserved, content)
+                    continue
+                return candidate_path, reserved
+            except BaseException:
+                self._abandon_conversation_reservation(reserved, content)
+                raise
+
+    def _abandon_conversation_reservation(self, reservation_path, content=None):
+        """Best-effort release of a sentinel when an allocator is interrupted.
+
+        Allocation helpers only transfer ownership to their caller by returning
+        successfully. If Ctrl-C lands after acquisition but before that return,
+        release the sentinel here so later saves do not skip the unused name.
+        """
+        if not reservation_path:
+            return
+        if content is None:
+            content = getattr(reservation_path, "content", None)
+        for _attempt in range(2):
+            try:
+                if content is not None:
+                    self._release_owned_conversation_reservation(
+                        reservation_path, content
+                    )
+                else:
+                    self._release_conversation_reservation(reservation_path)
+                return
+            except KeyboardInterrupt:
                 continue
-            return candidate_path, reserved
+            except BaseException:
+                return
 
     @staticmethod
     def _release_conversation_reservation(reservation_path):
@@ -2308,22 +2345,28 @@ class OpenInterpreter:
             reservation_content = self._reservation_content_after_acquire(
                 reservation_path
             )
-            if os.path.lexists(candidate_path):
-                self._release_owned_conversation_reservation(
+            try:
+                if os.path.lexists(candidate_path):
+                    self._release_owned_conversation_reservation(
+                        reservation_path, reservation_content
+                    )
+                    continue
+                self._set_conversation_filename(candidate, None)
+                reserved_destination = getattr(
+                    reservation_path, "destination", None
+                ) or canonical_filesystem_path(candidate_path)
+                return (
+                    reservation_path,
+                    reservation_content,
+                    reserved_destination,
+                    True,
+                    candidate,
+                )
+            except BaseException:
+                self._abandon_conversation_reservation(
                     reservation_path, reservation_content
                 )
-                continue
-            self._set_conversation_filename(candidate, None)
-            reserved_destination = getattr(
-                reservation_path, "destination", None
-            ) or canonical_filesystem_path(candidate_path)
-            return (
-                reservation_path,
-                reservation_content,
-                reserved_destination,
-                True,
-                candidate,
-            )
+                raise
         # Pathological: 100 conversations with the same opening words in one
         # second. Fall back to a guaranteed-unique temp name rather than
         # reusing a reserved path. Keep a date segment so the name follows the
@@ -2345,19 +2388,25 @@ class OpenInterpreter:
             reservation_path = _ReservedConversationPath(
                 reservation_path, reservation_content, candidate_path
             )
-            if os.path.lexists(candidate_path):
-                self._release_owned_conversation_reservation(
+            try:
+                if os.path.lexists(candidate_path):
+                    self._release_owned_conversation_reservation(
+                        reservation_path, reservation_content
+                    )
+                    continue
+                self._set_conversation_filename(candidate, None)
+                return (
+                    reservation_path,
+                    reservation_content,
+                    candidate_path,
+                    True,
+                    candidate,
+                )
+            except BaseException:
+                self._abandon_conversation_reservation(
                     reservation_path, reservation_content
                 )
-                continue
-            self._set_conversation_filename(candidate, None)
-            return (
-                reservation_path,
-                reservation_content,
-                candidate_path,
-                True,
-                candidate,
-            )
+                raise
 
     def _begin_conversation_stream(self, message, stream_owner):
         """Claim one response stream and prepare its conversation file.
