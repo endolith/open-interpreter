@@ -1005,6 +1005,41 @@ def test_save_message_pins_symlinked_directory_during_dump(tmp_path):
     assert list(dir_b.glob("*.reserve")) == []
 
 
+def test_save_message_rejects_leaf_symlink_created_during_dump(tmp_path):
+    """A target swapped for a symlink to its backup is not replaced or overwritten."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    path = tmp_path / "messages.json"
+    path.write_text("old", encoding="utf-8")
+    backup = tmp_path / "backup.json"
+    real_dump = json.dump
+    try:
+        path.symlink_to(backup)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"symlinks unavailable on this platform: {exc}")
+    path.unlink()
+    path.write_text("old", encoding="utf-8")
+
+    def replace_with_symlink(value, handle, *args, **kwargs):
+        path.rename(backup)
+        path.symlink_to(backup)
+        return real_dump(value, handle, *args, **kwargs)
+
+    with mock.patch.object(
+        magic_commands.json, "dump", side_effect=replace_with_symlink
+    ):
+        magic_commands.handle_save_message(interpreter, str(path))
+
+    assert path.is_symlink()
+    assert backup.read_text(encoding="utf-8") == "old"
+    assert any(
+        "symbolic link" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
+    assert list(tmp_path.glob("*.reserve")) == []
+
+
 def test_save_message_refuses_read_only_destination(tmp_path):
     """%save_message must not replace a read-only target on POSIX."""
     if os.name == "nt":

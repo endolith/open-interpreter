@@ -893,6 +893,11 @@ def handle_save_message(self, json_path):
                 # Revalidate at publication time, under the same lock held
                 # across replace and adoption, so a concurrent save cannot
                 # change the mode after this check and before publication.
+                if os.path.islink(export_path):
+                    self.display_message(
+                        "> Export target became a symbolic link during export; not overwriting it."
+                    )
+                    return
                 try:
                     current_stat = os.stat(export_path)
                 except FileNotFoundError:
