@@ -5674,22 +5674,29 @@ def test_reservation_uses_export_directory_filename_limit(tmp_path):
     assert len(basename.encode("utf-8")) <= 30
 
 
-def test_reservation_matches_destination_handles_missing_and_samefile(tmp_path):
-    """Destination matching rejects absent reserved paths and accepts hardlink identities."""
+def test_reservation_matches_destination_distinguishes_hardlinks(tmp_path):
+    """A held reservation for another hardlink does not authorize this destination."""
+    try:
+        import os as real_os
+        first = tmp_path / "first.json"
+        second = tmp_path / "second.json"
+        first.write_text("{}", encoding="utf-8")
+        real_os.link(first, second)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"hard links unavailable on this filesystem: {exc}")
     oi = OpenInterpreter(conversation_history=True, offline=True)
-    first = tmp_path / "first.json"
-    second = tmp_path / "second.json"
-    first.write_text("{}", encoding="utf-8")
-
     assert oi._reservation_matches_destination(None, None, str(first)) is False
-    with mock.patch("interpreter.core.core.os.path.samefile", return_value=True):
-        assert oi._reservation_matches_destination(
-            str(tmp_path / "held.reserve"), str(first), str(second)
-        ) is True
-    with mock.patch("interpreter.core.core.os.path.samefile", side_effect=OSError):
-        assert oi._reservation_matches_destination(
-            str(tmp_path / "held.reserve"), str(first), str(second)
-        ) is False
+    assert oi._reservation_matches_destination(
+        str(tmp_path / "held.reserve"), str(first), str(second)
+    ) is False
+    alias_dir = tmp_path / "alias"
+    try:
+        alias_dir.symlink_to(tmp_path, target_is_directory=True)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"directory symlinks unavailable: {exc}")
+    assert oi._reservation_matches_destination(
+        str(tmp_path / "held.reserve"), str(first), str(alias_dir / "first.json")
+    ) is True
 
 
 def test_stale_reservation_lock_failure_closes_fd_and_cleanup_error_is_tolerated(tmp_path):

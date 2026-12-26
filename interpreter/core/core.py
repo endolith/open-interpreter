@@ -1542,20 +1542,10 @@ class OpenInterpreter:
         """Return whether the held sentinel protects this exact destination entry."""
         if reserved_path is None:
             return False
-        if reserved_path == final_path:
+        if same_filesystem_path(reserved_path, final_path):
             return True
-        try:
-            if os.path.samefile(reserved_path, final_path):
-                return True
-        except OSError:
-            pass
-        try:
-            expected_sentinel = self._conversation_reservation_path(final_path)
-            if os.path.samefile(reservation_path, expected_sentinel):
-                return True
-        except OSError:
-            pass
-        return False
+        expected_sentinel = self._conversation_reservation_path(final_path)
+        return same_filesystem_path(reservation_path, expected_sentinel)
 
     def _deferred_conversation_save_key(self, path):
         """Stable key for a pending autosave deferred behind an export."""
@@ -1577,6 +1567,7 @@ class OpenInterpreter:
             completed,
             lifecycle,
             self._conversation_save_generation(key),
+            getattr(self, "_conversation_file_identity", None),
         )
 
     def _migrate_deferred_conversation_save(
@@ -1595,7 +1586,8 @@ class OpenInterpreter:
         item = pending.get(old_key)
         if item is None:
             return
-        path, filename, messages, completed, lifecycle, generation = item
+        path, filename, messages, completed, lifecycle, generation = item[:6]
+        expected_identity = item[6] if len(item) > 6 else None
         if self._conversation_save_generation(old_key) != generation:
             # A newer committed save already superseded this snapshot.  Re-keying
             # it with the destination generation would make the stale turn look
@@ -1610,6 +1602,7 @@ class OpenInterpreter:
             completed,
             lifecycle,
             self._conversation_save_generation(new_key),
+            expected_identity,
         )
         # Install the destination copy before removing the old key: an
         # interrupt between these dict operations must leave a retryable
@@ -1688,21 +1681,31 @@ class OpenInterpreter:
         item = pending.get(key)
         if item is None:
             return
-        path, filename, messages, completed, lifecycle, generation = item
+        path, filename, messages, completed, lifecycle, generation = item[:6]
+        expected_identity = (
+            item[6]
+            if len(item) > 6
+            else getattr(self, "_conversation_file_identity", None)
+        )
         if self._conversation_owner is not None:
             return
         if self._conversation_save_generation(key) != generation:
             self._discard_deferred_conversation_save(key)
             return
-        if (
-            lifecycle is not getattr(self, "_conversation_lifecycle", None)
-            or not self.conversation_history
-            or not self.conversation_filename
-        ):
-            self._discard_deferred_conversation_save(key)
-            return
-        active_path = self._active_conversation_path()
-        if active_path is None or not same_filesystem_path(active_path, path):
+        active_path = (
+            self._active_conversation_path()
+            if self.conversation_history and self.conversation_filename
+            else None
+        )
+        attached = (
+            lifecycle is getattr(self, "_conversation_lifecycle", None)
+            and active_path is not None
+            and same_filesystem_path(active_path, path)
+        )
+        if not completed and not attached:
+            # An unfinished turn belongs to a live conversation. Reset or load
+            # dropped that conversation, so replaying its partial output would
+            # resurrect work the replacement conversation never accepted.
             self._discard_deferred_conversation_save(key)
             return
         try:
@@ -1741,10 +1744,7 @@ class OpenInterpreter:
             if maybe_path:
                 final_path = maybe_path
             on_disk = self._conversation_file_identity_at(final_path)
-            if (
-                self._conversation_file_identity is not None
-                and on_disk != self._conversation_file_identity
-            ):
+            if expected_identity is not None and on_disk != expected_identity:
                 # A recorded conversation whose path vanished was renamed
                 # or removed externally; recreating it would strand the
                 # live conversation under a second name.
@@ -1815,20 +1815,21 @@ class OpenInterpreter:
                     tmp_path = None
                     self._discard_deferred_conversation_save(key)
                     self._advance_conversation_save_generation(final_path)
-                    (
-                        committed_filename,
-                        committed_directory,
-                    ) = self._conversation_commit_selectors(filename, final_path)
-                    self._set_conversation_filename(
-                        committed_filename,
-                        new_identity,
-                        directory=committed_directory,
-                    )
+                    if attached:
+                        (
+                            committed_filename,
+                            committed_directory,
+                        ) = self._conversation_commit_selectors(filename, final_path)
+                        self._set_conversation_filename(
+                            committed_filename,
+                            new_identity,
+                            directory=committed_directory,
+                        )
                 except BaseException:
                     # Ctrl-C can land after replace published but before
                     # selector adoption. Reconcile while the reservation is
                     # still held so later autosaves keep the canonical path.
-                    if (
+                    if attached and (
                         self._conversation_file_identity_at(final_path)
                         == new_identity
                     ):
