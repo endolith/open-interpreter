@@ -2703,6 +2703,89 @@ def test_metadata_deadline_releases_endpoint_when_worker_start_fails():
     assert endpoint not in llm_module._OLLAMA_METADATA_IN_FLIGHT
 
 
+
+def test_metadata_deadline_releases_endpoint_when_thread_creation_fails():
+    """Thread construction failure leaves the endpoint free for a later retry."""
+    import threading
+
+    from interpreter.core.llm import llm as llm_module
+
+    endpoint = "http://thread-creation-failure:11434"
+
+    class RaisingThread:
+        def __init__(self, *args, **kwargs):
+            raise RuntimeError("creation failed")
+
+    with mock.patch.object(
+        llm_module,
+        "threading",
+        SimpleNamespace(Thread=RaisingThread, Event=threading.Event),
+    ):
+        with pytest.raises(RuntimeError, match="creation failed"):
+            llm_module._run_with_metadata_deadline(
+                lambda: "never", timeout=1, endpoint_key=endpoint
+            )
+
+    assert endpoint not in llm_module._OLLAMA_METADATA_IN_FLIGHT
+    assert (
+        llm_module._run_with_metadata_deadline(
+            lambda: "retry", timeout=1, endpoint_key=endpoint
+        )
+        == "retry"
+    )
+    assert endpoint not in llm_module._OLLAMA_METADATA_IN_FLIGHT
+
+
+def test_metadata_deadline_cancels_worker_when_start_interrupts_after_launch():
+    """A start interrupted after creating its thread does not run or hold the endpoint."""
+    import threading
+
+    from interpreter.core.llm import llm as llm_module
+
+    endpoint = "http://interrupted-thread-start:11434"
+    callbacks = []
+    created = []
+
+    class InterruptingThread:
+        def __init__(self, target=None, args=(), kwargs=None, daemon=None):
+            self._target = target
+            self._args = args
+            self._kwargs = kwargs or {}
+            self._daemon = daemon
+
+        def start(self):
+            worker = threading.Thread(
+                target=self._target,
+                args=self._args,
+                kwargs=self._kwargs,
+                daemon=self._daemon,
+            )
+            worker.start()
+            created.append(worker)
+            raise KeyboardInterrupt("start interrupted")
+
+    with mock.patch.object(
+        llm_module,
+        "threading",
+        SimpleNamespace(Thread=InterruptingThread, Event=threading.Event),
+    ):
+        with pytest.raises(KeyboardInterrupt, match="start interrupted"):
+            llm_module._run_with_metadata_deadline(
+                lambda: callbacks.append("called"), timeout=1, endpoint_key=endpoint
+            )
+
+    for worker in created:
+        worker.join(2)
+    assert callbacks == []
+    assert endpoint not in llm_module._OLLAMA_METADATA_IN_FLIGHT
+    assert (
+        llm_module._run_with_metadata_deadline(
+            lambda: "retry", timeout=1, endpoint_key=endpoint
+        )
+        == "retry"
+    )
+    assert endpoint not in llm_module._OLLAMA_METADATA_IN_FLIGHT
+
 def test_metadata_deadline_rejects_overlapping_endpoint_work():
     """A second metadata request for an endpoint with unresolved work times out."""
     from interpreter.core.llm import llm as llm_module

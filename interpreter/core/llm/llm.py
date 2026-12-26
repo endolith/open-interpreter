@@ -17,6 +17,7 @@ litellm.REPEATED_STREAMING_CHUNK_LIMIT = 99999999
 import logging
 import subprocess
 import threading
+from threading import Event as _MetadataEvent
 import time
 
 import requests
@@ -249,29 +250,40 @@ def _run_with_metadata_deadline(callback, timeout=None, *, endpoint_key=None):
     settles. At most one unresolved worker per endpoint is allowed so repeated
     title attempts cannot accumulate them; once it settles a retry may start.
     """
-    if endpoint_key is not None:
-        with _OLLAMA_METADATA_IN_FLIGHT_LOCK:
-            if endpoint_key in _OLLAMA_METADATA_IN_FLIGHT:
-                raise _OllamaMetadataContention(
-                    _OLLAMA_METADATA_CONTENTION_MESSAGE
-                )
-            _OLLAMA_METADATA_IN_FLIGHT.add(endpoint_key)
-
     def release_endpoint():
         if endpoint_key is not None:
             with _OLLAMA_METADATA_IN_FLIGHT_LOCK:
                 _OLLAMA_METADATA_IN_FLIGHT.discard(endpoint_key)
 
     if timeout is None:
+        if endpoint_key is not None:
+            with _OLLAMA_METADATA_IN_FLIGHT_LOCK:
+                if endpoint_key in _OLLAMA_METADATA_IN_FLIGHT:
+                    raise _OllamaMetadataContention(
+                        _OLLAMA_METADATA_CONTENTION_MESSAGE
+                    )
+                _OLLAMA_METADATA_IN_FLIGHT.add(endpoint_key)
         try:
             return callback()
         finally:
             release_endpoint()
 
     result = {}
+    # Keep the done event on the module attribute tests can observe; the
+    # startup gate is an internal lifecycle primitive and must not be swapped
+    # for a completion observer.
     done = threading.Event()
+    proceed = _MetadataEvent()
+    cancelled = _MetadataEvent()
 
     def target():
+        # Wait until start() either succeeds and records the endpoint
+        # reservation, or fails and cancels this worker. A thread whose
+        # start() raises after the OS created it must not run callback work
+        # after the caller has already moved on.
+        proceed.wait()
+        if cancelled.is_set():
+            return
         try:
             result["value"] = callback()
         except BaseException as exc:
@@ -280,12 +292,31 @@ def _run_with_metadata_deadline(callback, timeout=None, *, endpoint_key=None):
             release_endpoint()
             done.set()
 
-    worker = threading.Thread(target=target, daemon=True)
-    try:
+    def start_worker():
+        worker = threading.Thread(target=target, daemon=True)
         worker.start()
+
+    try:
+        if endpoint_key is not None:
+            with _OLLAMA_METADATA_IN_FLIGHT_LOCK:
+                if endpoint_key in _OLLAMA_METADATA_IN_FLIGHT:
+                    raise _OllamaMetadataContention(
+                        _OLLAMA_METADATA_CONTENTION_MESSAGE
+                    )
+                start_worker()
+                # Record ownership only after the thread has actually started.
+                # If Thread construction or start fails, including an
+                # interrupted start after the OS thread was created, leaving no
+                # reservation lets a retry proceed while the cancelled worker
+                # exits without running callback.
+                _OLLAMA_METADATA_IN_FLIGHT.add(endpoint_key)
+        else:
+            start_worker()
     except BaseException:
-        release_endpoint()
+        cancelled.set()
+        proceed.set()
         raise
+    proceed.set()
     if not done.wait(timeout):
         raise requests.Timeout(
             f"Ollama metadata request exceeded {timeout} seconds"
@@ -293,7 +324,6 @@ def _run_with_metadata_deadline(callback, timeout=None, *, endpoint_key=None):
     if "error" in result:
         raise result["error"]
     return result["value"]
-
 
 class SuppressDebugFilter(logging.Filter):
     def filter(self, record):
