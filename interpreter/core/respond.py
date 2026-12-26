@@ -983,8 +983,9 @@ def respond(
                     )
                 )
                 if loop_ready:
-                    # Remove past loop_message messages
-                    interpreter.messages = [
+                    # Remove past loop_message messages in place so this
+                    # response keeps its captured transcript identity.
+                    interpreter.messages[:] = [
                         message
                         for message in interpreter.messages
                         if message.get("content", "") != loop_message
@@ -1023,7 +1024,7 @@ def respond(
                             )
                         else:
                             combined_messages.append(message)
-                    interpreter.messages = combined_messages
+                    interpreter.messages[:] = combined_messages
             if loop_ready:
                 # Send model the loop_message:
                 insert_loop_message = True

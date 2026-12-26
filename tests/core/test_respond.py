@@ -2252,3 +2252,40 @@ def test_response_tracker_undo_skips_non_dicts_and_preserves_changed_append_span
     tracker.undo(transcript)
     assert changed["content"] == "changed"
     assert transcript == [changed]
+
+
+def test_loop_compaction_preserves_transcript_identity_for_current_response():
+    """Compacting loop history mutates the transcript in place so the response continues."""
+    interpreter = _code_interpreter()
+    interpreter.messages = [
+        {"role": "assistant", "type": "message", "content": "Proceed."}
+    ]
+    interpreter.loop = True
+    interpreter.loop_message = "Proceed."
+    interpreter.loop_breakers = ["The task is complete"]
+    original_messages = interpreter.messages
+    calls = []
+
+    def run(_messages):
+        calls.append(1)
+        if len(calls) == 1:
+            interpreter.messages.append(
+                {"role": "assistant", "type": "message", "content": "working"}
+            )
+        else:
+            interpreter.messages.append(
+                {
+                    "role": "assistant",
+                    "type": "message",
+                    "content": "The task is complete",
+                }
+            )
+        return iter([])
+
+    interpreter.llm.run = run
+    list(respond(interpreter))
+
+    assert len(calls) == 2
+    assert interpreter.messages is original_messages
+    assert original_messages[-1]["content"] == "The task is complete"
+    assert all(message["content"] != "Proceed." for message in original_messages)
