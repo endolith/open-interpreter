@@ -205,6 +205,15 @@ _OLLAMA_METADATA_IN_FLIGHT = set()
 _OLLAMA_METADATA_IN_FLIGHT_LOCK = threading.Lock()
 
 
+class _OllamaMetadataContention(requests.Timeout):
+    """The endpoint still has an unresolved metadata worker from an earlier try."""
+
+
+_OLLAMA_METADATA_CONTENTION_MESSAGE = (
+    "Previous Ollama metadata request is still unresolved"
+)
+
+
 @contextlib.contextmanager
 def _auxiliary_title_request_context(announce=True):
     token = _AUXILIARY_REQUEST.set({"announce": announce})
@@ -243,8 +252,8 @@ def _run_with_metadata_deadline(callback, timeout=None, *, endpoint_key=None):
     if endpoint_key is not None:
         with _OLLAMA_METADATA_IN_FLIGHT_LOCK:
             if endpoint_key in _OLLAMA_METADATA_IN_FLIGHT:
-                raise requests.Timeout(
-                    "Previous Ollama metadata request is still unresolved"
+                raise _OllamaMetadataContention(
+                    _OLLAMA_METADATA_CONTENTION_MESSAGE
                 )
             _OLLAMA_METADATA_IN_FLIGHT.add(endpoint_key)
 
@@ -268,8 +277,8 @@ def _run_with_metadata_deadline(callback, timeout=None, *, endpoint_key=None):
         except BaseException as exc:
             result["error"] = exc
         finally:
-            done.set()
             release_endpoint()
+            done.set()
 
     worker = threading.Thread(target=target, daemon=True)
     worker.start()
@@ -1047,6 +1056,11 @@ Continuing...
                         # so the caller returns the existing filename, without
                         # terminating the interactive session.
                         raise
+                    if isinstance(e, _OllamaMetadataContention):
+                        # A previous title probe's worker may still be blocked
+                        # on this endpoint. It is transient load contention, not
+                        # a missing Ollama install; let a later turn retry.
+                        return False
                     print(str(e))
                     self.interpreter.display_message(
                         f"> Ollama not found\n\nPlease download Ollama from [ollama.com](https://ollama.com/) to use `{model_name}`.\n"

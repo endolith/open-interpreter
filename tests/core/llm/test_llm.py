@@ -2869,3 +2869,66 @@ def test_auxiliary_title_stops_when_trimming_removes_all_user_turns():
         side_effect=AssertionError("must not dispatch"),
     ):
         assert _run_title(llm, messages) == []
+
+
+def test_metadata_endpoint_is_released_before_done_wakes_waiter():
+    """A completed metadata worker releases its endpoint before signaling done."""
+    import threading
+
+    from interpreter.core.llm import llm as llm_module
+
+    endpoint = "http://release-order:11434"
+    observations = []
+
+    class ObservingEvent:
+        def __init__(self):
+            self._event = threading.Event()
+
+        def wait(self, timeout=None):
+            return self._event.wait(timeout)
+
+        def set(self):
+            with llm_module._OLLAMA_METADATA_IN_FLIGHT_LOCK:
+                observations.append(endpoint in llm_module._OLLAMA_METADATA_IN_FLIGHT)
+            self._event.set()
+
+    with mock.patch.object(
+        llm_module,
+        "threading",
+        SimpleNamespace(Event=ObservingEvent, Thread=threading.Thread),
+    ):
+        assert llm_module._run_with_metadata_deadline(
+            lambda: {"models": []}, timeout=5, endpoint_key=endpoint
+        ) == {"models": []}
+
+    assert observations == [False]
+    assert endpoint not in llm_module._OLLAMA_METADATA_IN_FLIGHT
+
+
+def test_load_ollama_unresolved_metadata_worker_is_retryable_not_missing():
+    """Endpoint contention returns False for interactive load and re-raises for titles."""
+    import requests
+    from interpreter.core.llm import llm as llm_module
+
+    interp = _interp()
+    llm = Llm(interp)
+    llm.model = "ollama/llama3"
+    endpoint = "http://busy-load:11434"
+    llm.api_base = endpoint
+    with llm_module._OLLAMA_METADATA_IN_FLIGHT_LOCK:
+        llm_module._OLLAMA_METADATA_IN_FLIGHT.add(endpoint)
+    try:
+        with mock.patch("builtins.exit", side_effect=AssertionError("must not exit")):
+            assert llm.load(announce=False) is False
+        assert llm._is_loaded is False
+        assert interp.display_message.call_count == 0
+        assert endpoint in llm_module._OLLAMA_METADATA_IN_FLIGHT
+
+        with mock.patch("builtins.exit", side_effect=AssertionError("must not exit")):
+            with pytest.raises(requests.Timeout, match="still unresolved"):
+                llm.load(auxiliary_title_request=True, announce=False)
+        assert llm._is_loaded is False
+        assert endpoint in llm_module._OLLAMA_METADATA_IN_FLIGHT
+    finally:
+        with llm_module._OLLAMA_METADATA_IN_FLIGHT_LOCK:
+            llm_module._OLLAMA_METADATA_IN_FLIGHT.discard(endpoint)
