@@ -5287,6 +5287,84 @@ def test_foreign_export_reservation_saves_to_sibling_without_deferring(tmp_path)
             exporter._release_conversation_reservation(reservation)
 
 
+def test_deferred_autosave_reports_incomplete_when_export_replaces_file(tmp_path):
+    """A published export makes the paused turn report an incomplete deferred save."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+    name = "chat__January_01_2025_12-00-00.json"
+    path = tmp_path / name
+    previous_messages = [
+        {"role": "user", "type": "message", "content": "before"},
+    ]
+    path.write_text(json.dumps({"messages": previous_messages}), encoding="utf-8")
+    oi.conversation_filename = name
+    oi.messages = list(previous_messages)
+    old_identity = oi._conversation_file_identity_at(str(path))
+    oi._conversation_file_identity = old_identity
+    oi._respond_and_store = lambda: iter(
+        [{"role": "assistant", "type": "message", "content": "reply"}]
+    )
+    reservation = oi._reserve_export_path(str(path))
+    assert reservation is not None
+    key = oi._deferred_conversation_save_key(str(path))
+
+    list(oi._streaming_chat(message="during export", display=False))
+    assert key in oi._deferred_conversation_saves
+
+    exported = [{"role": "assistant", "type": "message", "content": "exported"}]
+    staged = tmp_path / ".staged-export.tmp"
+    staged.write_text(json.dumps(exported), encoding="utf-8")
+    staged_stat = staged.stat()
+    new_identity = (staged_stat.st_dev, staged_stat.st_ino)
+    os.replace(staged, path)
+    oi._adopt_exported_conversation_identity(str(path), old_identity, new_identity)
+
+    notices = []
+    oi.display_message = notices.append
+    assert oi._release_owned_conversation_reservation(
+        reservation, reservation.content
+    ) is True
+
+    assert json.loads(path.read_text(encoding="utf-8")) == exported
+    assert key not in oi._deferred_conversation_saves
+    assert any("changed on disk" in notice for notice in notices)
+
+
+def test_nested_relative_history_path_survives_chdir_after_save(tmp_path, monkeypatch):
+    """A nested save under a relative history base pins its committed directory."""
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    (first / "nested").mkdir(parents=True)
+    (second / "nested").mkdir(parents=True)
+    monkeypatch.chdir(first)
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = "."
+    oi.conversation_filename = os.path.join("nested", "chat.json")
+    oi.display_message = lambda _message: None
+    oi.messages = [{"role": "user", "type": "message", "content": "before"}]
+    oi._respond_and_store = lambda: iter(
+        [{"role": "assistant", "type": "message", "content": "first reply"}]
+    )
+
+    list(oi._streaming_chat(message="first", display=False))
+    saved = first / "nested" / "chat.json"
+    assert json.loads(saved.read_text(encoding="utf-8")) == oi.messages
+    assert oi.conversation_history_path == str(first / "nested")
+    assert oi.conversation_filename == "chat.json"
+
+    monkeypatch.chdir(second)
+    oi._respond_and_store = lambda: iter(
+        [{"role": "assistant", "type": "message", "content": "second reply"}]
+    )
+    list(oi._streaming_chat(message="second", display=False))
+
+    assert json.loads(saved.read_text(encoding="utf-8")) == oi.messages
+    assert not (second / "nested" / "chat.json").exists()
+    assert oi.conversation_history_path == str(first / "nested")
+    assert oi.conversation_filename == "chat.json"
+
+
 def _queue_deferred_save(oi, path, *, completed=True):
     key = oi._deferred_conversation_save_key(str(path))
     oi._queue_deferred_conversation_save(
