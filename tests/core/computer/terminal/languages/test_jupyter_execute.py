@@ -111,7 +111,7 @@ def test_a_preprocessing_failure_falls_back_to_the_raw_code(monkeypatch):
 
     executed = {}
 
-    def capture_execute(code, message_queue):
+    def capture_execute(code, message_queue, request=None):
         executed["code"] = code
 
     monkeypatch.setattr(lang, "preprocess_code", broken_preprocess)
@@ -128,7 +128,7 @@ def test_preprocessed_code_is_used_when_preprocessing_succeeds(monkeypatch):
     executed = {}
 
     monkeypatch.setattr(lang, "preprocess_code", lambda _code: "PROCESSED")
-    monkeypatch.setattr(lang, "_execute_code", lambda code, q: executed.update(code=code))
+    monkeypatch.setattr(lang, "_execute_code", lambda code, q, request=None: executed.update(code=code))
     monkeypatch.setattr(lang, "_capture_output", lambda q: iter([]))
 
     list(lang.run("x = 1"))
@@ -146,7 +146,7 @@ def test_an_exception_during_execution_is_reported_as_output(monkeypatch):
     lang = _language()
     monkeypatch.setattr(lang, "preprocess_code", lambda _code: "PROCESSED")
 
-    def explode(code, message_queue):
+    def explode(code, message_queue, request=None):
         raise ValueError("execution exploded")
 
     monkeypatch.setattr(lang, "_execute_code", explode)
@@ -169,7 +169,7 @@ def test_generator_exit_is_passed_on_rather_than_swallowed(monkeypatch):
     """
     lang = _language()
     monkeypatch.setattr(lang, "preprocess_code", lambda _code: "PROCESSED")
-    monkeypatch.setattr(lang, "_execute_code", lambda code, q: None)
+    monkeypatch.setattr(lang, "_execute_code", lambda code, q, request=None: None)
     monkeypatch.setattr(
         lang, "_capture_output", lambda q: (_ for _ in ()).throw(GeneratorExit())
     )

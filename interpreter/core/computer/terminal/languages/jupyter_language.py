@@ -233,13 +233,14 @@ import matplotlib.pyplot as plt
                 message_queue = queue.Queue()
                 if admission is None:
                     executed = self._execute_code(
-                        preprocessed_code, message_queue
+                        preprocessed_code, message_queue, request=request
                     )
                 else:
                     executed = self._execute_code(
                         preprocessed_code,
                         message_queue,
                         admission=admission,
+                        request=request,
                     )
                 if executed is False:
                     return

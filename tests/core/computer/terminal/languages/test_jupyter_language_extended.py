@@ -358,7 +358,9 @@ def test_run_yields_captured_output():
         {"type": "console", "format": "output", "content": "ran"}
     ]
     lang.preprocess_code.assert_called_once_with("print(1)")
-    lang._execute_code.assert_called_once_with("processed", mock.ANY)
+    call = lang._execute_code.call_args
+    assert call.args == ("processed", mock.ANY)
+    assert call.kwargs["request"] == {"finished": False, "stopped": False}
 
 
 def test_run_yields_error_content_on_execution_failure():
@@ -372,7 +374,7 @@ def test_run_yields_error_content_on_execution_failure():
     lang.preprocess_code = lambda code: code
     lang._capture_output = lambda mq: iter([])
 
-    def boom(code, mq):
+    def boom(code, mq, request=None):
         raise RuntimeError("kaboom")
 
     lang._execute_code = boom
@@ -399,7 +401,7 @@ def test_run_propagates_keyboard_interrupt_and_asks_for_a_kernel_interrupt():
         interpreter=SimpleNamespace(stop_event=threading.Event())
     )
     lang.preprocess_code = lambda code: code
-    lang._execute_code = lambda code, mq: None
+    lang._execute_code = lambda code, mq, request=None: None
 
     def interrupted(mq):
         raise KeyboardInterrupt
@@ -630,7 +632,7 @@ def test_ctrl_c_between_execute_and_listener_start_interrupts_kernel():
     lang.kc = SimpleNamespace(is_alive=lambda: True)
     lang.preprocess_code = lambda code: code
 
-    def execute(code, message_queue):
+    def execute(code, message_queue, request=None):
         lang._request_submitted = True
         raise KeyboardInterrupt
 
@@ -705,7 +707,7 @@ def test_ctrl_c_during_preprocessing_is_not_swallowed():
 
     lang.preprocess_code = interrupting_preprocess
     submitted = []
-    lang._execute_code = lambda code, message_queue: submitted.append(code)
+    lang._execute_code = lambda code, message_queue, request=None: submitted.append(code)
 
     with pytest.raises(KeyboardInterrupt):
         list(lang.run("x = 1"))
@@ -782,7 +784,8 @@ def test_admitted_stop_during_preprocessing_survives_submission():
             return True
 
         def dispatch(self, callback):
-            return bool(callback())
+            callback()
+            return True
 
     def stop_while_preprocessing(code):
         lang.stop()
@@ -792,13 +795,20 @@ def test_admitted_stop_during_preprocessing_survives_submission():
         seen.append(lang.finish_flag)
         return "req"
 
+    captured = []
+
+    def capture_output(_queue):
+        captured.append(True)
+        return iter(())
+
     lang.preprocess_code = stop_while_preprocessing
     lang.kc.is_alive = lambda: True
     lang.kc.execute = record_execute
-    lang._capture_output = lambda _queue: iter(())
+    lang._capture_output = capture_output
 
     list(lang._run("x", Admission()))
     lang.listener_thread.join(timeout=5)
 
     assert seen == [True]
+    assert captured == [True]
     assert lang.finish_flag is True
