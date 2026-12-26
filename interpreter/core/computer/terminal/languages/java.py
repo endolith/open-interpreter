@@ -1,7 +1,6 @@
 import os
 import queue
 import re
-import shlex
 import subprocess
 import tempfile
 import threading
@@ -62,14 +61,89 @@ def _create_java_staging_directory():
 
 
 
+def _split_java_options(text, *, argfile=False):
+    """Tokenize a Java launcher option string like the JVM launcher.
+
+    Quotes group whitespace, adjacent quoted pieces join the same token, and
+    backslashes are ordinary path characters rather than shell escapes. Java
+    argument files additionally treat an unquoted ``#`` as a line comment.
+    """
+    tokens = []
+    token = []
+    started = False
+    quote = None
+    index = 0
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if quote is not None:
+            if char == quote:
+                quote = None
+            else:
+                token.append(char)
+            started = True
+            index += 1
+            continue
+        if argfile and char == "#":
+            while index < length and text[index] not in "\r\n":
+                index += 1
+            continue
+        if char in "'\"":
+            quote = char
+            started = True
+        elif char.isspace():
+            if started:
+                tokens.append("".join(token))
+                token = []
+                started = False
+        else:
+            token.append(char)
+            started = True
+        index += 1
+    if started:
+        tokens.append("".join(token))
+    return tokens
+
+
+def _expand_java_argument_files(tokens, *, depth=0, seen=None):
+    """Inline readable ``@argument-file`` entries in option order."""
+    if depth >= 8:
+        return tokens
+    if seen is None:
+        seen = set()
+    expanded = []
+    for token in tokens:
+        if token.startswith("@") and len(token) > 1:
+            path = token[1:]
+            try:
+                identity = os.path.realpath(path)
+                if identity in seen or not os.path.isfile(path):
+                    expanded.append(token)
+                    continue
+                with open(path, "r", encoding="utf-8", errors="replace") as file:
+                    file_tokens = _split_java_options(file.read(), argfile=True)
+            except OSError:
+                expanded.append(token)
+                continue
+            seen.add(identity)
+            try:
+                expanded.extend(
+                    _expand_java_argument_files(
+                        file_tokens, depth=depth + 1, seen=seen
+                    )
+                )
+            finally:
+                seen.remove(identity)
+        else:
+            expanded.append(token)
+    return expanded
+
+
 def _effective_launcher_classpath():
     """Return the classpath the Java launcher would use before our -cp flag."""
     options = os.environ.get("JDK_JAVA_OPTIONS")
     if options:
-        try:
-            tokens = shlex.split(options)
-        except ValueError:
-            tokens = options.split()
+        tokens = _expand_java_argument_files(_split_java_options(options))
         override = None
         index = 0
         while index < len(tokens):

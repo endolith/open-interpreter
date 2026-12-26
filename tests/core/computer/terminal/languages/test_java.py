@@ -417,3 +417,39 @@ def test_java_staging_skips_unavailable_getcwd_and_unrepresentable_candidates(mo
         ),
     )
     assert java_module._create_java_staging_directory() is good
+
+
+def test_effective_launcher_classpath_preserves_backslashes_and_quotes(monkeypatch):
+    """JDK_JAVA_OPTIONS tokenization keeps backslashes and joins quoted pieces."""
+    monkeypatch.setenv("JDK_JAVA_OPTIONS", r"-cp lib\dir")
+    assert _effective_launcher_classpath() == r"lib\dir"
+
+    monkeypatch.setenv(
+        "JDK_JAVA_OPTIONS",
+        r'-Dname="two words" -cp "C:\Program Files\Lib"',
+    )
+    assert _effective_launcher_classpath() == r"C:\Program Files\Lib"
+
+    monkeypatch.setenv("JDK_JAVA_OPTIONS", r"-cp a\ b")
+    assert _effective_launcher_classpath() == "a\\"
+
+
+def test_effective_launcher_classpath_expands_argument_files_in_order(
+    monkeypatch, tmp_path
+):
+    """Readable @argfiles feed launcher options before the last classpath wins."""
+    first = tmp_path / "first.args"
+    first.write_text("# leading comment\n-cp from-file.jar\n", encoding="utf-8")
+    second = tmp_path / "second.args"
+    second.write_text(f'@{first}\n-cp "last path.jar"\n', encoding="utf-8")
+    monkeypatch.setenv("CLASSPATH", "fallback.jar")
+    monkeypatch.setenv("JDK_JAVA_OPTIONS", f"@{second}")
+    assert _effective_launcher_classpath() == "last path.jar"
+
+    monkeypatch.setenv("JDK_JAVA_OPTIONS", f'-cp direct.jar @{first}')
+    assert _effective_launcher_classpath() == "from-file.jar"
+
+    # Missing or unreadable argument files remain literal options rather than
+    # dropping the fallback classpath.
+    monkeypatch.setenv("JDK_JAVA_OPTIONS", f"@{tmp_path / 'missing.args'}")
+    assert _effective_launcher_classpath() == "fallback.jar"
