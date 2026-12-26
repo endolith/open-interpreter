@@ -60,6 +60,8 @@ _RESPOND_LIFECYCLE_UNSET = object()
 _OUTPUT_QUEUE_UNSET = object()
 _OUTPUT_QUEUE_RESET = object()
 _ANY_WORKER = object()
+_DETACHED_QUEUE_CLEANUP_TASKS = set()
+_DETACHED_QUEUE_CLEANUP_LOCK = threading.Lock()
 
 LOCAL_ORIGIN_HOSTS = frozenset({"127.0.0.1", "localhost", "[::1]"})
 
@@ -186,6 +188,39 @@ class AsyncInterpreter(OpenInterpreter):
                 shutdown(queue, immediate=False)
             else:
                 queue.close()
+        except Exception:
+            pass
+        try:
+            # shutdown()/close() wakes blocked getters, but Janus keeps notifier
+            # tasks in queue._pending until the event loop drains them. resets
+            # are synchronous and can come from another thread, so finish that
+            # cleanup on the queue's own loop instead of dropping the tasks.
+            wait_closed = getattr(queue, "wait_closed", None)
+            loop = getattr(queue, "_loop", None)
+            if (
+                callable(wait_closed)
+                and loop is not None
+                and loop.is_running()
+                and not loop.is_closed()
+            ):
+                async def finish_queue_cleanup():
+                    try:
+                        await wait_closed()
+                    except Exception:
+                        pass
+
+                def schedule_cleanup():
+                    task = loop.create_task(finish_queue_cleanup())
+                    with _DETACHED_QUEUE_CLEANUP_LOCK:
+                        _DETACHED_QUEUE_CLEANUP_TASKS.add(task)
+
+                    def discard(task):
+                        with _DETACHED_QUEUE_CLEANUP_LOCK:
+                            _DETACHED_QUEUE_CLEANUP_TASKS.discard(task)
+
+                    task.add_done_callback(discard)
+
+                loop.call_soon_threadsafe(schedule_cleanup)
         except Exception:
             pass
 

@@ -667,6 +667,44 @@ def test_detached_output_queue_shutdown_preserves_queued_sentinel():
     assert queue.close_calls == []
 
 
+def test_detached_output_queue_shutdown_schedules_wait_closed_cleanup():
+    """Janus notifier tasks finish on the queue loop before reset cleanup ends."""
+    import asyncio
+    import interpreter.core.async_core as async_core
+
+    async def scenario():
+        class JanusTwoQueue:
+            sync_q = SimpleNamespace(put=mock.Mock())
+
+            def __init__(self):
+                self.shutdown_calls = []
+                self.close_calls = []
+                self.waited = False
+                self._loop = asyncio.get_running_loop()
+
+            def shutdown(self, immediate=False):
+                self.shutdown_calls.append(immediate)
+
+            def close(self):
+                self.close_calls.append(True)
+
+            async def wait_closed(self):
+                self.waited = True
+
+        queue = JanusTwoQueue()
+        AsyncInterpreter._close_detached_output_queue(queue)
+        for _ in range(5):
+            if queue.waited and not async_core._DETACHED_QUEUE_CLEANUP_TASKS:
+                break
+            await asyncio.sleep(0)
+        assert queue.shutdown_calls == [False]
+        assert queue.close_calls == []
+        assert queue.waited is True
+        assert async_core._DETACHED_QUEUE_CLEANUP_TASKS == set()
+
+    asyncio.run(scenario())
+
+
 def test_overlapping_resets_close_their_own_detached_output_queues():
     """Concurrent resets keep per-call detached queues instead of sharing one slot."""
     import janus
