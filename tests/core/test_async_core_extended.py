@@ -620,3 +620,76 @@ def test_reset_and_close_detached_output_queue_tolerate_none_and_errors():
     bad.sync_q.put.assert_called_once()
     bad.close.assert_called_once()
     AsyncInterpreter._close_detached_output_queue(None)
+
+
+def test_overlapping_resets_close_their_own_detached_output_queues():
+    """Concurrent resets keep per-call detached queues instead of sharing one slot."""
+    import janus
+
+    async_i = AsyncInterpreter(offline=True)
+    first_queue = janus.Queue()
+    second_queue = None
+    async_i.output_queue = first_queue
+    first_detached = threading.Event()
+    second_detached = threading.Event()
+    release_first = threading.Event()
+    release_second = threading.Event()
+    closed = []
+
+    def fake_base_reset():
+        with async_i._conversation_lock:
+            previous_lifecycle = getattr(async_i, "_conversation_lifecycle", None)
+            async_i._conversation_lifecycle = object()
+            async_i._conversation_reset_locked(previous_lifecycle)
+        if threading.current_thread().name == "first-reset":
+            first_detached.set()
+            assert release_first.wait(5)
+        else:
+            second_detached.set()
+            assert release_second.wait(5)
+        return None
+
+    original_close = AsyncInterpreter._close_detached_output_queue
+
+    def record_close(queue):
+        closed.append(queue)
+        return original_close(queue)
+
+    errors = []
+
+    def run_reset():
+        try:
+            async_i.reset()
+        except BaseException as exc:  # pragma: no cover - asserted below
+            errors.append(exc)
+
+    with mock.patch(
+        "interpreter.core.async_core.OpenInterpreter.reset",
+        side_effect=fake_base_reset,
+    ), mock.patch.object(async_i, "_close_detached_output_queue", side_effect=record_close):
+        try:
+            first_thread = threading.Thread(target=run_reset, name="first-reset")
+            second_thread = threading.Thread(target=run_reset, name="second-reset")
+            first_thread.start()
+            assert first_detached.wait(5)
+            second_queue = async_i.output_queue
+            second_thread.start()
+            assert second_detached.wait(5)
+            release_first.set()
+            first_thread.join(5)
+            release_second.set()
+            second_thread.join(5)
+        finally:
+            release_first.set()
+            release_second.set()
+            for queue in (first_queue, second_queue, async_i.output_queue):
+                try:
+                    queue.close()
+                except Exception:
+                    pass
+
+    assert errors == []
+    assert first_queue in closed
+    assert second_queue in closed
+    assert first_queue.closed
+    assert second_queue.closed

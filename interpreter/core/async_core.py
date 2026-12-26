@@ -112,6 +112,7 @@ class AsyncInterpreter(OpenInterpreter):
         self.stop_event = threading.Event()
         self.output_queue = None
         self.unsent_messages = deque()
+        self._reset_detached_output_queue_local = threading.local()
         self._respond_iterator = None
         self._respond_iterator_owner = None
         self._approval_event = threading.Event()
@@ -159,7 +160,10 @@ class AsyncInterpreter(OpenInterpreter):
         # await output(), so it reconnects instead of staying bound to the
         # detached turn or forwarding an old complete frame.
         self.output_queue = janus.Queue()
-        self._reset_detached_output_queue = previous_queue
+        local_state = getattr(self, "_reset_detached_output_queue_local", None)
+        stack = getattr(local_state, "stack", None) if local_state is not None else None
+        if stack:
+            stack[-1][0] = previous_queue
         return previous_queue
 
     @staticmethod
@@ -189,8 +193,19 @@ class AsyncInterpreter(OpenInterpreter):
 
     def reset(self):
         # Captured for subclasses/tests that replace OpenInterpreter.reset()
-        # without running the lifecycle hook.
-        self._reset_detached_output_queue = None
+        # without running the lifecycle hook. Each invocation also keeps its
+        # detached queue on a per-thread stack so overlapping resets never
+        # close or clear another call's queue.
+        local_state = getattr(self, "_reset_detached_output_queue_local", None)
+        if local_state is None:
+            local_state = self._reset_detached_output_queue_local = (
+                threading.local()
+            )
+        stack = getattr(local_state, "stack", None)
+        if stack is None:
+            stack = local_state.stack = []
+        detached_frame = [None]
+        stack.append(detached_frame)
         previous_queue = self.output_queue
         previous_approval_owner = self._approval_owner
         previous_confirmation_owner = self._confirmation_owner
@@ -225,7 +240,7 @@ class AsyncInterpreter(OpenInterpreter):
             # The lifecycle hook detaches the queue before runtime shutdown.
             # Wake and close it even if shutdown raises, so no connected sender
             # stays parked on the old channel, then preserve that exception.
-            detached_queue = getattr(self, "_reset_detached_output_queue", None)
+            detached_queue = detached_frame[0]
             if detached_queue is not None:
                 queue_to_close = detached_queue
             elif (
@@ -234,7 +249,7 @@ class AsyncInterpreter(OpenInterpreter):
                 and self.output_queue is not previous_queue
             ):
                 queue_to_close = previous_queue
-            self._reset_detached_output_queue = None
+            stack.pop()
             self._close_detached_output_queue(queue_to_close)
 
     def _clear_pending_confirmation(self, owner=_ANY_WORKER):
@@ -1016,17 +1031,29 @@ def create_router(async_interpreter):
                         return
                     try:
                         # First, try to send any unsent messages
-                        while async_interpreter.unsent_messages:
+                        conversation_lock = getattr(
+                            async_interpreter, "_conversation_lock", None
+                        )
+                        while True:
                             # send_message returns False without awaiting when the
                             # socket is gone, so a disconnected client with a
                             # stuck message would otherwise spin this loop forever
                             # and starve the event loop (blocking new connections).
                             if websocket.client_state != WebSocketState.CONNECTED:
                                 return
-                            output = async_interpreter.unsent_messages[0]
-                            sent_lifecycle = getattr(
-                                async_interpreter, "_conversation_lifecycle", None
-                            )
+                            with conversation_lock or contextlib.nullcontext():
+                                if not async_interpreter.unsent_messages:
+                                    output = None
+                                    sent_lifecycle = None
+                                else:
+                                    output = async_interpreter.unsent_messages[0]
+                                    sent_lifecycle = getattr(
+                                        async_interpreter,
+                                        "_conversation_lifecycle",
+                                        None,
+                                    )
+                            if output is None:
+                                break
                             if async_interpreter.debug:
                                 print("This was unsent, sending it again:", output)
 
@@ -1035,23 +1062,26 @@ def create_router(async_interpreter):
                                 # A reset can clear the parked queue (or enqueue a
                                 # replacement turn) while the acknowledgement is in
                                 # flight. Only pop the exact frame/lifecycle we sent.
-                                if (
-                                    getattr(
-                                        async_interpreter,
-                                        "_conversation_lifecycle",
-                                        None,
-                                    )
-                                    is sent_lifecycle
-                                    and async_interpreter.unsent_messages
-                                    and (
-                                        async_interpreter.unsent_messages[0]
-                                        is output
-                                    )
-                                ):
-                                    async_interpreter.unsent_messages.popleft()
+                                with conversation_lock or contextlib.nullcontext():
+                                    if (
+                                        getattr(
+                                            async_interpreter,
+                                            "_conversation_lifecycle",
+                                            None,
+                                        )
+                                        is sent_lifecycle
+                                        and async_interpreter.unsent_messages
+                                        and (
+                                            async_interpreter.unsent_messages[0]
+                                            is output
+                                        )
+                                    ):
+                                        async_interpreter.unsent_messages.popleft()
 
                         # If we've sent all unsent messages, get a new output
-                        if not async_interpreter.unsent_messages:
+                        with conversation_lock or contextlib.nullcontext():
+                            has_unsent = bool(async_interpreter.unsent_messages)
+                        if not has_unsent:
                             if (
                                 "output" not in vars(async_interpreter)
                                 and callable(
