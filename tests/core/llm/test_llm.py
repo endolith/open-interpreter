@@ -2704,10 +2704,21 @@ def test_auxiliary_context_falls_back_to_plain_text_contextvar():
         {"role": "system", "type": "message", "content": "system"},
         {"role": "user", "type": "message", "content": "hello"},
     ]
+    from interpreter.core.llm import llm as llm_module
+
+    captured = {}
+
+    def capture_text(_llm, params):
+        captured["params"] = params
+        return iter(())
+
     with mock.patch(
-        "interpreter.core.llm.llm.run_text_llm", return_value=iter(())
+        "interpreter.core.llm.llm.run_text_llm", side_effect=capture_text
     ):
-        assert list(llm._run_with_auxiliary_context(messages, None)) == []
+        with llm_module._plain_text_request_context():
+            assert list(llm._run_with_auxiliary_context(messages, None)) == []
+    assert captured["params"]["conversation_title_plain_stream"] is True
+    assert captured["params"]["skip_execution_instructions"] is True
 
 
 def test_load_ollama_streaming_http_response_parses_tags():
