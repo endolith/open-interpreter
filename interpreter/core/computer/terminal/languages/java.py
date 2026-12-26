@@ -85,6 +85,15 @@ def _split_java_options(text, *, argfile=False):
                 # environment variable's parser keeps them literal.
                 if index + 1 < length:
                     escaped = text[index + 1]
+                    if escaped in "\r\n":
+                        # A quoted backslash-newline folds away the newline and
+                        # the next line's leading indentation.
+                        index += 2
+                        if escaped == "\r" and index < length and text[index] == "\n":
+                            index += 1
+                        while index < length and text[index] in " \t":
+                            index += 1
+                        continue
                     token.append(
                         {
                             "n": "\n",

@@ -492,3 +492,22 @@ def test_java_argument_files_decode_quoted_escapes_only(tmp_path, monkeypatch):
     monkeypatch.delenv("CLASSPATH", raising=False)
     monkeypatch.setenv("JDK_JAVA_OPTIONS", _argfile_option(argfile))
     assert _effective_launcher_classpath() == r"C:\Program Files\Lib"
+
+
+def test_java_argument_files_fold_quoted_line_continuations():
+    """Quoted backslash-newline folds the newline and next-line indent in @argfiles."""
+    from interpreter.core.computer.terminal.languages.java import (
+        _split_java_options,
+    )
+
+    lf = r'-cp "first:' + "\\" + '\n    second"'
+    crlf = r'-cp "first:' + "\\" + '\r\n\t second"'
+    assert _split_java_options(lf, argfile=True) == ["-cp", "first:second"]
+    assert _split_java_options(crlf, argfile=True) == ["-cp", "first:second"]
+    assert _split_java_options(r'-cp "lib\\dir"', argfile=True) == [
+        "-cp",
+        r"lib\dir",
+    ]
+    assert _split_java_options(r'-Dfoo="a\nb"', argfile=True) == [
+        "-Dfoo=a\nb"
+    ]
