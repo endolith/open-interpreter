@@ -282,6 +282,7 @@ In the interactive mode, you can use the below commands to enhance your experien
 - `%tokens [prompt]`: (_Experimental_) Calculate the tokens that will be sent with the next prompt as context and estimate their cost. Optionally calculate the tokens and estimated cost of a `prompt` if one is provided. Relies on [LiteLLM's `cost_per_token()` method](https://docs.litellm.ai/docs/completion/token_usage#2-cost_per_token) for estimated costs.
 - `%jupyter`: Export the conversation to a Jupyter notebook file.
 - `%markdown [path]`: Export the conversation to a specified Markdown path. If no path is provided, it will be saved to the Downloads folder with a generated conversation name.
+- `%rename [title]`: Rename the saved conversation JSON on disk. With no title, the model generates one from the available transcript (up to 250,000 characters); this requires a model call and is unavailable when `offline=True`. With text, that title is sanitized into a filename and may be shortened to fit the filesystem limit, and works offline without calling the model. Requires conversation history to be enabled and acts on the current history file; `%load_message` clears the file association whereas a standalone `%save_message` does not establish it.
 - `%info`: Show system and interpreter information.
 - `%help`: Show the help message.
 

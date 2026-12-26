@@ -1,3 +1,6 @@
+import contextlib
+import contextvars
+import json
 import os
 
 os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
@@ -11,13 +14,14 @@ import litellm
 litellm.suppress_debug_info = True
 litellm.REPEATED_STREAMING_CHUNK_LIMIT = 99999999
 
-import json
 import logging
 import subprocess
+import threading
 import time
 
 import requests
 import tokentrim as tt
+from tokentrim.tokentrim import MODEL_MAX_TOKENS
 
 from .providers import OpenRouterCatalogError, openrouter_model_entry
 
@@ -27,6 +31,264 @@ from .utils.convert_to_openai_messages import convert_to_openai_messages
 
 # Create or get the logger
 logger = logging.getLogger("LiteLLM")
+
+# A title request asks for one short line. One constant keeps the request cap,
+# the reserved completion budget, and their tests in agreement.
+AUXILIARY_TITLE_MAX_TOKENS = 2048
+
+# Generated %rename title requests must not wait forever if a local
+# Ollama server accepts startup requests but never replies. Metadata probes
+# get a short bound; a model pull gets a separate download allowance.
+OLLAMA_TITLE_METADATA_TIMEOUT = 10
+
+
+_TITLE_ENCODING_READY = False
+_TITLE_ENCODING = None
+_TITLE_ENCODINGS = {}
+_TITLE_ENCODING_UNAVAILABLE = object()
+_ENCODING_UNSET = object()
+
+
+def _get_title_encoding(model=None):
+    """Return the title tokenizer for the selected model or a conservative None."""
+    global _TITLE_ENCODING_READY, _TITLE_ENCODING
+    if model is not None:
+        if model in _TITLE_ENCODINGS:
+            cached = _TITLE_ENCODINGS[model]
+            return None if cached is _TITLE_ENCODING_UNAVAILABLE else cached
+        try:
+            import tiktoken
+
+            try:
+                encoding = tiktoken.encoding_for_model(model)
+            except KeyError:
+                raise LookupError(f"no tokenizer for {model}")
+        except KeyboardInterrupt:
+            raise
+        except Exception:
+            _TITLE_ENCODINGS[model] = _TITLE_ENCODING_UNAVAILABLE
+            return None
+        _TITLE_ENCODINGS[model] = encoding
+        return encoding
+    if not _TITLE_ENCODING_READY:
+        try:
+            import tiktoken
+
+            _TITLE_ENCODING = tiktoken.get_encoding("cl100k_base")
+        except KeyboardInterrupt:
+            raise
+        except Exception:
+            _TITLE_ENCODING = None
+        _TITLE_ENCODING_READY = True
+    return _TITLE_ENCODING
+
+
+def _title_text_byte_bound(text):
+    """Upper-bound tokens for ordinary text in a byte-level BPE tokenizer."""
+    return len(text.encode("utf-8", "surrogatepass"))
+
+
+def _title_text_token_count(text, encoding):
+    """Count text as ordinary content, including literal tokenizer markers."""
+    if encoding is None:
+        return _title_text_byte_bound(text)
+    try:
+        return len(encoding.encode(text, disallowed_special=()))
+    except KeyboardInterrupt:
+        raise
+    except Exception:
+        # An uncounted field is never treated as zero; a byte bound cannot
+        # underestimate supported byte-level tokenizers.
+        return _title_text_byte_bound(text)
+
+
+def _auxiliary_title_token_count(messages, encoding=_ENCODING_UNSET):
+    """Count a title request, treating literal tokenizer markers as text.
+
+    Title generation must not fail or send an unchecked prompt just because
+    the selected model's encoder is unavailable. Passing encoding=None
+    explicitly requests that conservative byte fallback.
+    """
+    if encoding is _ENCODING_UNSET:
+        encoding = _get_title_encoding()
+    total = 3
+    for message in messages:
+        total += 4
+        if not isinstance(message, dict):
+            total += _title_text_byte_bound(str(message))
+            continue
+        for key, value in message.items():
+            text = str(value)
+            if encoding is None:
+                total += _title_text_byte_bound(text)
+            else:
+                total += _title_text_token_count(text, encoding)
+            if key == "name":
+                total += 2
+            # Including key bytes keeps the unavailable-tokenizer estimate a
+            # true upper bound even for unusual message fields.
+            if encoding is None:
+                total += _title_text_byte_bound(str(key))
+    return total
+
+
+_TITLE_MESSAGE_OMITTED_MARKER = "\n\n[ … middle of conversation omitted … ]\n\n"
+
+
+def _trim_auxiliary_title_messages(
+    messages, max_tokens, encoding=_ENCODING_UNSET
+):
+    """Trim a title transcript with the same counter used for its final guard."""
+    if encoding is _ENCODING_UNSET:
+        encoding = _get_title_encoding()
+    if max_tokens is None or max_tokens <= 0:
+        return []
+    kept = []
+    for message in reversed(messages):
+        candidate = [message] + kept
+        if _auxiliary_title_token_count(candidate, encoding=encoding) <= max_tokens:
+            kept = candidate
+            continue
+
+        shortened = None
+        if isinstance(message, dict) and isinstance(message.get("content"), str):
+            content = message["content"]
+            marker = _TITLE_MESSAGE_OMITTED_MARKER
+
+            def excerpt(kept_chars):
+                if kept_chars >= len(content):
+                    return content
+                prefix_len = (kept_chars + 1) // 2
+                suffix_len = kept_chars - prefix_len
+                return content[:prefix_len] + marker + content[-suffix_len:]
+
+            if len(content) >= 2:
+                # The marker replaces the middle, so at least one character
+                # from each end of the content remains.
+                low, high = 2, len(content)
+                while low < high:
+                    middle = (low + high + 1) // 2
+                    trial = dict(message)
+                    trial["content"] = excerpt(middle)
+                    if (
+                        _auxiliary_title_token_count(
+                            [trial] + kept, encoding=encoding
+                        )
+                        <= max_tokens
+                    ):
+                        low = middle
+                    else:
+                        high = middle - 1
+                trial = dict(message)
+                trial["content"] = excerpt(low)
+                if (
+                    _auxiliary_title_token_count(
+                        [trial] + kept, encoding=encoding
+                    )
+                    <= max_tokens
+                ):
+                    shortened = trial
+        if shortened is not None:
+            kept = [shortened] + kept
+        break
+    return kept
+
+# Title generation is an internal request policy, never a public run() option:
+# an embedding that forwards caller keyword arguments must not be able to
+# switch ordinary conversation messages onto the auxiliary converter path.
+_AUXILIARY_REQUEST = contextvars.ContextVar("oi_auxiliary_title_request", default=None)
+_PLAIN_TEXT_REQUEST = contextvars.ContextVar("oi_plain_text_request", default=False)
+_PLAIN_TEXT_RUN = contextvars.ContextVar("oi_plain_text_run", default=_ENCODING_UNSET)
+_OLLAMA_LOADING_LIMITS = contextvars.ContextVar("oi_ollama_loading_limits", default=None)
+_OLLAMA_WARMUP_PING = contextvars.ContextVar("oi_ollama_warmup_ping", default=False)
+_OLLAMA_METADATA_IN_FLIGHT = set()
+_OLLAMA_METADATA_IN_FLIGHT_LOCK = threading.Lock()
+
+
+class _OllamaMetadataContention(requests.Timeout):
+    """The endpoint still has an unresolved metadata worker from an earlier try."""
+
+
+_OLLAMA_METADATA_CONTENTION_MESSAGE = (
+    "Previous Ollama metadata request is still unresolved"
+)
+
+
+@contextlib.contextmanager
+def _auxiliary_title_request_context(announce=True):
+    token = _AUXILIARY_REQUEST.set({"announce": announce})
+    try:
+        yield
+    finally:
+        _AUXILIARY_REQUEST.reset(token)
+
+
+@contextlib.contextmanager
+def _plain_text_request_context():
+    """Keep an internal text-only request on the non-executing text stream."""
+    token = _PLAIN_TEXT_REQUEST.set(True)
+    try:
+        yield
+    finally:
+        _PLAIN_TEXT_REQUEST.reset(token)
+
+
+@contextlib.contextmanager
+def _ollama_warmup_ping_context():
+    token = _OLLAMA_WARMUP_PING.set(True)
+    try:
+        yield
+    finally:
+        _OLLAMA_WARMUP_PING.reset(token)
+
+
+def _run_with_metadata_deadline(callback, timeout=None, *, endpoint_key=None):
+    """Run one Ollama metadata request and parse within a total deadline.
+
+    A timed-out metadata request keeps its worker alive until blocked I/O
+    settles. At most one unresolved worker per endpoint is allowed so repeated
+    title attempts cannot accumulate them; once it settles a retry may start.
+    """
+    if endpoint_key is not None:
+        with _OLLAMA_METADATA_IN_FLIGHT_LOCK:
+            if endpoint_key in _OLLAMA_METADATA_IN_FLIGHT:
+                raise _OllamaMetadataContention(
+                    _OLLAMA_METADATA_CONTENTION_MESSAGE
+                )
+            _OLLAMA_METADATA_IN_FLIGHT.add(endpoint_key)
+
+    def release_endpoint():
+        if endpoint_key is not None:
+            with _OLLAMA_METADATA_IN_FLIGHT_LOCK:
+                _OLLAMA_METADATA_IN_FLIGHT.discard(endpoint_key)
+
+    if timeout is None:
+        try:
+            return callback()
+        finally:
+            release_endpoint()
+
+    result = {}
+    done = threading.Event()
+
+    def target():
+        try:
+            result["value"] = callback()
+        except BaseException as exc:
+            result["error"] = exc
+        finally:
+            release_endpoint()
+            done.set()
+
+    worker = threading.Thread(target=target, daemon=True)
+    worker.start()
+    if not done.wait(timeout):
+        raise requests.Timeout(
+            f"Ollama metadata request exceeded {timeout} seconds"
+        )
+    if "error" in result:
+        raise result["error"]
+    return result["value"]
 
 
 class SuppressDebugFilter(logging.Filter):
@@ -109,27 +371,157 @@ class Llm:
         # Budget manager powered by LiteLLM
         self.max_budget = None
 
-    def run(self, messages):
+    def _auxiliary_title_request(self, announce=True):
+        """Internal context for an authorized title completion, never public API."""
+        return _auxiliary_title_request_context(announce=announce)
+
+    def run(self, messages, *, max_tokens=None):
         """
         We're responsible for formatting the call into the llm.completions object,
         starting with LMC messages in interpreter.messages, going to OpenAI compatible messages into the llm,
         respecting whether it's a vision or function model, respecting its context window and max tokens, etc.
 
         And then processing its output, whether it's a function or non function calling model, into LMC format.
+
+        max_tokens: optional positive per-call output cap without mutating the
+        shared setting.
         """
+        auxiliary_context = _AUXILIARY_REQUEST.get()
+        plain_text_context = _PLAIN_TEXT_REQUEST.get()
+        loading_limits_context = _OLLAMA_LOADING_LIMITS.get()
+        warmup_ping = _OLLAMA_WARMUP_PING.get()
+
+        def isolated_steps():
+            raw = self._run_with_auxiliary_context(
+                messages, auxiliary_context, max_tokens=max_tokens
+            )
+            sentinel = object()
+            send_value = sentinel
+            try:
+                while True:
+                    token = _AUXILIARY_REQUEST.set(None)
+                    plain_token = _PLAIN_TEXT_REQUEST.set(False)
+                    plain_run_token = _PLAIN_TEXT_RUN.set(plain_text_context)
+                    limits_token = _OLLAMA_LOADING_LIMITS.set(
+                        loading_limits_context if warmup_ping else None
+                    )
+                    ping_token = _OLLAMA_WARMUP_PING.set(False)
+                    try:
+                        if send_value is sentinel:
+                            yielded = next(raw)
+                        else:
+                            yielded = raw.send(send_value)
+                    except StopIteration as stop:
+                        return stop.value
+                    finally:
+                        _OLLAMA_WARMUP_PING.reset(ping_token)
+                        _OLLAMA_LOADING_LIMITS.reset(limits_token)
+                        _PLAIN_TEXT_RUN.reset(plain_run_token)
+                        _PLAIN_TEXT_REQUEST.reset(plain_token)
+                        _AUXILIARY_REQUEST.reset(token)
+                    send_value = yield yielded
+            finally:
+                # Close provider resources under the request's own policies,
+                # but never leave those policies installed between yields.
+                token = _AUXILIARY_REQUEST.set(None)
+                plain_token = _PLAIN_TEXT_REQUEST.set(False)
+                plain_run_token = _PLAIN_TEXT_RUN.set(plain_text_context)
+                limits_token = _OLLAMA_LOADING_LIMITS.set(
+                    loading_limits_context if warmup_ping else None
+                )
+                ping_token = _OLLAMA_WARMUP_PING.set(False)
+                try:
+                    raw.close()
+                finally:
+                    _OLLAMA_WARMUP_PING.reset(ping_token)
+                    _OLLAMA_LOADING_LIMITS.reset(limits_token)
+                    _PLAIN_TEXT_RUN.reset(plain_run_token)
+                    _PLAIN_TEXT_REQUEST.reset(plain_token)
+                    _AUXILIARY_REQUEST.reset(token)
+
+        # Bind both internal policies only around provider advances. The
+        # provider callback may start another interpreter request while this
+        # generator is suspended; that request must not inherit this title's
+        # conversion policy or skip its own user_message_template.
+        return isolated_steps()
+
+    def _run_with_auxiliary_context(
+        self, messages, auxiliary_context, *, max_tokens=None
+    ):
+        auxiliary_title_request = auxiliary_context is not None
+        plain_text_request = _PLAIN_TEXT_RUN.get()
+        if plain_text_request is _ENCODING_UNSET:
+            plain_text_request = _PLAIN_TEXT_REQUEST.get()
+        announce = (
+            auxiliary_context.get("announce", True)
+            if auxiliary_context is not None
+            else True
+        )
+
+        if max_tokens is not None and max_tokens <= 0:
+            raise ValueError(f"max_tokens must be positive, got {max_tokens!r}")
 
         if not self._is_loaded:
-            self.load()
-
-        if (
-            self.max_tokens is not None
-            and self.context_window is not None
-            and self.max_tokens > self.context_window
-        ):
-            print(
-                "Warning: max_tokens is larger than context_window. Setting max_tokens to be 0.2 times the context_window."
+            loaded = self.load(
+                auxiliary_title_request=auxiliary_title_request, announce=announce
             )
-            self.max_tokens = int(0.2 * self.context_window)
+            if loaded is False:
+                if auxiliary_title_request or plain_text_request:
+                    return False
+                raise RuntimeError(
+                    "Model startup did not dispatch because the selected model "
+                    "changed; retry the request."
+                )
+
+        loading_limits = _OLLAMA_LOADING_LIMITS.get()
+        if loading_limits is not None and loading_limits[0] == self.model:
+            context_window = (
+                loading_limits[1]
+                if loading_limits[1] is not None
+                else self.context_window
+            )
+            configured_max_tokens = (
+                loading_limits[2]
+                if loading_limits[2] is not None
+                else self.max_tokens
+            )
+        else:
+            context_window = self.context_window
+            configured_max_tokens = self.max_tokens
+
+        if max_tokens is None:
+            effective_max_tokens = configured_max_tokens
+            if (
+                effective_max_tokens is not None
+                and context_window is not None
+                and effective_max_tokens > context_window
+            ):
+                if auxiliary_title_request:
+                    # A title request is an internal, best-effort call. Do not
+                    # warn or rewrite the caller's configured limit from it.
+                    effective_max_tokens = int(0.2 * context_window)
+                else:
+                    print(
+                        "Warning: max_tokens is larger than context_window. Setting max_tokens to be 0.2 times the context_window."
+                    )
+                    configured_max_tokens = int(0.2 * context_window)
+                    self.max_tokens = configured_max_tokens
+                    effective_max_tokens = configured_max_tokens
+        else:
+            effective_max_tokens = max_tokens
+            if (
+                effective_max_tokens is not None
+                and context_window is not None
+                and effective_max_tokens > context_window
+            ):
+                # A per-call override is validated locally and must not warn
+                # about or mutate the configured setting used by later calls.
+                effective_max_tokens = int(0.2 * context_window)
+            if effective_max_tokens is not None and effective_max_tokens <= 0:
+                raise ValueError(
+                    "max_tokens becomes zero after clamping to context_window "
+                    f"(got {context_window!r})"
+                )
 
         # Assertions
         assert (
@@ -149,6 +541,9 @@ class Llm:
         ]:
             model = "claude-sonnet-4-6"
             self.model = "claude-sonnet-4-6"
+        title_encoding = (
+            _get_title_encoding(model) if auxiliary_title_request else _ENCODING_UNSET
+        )
         # The free, hosted `i` model was shut down. Fail loudly instead of
         # silently pointing at a dead endpoint.
         if model == "i":
@@ -158,35 +553,45 @@ class Llm:
                 "or `interpreter --local` for a local model."
             )
 
-        # Detect function support
-        if self.supports_functions == None:
+        # Detect function support. Title requests always use the text runner,
+        # so they neither need this probe nor should cache a keyboard interrupt
+        # as an unsupported function model.
+        if self.supports_functions == None and not (
+            auxiliary_title_request or plain_text_request
+        ):
             try:
                 if litellm.supports_function_calling(model):
                     self.supports_functions = True
                 else:
                     self.supports_functions = False
-            except:
+            except Exception:
                 self.supports_functions = False
 
-        # Resolve before touching messages so an unresolved model fails before
-        # the first model call, not only when an image arrives.
-        if self.supports_vision is None:
-            detected = _supports_vision(model)
-            if detected is None:
-                raise OpenRouterCatalogError(
-                    f"Could not determine whether {model} accepts images: the "
-                    "OpenRouter model catalog could not be fetched, or the model "
-                    "is not listed in it. Retry, or set `supports_vision` "
-                    "explicitly (e.g. `interpreter.llm.supports_vision = True`) "
-                    "to proceed."
-                )
-            # Auto-detected values are dropped when the model changes; an
-            # explicit assignment goes through the property setter instead.
-            self._supports_vision = detected
-            self._supports_vision_is_manual = False
+        # Title requests carry only text, so they must not resolve (or cache)
+        # vision support: an unreachable OpenRouter catalog must not block a
+        # title completion that would otherwise succeed.
+        if auxiliary_title_request or plain_text_request:
+            vision_for_run = False
+        else:
+            # Resolve before touching messages so an unresolved model fails
+            # before the first model call, not only when an image arrives.
+            if self.supports_vision is None:
+                detected = _supports_vision(model)
+                if detected is None:
+                    raise OpenRouterCatalogError(
+                        f"Could not determine whether {model} accepts images: the "
+                        "OpenRouter model catalog could not be fetched, or the model "
+                        "is not listed in it. Retry, or set `supports_vision` "
+                        "explicitly (e.g. `interpreter.llm.supports_vision = True`) "
+                        "to proceed."
+                    )
+                # Auto-detected values are dropped when the model changes; an
+                # explicit assignment goes through the property setter instead.
+                self._supports_vision = detected
+                self._supports_vision_is_manual = False
 
-        # Never hand None to conversion: it only treats False as "no images".
-        vision_for_run = self.supports_vision is True
+            # Never hand None to conversion: it only treats False as "no images".
+            vision_for_run = self.supports_vision is True
         image_messages = [msg for msg in messages if msg["type"] == "image"]
 
         # Trim image messages if they're there
@@ -251,36 +656,148 @@ class Llm:
             vision=vision_for_run,
             shrink_images=self.interpreter.shrink_images,
             interpreter=self.interpreter,
+            auxiliary=auxiliary_title_request,
         )
 
         system_message = messages[0]["content"]
         messages = messages[1:]
 
+        title_output_tokens = None
+        title_prompt_budget = None
+        if auxiliary_title_request:
+            # One capped output limit drives both the completion request and
+            # the prompt budget, so their sum cannot exceed the context window.
+            title_output_tokens = (
+                min(int(effective_max_tokens), AUXILIARY_TITLE_MAX_TOKENS)
+                if effective_max_tokens
+                else AUXILIARY_TITLE_MAX_TOKENS
+            )
+            if context_window and effective_max_tokens:
+                title_prompt_budget = (
+                    context_window - title_output_tokens - 25
+                )
+            elif context_window:
+                title_prompt_budget = max(
+                    0, context_window - title_output_tokens - 25
+                )
+            else:
+                # LiteLLM may not know a model whose token limit tokentrim
+                # publishes. Give the title prompt only the room left after
+                # its completion cap and the shared trim buffer instead of
+                # relying on tokentrim's 75% default without room for output.
+                listed_limit = MODEL_MAX_TOKENS.get(model)
+                if isinstance(listed_limit, (int, float)) and listed_limit > 0:
+                    title_prompt_budget = max(
+                        0, int(listed_limit) - title_output_tokens - 25
+                    )
+                else:
+                    title_prompt_budget = max(0, 8000 - title_output_tokens)
+
+        auxiliary_transcript_budget = None
+        if auxiliary_title_request:
+            user_messages = [m for m in messages if m.get("role") == "user"]
+            if not user_messages:
+                return False
+            if title_prompt_budget is not None:
+                # tokentrim 0.1.13 subtracts a passed system_message twice
+                # from max_tokens and prepends it to the result. Trim the
+                # transcript against the budget left after one copy and build
+                # the provider list ourselves so the guard below counts the
+                # exact list that will be sent. Subtract only the marginal
+                # cost of adding the system message: both standalone counts
+                # include tokentrim's shared trailing overhead.
+                system_count = _auxiliary_title_token_count(
+                    [{"role": "system", "content": system_message}],
+                    encoding=title_encoding,
+                )
+                empty_count = _auxiliary_title_token_count(
+                    [], encoding=title_encoding
+                )
+                if system_count is None or empty_count is None:
+                    return False
+                system_tokens = system_count - empty_count
+                if system_tokens >= title_prompt_budget:
+                    return False
+                auxiliary_transcript_budget = title_prompt_budget - system_tokens
+
         # Trim messages
         try:
-            if self.context_window and self.max_tokens:
+            if context_window and effective_max_tokens:
+                reserved_output_tokens = (
+                    title_output_tokens
+                    if auxiliary_title_request
+                    else effective_max_tokens
+                )
+                if auxiliary_title_request:
+                    trim_to_be_this_many_tokens = title_prompt_budget
+                else:
+                    trim_to_be_this_many_tokens = (
+                        context_window - reserved_output_tokens - 25
+                    )  # arbitrary buffer
+                if auxiliary_title_request and title_prompt_budget is not None:
+                    messages = _trim_auxiliary_title_messages(
+                        messages,
+                        max_tokens=auxiliary_transcript_budget,
+                        encoding=title_encoding,
+                    )
+                    messages = [
+                        {"role": "system", "content": system_message}
+                    ] + messages
+                else:
+                    messages = tt.trim(
+                        messages,
+                        system_message=system_message,
+                        max_tokens=trim_to_be_this_many_tokens,
+                    )
+            elif context_window and not effective_max_tokens:
+                # Just trim to the context window if max_tokens not set. A
+                # title request still gets a completion back (capped above), so
+                # its prompt has to leave room for one or the provider rejects
+                # the prompt-plus-completion total.
                 trim_to_be_this_many_tokens = (
-                    self.context_window - self.max_tokens - 25
-                )  # arbitrary buffer
-                messages = tt.trim(
-                    messages,
-                    system_message=system_message,
-                    max_tokens=trim_to_be_this_many_tokens,
+                    title_prompt_budget
+                    if auxiliary_title_request
+                    else context_window
                 )
-            elif self.context_window and not self.max_tokens:
-                # Just trim to the context window if max_tokens not set
-                messages = tt.trim(
+                if auxiliary_title_request and title_prompt_budget is not None:
+                    messages = _trim_auxiliary_title_messages(
+                        messages,
+                        max_tokens=auxiliary_transcript_budget,
+                        encoding=title_encoding,
+                    )
+                    messages = [
+                        {"role": "system", "content": system_message}
+                    ] + messages
+                else:
+                    messages = tt.trim(
+                        messages,
+                        system_message=system_message,
+                        max_tokens=trim_to_be_this_many_tokens,
+                    )
+            elif auxiliary_title_request and title_prompt_budget is not None:
+                # Known context-window requests were handled above; this
+                # branch covers a listed model limit when context_window is
+                # unset. Trim the transcript against the remaining budget and
+                # add the system message once, as tokentrim double-deducts it.
+                messages = _trim_auxiliary_title_messages(
                     messages,
-                    system_message=system_message,
-                    max_tokens=self.context_window,
+                    max_tokens=auxiliary_transcript_budget,
+                    encoding=title_encoding,
                 )
+                messages = [
+                    {"role": "system", "content": system_message}
+                ] + messages
             else:
                 try:
                     messages = tt.trim(
                         messages, system_message=system_message, model=model
                     )
-                except:
-                    if len(messages) == 1:
+                except BaseException as trim_error:
+                    if auxiliary_title_request and isinstance(
+                        trim_error, KeyboardInterrupt
+                    ):
+                        raise
+                    if len(messages) == 1 and not auxiliary_title_request:
                         if self.interpreter.in_terminal_interface:
                             self.interpreter.display_message(
                                 """
@@ -303,10 +820,35 @@ Also please set `self.max_tokens = {max tokens per response}`.
 Continuing...
                             """
                             )
-                    messages = tt.trim(
-                        messages, system_message=system_message, max_tokens=8000
-                    )
-        except:
+                    fallback_budget = 8000
+                    if auxiliary_title_request and title_output_tokens is not None:
+                        # The provider counts the capped title completion
+                        # against the same total, so the prompt must leave room
+                        # for it even when the model's context is unknown.
+                        fallback_budget = max(0, fallback_budget - title_output_tokens)
+                        system_tokens = _auxiliary_title_token_count(
+                            [{"role": "system", "content": system_message}],
+                            encoding=title_encoding,
+                        ) - _auxiliary_title_token_count(
+                            [], encoding=title_encoding
+                        )
+                        messages = _trim_auxiliary_title_messages(
+                            messages,
+                            max_tokens=max(0, fallback_budget - system_tokens),
+                            encoding=title_encoding,
+                        )
+                        messages = [
+                            {"role": "system", "content": system_message}
+                        ] + messages
+                    else:
+                        messages = tt.trim(
+                            messages,
+                            system_message=system_message,
+                            max_tokens=fallback_budget,
+                        )
+        except BaseException as trim_error:
+            if auxiliary_title_request and isinstance(trim_error, KeyboardInterrupt):
+                raise
             # If we're trimming messages, this won't work.
             # If we're trimming from a model we don't know, this won't work.
             # Better not to fail until `messages` is too big, just for frustrations sake, I suppose.
@@ -315,6 +857,18 @@ Continuing...
             messages = [{"role": "system", "content": system_message}] + messages
 
             pass
+
+        if auxiliary_title_request and title_prompt_budget is not None:
+            final_count = _auxiliary_title_token_count(
+                messages, encoding=title_encoding
+            )
+            if final_count is None or final_count > title_prompt_budget:
+                return False
+
+        if auxiliary_title_request and not any(
+            message.get("role") == "user" for message in messages
+        ):
+            return False
 
         # If there should be a system message, there should be a system message!
         # Empty system messages appear to be deleted :(
@@ -337,8 +891,8 @@ Continuing...
             params["api_base"] = self.api_base
         if self.api_version:
             params["api_version"] = self.api_version
-        if self.max_tokens:
-            params["max_tokens"] = self.max_tokens
+        if effective_max_tokens:
+            params["max_tokens"] = effective_max_tokens
         if self.temperature is not None:
             params["temperature"] = self.temperature
         if self.reasoning_effort:
@@ -349,16 +903,42 @@ Continuing...
                     self.reasoning_effort
                 )
 
+        if auxiliary_title_request:
+            params["timeout"] = 120
+            params["max_tokens"] = title_output_tokens
+            # A title is best-effort: Ctrl-C while waiting for it must abort the
+            # request, not the whole interpreter session. The flag is not a
+            # LiteLLM kwarg; ``fixed_litellm_completions`` pops it.
+            params["preserve_keyboard_interrupt"] = True
+            params["suppress_dummy_key_notice"] = True
+            params["skip_execution_instructions"] = True
+            # ``run_text_llm`` treats ```...``` as executable code blocks and can yield zero
+            # chunks when the model returns a one-line fenced title (no newline after the
+            # fence). Plain streaming maps ``delta.content`` directly to messages for
+            # ``%rename`` only.
+            params["conversation_title_plain_stream"] = True
+        elif plain_text_request:
+            # Summaries are independent text completions: do not inject code
+            # execution instructions, and drain the completion without letting
+            # the fence parser stop at the first closing ``` block.
+            params["skip_execution_instructions"] = True
+            params["conversation_title_plain_stream"] = True
+
         # Set some params directly on LiteLLM
         if self.max_budget:
             litellm.max_budget = self.max_budget
         if self.interpreter.verbose:
             litellm.set_verbose = True
 
-        if self.supports_functions:
+        if (
+            self.supports_functions
+            and not auxiliary_title_request
+            and not plain_text_request
+        ):
             yield from run_tool_calling_llm(self, params)
         else:
             yield from run_text_llm(self, params)
+        return True
 
     # If you change model, set _is_loaded to false
     @property
@@ -386,84 +966,238 @@ Continuing...
         if changed and not getattr(self, "_supports_vision_is_manual", False):
             self._supports_vision = None
 
-    def load(self):
+    def load(self, auxiliary_title_request=False, announce=True):
         if self._is_loaded:
-            return
+            return True
 
         if self.model.startswith("ollama/") and not ":" in self.model:
             self.model = self.model + ":latest"
 
+        loading_model = self.model
         self._is_loaded = True
+        previous_context_window = self.context_window
+        previous_max_tokens = self.max_tokens
+        discovered_context_window = None
+        discovered_max_tokens = None
 
-        if self.model.startswith("ollama/"):
-            model_name = self.model.replace("ollama/", "")
-            api_base = getattr(self, "api_base", None) or os.getenv(
-                "OLLAMA_HOST", "http://localhost:11434"
-            )
-            names = []
-            try:
-                # List out all downloaded ollama models. Will fail if ollama isn't installed
-                response = requests.get(f"{api_base}/api/tags")
-                if response.ok:
-                    data = response.json()
-                    names = [
-                        model["name"]
-                        for model in data["models"]
-                        if "name" in model and model["name"]
-                    ]
-
-            except Exception as e:
-                print(str(e))
-                self.interpreter.display_message(
-                    f"> Ollama not found\n\nPlease download Ollama from [ollama.com](https://ollama.com/) to use `{model_name}`.\n"
+        try:
+            if self.model.startswith("ollama/"):
+                model_name = self.model.replace("ollama/", "")
+                api_base = getattr(self, "api_base", None) or os.getenv(
+                    "OLLAMA_HOST", "http://localhost:11434"
                 )
-                exit()
-
-            # Download model if not already installed
-            if model_name not in names:
-                self.interpreter.display_message(f"\nDownloading {model_name}...\n")
-                requests.post(f"{api_base}/api/pull", json={"name": model_name})
-
-            # Get context window if not set
-            if self.context_window == None:
-                response = requests.post(
-                    f"{api_base}/api/show", json={"name": model_name}
+                names = []
+                metadata_deadline = (
+                    time.monotonic() + OLLAMA_TITLE_METADATA_TIMEOUT
+                    if auxiliary_title_request
+                    else None
                 )
-                model_info = response.json().get("model_info", {})
-                context_length = None
-                for key in model_info:
-                    if "context_length" in key:
-                        context_length = model_info[key]
-                        break
-                if context_length is not None:
-                    self.context_window = context_length
-            if self.max_tokens == None:
-                if self.context_window != None:
-                    self.max_tokens = int(self.context_window * 0.2)
 
-            # Send a ping, which will actually load the model
-            model_name = model_name.replace(":latest", "")
-            print(f"Loading {model_name}...\n")
+                def remaining_metadata_timeout():
+                    if metadata_deadline is None:
+                        return None
+                    remaining = metadata_deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise requests.Timeout(
+                            "Ollama metadata requests exceeded "
+                            f"{OLLAMA_TITLE_METADATA_TIMEOUT} seconds"
+                        )
+                    return remaining
 
-            old_max_tokens = self.max_tokens
-            self.max_tokens = 1
-            self.interpreter.computer.ai.chat("ping")
-            self.max_tokens = old_max_tokens
+                def read_metadata_json(response):
+                    if not isinstance(response, requests.Response):
+                        return response.json()
+                    try:
+                        chunks = []
+                        for chunk in response.iter_content(chunk_size=8192):
+                            remaining_metadata_timeout()
+                            chunks.append(chunk)
+                        return json.loads(
+                            b"".join(chunks).decode(
+                                response.encoding or "utf-8"
+                            )
+                        )
+                    finally:
+                        response.close()
 
-            self.interpreter.display_message("*Model loaded.*\n")
+                try:
+                    # List out all downloaded ollama models. Will fail if ollama isn't installed
 
-        # Validate LLM should be moved here!!
+                    def fetch_tags():
+                        response = requests.get(
+                            f"{api_base}/api/tags",
+                            timeout=remaining_metadata_timeout(),
+                            stream=True,
+                        )
+                        if not response.ok:
+                            if isinstance(response, requests.Response):
+                                response.close()
+                            return response, None
+                        data = read_metadata_json(response)
+                        return response, data
 
-        if self.context_window == None:
-            try:
-                model_info = litellm.get_model_info(model=self.model)
-                self.context_window = model_info["max_input_tokens"]
-                if self.max_tokens == None:
-                    self.max_tokens = min(
-                        int(self.context_window * 0.2), model_info["max_output_tokens"]
+                    response, data = _run_with_metadata_deadline(
+                        fetch_tags,
+                        remaining_metadata_timeout(),
+                        endpoint_key=api_base,
                     )
-            except:
-                pass
+                    if data is not None:
+                        names = [
+                            model["name"]
+                            for model in data["models"]
+                            if "name" in model and model["name"]
+                        ]
+
+                except Exception as e:
+                    if self.model == loading_model:
+                        self._is_loaded = False
+                    if auxiliary_title_request:
+                        # A title request is best-effort: propagate the timeout
+                        # so the caller returns the existing filename, without
+                        # terminating the interactive session.
+                        raise
+                    if isinstance(e, _OllamaMetadataContention):
+                        # A previous title probe's worker may still be blocked
+                        # on this endpoint. It is transient load contention, not
+                        # a missing Ollama install; let a later turn retry.
+                        return False
+                    print(str(e))
+                    self.interpreter.display_message(
+                        f"> Ollama not found\n\nPlease download Ollama from [ollama.com](https://ollama.com/) to use `{model_name}`.\n"
+                    )
+                    exit()
+
+                # A title request must not provision/download a model as a
+                # side effect. Only an interactive model load may pull it.
+                if model_name not in names and auxiliary_title_request:
+                    if self.model == loading_model:
+                        self._is_loaded = False
+                    return False
+
+                # Download model if not already installed
+                if model_name not in names:
+                    if announce:
+                        self.interpreter.display_message(
+                            f"\nDownloading {model_name}...\n"
+                        )
+                    requests.post(
+                        f"{api_base}/api/pull",
+                        json={"name": model_name},
+                    )
+
+                # Get context window if not set
+                if self.model != loading_model:
+                    return False
+                if self.context_window == None:
+
+                    def fetch_show():
+                        response = requests.post(
+                            f"{api_base}/api/show",
+                            json={"name": model_name},
+                            timeout=remaining_metadata_timeout(),
+                            stream=True,
+                        )
+                        return response, read_metadata_json(response)
+
+                    response, show_data = _run_with_metadata_deadline(
+                        fetch_show,
+                        remaining_metadata_timeout(),
+                        endpoint_key=api_base,
+                    )
+                    if self.model != loading_model:
+                        return False
+                    model_info = show_data.get("model_info", {})
+                    context_length = None
+                    for key in model_info:
+                        if "context_length" in key:
+                            context_length = model_info[key]
+                            break
+                    if context_length is not None:
+                        discovered_context_window = context_length
+                effective_context_window = (
+                    self.context_window
+                    if self.context_window is not None
+                    else discovered_context_window
+                )
+                if self.max_tokens == None and effective_context_window is not None:
+                    discovered_max_tokens = int(effective_context_window * 0.2)
+
+                # Send a ping, which will actually load the model
+                model_name = model_name.replace(":latest", "")
+                if announce:
+                    print(f"Loading {model_name}...\n")
+
+                if self.model != loading_model:
+                    return False
+                loading_limits_token = _OLLAMA_LOADING_LIMITS.set(
+                    (
+                        loading_model,
+                        discovered_context_window,
+                        discovered_max_tokens,
+                    )
+                )
+                try:
+                    dispatched = self.interpreter.computer.ai._warm_up_ollama(
+                        auxiliary_title_request=auxiliary_title_request
+                    )
+                except BaseException:
+                    if self.model == loading_model:
+                        self._is_loaded = False
+                    raise
+                finally:
+                    _OLLAMA_LOADING_LIMITS.reset(loading_limits_token)
+                if self.model != loading_model:
+                    return False
+                if dispatched is False:
+                    # The warm-up request was skipped (for example, the
+                    # one-token prompt budget was zero). The model is not
+                    # loaded yet, so a later call can retry after the context
+                    # window is corrected.
+                    self._is_loaded = False
+                    return False
+
+                if announce:
+                    self.interpreter.display_message("*Model loaded.*\n")
+
+            # Validate LLM should be moved here!!
+
+            if (
+                self.context_window == None
+                and discovered_context_window is None
+            ):
+                try:
+                    model_info = litellm.get_model_info(model=self.model)
+                    self.context_window = model_info["max_input_tokens"]
+                    if self.max_tokens == None:
+                        self.max_tokens = min(
+                            int(self.context_window * 0.2),
+                            model_info["max_output_tokens"],
+                        )
+                except Exception:
+                    pass
+        except BaseException:
+            if self.model == loading_model:
+                self._is_loaded = False
+            raise
+        if self.model != loading_model:
+            return False
+        if (
+            discovered_context_window is not None
+            and self.context_window is previous_context_window
+        ):
+            self.context_window = discovered_context_window
+        if (
+            discovered_max_tokens is not None
+            and self.max_tokens is previous_max_tokens
+        ):
+            effective_context_window = (
+                self.context_window
+                if self.context_window is not None
+                else discovered_context_window
+            )
+            if effective_context_window is not None:
+                self.max_tokens = int(effective_context_window * 0.2)
+        return True
 
 
 def _fill_reasoning_content(params):
@@ -546,6 +1280,11 @@ def fixed_litellm_completions(**params):
     Hopefully they will fix this!
     """
 
+    # Not a LiteLLM kwarg: an auxiliary request sets it so that Ctrl-C aborts
+    # only that request instead of ending the whole session.
+    preserve_keyboard_interrupt = params.pop("preserve_keyboard_interrupt", False)
+    suppress_dummy_key_notice = params.pop("suppress_dummy_key_notice", False)
+
     if "local" in params.get("model"):
         # Kinda hacky, but this helps sometimes
         params["stop"] = ["<|assistant|>", "<|end|>", "<|eot_id|>"]
@@ -570,6 +1309,8 @@ def fixed_litellm_completions(**params):
                 yield chunk
             return  # If the completion is successful, exit the function
         except KeyboardInterrupt:
+            if preserve_keyboard_interrupt:
+                raise
             print("Exiting...")
             sys.exit(0)
         except Exception as e:
@@ -589,9 +1330,11 @@ def fixed_litellm_completions(**params):
                 isinstance(e, litellm.exceptions.AuthenticationError)
                 and "api_key" not in params
             ):
-                print(
-                    "LiteLLM requires an API key. Trying again with a dummy API key. In the future, if this fixes it, please set a dummy API key to prevent this message. (e.g `interpreter --api_key x` or `self.api_key = 'x'`)"
-                )
+                notice = "LiteLLM requires an API key. Trying again with a dummy API key. In the future, if this fixes it, please set a dummy API key to prevent this message. (e.g `interpreter --api_key x` or `self.api_key = 'x'`)"
+                if suppress_dummy_key_notice:
+                    logger.warning(notice)
+                else:
+                    print(notice)
                 # So, let's try one more time with a dummy API key:
                 params["api_key"] = "x"
             if attempt == 1:

@@ -278,6 +278,7 @@ $ interpreter
 - `%tokens [prompt]`：（_实验性_）计算将作为上下文随下一条提示发送的 token 数并估算其成本。如果提供了 `prompt`，还可选计算该提示的 token 数和估算成本。估算成本依赖 [LiteLLM 的 `cost_per_token()` 方法](https://docs.litellm.ai/docs/completion/token_usage#2-cost_per_token)。
 - `%jupyter`：将对话导出为 Jupyter 笔记本文件。
 - `%markdown [path]`：将对话导出到指定的 Markdown 路径。如果未提供路径，将保存到 Downloads 文件夹并使用生成的对话名称。
+- `%rename [标题]`：重命名磁盘上保存的对话 JSON 文件。不提供标题时，模型会从可用对话记录生成标题（最多 250,000 个字符的当前对话内容）；这需要调用模型，在 `offline` 为 True 时不可用。 需要启用对话历史，并作用于当前历史文件；`%load_message` 会清除文件关联，独立的 `%save_message` 不会建立该关联。提供文本时，该标题会被清理为文件名，并可能被缩短以符合文件系统限制，且无需调用模型即可离线使用。
 - `%info`：显示系统和解释器信息。
 - `%help`：显示帮助消息。
 

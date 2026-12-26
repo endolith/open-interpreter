@@ -2,13 +2,20 @@
 This file handles conversations.
 """
 
+import contextlib
+import errno
 import json
 import os
 import platform
+import stat
 import subprocess
 
 import inquirer
 
+from ..core.utils.filesystem_path import (
+    filesystem_absolute_path,
+    require_traversable_directory,
+)
 from .render_past_conversation import render_past_conversation
 from .utils.local_storage_path import get_storage_path
 
@@ -16,7 +23,19 @@ from .utils.local_storage_path import get_storage_path
 def conversation_navigator(interpreter):
     import time
 
-    conversations_dir = get_storage_path("conversations")
+    # Resolve the history directory itself before listing. The selected
+    # directory is then adopted by the interpreter, so retargeting the original
+    # symlink during the read cannot make the next save point at another log.
+    configured_dir = filesystem_absolute_path(
+        getattr(interpreter, "conversation_history_path", None)
+        or get_storage_path("conversations")
+    )
+    try:
+        require_traversable_directory(configured_dir)
+    except FileNotFoundError:
+        print(f"No conversations found in {configured_dir}")
+        return None
+    conversations_dir = os.path.realpath(configured_dir)
 
     interpreter.display_message(
         f"""> Conversations are stored in "`{conversations_dir}`".
@@ -25,67 +44,272 @@ def conversation_navigator(interpreter):
     """
     )
 
-    # Check if conversations directory exists
-    if not os.path.exists(conversations_dir):
-        print(f"No conversations found in {conversations_dir}")
-        return None
+    listing_retry = False
+    while True:
+        # Get list of all JSON files in the directory and sort them by modification time, newest first.
+        # A rename can remove an entry between listdir() and getmtime(); skip it so the
+        # navigator refreshes instead of exiting.
+        json_file_mtimes = []
+        json_file_identities = {}
+        listing_changed = False
+        for filename in os.listdir(conversations_dir):
+            if not filename.endswith(".json"):
+                continue
+            path = os.path.join(conversations_dir, filename)
+            try:
+                stat_result = os.lstat(path)
+            except FileNotFoundError:
+                # A concurrent rename can remove the old name before the new
+                # name is visible in this snapshot. Rebuild instead of showing
+                # an empty or stale menu.
+                listing_changed = True
+                continue
+            mtime = stat_result.st_mtime
+            if not stat.S_ISREG(stat_result.st_mode):
+                # FIFOs block on read without a writer, and symlinks/directories
+                # are not resumable conversation files.
+                continue
+            json_file_mtimes.append((mtime, filename))
+            json_file_identities[filename] = (
+                stat_result.st_dev,
+                stat_result.st_ino,
+            )
+        if listing_changed and not listing_retry:
+            # Rebuild once so a rename that is visible under its new name can
+            # be selected; if entries keep disappearing, fall through with the
+            # remaining snapshot instead of looping forever.
+            listing_retry = True
+            continue
+        listing_retry = False
+        json_file_mtimes.sort(key=lambda item: item[0], reverse=True)
+        json_files = [filename for _, filename in json_file_mtimes]
 
-    # Get list of all JSON files in the directory and sort them by modification time, newest first
-    json_files = sorted(
-        [f for f in os.listdir(conversations_dir) if f.endswith(".json")],
-        key=lambda x: os.path.getmtime(os.path.join(conversations_dir, x)),
-        reverse=True,
-    )
+        # Make a dict that maps reformatted "First few words... (September 23rd)" -> "First_few_words__September_23rd.json" (original file name)
+        readable_names_and_filenames = {}
+        for filename in json_files:
+            name = (
+                filename.replace(".json", "")
+                .replace(".JSON", "")
+                .replace("__", "... (")
+                .replace("_", " ")
+                + ")"
+            )
+            readable_names_and_filenames[name] = filename
 
-    # Make a dict that maps reformatted "First few words... (September 23rd)" -> "First_few_words__September_23rd.json" (original file name)
-    readable_names_and_filenames = {}
-    for filename in json_files:
-        name = (
-            filename.replace(".json", "")
-            .replace(".JSON", "")
-            .replace("__", "... (")
-            .replace("_", " ")
-            + ")"
+        # Add the option to open the folder. This doesn't map to a filename, we'll catch it
+        readable_names_and_filenames_list = list(readable_names_and_filenames.keys())
+        readable_names_and_filenames_list = [
+            "Open Folder →"
+        ] + readable_names_and_filenames_list
+
+        # Use inquirer to let the user select a file
+        questions = [
+            inquirer.List(
+                "name",
+                message="",
+                choices=readable_names_and_filenames_list,
+            ),
+        ]
+        answers = inquirer.prompt(questions)
+
+        # User chose to exit
+        if not answers:
+            return
+
+        # If the user selected to open the folder, do so and return
+        if answers["name"] == "Open Folder →":
+            open_folder(conversations_dir)
+            return
+
+        selected_filename = readable_names_and_filenames.get(answers["name"])
+        if selected_filename is None:
+            interpreter.display_message(
+                "> The conversation list changed. Refreshing it..."
+            )
+            continue
+
+        # Open the selected file and load the JSON data. Stat while the handle is
+        # open: another process can replace the path during the read, and the
+        # identity of the file actually read is what the next save must compare
+        # against.
+        selected_path = os.path.join(conversations_dir, selected_filename)
+
+        def reject_symlink():
+            interpreter.display_message(
+                "> That conversation is a symbolic link (symlink) and cannot "
+                "be resumed. Resume its target path instead. Refreshing the "
+                "list..."
+            )
+
+        if os.path.islink(selected_path):
+            reject_symlink()
+            continue
+        listed_identity = json_file_identities.get(selected_filename)
+        # Opening with O_NOFOLLOW prevents a swap to a symlink after the check
+        # above from following the link into another file. Where the platform
+        # cannot supply it, the lstat checks below still reject a symlink or a
+        # directory entry that no longer matches the opened handle.
+        open_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
         )
-        readable_names_and_filenames[name] = filename
+        try:
+            fd = os.open(selected_path, open_flags)
+        except OSError as exc:
+            if os.path.islink(selected_path) or exc.errno == errno.ELOOP:
+                reject_symlink()
+                continue
+            if isinstance(exc, FileNotFoundError):
+                interpreter.display_message(
+                    "> That conversation was moved or renamed. Refreshing the list..."
+                )
+                continue
+            raise
+        try:
+            try:
+                selected_stat = os.fstat(fd)
+            except BaseException:
+                os.close(fd)
+                raise
+            if not stat.S_ISREG(selected_stat.st_mode):
+                os.close(fd)
+                interpreter.display_message(
+                    "> That conversation is not a regular file. Refreshing the list..."
+                )
+                continue
+            try:
+                f = os.fdopen(fd, "r")
+            except BaseException:
+                os.close(fd)
+                raise
+            with f:
+                opened_identity = (
+                    selected_stat.st_dev,
+                    selected_stat.st_ino,
+                )
+                if listed_identity != opened_identity:
+                    interpreter.display_message(
+                        "> That conversation changed after it was listed. "
+                        "Refreshing the list..."
+                    )
+                    continue
+                entry_stat = os.lstat(selected_path)
+                if stat.S_ISLNK(entry_stat.st_mode):
+                    reject_symlink()
+                    continue
+                if (entry_stat.st_dev, entry_stat.st_ino) != opened_identity:
+                    interpreter.display_message(
+                        "> That conversation changed after it was listed. "
+                        "Refreshing the list..."
+                    )
+                    continue
+                messages = json.load(f)
+                # Re-stat the recorded pathname after the read. A swap to a
+                # symlink is still rejected, and a rename that unlinked the
+                # entry during the read must refresh instead of adopting the
+                # stale filename. A regular replacement during the read is
+                # caught by the next save through the handle's identity.
+                post_read_stat = os.lstat(selected_path)
+                if stat.S_ISLNK(post_read_stat.st_mode):
+                    reject_symlink()
+                    continue
+                if (
+                    post_read_stat.st_dev,
+                    post_read_stat.st_ino,
+                ) != opened_identity:
+                    interpreter.display_message(
+                        "> That conversation changed after it was listed. "
+                        "Refreshing the list..."
+                    )
+                    continue
+            # Pass the data into render_past_conversation
+            render_past_conversation(messages)
 
-    # Add the option to open the folder. This doesn't map to a filename, we'll catch it
-    readable_names_and_filenames_list = list(readable_names_and_filenames.keys())
-    readable_names_and_filenames_list = [
-        "Open Folder →"
-    ] + readable_names_and_filenames_list
+            # Set the interpreter's settings to the loaded messages. A `%rename`
+            # may be checking `conversation_filename` in another thread while this
+            # runs, so replace the conversation's state under the same lock it
+            # takes; otherwise the rename could move the file this conversation
+            # just adopted, or adopt a name for the conversation being replaced.
+            terminal_lock = getattr(
+                getattr(getattr(interpreter, "computer", None), "terminal", None),
+                "_run_lock",
+                None,
+            )
+            if not hasattr(type(terminal_lock), "__enter__"):
+                terminal_lock = None
+            stale_reason = None
+            detached_queue = None
+            with terminal_lock or contextlib.nullcontext():
+                terminal = getattr(getattr(interpreter, "computer", None), "terminal", None)
+                invalidate = getattr(terminal, "invalidate_conversation_runs", None)
+                if not callable(invalidate):
+                    invalidate = getattr(terminal, "invalidate_pending_runs", None)
+                with interpreter._conversation_lock:
+                    # Rendering happens outside the lock, so another session could
+                    # have renamed or replaced the file since the post-read check.
+                    # Revalidate the selected pathname immediately before adopting it.
+                    try:
+                        adoption_stat = os.lstat(selected_path)
+                    except FileNotFoundError:
+                        stale_reason = "moved"
+                    else:
+                        if stat.S_ISLNK(adoption_stat.st_mode):
+                            stale_reason = "symlink"
+                        elif (
+                            not stat.S_ISREG(adoption_stat.st_mode)
+                            or (adoption_stat.st_dev, adoption_stat.st_ino)
+                            != opened_identity
+                        ):
+                            stale_reason = "changed"
+                        else:
+                            if callable(invalidate):
+                                invalidate()
+                            previous_lifecycle = getattr(
+                                interpreter, "_conversation_lifecycle", None
+                            )
+                            interpreter.messages = messages
+                            interpreter.conversation_history_path = conversations_dir
+                            interpreter.conversation_filename = selected_filename
+                            interpreter._conversation_owner = None
+                            interpreter._conversation_lifecycle = object()
+                            interpreter.responding = False
+                            reset_lifecycle = getattr(
+                                interpreter, "_conversation_reset_locked", None
+                            )
+                            detached_queue = (
+                                reset_lifecycle(previous_lifecycle)
+                                if callable(reset_lifecycle)
+                                else None
+                            )
+                            detached_queue = detached_queue or None
+                            interpreter._conversation_file_identity = (
+                                selected_stat.st_dev,
+                                selected_stat.st_ino,
+                            )
+                if detached_queue is not None:
+                    close_queue = getattr(
+                        interpreter, "_close_detached_output_queue", None
+                    )
+                    if callable(close_queue):
+                        close_queue(detached_queue)
 
-    # Use inquirer to let the user select a file
-    questions = [
-        inquirer.List(
-            "name",
-            message="",
-            choices=readable_names_and_filenames_list,
-        ),
-    ]
-    answers = inquirer.prompt(questions)
+            if stale_reason is not None:
+                if stale_reason == "symlink":
+                    reject_symlink()
+                else:
+                    action = "moved or renamed" if stale_reason == "moved" else "changed"
+                    interpreter.display_message(
+                        f"> That conversation was {action} while it was being loaded. "
+                        "Refreshing the list..."
+                    )
+                continue
 
-    # User chose to exit
-    if not answers:
-        return
-
-    # If the user selected to open the folder, do so and return
-    if answers["name"] == "Open Folder →":
-        open_folder(conversations_dir)
-        return
-
-    selected_filename = readable_names_and_filenames[answers["name"]]
-
-    # Open the selected file and load the JSON data
-    with open(os.path.join(conversations_dir, selected_filename), "r") as f:
-        messages = json.load(f)
-
-    # Pass the data into render_past_conversation
-    render_past_conversation(messages)
-
-    # Set the interpreter's settings to the loaded messages
-    interpreter.messages = messages
-    interpreter.conversation_filename = selected_filename
+            break
+        except FileNotFoundError:
+            interpreter.display_message(
+                "> That conversation was moved or renamed. Refreshing the list..."
+            )
 
     # Start the chat
     interpreter.chat()

@@ -1,9 +1,12 @@
 import atexit
+import contextvars
+import inspect
 import os
 import re
 import time
 import subprocess
 import getpass
+import threading
 import weakref
 
 from ..utils.recipient_utils import parse_for_recipient
@@ -52,6 +55,259 @@ def _terminate_live_terminals():
 atexit.register(_terminate_live_terminals)
 
 
+class _LaunchGuard:
+    """Authorization for a pending launch, including nested initialization runs."""
+
+    def __init__(self, terminal, language, runtime, run_token, parent_guard=None):
+        self._terminal = terminal
+        self._language = language
+        self._runtime = runtime
+        self._run_token = run_token
+        self._parent_guard = parent_guard
+
+    def _is_current_locked(self):
+        if (
+            self._parent_guard is not None
+            and not self._parent_guard._is_current_locked()
+        ):
+            return False
+        terminal = self._terminal
+        pending = terminal._pending_run_tokens.get(self._language)
+        return (
+            pending is not None
+            and pending.get(self._run_token) is self._runtime
+            and terminal._active_languages.get(self._language) is self._runtime
+        )
+
+    def is_current(self):
+        with self._terminal._run_lock:
+            return self._is_current_locked()
+
+
+class _RunAdmission:
+    """Atomically verify a run still owns its runtime before backend dispatch.
+
+    A prepared run remains revocable until it actually dispatches work. Only
+    then does it replace the active cancellation owner; if it never dispatches,
+    the predecessor keeps its token.
+    """
+
+    def __init__(self, terminal, language, runtime, run_token, parent_guard=None):
+        self._terminal = terminal
+        self._language = language
+        self._runtime = runtime
+        self._run_token = run_token
+        self._parent_guard = parent_guard
+        self._activated = False
+        self._previous_run_token = None
+
+    def _is_current_locked(self):
+        if (
+            self._parent_guard is not None
+            and not self._parent_guard._is_current_locked()
+        ):
+            return False
+        terminal = self._terminal
+        if terminal._active_languages.get(self._language) is not self._runtime:
+            return False
+        if terminal._active_run_tokens.get(self._language) is self._run_token:
+            return True
+        pending = terminal._pending_run_tokens.get(self._language)
+        return pending is not None and pending.get(self._run_token) is self._runtime
+
+    def is_current(self):
+        with self._terminal._run_lock:
+            return self._is_current_locked()
+
+    def run_if_current(self, callback):
+        """Change shared state only while this run still owns its launch token."""
+        with self._terminal._run_lock:
+            if not self._is_current_locked():
+                return False
+            callback()
+            return True
+
+    def run_if_active(self, callback):
+        """Run cancellation under the lock only if this run owns active dispatch.
+
+        Cancellation targets an already submitted request, so it remains valid
+        even if a conversation replacement cleared the parent's pending token.
+        """
+        with self._terminal._run_lock:
+            if (
+                self._terminal._active_languages.get(self._language)
+                is not self._runtime
+            ):
+                return False
+            if (
+                self._terminal._active_run_tokens.get(self._language)
+                is not self._run_token
+            ):
+                return False
+            callback()
+            return True
+
+    def _activate_locked(self):
+        terminal = self._terminal
+        pending = terminal._pending_run_tokens.get(self._language)
+        if pending is not None:
+            # A dispatch supersedes other unsubmitted launches on this runtime.
+            # Every still-current ancestor stays authorized while its nested
+            # initializer runs, so the outer block can resume afterward.
+            allowed = {self._run_token}
+            guard = self._parent_guard
+            while guard is not None:
+                allowed.add(guard._run_token)
+                guard = guard._parent_guard
+            if self._parent_guard is None:
+                # A user block supersedes older launches. Keep newer prepared
+                # runs so sequential callers that prepared B after A can still
+                # consume B; an internal initializer dispatch leaves unrelated
+                # Python blocks waiting for setup instead of revoking them.
+                dispatch_order = terminal._pending_run_order.get(self._run_token)
+                for token in list(pending):
+                    if token in allowed:
+                        continue
+                    token_order = terminal._pending_run_order.get(token)
+                    if (
+                        dispatch_order is None
+                        or token_order is None
+                        or token_order < dispatch_order
+                    ):
+                        pending.pop(token, None)
+                        terminal._pending_run_order.pop(token, None)
+                        terminal._pending_run_conversations.pop(token, None)
+                pending.pop(self._run_token, None)
+                terminal._pending_run_order.pop(self._run_token, None)
+                terminal._pending_run_conversations.pop(self._run_token, None)
+            else:
+                pending.pop(self._run_token, None)
+                terminal._pending_run_order.pop(self._run_token, None)
+                terminal._pending_run_conversations.pop(self._run_token, None)
+            if not pending:
+                terminal._pending_run_tokens.pop(self._language, None)
+        if not self._activated:
+            self._previous_run_token = terminal._active_run_tokens.get(
+                self._language
+            )
+            terminal._run_predecessors[self._run_token] = (
+                self._previous_run_token
+            )
+            self._activated = True
+        terminal._active_run_tokens[self._language] = self._run_token
+
+    def dispatch(self, callback):
+        """Run callback under the launch lock only while this run still owns it."""
+        with self._terminal._run_lock:
+            if not self._is_current_locked():
+                return False
+            callback()
+            self._activate_locked()
+            return True
+
+
+class _PreparedRun:
+    """Iterator wrapper that revokes its pending launch token even if never started."""
+
+    def __init__(self, generator, discard_pending):
+        self._generator = generator
+        self._discard_pending = discard_pending
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        return next(self._generator)
+
+    def send(self, value):
+        return self._generator.send(value)
+
+    def throw(self, *args):
+        try:
+            return self._generator.throw(*args)
+        finally:
+            # An unstarted generator closes without running consume(), so
+            # revoke the pending launch token even when throw() never starts it.
+            self._discard_pending()
+
+    def close(self):
+        try:
+            self._generator.close()
+        finally:
+            self._discard_pending()
+
+    def __del__(self):
+        try:
+            self._discard_pending()
+        except Exception:
+            pass
+
+
+def _uses_admission_starter(runtime):
+    """Use begin_run only when a custom language run() override does not own it."""
+    begin_run = getattr(runtime, "begin_run", None)
+    if not callable(begin_run):
+        return False
+    mro = type(runtime).__mro__
+
+    def owner(name):
+        for index, cls in enumerate(mro):
+            if name in cls.__dict__:
+                return index
+        return None
+
+    run_owner = owner("run")
+    begin_owner = owner("begin_run")
+    if run_owner is not None and (begin_owner is None or run_owner < begin_owner):
+        # A subclass replaced run(): routing through an inherited begin_run
+        # would silently bypass that override.
+        return False
+    return True
+
+def _admitted_generator_start(generator, admission, lock):
+    """Start a lazy custom run hook before taking over cancellation ownership.
+
+    The first iterator step performs the backend startup, so it runs while the
+    launch is still pending and the predecessor keeps cancellation ownership.
+    Only once that step yields do we verify this launch is still authorized and
+    promote it to active.
+    """
+    with lock:
+        if not admission._is_current_locked():
+            return
+    try:
+        first = next(generator)
+    except StopIteration:
+        return
+    with lock:
+        if not admission._is_current_locked():
+            try:
+                generator.close()
+            except Exception:
+                pass
+            return
+        admission._activate_locked()
+    yield first
+    yield from generator
+
+
+def _guard_chain_tokens(guard):
+    """Return run tokens for a guard and all of its still-authorized ancestors."""
+    tokens = set()
+    while guard is not None:
+        tokens.add(guard._run_token)
+        guard = guard._parent_guard
+    return tokens
+
+
+_NESTED_RUN_GUARD = contextvars.ContextVar(
+    "open_interpreter_nested_run_guard", default=None
+)
+_RUN_LIFECYCLE_UNSET = object()
+_NESTED_RUN_LIFECYCLE = contextvars.ContextVar(
+    "open_interpreter_nested_run_lifecycle", default=_RUN_LIFECYCLE_UNSET
+)
+
 class Terminal:
     def __init__(self, computer):
         _LIVE_TERMINALS.add(self)
@@ -69,6 +325,31 @@ class Terminal:
             Java,
         ]
         self._active_languages = {}
+        self._active_run_tokens = {}
+        # A prepared stream is not allowed to take cancellation ownership from
+        # an already-running stream until iteration actually starts.
+        self._pending_run_tokens = {}
+        # Preparation order lets a user dispatch revoke only older prepared
+        # runs, and the conversation map marks launches owned by a chat turn so
+        # conversation replacement leaves direct Computer callers untouched.
+        self._prepared_run_sequence = 0
+        self._pending_run_order = {}
+        self._pending_run_conversations = {}
+        self._run_lock = threading.RLock()
+        # Wakes concurrent launches waiting for another launch to finish setup
+        # on the runtime they are about to execute in.
+        self._initialization_condition = threading.Condition(self._run_lock)
+        # Flags currently being initialized, mapped to the runtime that owns
+        # each claim. A reset replaces the runtime, so its successor may start
+        # setup before the old callback exits without the old callback
+        # clearing the new claim.
+        self._initializing_flags = {}
+        # Run tokens whose consuming streams are still open, so a completed
+        # successor can restore a still-live predecessor's cancellation owner.
+        self._live_run_tokens = set()
+        # Predecessor links survive a run finishing so a later successor can
+        # walk past a closed run to the nearest still-live cancellation owner.
+        self._run_predecessors = {}
 
     def sudo_install(self, package):
         try:
@@ -113,7 +394,14 @@ class Terminal:
             return language
         return lang_class.name.lower()
 
-    def run(self, language, code, stream=False, display=False):
+    def run(
+        self,
+        language,
+        code,
+        stream=False,
+        display=False,
+        conversation_lifecycle=_RUN_LIFECYCLE_UNSET,
+    ):
         # Normalize aliases ("bash" -> "shell", "py" -> "python") so aliased
         # blocks share one persistent process and hit the exact-name checks
         # below (#323).
@@ -133,30 +421,25 @@ class Terminal:
             else:
                 return [{"type": "console", "format": "output", "content": f"Failed to install package {package}."}]
 
-        if language == "python":
-            if (
-                self.computer.import_computer_api
-                and not self.computer._has_imported_computer_api
-                and "computer" in code
-                and os.getenv("INTERPRETER_COMPUTER_API", "True") != "False"
-            ):
-                self.computer._has_imported_computer_api = True
-                # Give it access to the computer via Python
-                time.sleep(0.5)
-                self.computer.run(
-                    language="python",
-                    code=import_computer_api_code,
-                    display=self.computer.verbose,
-                )
-
-            if self.computer.import_skills and not self.computer._has_imported_skills:
-                self.computer._has_imported_skills = True
-                self.computer.skills.import_skills()
+        initializations = self._python_initializations(language, code)
+        parent_guard = _NESTED_RUN_GUARD.get()
+        extra = {}
+        if initializations:
+            extra["initializations"] = initializations
+        if parent_guard is not None:
+            extra["parent_guard"] = parent_guard
+        if conversation_lifecycle is _RUN_LIFECYCLE_UNSET:
+            conversation_lifecycle = _NESTED_RUN_LIFECYCLE.get()
+        if conversation_lifecycle is not _RUN_LIFECYCLE_UNSET:
+            extra["conversation_lifecycle"] = conversation_lifecycle
 
         if stream == False:
-            # If stream == False, *pull* from _streaming_run.
+            # Pull from the same prepared launch the streaming path uses, so
+            # queued initializers share lifecycle and revocation checks.
             output_messages = []
-            for chunk in self._streaming_run(language, code, display=display):
+            for chunk in self._streaming_run(
+                language, code, display=display, **extra
+            ):
                 if chunk.get("format") != "active_line":
                     # Should we append this to the last message, or make a new one?
                     if (
@@ -170,58 +453,380 @@ class Terminal:
             return output_messages
 
         elif stream == True:
-            # If stream == True, replace this with _streaming_run.
-            return self._streaming_run(language, code, display=display)
+            return self._streaming_run(language, code, display=display, **extra)
 
-    def _streaming_run(self, language, code, display=False):
-        if language not in self._active_languages:
-            # Get the language. Pass in self.computer *if it takes a single argument*
-            # but pass in nothing if not. This makes custom languages easier to add / understand.
-            lang_class = self.get_language(language)
-            if lang_class.__init__.__code__.co_argcount > 1:
-                self._active_languages[language] = lang_class(self.computer)
-            else:
-                self._active_languages[language] = lang_class()
-        try:
-            for chunk in self._active_languages[language].run(code):
-                # self.format_to_recipient can format some messages as having a certain recipient.
-                # Here we add that to the LMC messages:
-                if chunk["type"] == "console" and chunk.get("format") == "output":
-                    recipient, content = parse_for_recipient(chunk["content"])
-                    if recipient:
-                        chunk["recipient"] = recipient
-                        chunk["content"] = content
+    def _python_initializations(self, language, code):
+        if language != "python":
+            return []
+        initializations = []
+        with self._run_lock:
+            computer_api_done = self.computer._has_imported_computer_api
+            skills_done = self.computer._has_imported_skills
+        if (
+            self.computer.import_computer_api
+            and not computer_api_done
+            and "computer" in code
+            and os.getenv("INTERPRETER_COMPUTER_API", "True") != "False"
+        ):
+            def import_computer_api():
+                # Give it access to the computer via Python
+                if (
+                    not self.computer.import_computer_api
+                    or "computer" not in code
+                    or os.getenv("INTERPRETER_COMPUTER_API", "True") == "False"
+                ):
+                    return False
+                time.sleep(0.5)
+                self.computer.run(
+                    language="python",
+                    code=import_computer_api_code,
+                    display=self.computer.verbose,
+                )
+                return True
 
-                    # Sometimes, we want to hide the traceback to preserve tokens.
-                    # (is this a good idea?)
-                    if "@@@HIDE_TRACEBACK@@@" in content:
-                        chunk["content"] = (
-                            "Stopping execution.\n\n"
-                            + content.split("@@@HIDE_TRACEBACK@@@")[-1].strip()
+            import_computer_api._oi_builtin_setup = True
+            initializations.append(
+                ("_has_imported_computer_api", import_computer_api)
+            )
+        if self.computer.import_skills and not skills_done:
+            def import_skills():
+                if not self.computer.import_skills:
+                    return False
+                self.computer.skills.import_skills()
+                return True
+
+            import_skills._oi_builtin_setup = True
+            initializations.append(("_has_imported_skills", import_skills))
+        return initializations
+
+    def _streaming_run(
+        self,
+        language,
+        code,
+        display=False,
+        initializations=None,
+        parent_guard=None,
+        conversation_lifecycle=_RUN_LIFECYCLE_UNSET,
+    ):
+        if conversation_lifecycle is _RUN_LIFECYCLE_UNSET:
+            conversation_lifecycle = _NESTED_RUN_LIFECYCLE.get()
+        with self._run_lock:
+            if parent_guard is not None and not parent_guard._is_current_locked():
+                # A nested initialization request that outlived a reset must
+                # not construct or warm up the runtime the reset just removed.
+                return iter(())
+            if language not in self._active_languages:
+                # Get the language. Pass in self.computer *if it takes a single argument*
+                # but pass in nothing if it doesn't. This makes custom languages easier to add / understand.
+                lang_class = self.get_language(language)
+                if lang_class.__init__.__code__.co_argcount > 1:
+                    self._active_languages[language] = lang_class(self.computer)
+                else:
+                    self._active_languages[language] = lang_class()
+            runtime = self._active_languages[language]
+            run_token = object()
+            self._prepared_run_sequence += 1
+            self._pending_run_order[run_token] = self._prepared_run_sequence
+            if conversation_lifecycle is not _RUN_LIFECYCLE_UNSET:
+                self._pending_run_conversations[run_token] = conversation_lifecycle
+            self._pending_run_tokens.setdefault(language, {})[run_token] = runtime
+
+        launch_guard = _LaunchGuard(
+            self, language, runtime, run_token, parent_guard=parent_guard
+        )
+
+        def discard_pending():
+            with self._run_lock:
+                pending = self._pending_run_tokens.get(language)
+                if pending is not None and pending.get(run_token) is runtime:
+                    pending.pop(run_token, None)
+                    if not pending:
+                        self._pending_run_tokens.pop(language, None)
+                self._pending_run_order.pop(run_token, None)
+                self._pending_run_conversations.pop(run_token, None)
+
+        def launch_is_prepared_locked():
+            if (
+                parent_guard is not None
+                and not parent_guard._is_current_locked()
+            ):
+                return False
+            pending = self._pending_run_tokens.get(language)
+            return (
+                pending is not None
+                and pending.get(run_token) is runtime
+                and self._active_languages.get(language) is runtime
+            )
+
+        def launch_is_prepared():
+            with self._run_lock:
+                return launch_is_prepared_locked()
+
+        def consume():
+            admission = None
+            in_progress_flags = []
+            with self._run_lock:
+                self._live_run_tokens.add(run_token)
+            try:
+                selected = []
+                if initializations or language == "python":
+                    while True:
+                        with self._run_lock:
+                            if not launch_is_prepared_locked():
+                                return
+                            candidates = [
+                                (flag_name, initialize)
+                                for flag_name, initialize in (initializations or [])
+                                if not getattr(
+                                    initialize, "_oi_builtin_setup", False
+                                )
+                            ]
+                            if language == "python":
+                                # Re-select built-in setup from the current
+                                # settings; earlier built-in selections may be
+                                # obsolete. Explicit callbacks stay separate.
+                                candidates.extend(
+                                    self._python_initializations(language, code)
+                                )
+                            deduplicated = {}
+                            for flag_name, initialize in candidates:
+                                deduplicated.setdefault(flag_name, initialize)
+
+                            authorized_chain = _guard_chain_tokens(parent_guard)
+                            waiting = False
+                            proposed = []
+                            for flag_name, initialize in deduplicated.items():
+                                if getattr(self.computer, flag_name, False):
+                                    continue
+                                claim = self._initializing_flags.get(flag_name)
+                                if claim is not None:
+                                    claim_runtime, claim_token = claim
+                                    if claim_runtime is runtime:
+                                        if claim_token in authorized_chain:
+                                            # Re-entrant import from the same
+                                            # initializer launch chain.
+                                            continue
+                                        # An unrelated block on the same kernel
+                                        # must wait rather than run before setup.
+                                        waiting = True
+                                        break
+                                proposed.append((flag_name, initialize))
+                            if waiting:
+                                self._initialization_condition.wait(timeout=0.05)
+                                continue
+                            for flag_name, _initialize in proposed:
+                                # Mark in progress before running the callback;
+                                # the completed flag is only set after it returns.
+                                self._initializing_flags[flag_name] = (
+                                    runtime,
+                                    run_token,
+                                )
+                                in_progress_flags.append(flag_name)
+                            if proposed:
+                                self._initialization_condition.notify_all()
+                            selected = proposed
+                            break
+                    for flag_name, initialize in selected:
+                        if not launch_is_prepared():
+                            return
+                        context_token = _NESTED_RUN_GUARD.set(launch_guard)
+                        lifecycle_token = None
+                        if conversation_lifecycle is not _RUN_LIFECYCLE_UNSET:
+                            lifecycle_token = _NESTED_RUN_LIFECYCLE.set(
+                                conversation_lifecycle
+                            )
+                        try:
+                            performed = initialize()
+                        finally:
+                            if lifecycle_token is not None:
+                                _NESTED_RUN_LIFECYCLE.reset(lifecycle_token)
+                            _NESTED_RUN_GUARD.reset(context_token)
+                        with self._run_lock:
+                            if not launch_is_prepared_locked():
+                                return
+                            if performed is not False:
+                                setattr(self.computer, flag_name, True)
+                            if self._initializing_flags.get(flag_name) == (
+                                runtime,
+                                run_token,
+                            ):
+                                self._initializing_flags.pop(flag_name, None)
+                                self._initialization_condition.notify_all()
+                            in_progress_flags.remove(flag_name)
+
+                admission = _RunAdmission(
+                    self, language, runtime, run_token, parent_guard
+                )
+                deferred_activation = False
+                if _uses_admission_starter(runtime):
+                    # begin_run dispatches backend work through the admission,
+                    # which checks ownership under _run_lock. Calling it outside
+                    # the lock keeps reset responsive during kernel waits.
+                    runtime_stream = runtime.begin_run(code, admission)
+                    runtime_iterator = iter(runtime_stream)
+                else:
+                    # A custom language overriding run() keeps its own hook.
+                    # Call it outside the launch lock: a blocking custom run hook
+                    # must not prevent reset/stop from acquiring the lock and
+                    # cancelling the runtime. Verify ownership immediately before
+                    # and after the call. A generator body does not start on
+                    # call, so keep its token revocable until iteration begins.
+                    with self._run_lock:
+                        if not admission._is_current_locked():
+                            return
+                    runtime_stream = runtime.run(code)
+                    if inspect.isgenerator(runtime_stream):
+                        deferred_activation = True
+                    else:
+                        with self._run_lock:
+                            if not admission._is_current_locked():
+                                close_stream = getattr(runtime_stream, "close", None)
+                                if callable(close_stream):
+                                    try:
+                                        close_stream()
+                                    except Exception:
+                                        pass
+                                return
+                            admission._activate_locked()
+                    runtime_iterator = iter(runtime_stream)
+                    if deferred_activation:
+                        runtime_iterator = _admitted_generator_start(
+                            runtime_iterator, admission, self._run_lock
                         )
 
-                yield chunk
+                for chunk in runtime_iterator:
+                    # self.format_to_recipient can format some messages as having a certain recipient.
+                    # Here we add that to the LMC messages:
+                    if chunk["type"] == "console" and chunk.get("format") == "output":
+                        recipient, content = parse_for_recipient(chunk["content"])
+                        if recipient:
+                            chunk["recipient"] = recipient
+                            chunk["content"] = content
 
-                # Print it also if display = True
-                if (
-                    display
-                    and chunk.get("format") != "active_line"
-                    and chunk.get("content")
-                ):
-                    print(chunk["content"], end="")
+                        # Sometimes, we want to hide the traceback to preserve tokens.
+                        # (is this a good idea?)
+                        if "@@@HIDE_TRACEBACK@@@" in content:
+                            chunk["content"] = (
+                                "Stopping execution.\n\n"
+                                + content.split("@@@HIDE_TRACEBACK@@@")[-1].strip()
+                            )
 
-        except GeneratorExit:
-            self.stop()
+                    yield chunk
+
+                    # Print it also if display = True
+                    if (
+                        display
+                        and chunk.get("format") != "active_line"
+                        and chunk.get("content")
+                    ):
+                        print(chunk["content"], end="")
+
+            except GeneratorExit:
+                # Only stop the runtime this dispatched run owns. A stale
+                # response stream closing after a replacement started must not
+                # interrupt it, and a reset may already have removed the runtime.
+                with self._run_lock:
+                    if self._active_run_tokens.get(language) is run_token:
+                        current_runtime = self._active_languages.get(language)
+                        if current_runtime is not None:
+                            current_runtime.stop()
+            finally:
+                with self._run_lock:
+                    pending = self._pending_run_tokens.get(language)
+                    if (
+                        pending is not None
+                        and pending.get(run_token) is runtime
+                    ):
+                        pending.pop(run_token, None)
+                        if not pending:
+                            self._pending_run_tokens.pop(language, None)
+                    self._pending_run_order.pop(run_token, None)
+                    self._pending_run_conversations.pop(run_token, None)
+                    if self._active_run_tokens.get(language) is run_token:
+                        previous = (
+                            admission._previous_run_token
+                            if admission is not None
+                            else self._run_predecessors.get(run_token)
+                        )
+                        while (
+                            previous is not None
+                            and previous not in self._live_run_tokens
+                        ):
+                            previous = self._run_predecessors.get(previous)
+                        if previous is not None:
+                            self._active_run_tokens[language] = previous
+                        else:
+                            self._active_run_tokens.pop(language, None)
+                    removed_claim = False
+                    for flag_name in in_progress_flags:
+                        if self._initializing_flags.get(flag_name) == (
+                            runtime,
+                            run_token,
+                        ):
+                            self._initializing_flags.pop(flag_name, None)
+                            removed_claim = True
+                    if removed_claim:
+                        self._initialization_condition.notify_all()
+                    self._live_run_tokens.discard(run_token)
+                    reachable = set()
+                    for live_token in self._live_run_tokens:
+                        token = live_token
+                        while (
+                            token is not None
+                            and token not in reachable
+                        ):
+                            reachable.add(token)
+                            token = self._run_predecessors.get(token)
+                    for token in list(self._run_predecessors):
+                        if token not in reachable:
+                            self._run_predecessors.pop(token, None)
+
+        return _PreparedRun(consume(), discard_pending)
 
     def stop(self):
-        for language in self._active_languages.values():
+        with self._run_lock:
+            languages = list(self._active_languages.values())
+        for language in languages:
             language.stop()
 
+    def invalidate_pending_runs(self):
+        """Revoke every prepared launch on this terminal."""
+        with self._run_lock:
+            self._pending_run_tokens.clear()
+            self._pending_run_order.clear()
+            self._pending_run_conversations.clear()
+            self._initialization_condition.notify_all()
+
+    def invalidate_conversation_runs(self):
+        """Revoke conversation-owned launches without ending direct callers' prepared work."""
+        with self._run_lock:
+            for language, pending in list(self._pending_run_tokens.items()):
+                for token in list(pending):
+                    if token in self._pending_run_conversations:
+                        pending.pop(token, None)
+                        self._pending_run_order.pop(token, None)
+                        self._pending_run_conversations.pop(token, None)
+                if not pending:
+                    self._pending_run_tokens.pop(language, None)
+            self._initialization_condition.notify_all()
+
     def terminate(self):
-        for language_name in list(self._active_languages.keys()):
-            language = self._active_languages[language_name]
-            if (
-                language
-            ):  # Not sure why this is None sometimes. We should look into this
-                language.terminate()
-            del self._active_languages[language_name]
+        with self._run_lock:
+            # Revoke prepared launches before shutdown: if a runtime's
+            # terminate() raises, a later consume must not launch it.
+            self._pending_run_tokens.clear()
+            self._pending_run_order.clear()
+            self._pending_run_conversations.clear()
+            for language_name in list(self._active_languages.keys()):
+                language = self._active_languages[language_name]
+                if language is not None:
+                    # Keep the run token until shutdown succeeds so an
+                    # interrupted terminate leaves the stream able to stop the
+                    # still-registered runtime.
+                    language.terminate()
+                del self._active_languages[language_name]
+                self._active_run_tokens.pop(language_name, None)
+            self._pending_run_tokens.clear()
+            self._pending_run_order.clear()
+            self._pending_run_conversations.clear()
+            self._initialization_condition.notify_all()

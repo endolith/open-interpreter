@@ -5,13 +5,17 @@ the sync chat loop, message handling, conversation history, and the _respond_and
 chunk assembly logic.
 """
 
+from collections import deque
 import json
 import os
+import threading
+import time
 from unittest import mock
 
 import pytest
 
 from interpreter import OpenInterpreter
+from interpreter.core.core import _PENDING_CHAT_COMPLETED_OUTCOMES
 
 
 def test_chat_with_stream_true_returns_generator():
@@ -315,6 +319,17 @@ def test_reset_resets_last_messages_count():
     assert interpreter.last_messages_count == 0
 
 
+def test_reset_clears_imported_skills_flag_for_next_kernel():
+    """reset() allows the successor Python kernel to import skills again."""
+    interpreter = OpenInterpreter()
+    interpreter.computer._has_imported_computer_api = True
+    interpreter.computer._has_imported_skills = True
+    with mock.patch.object(interpreter.computer, "terminate"):
+        interpreter.reset()
+    assert interpreter.computer._has_imported_computer_api is False
+    assert interpreter.computer._has_imported_skills is False
+
+
 def test_reset_starts_a_new_conversation_file(tmp_path):
     """reset() drops conversation_filename along with the messages.
 
@@ -455,3 +470,387 @@ def test_chat_merges_reasoning_into_the_current_code_message():
     code_messages = [m for m in interpreter.messages if m["type"] == "code"]
     assert len(code_messages) == 1
     assert code_messages[0]["reasoning_content"] == "thinking"
+
+
+def test_wait_joins_non_blocking_chat_thread_before_returning():
+    """wait() must not return before a non-blocking chat thread has claimed and finished."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = lambda _message: None
+    interpreter.last_messages_count = 0
+    interpreter.messages = []
+
+    def fake_respond():
+        interpreter.messages.append(
+            {"role": "assistant", "type": "message", "content": "reply"}
+        )
+        yield {"role": "assistant", "type": "message", "content": "reply"}
+
+    interpreter._respond_and_store = fake_respond
+    interpreter.chat(message="hello", display=False, blocking=False)
+    messages = interpreter.wait()
+    assert messages == [
+        {"role": "assistant", "type": "message", "content": "reply"}
+    ]
+
+
+def test_wait_ignores_nonblocking_thread_that_failed_to_start():
+    """A launch failure clears pending thread state so wait() never joins it."""
+    interpreter = OpenInterpreter()
+    with mock.patch(
+        "threading.Thread.start", side_effect=RuntimeError("cannot start")
+    ):
+        with pytest.raises(RuntimeError, match="cannot start"):
+            interpreter.chat(message="hello", blocking=False)
+    assert interpreter._pending_chat_thread is None
+    assert interpreter.wait() == []
+
+
+def test_wait_reraises_rejected_nonblocking_worker_instead_of_polling_successor():
+    """A rejected worker error reaches wait() without polling another stream."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    owner = object()
+    interpreter._conversation_owner = owner
+    interpreter.responding = True
+
+    interpreter.chat(message="hello", display=False, blocking=False)
+    with pytest.raises(RuntimeError, match="already streaming"):
+        interpreter.wait()
+
+    assert interpreter._conversation_owner is owner
+    assert interpreter.responding is True
+
+
+def test_rejected_nonblocking_worker_keeps_accepted_worker_for_wait():
+    """A rejected second worker must not hide the accepted worker wait() must join."""
+    oi = OpenInterpreter(conversation_history=False, offline=True)
+    oi.display_message = lambda _message: None
+    started = threading.Event()
+    allow = threading.Event()
+    wait_done = threading.Event()
+    waited = {}
+
+    def fake_respond(_interpreter, stream_owner=None):
+        started.set()
+        assert allow.wait(5)
+        yield {"role": "assistant", "type": "message", "content": "from A"}
+
+    def run_wait():
+        try:
+            waited["value"] = oi.wait()
+        except BaseException as exc:
+            waited["error"] = exc
+        finally:
+            wait_done.set()
+
+    with mock.patch("interpreter.core.core.respond", fake_respond):
+        oi.chat(message="A", display=False, blocking=False)
+        assert started.wait(5)
+        oi.chat(message="B", display=False, blocking=False)
+        deadline = time.time() + 5
+        while True:
+            with oi._pending_chat_lock:
+                rejected = next(
+                    iter(oi._pending_chat_rejected_outcomes),
+                    None,
+                )
+            if rejected is not None:
+                break
+            assert time.time() < deadline, "rejected worker never retired"
+            time.sleep(0.01)
+        rejected["thread"].join(5)
+        assert rejected["accepted"] is False
+        assert rejected["record"].get("error") is not None
+        with oi._pending_chat_lock:
+            assert oi._pending_chat_thread is not rejected["thread"]
+
+        waiter = threading.Thread(target=run_wait)
+        waiter.start()
+        try:
+            assert not wait_done.wait(0.2)
+            allow.set()
+            waiter.join(5)
+        finally:
+            allow.set()
+            waiter.join(5)
+
+    assert "error" not in waited, waited.get("error")
+    assert waited["value"] == [
+        {"role": "assistant", "type": "message", "content": "from A"}
+    ]
+
+
+def test_nonblocking_workers_retire_and_completed_outcomes_are_bounded():
+    """Completed workers leave the in-flight list and retained outcomes stay bounded."""
+    oi = OpenInterpreter(conversation_history=False, offline=True)
+    oi.display_message = lambda _message: None
+
+    def fake_respond(_interpreter, stream_owner=None):
+        yield {"role": "assistant", "type": "message", "content": "reply"}
+
+    total = _PENDING_CHAT_COMPLETED_OUTCOMES + 4
+    with mock.patch("interpreter.core.core.respond", fake_respond):
+        for index in range(total):
+            oi.chat(message=f"message {index}", display=False, blocking=False)
+            expected = min(index + 1, _PENDING_CHAT_COMPLETED_OUTCOMES)
+            deadline = time.time() + 5
+            while True:
+                with oi._pending_chat_lock:
+                    if (
+                        not oi._pending_chat_workers
+                        and len(oi._pending_chat_accepted_outcomes) == expected
+                        and len(oi._pending_chat_rejected_outcomes) == 0
+                    ):
+                        break
+                assert time.time() < deadline, "worker did not retire"
+                time.sleep(0.01)
+
+    assert oi._pending_chat_workers == []
+    assert (
+        len(oi._pending_chat_accepted_outcomes)
+        == _PENDING_CHAT_COMPLETED_OUTCOMES
+    )
+    assert oi._pending_chat_rejected_outcomes == deque(maxlen=_PENDING_CHAT_COMPLETED_OUTCOMES)
+
+
+def test_wait_returns_retired_accepted_result_over_later_rejected_worker():
+    """A completed accepted result survives a later rejected launch for wait()."""
+    oi = OpenInterpreter(conversation_history=False, offline=True)
+    oi.display_message = lambda _message: None
+
+    def fake_respond(_interpreter, stream_owner=None):
+        yield {"role": "assistant", "type": "message", "content": "from A"}
+
+    with mock.patch("interpreter.core.core.respond", fake_respond):
+        oi.chat(message="A", display=False, blocking=False)
+        deadline = time.time() + 5
+        while True:
+            with oi._pending_chat_lock:
+                if (
+                    not oi._pending_chat_workers
+                    and len(oi._pending_chat_accepted_outcomes) == 1
+                ):
+                    break
+            assert time.time() < deadline, "accepted worker did not retire"
+            time.sleep(0.01)
+
+        owner = object()
+        oi._conversation_owner = owner
+        oi.responding = True
+        oi.chat(message="B", display=False, blocking=False)
+        deadline = time.time() + 5
+        while True:
+            with oi._pending_chat_lock:
+                if (
+                    not oi._pending_chat_workers
+                    and len(oi._pending_chat_rejected_outcomes) == 1
+                ):
+                    break
+            assert time.time() < deadline, "rejected worker did not retire"
+            time.sleep(0.01)
+
+        result = oi.wait()
+
+    assert result == [
+        {"role": "assistant", "type": "message", "content": "from A"}
+    ]
+    assert oi._conversation_owner is owner
+    assert oi.responding is True
+
+
+def test_wait_keeps_accepted_result_when_rejections_fill_rejected_store():
+    """Rejected worker outcomes cannot evict the latest accepted reply."""
+    oi = OpenInterpreter(conversation_history=False, offline=True)
+    oi.display_message = lambda _message: None
+
+    def fake_respond(_interpreter, stream_owner=None):
+        yield {"role": "assistant", "type": "message", "content": "from A"}
+
+    with mock.patch("interpreter.core.core.respond", fake_respond):
+        oi.chat(message="A", display=False, blocking=False)
+        deadline = time.time() + 5
+        while True:
+            with oi._pending_chat_lock:
+                if (
+                    not oi._pending_chat_workers
+                    and len(oi._pending_chat_accepted_outcomes) == 1
+                ):
+                    break
+            assert time.time() < deadline, "accepted worker did not retire"
+            time.sleep(0.01)
+
+        owner = object()
+        oi._conversation_owner = owner
+        oi.responding = True
+        for index in range(_PENDING_CHAT_COMPLETED_OUTCOMES + 3):
+            oi.chat(message=f"rejected {index}", display=False, blocking=False)
+            expected = min(
+                index + 1, _PENDING_CHAT_COMPLETED_OUTCOMES
+            )
+            deadline = time.time() + 5
+            while True:
+                with oi._pending_chat_lock:
+                    if (
+                        not oi._pending_chat_workers
+                        and len(oi._pending_chat_rejected_outcomes) == expected
+                    ):
+                        break
+                assert time.time() < deadline, "rejected worker did not retire"
+                time.sleep(0.01)
+
+        with oi._pending_chat_lock:
+            assert len(oi._pending_chat_accepted_outcomes) == 1
+            assert (
+                len(oi._pending_chat_rejected_outcomes)
+                == _PENDING_CHAT_COMPLETED_OUTCOMES
+            )
+        result = oi.wait()
+
+    assert result == [
+        {"role": "assistant", "type": "message", "content": "from A"}
+    ]
+    assert oi._conversation_owner is owner
+    assert oi.responding is True
+
+
+def test_wait_restores_claimed_outcomes_when_join_is_interrupted():
+    """An interrupt during join must not consume a completed accepted result."""
+    oi = OpenInterpreter(conversation_history=False, offline=True)
+    oi.responding = False
+    reply = [{"role": "assistant", "type": "message", "content": "saved"}]
+
+    class InterruptJoinOnce:
+        def __init__(self):
+            self.calls = 0
+
+        def join(self):
+            self.calls += 1
+            if self.calls == 1:
+                raise KeyboardInterrupt
+
+    worker = InterruptJoinOnce()
+    done = {
+        "sequence": 1,
+        "accepted": True,
+        "thread": object(),
+        "record": {"result": reply},
+    }
+    pending = {
+        "sequence": 2,
+        "accepted": False,
+        "thread": worker,
+        "record": {"result": ["other"]},
+    }
+    oi._pending_chat_sequence = 2
+    oi._pending_chat_accepted_outcomes = deque(
+        [done], maxlen=_PENDING_CHAT_COMPLETED_OUTCOMES
+    )
+    oi._pending_chat_workers = [pending]
+
+    with pytest.raises(KeyboardInterrupt):
+        oi.wait()
+
+    assert list(oi._pending_chat_accepted_outcomes) == [done]
+    assert oi._pending_chat_thread is done["thread"]
+    assert oi.wait() == reply
+    assert worker.calls == 2
+
+
+def test_retired_outcomes_keep_highest_sequence_when_older_finishes_last():
+    """Out-of-order retirements retain the newest launch rather than newest completion."""
+    oi = OpenInterpreter(conversation_history=False, offline=True)
+    newest = {
+        "sequence": _PENDING_CHAT_COMPLETED_OUTCOMES + 1,
+        "accepted": True,
+        "thread": object(),
+        "record": {"result": ["newest"]},
+    }
+    oi._retire_pending_chat_worker(newest)
+    for sequence in range(1, _PENDING_CHAT_COMPLETED_OUTCOMES + 1):
+        oi._retire_pending_chat_worker(
+            {
+                "sequence": sequence,
+                "accepted": True,
+                "thread": object(),
+                "record": {"result": [f"reply {sequence}"]},
+            }
+        )
+
+    assert [entry["sequence"] for entry in oi._pending_chat_accepted_outcomes] == list(
+        range(2, _PENDING_CHAT_COMPLETED_OUTCOMES + 2)
+    )
+
+
+def test_wait_restores_claimed_outcomes_when_final_lock_is_interrupted():
+    """An interrupt while taking the final lock must not discard the selected result."""
+    oi = OpenInterpreter(conversation_history=False, offline=True)
+    oi.responding = False
+    reply = [{"role": "assistant", "type": "message", "content": "kept"}]
+    done = {
+        "sequence": 1,
+        "accepted": True,
+        "thread": object(),
+        "record": {"result": reply},
+    }
+
+    class InterruptSecondLock:
+        def __init__(self, real_lock):
+            self.real_lock = real_lock
+            self.entries = 0
+
+        def __enter__(self):
+            self.entries += 1
+            if self.entries == 2:
+                raise KeyboardInterrupt
+            return self.real_lock.__enter__()
+
+        def __exit__(self, *args):
+            return self.real_lock.__exit__(*args)
+
+    oi._pending_chat_sequence = 1
+    oi._pending_chat_accepted_outcomes = deque(
+        [done], maxlen=_PENDING_CHAT_COMPLETED_OUTCOMES
+    )
+    oi._pending_chat_lock = InterruptSecondLock(oi._pending_chat_lock)
+
+    with pytest.raises(KeyboardInterrupt):
+        oi.wait()
+
+    assert list(oi._pending_chat_accepted_outcomes) == [done]
+    assert oi.wait() == reply
+
+
+
+def test_wait_keeps_joined_worker_outcome_when_transfer_is_interrupted():
+    """A joined worker outcome survives an interrupt while removing its stored stores."""
+    from collections import deque
+
+    oi = OpenInterpreter(conversation_history=False, offline=True)
+    oi.responding = False
+    reply = [{"role": "assistant", "type": "message", "content": "joined"}]
+
+    class InterruptingDeque(deque):
+        def __iter__(self):
+            if getattr(self, "interrupt_next", False):
+                self.interrupt_next = False
+                raise KeyboardInterrupt
+            return super().__iter__()
+
+    class Worker:
+        def join(self):
+            oi._pending_chat_accepted_outcomes.interrupt_next = True
+
+    pending = {
+        "sequence": 1,
+        "accepted": True,
+        "thread": Worker(),
+        "record": {"result": reply},
+    }
+    oi._pending_chat_sequence = 1
+    oi._pending_chat_workers = [pending]
+    with mock.patch("interpreter.core.core.deque", InterruptingDeque):
+        with pytest.raises(KeyboardInterrupt):
+            oi.wait()
+
+        assert oi._pending_chat_workers == []
+        assert pending in list(oi._pending_chat_accepted_outcomes)
+        assert oi.wait() == reply

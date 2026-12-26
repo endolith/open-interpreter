@@ -1,13 +1,512 @@
+import contextlib
+import contextvars
+import errno
 import json
 import os
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime
 
+from ..core.utils.filesystem_path import (
+    filesystem_absolute_path,
+    replacement_file_mode,
+    require_traversable_directory,
+    tempfile_directory,
+)
 from ..core.utils.system_debug_info import system_info
 from .utils.count_tokens import count_messages_tokens
 from .utils.export_to_markdown import export_to_markdown
+
+# Per-invocation rename outcome for KeyboardInterrupt handling without a shared
+# interpreter-wide flag that a concurrent rename could overwrite.
+_conversation_rename_state = contextvars.ContextVar(
+    "conversation_rename_state", default=None
+)
+
+
+def _export_acl_names(path):
+    """Return extended ACL attribute names present on a filesystem entry."""
+    listxattr = getattr(os, "listxattr", None)
+    if listxattr is None:
+        return []
+    try:
+        try:
+            names = listxattr(path, follow_symlinks=False)
+        except TypeError:
+            names = listxattr(path)
+    except OSError as exc:
+        if exc.errno in (errno.EINVAL, errno.ENODATA, errno.ENOTSUP):
+            return []
+        raise
+    return [name for name in names if "acl" in name.lower()]
+
+
+def _remove_export_acl(path):
+    """Remove inherited ACL attributes from a newly staged export inode."""
+    removexattr = getattr(os, "removexattr", None)
+    if removexattr is None:
+        return
+    for name in _export_acl_names(path):
+        try:
+            try:
+                removexattr(path, name, follow_symlinks=False)
+            except TypeError:
+                removexattr(path, name)
+        except OSError as exc:
+            if exc.errno in (errno.ENODATA, errno.EINVAL):
+                continue
+            raise
+
+
+def _preserve_staged_ownership(existing_stat, temp_path):
+    """Keep an existing destination owner on its replacement inode.
+
+    A replacement of another owner's file creates an inode owned by the
+    writer. Masking mode bits narrows access but still transfers ownership,
+    so try to keep both POSIX ids and refuse publication when that fails.
+    """
+    temp_stat = os.stat(temp_path)
+    if os.name == "nt":
+        return temp_stat
+    existing_uid = getattr(existing_stat, "st_uid", None)
+    existing_gid = getattr(existing_stat, "st_gid", None)
+    if existing_uid is None or existing_gid is None:
+        return temp_stat
+    if (
+        getattr(temp_stat, "st_uid", None) == existing_uid
+        and getattr(temp_stat, "st_gid", None) == existing_gid
+    ):
+        return temp_stat
+    chown = getattr(os, "chown", None)
+    if chown is None:
+        raise OSError(
+            errno.EPERM,
+            "Export target belongs to different file ownership; cannot "
+            "preserve its ownership on the staged replacement",
+            temp_path,
+        )
+    try:
+        chown(temp_path, existing_uid, existing_gid)
+    except OSError as exc:
+        raise OSError(
+            exc.errno or errno.EPERM,
+            "Export target belongs to different file ownership; cannot "
+            "preserve its ownership on the staged replacement",
+            temp_path,
+        ) from exc
+    preserved_stat = os.stat(temp_path)
+    if (
+        getattr(preserved_stat, "st_uid", None) != existing_uid
+        or getattr(preserved_stat, "st_gid", None) != existing_gid
+    ):
+        raise OSError(
+            errno.EPERM,
+            "Export target belongs to different file ownership; replacement "
+            "did not preserve its ownership",
+            temp_path,
+        )
+    return preserved_stat
+
+
+def _copy_export_acl(existing_path, temp_path):
+    """Preserve named ACL grants when an export replaces an existing file.
+
+    ``os.replace`` publishes a fresh inode, so copying only mode bits drops
+    POSIX ACL entries. An ACL names users and groups against the inode's
+    owners, so refuse to transfer it when the staged inode has different
+    ownership. Copy ACL attributes before publication; if an existing ACL
+    cannot be transferred, fail before replacing the target.
+    """
+    names = _export_acl_names(existing_path)
+    getxattr = getattr(os, "getxattr", None)
+    setxattr = getattr(os, "setxattr", None)
+    if not names or getxattr is None or setxattr is None:
+        return
+    existing_stat = os.stat(existing_path)
+    temp_stat = os.stat(temp_path)
+    if (
+        getattr(existing_stat, "st_uid", None)
+        != getattr(temp_stat, "st_uid", None)
+        or getattr(existing_stat, "st_gid", None)
+        != getattr(temp_stat, "st_gid", None)
+    ):
+        raise OSError(
+            "Export target ACL belongs to different file ownership; cannot "
+            "transfer it to the staged file"
+        )
+    for name in names:
+        try:
+            try:
+                value = getxattr(existing_path, name, follow_symlinks=False)
+            except TypeError:
+                value = getxattr(existing_path, name)
+            try:
+                setxattr(temp_path, name, value, follow_symlinks=False)
+            except TypeError:
+                setxattr(temp_path, name, value)
+        except OSError as exc:
+            if exc.errno == errno.ENODATA:
+                continue
+            raise
+
+
+def _copy_macos_export_acl(existing_path, temp_path):
+    """Transfer a macOS native extended ACL onto the staged export file."""
+    if sys.platform != "darwin":
+        return
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    acl_get_file = libc.acl_get_file
+    acl_get_file.argtypes = [ctypes.c_char_p, ctypes.c_uint]
+    acl_get_file.restype = ctypes.c_void_p
+    acl_set_file = libc.acl_set_file
+    acl_set_file.argtypes = [ctypes.c_char_p, ctypes.c_uint, ctypes.c_void_p]
+    acl_set_file.restype = ctypes.c_int
+    acl_free = libc.acl_free
+    acl_free.argtypes = [ctypes.c_void_p]
+    acl_free.restype = ctypes.c_int
+    ACL_TYPE_EXTENDED = 0x00000100
+    ctypes.set_errno(0)
+    acl = acl_get_file(os.fsencode(existing_path), ACL_TYPE_EXTENDED)
+    if not acl:
+        error = ctypes.get_errno()
+        if error in (0, errno.ENOENT, errno.ENODATA, errno.ENOTSUP, errno.EINVAL):
+            delete_acl = getattr(
+                libc,
+                "acl_delete_file_np",
+                getattr(libc, "acl_delete_file", None),
+            )
+            if delete_acl is not None:
+                delete_acl.argtypes = [ctypes.c_char_p, ctypes.c_uint]
+                delete_acl.restype = ctypes.c_int
+                ctypes.set_errno(0)
+                if delete_acl(os.fsencode(temp_path), ACL_TYPE_EXTENDED) != 0:
+                    remove_error = ctypes.get_errno()
+                    if remove_error not in (
+                        0,
+                        errno.ENOENT,
+                        errno.ENODATA,
+                        errno.ENOTSUP,
+                        errno.EINVAL,
+                    ):
+                        # Ignored codes mean there is no removable native ACL.
+                        # Any real failure aborts before publication/rename, so
+                        # the staged inode cannot expose an inherited grant.
+                        raise OSError(
+                            remove_error,
+                            "Cannot clear inherited macOS export ACL",
+                            temp_path,
+                        )
+            # Ignored delete errors (or a missing delete primitive) are not
+            # proof that staging is ACL-free: confirm by reading it back.
+            ctypes.set_errno(0)
+            staged_acl = acl_get_file(
+                os.fsencode(temp_path), ACL_TYPE_EXTENDED
+            )
+            if staged_acl:
+                acl_free(staged_acl)
+                raise OSError(
+                    errno.EPERM,
+                    "Inherited macOS export ACL remains on staged file",
+                    temp_path,
+                )
+            staged_error = ctypes.get_errno()
+            if staged_error not in (
+                0,
+                errno.ENOENT,
+                errno.ENODATA,
+                errno.ENOTSUP,
+                errno.EINVAL,
+            ):
+                raise OSError(
+                    staged_error,
+                    "Cannot verify inherited macOS export ACL removal",
+                    temp_path,
+                )
+            return
+        raise OSError(error, "Cannot read macOS export ACL", existing_path)
+    try:
+        existing_stat = os.stat(existing_path)
+        temp_stat = os.stat(temp_path)
+        if (
+            getattr(existing_stat, "st_uid", None)
+            != getattr(temp_stat, "st_uid", None)
+            or getattr(existing_stat, "st_gid", None)
+            != getattr(temp_stat, "st_gid", None)
+        ):
+            raise OSError(
+                "Export target ACL belongs to different file ownership; cannot "
+                "transfer it to the staged file"
+            )
+        ctypes.set_errno(0)
+        if acl_set_file(
+            os.fsencode(temp_path), ACL_TYPE_EXTENDED, acl
+        ) != 0:
+            raise OSError(
+                ctypes.get_errno() or errno.EIO,
+                "Cannot transfer macOS export ACL",
+                temp_path,
+            )
+    finally:
+        acl_free(acl)
+
+
+def _macos_export_acl_snapshot(path):
+    """Return a comparable native macOS ACL representation."""
+    if sys.platform != "darwin":
+        return b""
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    acl_get_file = libc.acl_get_file
+    acl_get_file.argtypes = [ctypes.c_char_p, ctypes.c_uint]
+    acl_get_file.restype = ctypes.c_void_p
+    acl_to_text = libc.acl_to_text
+    acl_to_text.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ssize_t)]
+    acl_to_text.restype = ctypes.c_void_p
+    acl_free = libc.acl_free
+    acl_free.argtypes = [ctypes.c_void_p]
+    acl_free.restype = ctypes.c_int
+    ACL_TYPE_EXTENDED = 0x00000100
+    ctypes.set_errno(0)
+    acl = acl_get_file(os.fsencode(path), ACL_TYPE_EXTENDED)
+    if not acl:
+        error = ctypes.get_errno()
+        if error in (0, errno.ENOENT, errno.ENODATA, errno.ENOTSUP, errno.EINVAL):
+            return b""
+        raise OSError(error, "Cannot read macOS export ACL", path)
+    try:
+        length = ctypes.c_ssize_t()
+        ctypes.set_errno(0)
+        text = acl_to_text(acl, ctypes.byref(length))
+        if not text:
+            raise OSError(
+                ctypes.get_errno() or errno.EIO,
+                "Cannot serialize macOS export ACL",
+                path,
+            )
+        try:
+            return ctypes.string_at(
+                text, length.value if length.value >= 0 else None
+            )
+        finally:
+            acl_free(text)
+    finally:
+        acl_free(acl)
+
+
+def _windows_export_dacl_snapshot(path):
+    """Return a comparable SDDL string for a Windows DACL."""
+    if os.name != "nt":
+        return ""
+    import ctypes
+    from ctypes import wintypes
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    pointer = ctypes.POINTER(ctypes.c_void_p)
+    advapi32.GetNamedSecurityInfoW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        pointer,
+        pointer,
+        pointer,
+        pointer,
+        pointer,
+    ]
+    advapi32.GetNamedSecurityInfoW.restype = wintypes.DWORD
+    convert = advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW
+    convert.argtypes = [
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.LPWSTR),
+        ctypes.POINTER(wintypes.ULONG),
+    ]
+    convert.restype = wintypes.BOOL
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+
+    owner = ctypes.c_void_p()
+    group = ctypes.c_void_p()
+    dacl = ctypes.c_void_p()
+    sacl = ctypes.c_void_p()
+    descriptor = ctypes.c_void_p()
+    dacl_security_information = 0x00000004
+    error = advapi32.GetNamedSecurityInfoW(
+        str(path),
+        1,  # SE_FILE_OBJECT
+        dacl_security_information,
+        ctypes.byref(owner),
+        ctypes.byref(group),
+        ctypes.byref(dacl),
+        ctypes.byref(sacl),
+        ctypes.byref(descriptor),
+    )
+    if error:
+        raise ctypes.WinError(error)
+    try:
+        sddl = wintypes.LPWSTR()
+        length = wintypes.ULONG()
+        if not convert(
+            descriptor,
+            1,  # SDDL_REVISION_1
+            dacl_security_information,
+            ctypes.byref(sddl),
+            ctypes.byref(length),
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            return sddl.value or ""
+        finally:
+            kernel32.LocalFree(sddl)
+    finally:
+        kernel32.LocalFree(descriptor)
+
+
+def _export_security_snapshot(path):
+    """Capture the ACL policy that must still match before publication.
+
+    A replacement publishes a fresh inode, so a policy copied to the staged
+    file would restore grants an administrator revoked after the copy. Compare
+    this snapshot immediately before ``os.replace`` as well as mode/identity
+    checks to reject that overwrite instead of reviving the old policy.
+    """
+    snapshot = []
+    getxattr = getattr(os, "getxattr", None)
+    if getxattr is not None:
+        values = []
+        for name in sorted(_export_acl_names(path)):
+            try:
+                try:
+                    value = getxattr(path, name, follow_symlinks=False)
+                except TypeError:
+                    value = getxattr(path, name)
+            except OSError as exc:
+                if exc.errno == errno.ENODATA:
+                    continue
+                raise
+            values.append((name, value))
+        snapshot.append(("posix", tuple(values)))
+    if sys.platform == "darwin":
+        snapshot.append(("macos", _macos_export_acl_snapshot(path)))
+    if os.name == "nt":
+        snapshot.append(("windows", _windows_export_dacl_snapshot(path)))
+    return tuple(snapshot)
+
+
+def _resolve_export_path(path):
+    """Follow leaf symlinks after validating each target parent spelling."""
+    target = filesystem_absolute_path(path)
+    seen = set()
+    while os.path.islink(target):
+        # Keep the exact spelling in the loop key: normcase collapses paths on
+        # case-sensitive Windows directories too. Bound the walk as the OS does
+        # so a case-insensitive cycle that alternates spelling still ends.
+        if target in seen or len(seen) >= 64:
+            raise OSError(errno.ELOOP, "Too many levels of symbolic links", target)
+        seen.add(target)
+        link_target = os.readlink(target)
+        if not os.path.isabs(link_target):
+            link_target = os.path.join(os.path.dirname(target), link_target)
+        target_parent = os.path.dirname(link_target) or os.curdir
+        require_traversable_directory(target_parent)
+        target = os.path.join(
+            os.path.realpath(target_parent), os.path.basename(link_target)
+        )
+    return target
+
+
+def _copy_windows_export_dacl(existing_path, temp_path):
+    """Preserve a Windows destination DACL on the staged replacement file."""
+    if os.name != "nt":
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    pointer = ctypes.POINTER(ctypes.c_void_p)
+    advapi32.GetNamedSecurityInfoW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        pointer,
+        pointer,
+        pointer,
+        pointer,
+        pointer,
+    ]
+    advapi32.GetNamedSecurityInfoW.restype = wintypes.DWORD
+    advapi32.GetSecurityDescriptorControl.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    advapi32.GetSecurityDescriptorControl.restype = wintypes.BOOL
+    advapi32.SetNamedSecurityInfoW.argtypes = [
+        wintypes.LPWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    advapi32.SetNamedSecurityInfoW.restype = wintypes.DWORD
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+
+    owner = ctypes.c_void_p()
+    group = ctypes.c_void_p()
+    dacl = ctypes.c_void_p()
+    sacl = ctypes.c_void_p()
+    descriptor = ctypes.c_void_p()
+    dacl_security_information = 0x00000004
+    protected_dacl = 0x80000000
+    unprotected_dacl = 0x20000000
+    error = advapi32.GetNamedSecurityInfoW(
+        str(existing_path),
+        1,  # SE_FILE_OBJECT
+        dacl_security_information,
+        ctypes.byref(owner),
+        ctypes.byref(group),
+        ctypes.byref(dacl),
+        ctypes.byref(sacl),
+        ctypes.byref(descriptor),
+    )
+    if error:
+        raise ctypes.WinError(error)
+    try:
+        control = wintypes.DWORD()
+        revision = wintypes.DWORD()
+        if not advapi32.GetSecurityDescriptorControl(
+            descriptor, ctypes.byref(control), ctypes.byref(revision)
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        security_information = dacl_security_information | (
+            protected_dacl
+            if control.value & 0x1000  # SE_DACL_PROTECTED
+            else unprotected_dacl
+        )
+        error = advapi32.SetNamedSecurityInfoW(
+            str(temp_path),
+            1,
+            security_information,
+            None,
+            None,
+            dacl,
+            None,
+        )
+        if error:
+            raise ctypes.WinError(error)
+    finally:
+        kernel32.LocalFree(descriptor)
 
 
 def handle_undo(self, arguments):
@@ -60,6 +559,7 @@ def handle_help(self, arguments):
         "%info": "Show system and interpreter information",
         "%jupyter": "Export the conversation to a Jupyter notebook file",
         "%markdown [path]": "Export the conversation to a specified Markdown path. If no path is provided, it will be saved to the Downloads folder with a generated conversation name.",
+        "%rename [title]": "Rename the saved conversation JSON on disk. With no title, the model generates one from the available transcript (up to 250,000 characters). With text, that title is sanitized into a filename and may be shortened to fit the filesystem limit.",
     }
 
     base_message = ["> **Available Commands:**\n\n"]
@@ -154,10 +654,292 @@ def handle_save_message(self, json_path):
         json_path = "messages.json"
     if not json_path.endswith(".json"):
         json_path += ".json"
-    with open(json_path, "w") as f:
-        json.dump(self.messages, f, indent=2)
 
-    self.display_message(f"> messages json export to {os.path.abspath(json_path)}")
+    reserve = getattr(self, "_reserve_conversation_path", None)
+    if not callable(reserve):
+        # Lightweight interpreter stubs used by embedders/tests predate the
+        # history publication protocol; keep the plain export working.
+        with open(json_path, "w") as f:
+            json.dump(self.messages, f, indent=2)
+        self.display_message(
+            f"> messages json export to {os.path.abspath(json_path)}"
+        )
+        return
+
+    export_path = filesystem_absolute_path(json_path)
+    # The former in-place open("w") followed an existing leaf symlink and
+    # updated its target. Keep that contract instead of replacing the alias,
+    # validating every target parent before normalization can collapse an
+    # untraversable component, then pin the target's parent so a repointed
+    # directory cannot move the temp file and publication to another folder.
+    try:
+        export_path = _resolve_export_path(export_path)
+    except OSError as exc:
+        self.display_message(
+            f"> Could not export messages to {export_path}: {exc}"
+        )
+        return
+    export_directory = os.path.dirname(export_path)
+    try:
+        require_traversable_directory(export_directory)
+    except OSError as exc:
+        self.display_message(
+            f"> Could not export messages to {export_path}: {exc}"
+        )
+        return
+    export_directory = os.path.realpath(export_directory)
+    export_path = os.path.join(export_directory, os.path.basename(export_path))
+    reserve_export = getattr(self, "_reserve_export_path", reserve)
+    reservation_path = None
+    reservation_content = None
+    temp_path = None
+    staged_identity = None
+    existing_identity = None
+    existing_security_snapshot = None
+    release_unresolved = False
+    export_committed = False
+    try:
+        try:
+            reservation_path = reserve_export(export_path)
+        except OSError as exc:
+            self.display_message(
+                f"> Could not export messages to {export_path}: {exc}"
+            )
+            return
+        if reservation_path is None:
+            self.display_message(
+                "> Export target is being written by another process; choose a "
+                "different path."
+            )
+            return
+        reservation_content = getattr(reservation_path, "content", None)
+        if reservation_content is None:
+            reservation_content = getattr(
+                self, "_reservation_file_content", lambda _path: None
+            )(reservation_path)
+        try:
+            fd, temp_path = tempfile.mkstemp(
+                prefix=".tmp-",
+                suffix=".tmp",
+                dir=tempfile_directory(export_directory),
+            )
+            fd_owned = fd
+            try:
+                temp_stat = os.fstat(fd_owned)
+                existing_stat = None
+                if os.path.lexists(export_path):
+                    existing_stat = os.stat(export_path)
+                    if not stat.S_ISREG(existing_stat.st_mode):
+                        self.display_message(
+                            "> Export target is not a regular file; not overwriting it."
+                        )
+                        return
+                    existing_identity = (existing_stat.st_dev, existing_stat.st_ino)
+                    if os.name != "nt" and not os.access(export_path, os.W_OK):
+                        self.display_message(
+                            "> Export target is read-only; not overwriting it."
+                        )
+                        return
+                    # Protect the staged bytes before writing any transcript,
+                    # and copy ACLs before mode so an ACL mask is not mistaken
+                    # for the owning group's mode grant on non-Windows hosts.
+                    try:
+                        existing_security_snapshot = _export_security_snapshot(
+                            export_path
+                        )
+                        temp_stat = _preserve_staged_ownership(
+                            existing_stat, temp_path
+                        )
+                        existing_acl_names = _export_acl_names(export_path)
+                        if not existing_acl_names:
+                            _remove_export_acl(temp_path)
+                        else:
+                            _copy_export_acl(export_path, temp_path)
+                        _copy_macos_export_acl(export_path, temp_path)
+                        os.chmod(
+                            temp_path,
+                            replacement_file_mode(existing_stat, temp_stat),
+                        )
+                        _copy_windows_export_dacl(export_path, temp_path)
+                    except OSError as exc:
+                        self.display_message(
+                            "> Export target permissions or ACL could not be "
+                            f"preserved; not overwriting it: {exc}"
+                        )
+                        return
+                else:
+                    _remove_export_acl(temp_path)
+                    _copy_macos_export_acl(export_path, temp_path)
+                with os.fdopen(fd_owned, "w", encoding="utf-8") as f:
+                    fd_owned = None
+                    json.dump(self.messages, f, indent=2)
+                    temp_stat = os.fstat(f.fileno())
+                file_identity = (temp_stat.st_dev, temp_stat.st_ino)
+                staged_identity = file_identity
+            finally:
+                if fd_owned is not None:
+                    os.close(fd_owned)
+            adopt = getattr(self, "_adopt_exported_conversation_identity", None)
+            conversation_lock = getattr(self, "_conversation_lock", None)
+            with conversation_lock or contextlib.nullcontext():
+                # Revalidate at publication time, under the same lock held
+                # across replace and adoption, so a concurrent save cannot
+                # change the mode after this check and before publication.
+                try:
+                    current_stat = os.stat(export_path)
+                except FileNotFoundError:
+                    current_identity = None
+                except OSError:
+                    current_identity = object()
+                else:
+                    current_identity = (
+                        (current_stat.st_dev, current_stat.st_ino)
+                        if stat.S_ISREG(current_stat.st_mode)
+                        else object()
+                    )
+                if current_identity != existing_identity:
+                    self.display_message(
+                        "> Export target changed during export; not overwriting it."
+                    )
+                    return
+                if existing_stat is not None and current_identity is not None:
+                    try:
+                        current_security_snapshot = _export_security_snapshot(
+                            export_path
+                        )
+                    except OSError:
+                        current_security_snapshot = object()
+                    if (
+                        current_stat is None
+                        or not stat.S_ISREG(current_stat.st_mode)
+                        or stat.S_IMODE(current_stat.st_mode)
+                        != stat.S_IMODE(existing_stat.st_mode)
+                        or (
+                            getattr(current_stat, "st_uid", None),
+                            getattr(current_stat, "st_gid", None),
+                        )
+                        != (
+                            getattr(existing_stat, "st_uid", None),
+                            getattr(existing_stat, "st_gid", None),
+                        )
+                        or current_security_snapshot != existing_security_snapshot
+                    ):
+                        self.display_message(
+                            "> Export target permissions changed during export; not overwriting it."
+                        )
+                        return
+                try:
+                    os.replace(temp_path, export_path)
+                    temp_path = None
+                    export_committed = True
+                    if callable(adopt):
+                        adopt(export_path, existing_identity, file_identity)
+                except BaseException:
+                    # Ctrl-C can land after replace committed but before adoption.
+                    # Reconcile while the destination reservation is still held,
+                    # only if the staged inode is actually the destination.
+                    if staged_identity is not None:
+                        try:
+                            destination_stat = os.stat(export_path)
+                        except OSError:
+                            pass
+                        else:
+                            if (
+                                destination_stat.st_dev,
+                                destination_stat.st_ino,
+                            ) == staged_identity:
+                                export_committed = True
+                                if callable(adopt):
+                                    adopt(
+                                        export_path,
+                                        existing_identity,
+                                        staged_identity,
+                                    )
+                    raise
+        finally:
+            if temp_path is not None and os.path.exists(temp_path):
+                try:
+                    os.unlink(temp_path)
+                except OSError:
+                    pass
+    finally:
+        try:
+            if reservation_path is not None:
+                if reservation_content is not None:
+                    owned_release = getattr(
+                        self, "_release_owned_conversation_reservation", None
+                    )
+                    if callable(owned_release):
+                        try:
+                            released = owned_release(
+                                reservation_path, reservation_content
+                            )
+                        except KeyboardInterrupt:
+                            # A Ctrl-C can land after the ownership check and
+                            # before unlink. Retry once with the same ownership
+                            # token, then propagate the interrupt after cleanup.
+                            try:
+                                released = owned_release(
+                                    reservation_path, reservation_content
+                                )
+                            except OSError:
+                                released = False
+                            release_unresolved = released is False
+                            raise
+                        except OSError:
+                            released = False
+                        if released is False:
+                            try:
+                                released = owned_release(
+                                    reservation_path, reservation_content
+                                )
+                            except OSError:
+                                released = False
+                        release_unresolved = released is False
+                    else:
+                        release = getattr(
+                            self, "_release_conversation_reservation", None
+                        )
+                        if callable(release):
+                            release_unresolved = (
+                                release(reservation_path) is not None
+                            )
+                else:
+                    release = getattr(
+                        self, "_release_conversation_reservation", None
+                    )
+                    if callable(release):
+                        release_unresolved = (
+                            release(reservation_path) is not None
+                        )
+        finally:
+            try:
+                flush_deferred = getattr(
+                    self, "_flush_deferred_conversation_saves", None
+                )
+                if callable(flush_deferred):
+                    try:
+                        flush_deferred()
+                    except Exception as exc:
+                        self.display_message(
+                            f"> Could not save a deferred conversation turn: {exc}"
+                        )
+            finally:
+                if release_unresolved:
+                    if export_committed:
+                        self.display_message(
+                            f"> Exported messages to {export_path}, but reservation "
+                            f"cleanup is unresolved: {reservation_path}"
+                        )
+                    else:
+                        self.display_message(
+                            "> Export did not overwrite the target, but reservation "
+                            f"cleanup is unresolved: {reservation_path}"
+                        )
+                elif export_committed:
+                    self.display_message(
+                        f"> messages json export to {export_path}"
+                    )
 
 
 def handle_load_message(self, json_path):
@@ -166,12 +948,38 @@ def handle_load_message(self, json_path):
     if not json_path.endswith(".json"):
         json_path += ".json"
     with open(json_path, "r") as f:
-        self.messages = json.load(f)
-    # The loaded messages are a different conversation from the one that was
-    # open, and the autosave name belongs to that one. Drop it with the
-    # messages it named, as `reset()` does, or the next turn writes the loaded
-    # conversation over the one we left.
-    self.conversation_filename = None
+        messages = json.load(f)
+    # A `%rename` may be checking `conversation_filename` in another thread.
+    # Replace the conversation's state under the same lock so a rename cannot
+    # hand the old file's new name to this conversation.
+    terminal_lock = getattr(
+        getattr(getattr(self, "computer", None), "terminal", None),
+        "_run_lock",
+        None,
+    )
+    if not hasattr(type(terminal_lock), "__enter__"):
+        terminal_lock = None
+    with terminal_lock or contextlib.nullcontext():
+        terminal = getattr(getattr(self, "computer", None), "terminal", None)
+        invalidate = getattr(
+            terminal,
+            "invalidate_conversation_runs",
+            None,
+        )
+        if not callable(invalidate):
+            invalidate = getattr(terminal, "invalidate_pending_runs", None)
+        if callable(invalidate):
+            invalidate()
+        with self._conversation_lock:
+            self.messages = messages
+            # The loaded messages are a different conversation from the one that was
+            # open, and the autosave name belongs to that one. Drop it with the
+            # messages it named, as `reset()` does, or the next turn writes the loaded
+            # conversation over the one we left.
+            self.conversation_filename = None
+            self._conversation_owner = None
+            self._conversation_lifecycle = object()
+            self.responding = False
 
     self.display_message(f"> messages json loaded from {os.path.abspath(json_path)}")
 
@@ -307,6 +1115,35 @@ def jupyter(self, arguments):
     )
 
 
+def handle_rename_conversation(self, arguments):
+    title = arguments.strip()
+    rename_state = {"committed": False}
+    token = _conversation_rename_state.set(rename_state)
+    try:
+        if title:
+            self.rename_conversation_file_from_llm_title(manual_title=title)
+        else:
+            self.rename_conversation_file_from_llm_title(use_full_transcript=True)
+    except KeyboardInterrupt as exc:
+        # A cancel while waiting for title generation returns to the prompt
+        # instead of tearing down the session. Once this invocation reports that
+        # the move committed, an interrupt during the final message is not a
+        # cancel.
+        committed = rename_state["committed"] or getattr(
+            exc, "rename_committed", False
+        )
+        if not committed:
+            self.display_message("> Rename cancelled.")
+    finally:
+        _conversation_rename_state.reset(token)
+    try:
+        print("")
+    except KeyboardInterrupt:
+        # The rename has already been reported; do not let an interrupt in the
+        # trailing cosmetic write escape the command boundary.
+        pass
+
+
 def markdown(self, export_path: str):
     # If it's an empty conversations
     if len(self.messages) == 0:
@@ -351,11 +1188,13 @@ def handle_magic_command(self, user_input):
         "info": handle_info,
         "jupyter": jupyter,
         "markdown": markdown,
+        "rename": handle_rename_conversation,
     }
 
     user_input = user_input[1:].strip()  # Capture the part after the `%`
-    command = user_input.split(" ")[0]
-    arguments = user_input[len(command) :].strip()
+    parts = user_input.split(None, 1)
+    command = parts[0] if parts else ""
+    arguments = parts[1].strip() if len(parts) > 1 else ""
 
     if command == "debug":
         print(

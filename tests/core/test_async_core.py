@@ -663,6 +663,24 @@ class TestAsyncInputLifecycle(TestCase):
 
         self.assertEqual(self.interpreter.messages, [])
 
+    def test_command_removal_preserves_transcript_list_identity(self):
+        """Consuming a command keeps the transcript object active streams guard.
+
+        A pending-code stream compares the live transcript by identity before it
+        executes code. Removing the trailing ``go`` command must mutate that
+        transcript rather than replacing it with a copy.
+        """
+        transcript = self.interpreter.messages
+
+        self._feed(
+            {"role": "user", "type": "command", "start": True},
+            {"type": "command", "content": "stop"},
+            {"type": "command", "end": True},
+        )
+
+        self.assertIs(self.interpreter.messages, transcript)
+        self.assertEqual(transcript, [])
+
     def test_failed_approval_stays_silent_without_an_output_queue(self):
         """A refused go emits nothing and raises nothing when no queue exists.
 
@@ -3002,11 +3020,12 @@ class TestAsyncInputCommandGaps(TestCase):
         )
 
     def test_end_chunk_starts_a_respond_thread_with_run_code_none(self):
-        """An end chunk spawns Thread(target=respond, args=(None,)) and starts it.
+        """An end chunk spawns respond with run_code untouched plus captured state.
 
-        run_code begins as None so respond() defaults it to auto_run; dropping
-        the target or the args would spawn a thread that never responds, or one
-        bound to the wrong flag.
+        run_code begins as None so respond() defaults it to auto_run; the
+        captured conversation lifecycle and output queue bind the worker to the
+        turn that accepted the end frame. Dropping any argument would let a
+        stale frame run against a replacement conversation.
         """
         import asyncio
 
@@ -3026,7 +3045,14 @@ class TestAsyncInputCommandGaps(TestCase):
         # Bound methods are recreated per attribute access, so compare by equality
         # (same function and instance) rather than identity.
         self.assertEqual(kwargs["target"], self.interpreter.respond)
-        self.assertEqual(kwargs["args"], (None,))
+        self.assertEqual(
+            kwargs["args"],
+            (
+                None,
+                getattr(self.interpreter, "_conversation_lifecycle", None),
+                self.interpreter.output_queue,
+            ),
+        )
         thread_cls.return_value.start.assert_called_once_with()
 
 
@@ -3139,3 +3165,163 @@ class TestConfirmationDigestValues(TestCase):
             confirmation_digest({"format": "", "content": ""}),
         )
 
+
+
+def test_provider_failure_keeps_stop_command_for_end_frame():
+    """A stop command received during a failed provider run is still dispatched by the next end frame."""
+    import asyncio
+
+    interpreter = AsyncInterpreter()
+    interpreter.auto_run = True
+    interpreter.conversation_history = False
+    interpreter.offline = True
+    interpreter.output_queue = mock.MagicMock()
+    interpreter.output_queue.sync_q = mock.MagicMock()
+
+    def feed(*chunks):
+        async def run():
+            for chunk in chunks:
+                await interpreter.input(chunk)
+
+        asyncio.run(run())
+
+    def provider(_messages):
+        yield {
+            "role": "assistant",
+            "type": "message",
+            "content": "partial reply",
+        }
+        feed({"role": "user", "type": "command", "start": True})
+        feed({"type": "command", "content": "stop"})
+        raise RuntimeError("provider failed")
+
+    interpreter.llm.run = provider
+    feed({"role": "user", "type": "message", "start": True})
+    feed({"type": "message", "content": "hello"})
+    feed({"type": "message", "end": True})
+    interpreter.respond_thread.join(timeout=5)
+    assert not interpreter.respond_thread.is_alive()
+
+    assert interpreter.stop_event.is_set() is False
+    assert interpreter.messages[-1]["type"] == "command"
+    assert interpreter.messages[-1]["content"] == "stop"
+    assert "partial reply" not in repr(interpreter.messages)
+    errors = [
+        call.args[0].get("content", "")
+        for call in interpreter.output_queue.sync_q.put.call_args_list
+        if call.args[0].get("type") == "error"
+    ]
+    assert errors and "provider failed" in errors[0]
+
+    feed({"type": "command", "end": True})
+
+    assert interpreter.stop_event.is_set() is True
+    assert all(message.get("type") != "command" for message in interpreter.messages)
+
+
+def test_reset_revokes_old_lifecycle_channels_and_pending_state():
+    """Reset releases old approvals, parked delivery, and the previous output queue."""
+    interpreter = AsyncInterpreter()
+    old_owner = object()
+    old_queue = janus.Queue()
+    interpreter.output_queue = old_queue
+    interpreter.unsent_messages.append({"type": "message", "content": "old"})
+    interpreter._conversation_lifecycle = object()
+    interpreter._approval_lifecycle = interpreter._conversation_lifecycle
+    interpreter._confirmation_lifecycle = interpreter._conversation_lifecycle
+    interpreter._approval_owner = old_owner
+    interpreter._confirmation_owner = old_owner
+    interpreter._approval_granted = True
+    interpreter._approval_event.clear()
+    interpreter.pending_confirmation = {"code": "old"}
+    interpreter.pending_confirmation_digest = "digest"
+
+    interpreter.reset()
+
+    assert interpreter.output_queue is not old_queue
+    assert interpreter.unsent_messages == type(interpreter.unsent_messages)()
+    assert interpreter._approval_granted is False
+    assert interpreter._approval_owner is None
+    assert interpreter._approval_lifecycle is None
+    assert interpreter._approval_event.is_set()
+    assert interpreter.pending_confirmation is None
+    assert interpreter.pending_confirmation_digest is None
+    assert interpreter._confirmation_owner is None
+    assert interpreter._confirmation_lifecycle is None
+
+
+def test_ownerless_respond_and_store_retries_legacy_signatures():
+    """Ownerless responses retry older respond entry points and re-raise unrelated errors."""
+    interpreter = AsyncInterpreter()
+
+    def make_respond(calls, behavior):
+        def respond_stub(**kwargs):
+            calls.append(kwargs)
+            result = behavior(len(calls), kwargs)
+            if isinstance(result, BaseException):
+                raise result
+            return result
+
+        return respond_stub
+
+    lifecycle = object()
+    calls = []
+    interpreter._respond_and_store = make_respond(
+        calls,
+        lambda attempt, kwargs: (
+            TypeError("unexpected keyword argument 'conversation_lifecycle'")
+            if attempt == 1
+            else "legacy"
+        ),
+    )
+    assert interpreter._ownerless_respond_and_store(lifecycle) == "legacy"
+    assert calls == [
+        {"stream_owner": None, "conversation_lifecycle": lifecycle},
+        {"stream_owner": None},
+    ]
+
+    calls = []
+    interpreter._respond_and_store = make_respond(
+        calls,
+        lambda attempt, kwargs: (
+            TypeError("unexpected keyword argument 'conversation_lifecycle'")
+            if attempt == 1
+            else TypeError("unexpected keyword argument 'stream_owner'")
+            if attempt == 2
+            else "legacy"
+        ),
+    )
+    assert interpreter._ownerless_respond_and_store(lifecycle) == "legacy"
+    assert calls == [
+        {"stream_owner": None, "conversation_lifecycle": lifecycle},
+        {"stream_owner": None},
+        {},
+    ]
+
+    calls = []
+    interpreter._respond_and_store = make_respond(
+        calls,
+        lambda attempt, kwargs: TypeError(
+            "unexpected keyword argument 'conversation_lifecycle'"
+            if attempt == 1
+            else "different failure"
+        ),
+    )
+    with pytest.raises(TypeError, match="different failure"):
+        interpreter._ownerless_respond_and_store(lifecycle)
+
+    calls = []
+    interpreter._respond_and_store = make_respond(
+        calls,
+        lambda attempt, kwargs: (
+            TypeError("unexpected keyword argument 'stream_owner'")
+            if attempt == 1
+            else "old"
+        ),
+    )
+    assert interpreter._ownerless_respond_and_store(None) == "old"
+    assert calls == [{"stream_owner": None}, {}]
+
+    interpreter._respond_and_store = mock.Mock(side_effect=TypeError("broken argument"))
+    with pytest.raises(TypeError, match="broken argument"):
+        interpreter._ownerless_respond_and_store(None)

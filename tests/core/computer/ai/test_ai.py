@@ -13,26 +13,35 @@ from interpreter.core.computer.ai import ai as ai_mod
 from interpreter.core.computer.ai.ai import Ai, fast_llm
 
 
-def test_fast_llm_restores_interpreter_state():
-    """fast_llm() swaps the interpreter's messages/system message for the call
-    and restores them even on success."""
+def test_fast_llm_uses_an_independent_transcript_without_swapping_state():
+    """fast_llm() sends a local transcript to llm.run() and leaves chat state alone."""
     seen = {}
 
-    def chat(message):
-        seen["message"] = message
-        seen["messages"] = interpreter.messages
-        seen["system_message"] = interpreter.system_message
-        return [{"content": "answer"}]
+    def run(messages):
+        seen["messages"] = messages
+        seen["state_during_run"] = (
+            interpreter.messages,
+            interpreter.system_message,
+        )
+        yield {"type": "message", "content": "ans"}
+        seen["state_while_consumed"] = (
+            interpreter.messages,
+            interpreter.system_message,
+        )
+        yield {"type": "message", "content": "wer"}
 
-    interpreter = SimpleNamespace(messages=["old"], system_message="old_sys", chat=chat)
-    llm = SimpleNamespace(interpreter=interpreter)
+    interpreter = SimpleNamespace(messages=["old"], system_message="old_sys")
+    llm = SimpleNamespace(interpreter=interpreter, run=run)
 
     result = fast_llm(llm, "sys", "user")
 
     assert result == "answer"
-    assert seen["message"] == "user"
-    assert seen["messages"] == []
-    assert seen["system_message"] == "sys"
+    assert seen["messages"] == [
+        {"role": "system", "type": "message", "content": "sys"},
+        {"role": "user", "type": "message", "content": "user"},
+    ]
+    assert seen["state_during_run"] == (["old"], "old_sys")
+    assert seen["state_while_consumed"] == (["old"], "old_sys")
     assert interpreter.messages == ["old"]
     assert interpreter.system_message == "old_sys"
 
@@ -77,6 +86,46 @@ def test_ai_chat_concatenates_llm_output():
         },
         {"role": "user", "type": "message", "content": "hi"},
     ]
+
+
+def test_ai_chat_does_not_expose_auxiliary_conversion():
+    """Ai.chat() always uses ordinary conversion and does not accept caller policy flags."""
+    computer = SimpleNamespace(
+        interpreter=SimpleNamespace(
+            llm=SimpleNamespace(run=mock.Mock(return_value=[]))
+        )
+    )
+    ai = Ai(computer)
+
+    ai.chat("ping")
+
+    assert computer.interpreter.llm.run.call_args.kwargs == {}
+    with pytest.raises(TypeError):
+        ai.chat("ping", auxiliary_title_request=True)
+
+
+@pytest.mark.parametrize("auxiliary_title_request", [False, True])
+def test_ai_warm_up_ollama_sends_fixed_ping_with_cap(auxiliary_title_request):
+    """The internal warm-up shifts fixed ping text and caps output without public options."""
+    computer = SimpleNamespace(
+        interpreter=SimpleNamespace(
+            llm=SimpleNamespace(run=mock.Mock(return_value=[{"content": "ok"}]))
+        )
+    )
+    ai = Ai(computer)
+
+    assert ai._warm_up_ollama(auxiliary_title_request=auxiliary_title_request) == "ok"
+
+    messages = computer.interpreter.llm.run.call_args[0][0]
+    assert messages == [
+        {
+            "role": "system",
+            "type": "message",
+            "content": "You are a helpful AI assistant.",
+        },
+        {"role": "user", "type": "message", "content": "ping"},
+    ]
+    assert computer.interpreter.llm.run.call_args.kwargs == {"max_tokens": 1}
 
 
 def test_ai_chat_appends_image_message_for_base64():
@@ -454,3 +503,54 @@ def test_query_reduce_chunks_stops_when_a_pass_makes_no_progress():
     # First-pass order is not fixed (worker threads); the merge runs last.
     assert sorted(calls[:-1]) == ["big1", "big2"]
     assert calls[-1] == "same-size-summary\n\nsame-size-summary"
+
+
+def test_ai_warm_up_ollama_reports_dispatch_status_without_content():
+    """An empty dispatched ping is success, while a skipped generator is not."""
+    from interpreter.core.llm.llm import _AUXILIARY_REQUEST
+
+    seen = []
+
+    def skipped_run(messages, **kwargs):
+        seen.append(_AUXILIARY_REQUEST.get())
+        if False:
+            yield
+        return False
+
+    computer = SimpleNamespace(
+        interpreter=SimpleNamespace(llm=SimpleNamespace(run=skipped_run))
+    )
+    ai = Ai(computer)
+    assert ai._warm_up_ollama(auxiliary_title_request=True) is False
+    assert seen == [{"announce": False}]
+
+    def empty_run(messages, **kwargs):
+        if False:
+            yield
+        return True
+
+    computer.interpreter.llm.run = empty_run
+    assert ai._warm_up_ollama(auxiliary_title_request=True) is True
+
+
+@pytest.mark.parametrize("shape", ["direct", "generator"])
+def test_fast_llm_fails_when_request_was_not_dispatched(shape):
+    """An explicit False dispatch result raises instead of returning empty."""
+    if shape == "direct":
+        llm = SimpleNamespace(
+            interpreter=SimpleNamespace(messages=[], custom_instructions=""),
+            run=lambda messages: False,
+        )
+    else:
+        def stopped_run(messages):
+            if False:
+                yield {"type": "message", "content": "never"}
+            return False
+
+        llm = SimpleNamespace(
+            interpreter=SimpleNamespace(messages=[], custom_instructions=""),
+            run=stopped_run,
+        )
+
+    with pytest.raises(RuntimeError, match="not dispatched"):
+        fast_llm(llm, "sys", "user")

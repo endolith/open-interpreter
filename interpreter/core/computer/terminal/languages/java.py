@@ -2,10 +2,182 @@ import os
 import queue
 import re
 import subprocess
+import tempfile
 import threading
 import time
 import traceback
 from .subprocess_language import SubprocessLanguage
+
+def _create_java_staging_directory():
+    """Create a private workdir whose absolute path is one classpath entry."""
+    candidates = []
+    for name in ("TMPDIR", "TEMP", "TMP"):
+        value = os.environ.get(name)
+        if value:
+            candidates.append(value)
+    try:
+        candidates.append(tempfile.gettempdir())
+    except Exception:
+        pass
+    if os.name != "nt":
+        candidates.append("/tmp")
+    try:
+        candidates.append(os.getcwd())
+    except OSError:
+        pass
+
+    seen = set()
+    last_error = None
+    for candidate in candidates:
+        try:
+            absolute = os.path.abspath(candidate)
+        except OSError:
+            continue
+        if absolute in seen or os.pathsep in absolute:
+            continue
+        seen.add(absolute)
+        try:
+            directory = tempfile.TemporaryDirectory(
+                prefix="oi-java-", dir=absolute
+            )
+        except OSError as error:
+            last_error = error
+            continue
+        if os.pathsep not in os.path.abspath(directory.name):
+            return directory
+        directory.cleanup()
+    # Preserve the legacy TemporaryDirectory error/fallback path when none of
+    # the usual writable locations can provide a representable classpath.
+    if last_error is not None:
+        raise last_error
+    directory = tempfile.TemporaryDirectory(prefix="oi-java-")
+    if os.pathsep not in os.path.abspath(directory.name):
+        return directory
+    directory.cleanup()
+    raise RuntimeError(
+        "Could not create a Java staging directory whose absolute path is a "
+        "single classpath entry."
+    )
+
+
+
+def _split_java_options(text, *, argfile=False):
+    """Tokenize a Java launcher option string like the JVM launcher.
+
+    Quotes group whitespace, adjacent quoted pieces join the same token, and
+    backslashes are ordinary path characters rather than shell escapes. Java
+    argument files additionally treat an unquoted ``#`` as a line comment and
+    decode backslash escapes inside quotes.
+    """
+    tokens = []
+    token = []
+    started = False
+    quote = None
+    index = 0
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if quote is not None:
+            if char == quote:
+                quote = None
+            elif argfile and char == "\\":
+                # Java argument files decode escapes inside quotes; the
+                # environment variable's parser keeps them literal.
+                if index + 1 < length:
+                    escaped = text[index + 1]
+                    token.append(
+                        {
+                            "n": "\n",
+                            "r": "\r",
+                            "t": "\t",
+                            "f": "\f",
+                        }.get(escaped, escaped)
+                    )
+                    index += 1
+                else:
+                    token.append("\\")
+            else:
+                token.append(char)
+            started = True
+            index += 1
+            continue
+        if argfile and char == "#":
+            while index < length and text[index] not in "\r\n":
+                index += 1
+            continue
+        if char in "'\"":
+            quote = char
+            started = True
+        elif char.isspace():
+            if started:
+                tokens.append("".join(token))
+                token = []
+                started = False
+        else:
+            token.append(char)
+            started = True
+        index += 1
+    if started:
+        tokens.append("".join(token))
+    return tokens
+
+
+def _expand_java_argument_files(tokens, *, depth=0, seen=None):
+    """Inline readable ``@argument-file`` entries in option order."""
+    if depth >= 8:
+        return tokens
+    if seen is None:
+        seen = set()
+    expanded = []
+    for token in tokens:
+        if token.startswith("@") and len(token) > 1:
+            path = token[1:]
+            try:
+                identity = os.path.realpath(path)
+                if identity in seen or not os.path.isfile(path):
+                    expanded.append(token)
+                    continue
+                with open(path, "r", encoding="utf-8", errors="replace") as file:
+                    file_tokens = _split_java_options(file.read(), argfile=True)
+            except OSError:
+                expanded.append(token)
+                continue
+            seen.add(identity)
+            try:
+                expanded.extend(
+                    _expand_java_argument_files(
+                        file_tokens, depth=depth + 1, seen=seen
+                    )
+                )
+            finally:
+                seen.remove(identity)
+        else:
+            expanded.append(token)
+    return expanded
+
+
+def _effective_launcher_classpath():
+    """Return the classpath the Java launcher would use before our -cp flag."""
+    options = os.environ.get("JDK_JAVA_OPTIONS")
+    if options:
+        tokens = _expand_java_argument_files(_split_java_options(options))
+        override = None
+        index = 0
+        while index < len(tokens):
+            token = tokens[index]
+            if token in ("-cp", "-classpath", "--class-path"):
+                if index + 1 < len(tokens):
+                    override = tokens[index + 1]
+                    index += 1
+            elif token.startswith(("-cp", "-classpath=", "--class-path=")):
+                if token.startswith("-cp"):
+                    override = token[3:]
+                else:
+                    override = token.split("=", 1)[1]
+            index += 1
+        if override is not None:
+            return override
+    return os.environ.get("CLASSPATH") or os.curdir
 
 class Java(SubprocessLanguage):
     file_extension = "java"
@@ -31,8 +203,41 @@ class Java(SubprocessLanguage):
         return "##end_of_execution##" in line
 
     def run(self, code):
-        file_name = None
-        class_file = None
+        return self._run(code, None)
+
+    def begin_run(self, code, admission):
+        return self._run(code, admission)
+
+    def _run(self, code, admission):
+        workdir = None
+
+        def start_process(cmd, *, activate=False):
+            if admission is None:
+                return subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True
+                )
+            started = {}
+
+            def spawn():
+                started["process"] = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True
+                )
+
+            admitted = (
+                admission.dispatch(spawn)
+                if activate
+                else admission.run_if_current(spawn)
+            )
+            if not admitted:
+                return None
+            return started["process"]
+
         try:
             # Extract the class name from the code
             match = re.search(r'class\s+(\w+)', code)
@@ -45,19 +250,31 @@ class Java(SubprocessLanguage):
                 return
 
             class_name = match.group(1)
-            file_name = f"{class_name}.java"
+            staged = {}
 
-            # Write the Java code to a file, preserving newlines
-            with open(file_name, "w", newline='\n') as file:
-                file.write(code)
+            def stage_source():
+                # Each run gets its own directory so a rejected or overlapping
+                # run can only ever clean up files it created itself.
+                directory = _create_java_staging_directory()
+                staged["workdir"] = directory
+                source_path = os.path.join(directory.name, f"{class_name}.java")
+                with open(source_path, "w", newline='\n') as file:
+                    file.write(code)
+                staged["source"] = source_path
+
+            if admission is None:
+                stage_source()
+            elif not admission.run_if_current(stage_source):
+                return
+            workdir = staged["workdir"]
+            source_path = staged["source"]
 
             # Compile the Java code
-            compile_process = subprocess.Popen(
-                ["javac", file_name],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True
+            compile_process = start_process(
+                ["javac", "-d", workdir.name, source_path]
             )
+            if compile_process is None:
+                return
 
             stdout, stderr = compile_process.communicate()
 
@@ -69,13 +286,16 @@ class Java(SubprocessLanguage):
                 }
                 return
 
-            # Run the compiled Java code
-            run_process = subprocess.Popen(
-                ["java", class_name],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True
+            # Run the compiled Java code. Only this launch activates the run
+            # token; staging and compilation stay revocable until the JVM starts.
+            classpath = os.pathsep.join(
+                [workdir.name, _effective_launcher_classpath()]
             )
+            run_process = start_process(
+                ["java", "-cp", classpath, class_name], activate=True
+            )
+            if run_process is None:
+                return
 
             stdout_thread = threading.Thread(
                 target=self.handle_stream_output,
@@ -120,13 +340,8 @@ class Java(SubprocessLanguage):
                 "content": f"{traceback.format_exc()}"
             }
         finally:
-            # Clean up the generated Java files
-            if file_name and os.path.exists(file_name):
-                os.remove(file_name)
-            if file_name:
-                class_file = file_name.replace(".java", ".class")
-            if class_file and os.path.exists(class_file):
-                os.remove(class_file)
+            if workdir is not None:
+                workdir.cleanup()
 
 def preprocess_java(code):
     """

@@ -142,11 +142,7 @@ def _run_to_sync_out(interpreter, limit=40):
             messages.append(next(generator))
         except StopIteration:
             break
-    # Deliberately not closed. respond() wraps its execution block in a bare
-    # `except:` that yields a traceback, so it swallows GeneratorExit and tries to
-    # yield again, which Python rejects with "generator ignored GeneratorExit".
-    # Abandoning the generator, as the existing tests in test_respond.py do with
-    # islice, avoids provoking that path.
+    generator.close()
     return messages
 
 

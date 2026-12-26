@@ -1,6 +1,9 @@
+import contextlib
 from concurrent.futures import ThreadPoolExecutor
 
 import tiktoken
+
+from ...llm.llm import _plain_text_request_context
 
 
 def split_into_chunks(text, tokens, llm, overlap):
@@ -90,16 +93,45 @@ def chunk_responses(responses, tokens, llm):
 
 
 def fast_llm(llm, system_message, user_message):
-    old_messages = llm.interpreter.messages
-    old_system_message = llm.interpreter.system_message
-    try:
-        llm.interpreter.system_message = system_message
-        llm.interpreter.messages = []
-        response = llm.interpreter.chat(user_message)
-    finally:
-        llm.interpreter.messages = old_messages
-        llm.interpreter.system_message = old_system_message
-    return response[-1].get("content")
+    """Summarize one chunk without mutating the interpreter's chat state.
+
+    Summary workers run in parallel, so swapping ``interpreter.messages`` and
+    calling the shared chat stream would make concurrent workers reject one
+    another. Pass an independent transcript straight to the LLM layer instead.
+    """
+    custom_instructions = getattr(
+        getattr(llm, "interpreter", None), "custom_instructions", ""
+    )
+    if custom_instructions:
+        system_message = f"{system_message}\n\n{custom_instructions}"
+    messages = [
+        {"role": "system", "type": "message", "content": system_message},
+        {"role": "user", "type": "message", "content": user_message},
+    ]
+    with _plain_text_request_context():
+        stream = llm.run(messages)
+        if stream is False:
+            raise RuntimeError(
+                "Summary request was not dispatched because the selected model "
+                "changed; retry the request."
+            )
+        iterator = iter(stream)
+        response = []
+        while True:
+            try:
+                response.append(next(iterator))
+            except StopIteration as stop:
+                if stop.value is False:
+                    raise RuntimeError(
+                        "Summary request was not dispatched because the selected "
+                        "model changed; retry the request."
+                    )
+                break
+    return "".join(
+        chunk.get("content") or ""
+        for chunk in response
+        if chunk.get("type") in ("message", "code")
+    )
 
 
 def query_map_chunks(chunks, llm, query):
@@ -142,6 +174,32 @@ class Ai:
         self.computer = computer
 
     def chat(self, text, base64=None):
+        return self._chat(text, base64=base64)
+
+    def _warm_up_ollama(self, auxiliary_title_request=False):
+        """Send the fixed warm-up ping without exposing title conversion to callers."""
+        from ...llm.llm import _ollama_warmup_ping_context
+
+        with _ollama_warmup_ping_context():
+            response, dispatched = self._chat(
+                "ping",
+                auxiliary_title_request=auxiliary_title_request,
+                max_tokens=1,
+                report_dispatched=True,
+            )
+        if not dispatched:
+            return False
+        return response if response else True
+
+    def _chat(
+        self,
+        text,
+        base64=None,
+        *,
+        auxiliary_title_request=False,
+        max_tokens=None,
+        report_dispatched=False,
+    ):
         messages = [
             {
                 "role": "system",
@@ -155,9 +213,31 @@ class Ai:
                 {"role": "user", "type": "image", "format": "base64", "content": base64}
             )
         response = ""
-        for chunk in self.computer.interpreter.llm.run(messages):
-            if "content" in chunk:
-                response += chunk.get("content")
+        run_kwargs = {}
+        if max_tokens is not None:
+            run_kwargs["max_tokens"] = max_tokens
+        if auxiliary_title_request:
+            from ...llm.llm import _auxiliary_title_request_context
+
+            context = _auxiliary_title_request_context(announce=False)
+        else:
+            context = contextlib.nullcontext()
+        dispatched = None
+        with context:
+            iterator = iter(self.computer.interpreter.llm.run(messages, **run_kwargs))
+            try:
+                while True:
+                    chunk = next(iterator)
+                    if "content" in chunk:
+                        response += chunk.get("content")
+            except StopIteration as stop:
+                dispatched = stop.value
+        if dispatched is None:
+            # A mock or plain list iterator does not carry a generator return
+            # value, but it did dispatch a request.
+            dispatched = True
+        if report_dispatched:
+            return response, dispatched
         return response
 
         # Old way

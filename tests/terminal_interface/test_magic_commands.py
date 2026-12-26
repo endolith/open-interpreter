@@ -1,13 +1,18 @@
+import errno
 import json
+import os
+import stat
+import threading
 from types import SimpleNamespace
 from unittest import mock
 
 import pytest
 import sys
+from concurrent.futures import Future
 
 from interpreter import OpenInterpreter
 from interpreter.terminal_interface import magic_commands
-from tests.helpers import TEST_LLM_MODEL
+from tests.helpers import ObservingRLock, TEST_LLM_MODEL
 
 
 def _interpreter(**kwargs):
@@ -21,6 +26,8 @@ def _interpreter(**kwargs):
         "llm": SimpleNamespace(model=TEST_LLM_MODEL),
         "display_message": mock.Mock(),
         "reset": mock.Mock(),
+        # Conversation loads, saves, and `%rename` share this lock.
+        "_conversation_lock": threading.RLock(),
     }
     base.update(kwargs)
     return SimpleNamespace(**base)
@@ -70,7 +77,9 @@ def test_handle_reset_starts_a_new_conversation_file(tmp_path):
     one makes the next turn reopen the previous conversation's file in "w"
     mode and destroy it.
     """
-    interpreter = OpenInterpreter(conversation_history_path=str(tmp_path))
+    interpreter = OpenInterpreter(
+        conversation_history_path=str(tmp_path), offline=True
+    )
     interpreter.conversation_history = True
 
     _chat_one_turn(interpreter, "first conversation about apples")
@@ -92,7 +101,9 @@ def test_handle_load_message_starts_a_new_conversation_file(tmp_path):
     The loaded messages are a different conversation, so keeping the old name
     would autosave them over the conversation that was open.
     """
-    interpreter = OpenInterpreter(conversation_history_path=str(tmp_path))
+    interpreter = OpenInterpreter(
+        conversation_history_path=str(tmp_path), offline=True
+    )
     interpreter.conversation_history = True
 
     _chat_one_turn(interpreter, "first conversation about apples")
@@ -109,6 +120,95 @@ def test_handle_load_message_starts_a_new_conversation_file(tmp_path):
     assert interpreter.conversation_filename != first_filename
     with open(tmp_path / first_filename) as f:
         assert json.load(f)[0]["content"] == "first conversation about apples"
+
+
+def test_handle_load_message_waits_for_a_rename(tmp_path):
+    """%load_message must not hand the old file's new name to the loaded conversation.
+
+    A rename checks `conversation_filename` and moves the file while holding
+    `_conversation_lock`. If a load could replace the conversation between
+    that check and the move, the loaded messages would inherit the renamed
+    file and the next save would overwrite the conversation the user just left.
+    """
+    interpreter = OpenInterpreter(
+        conversation_history_path=str(tmp_path), conversation_history=False
+    )
+    interpreter.conversation_history = True
+    interpreter.offline = False
+    interpreter.display_message = mock.Mock()
+    observing_lock = ObservingRLock()
+    interpreter._conversation_lock = observing_lock
+    filename = "untitled__January_01_2025_12-00-00.json"
+    final_path = tmp_path / filename
+    final_path.write_text("[]", encoding="utf-8")
+    interpreter.conversation_filename = filename
+    interpreter.messages = [
+        {"role": "user", "type": "message", "content": "First"},
+        {"role": "assistant", "type": "message", "content": "One"},
+        {"role": "user", "type": "message", "content": "Second"},
+    ]
+
+    loaded_messages = [{"role": "user", "type": "message", "content": "loaded talk"}]
+    loaded = tmp_path / "loaded.json"
+    loaded.write_text(json.dumps(loaded_messages), encoding="utf-8")
+
+    replace_started = threading.Event()
+    allow_replace = threading.Event()
+    real_replace = os.replace
+
+    def blocking_replace(src, dst, *args, **kwargs):
+        # The rename has already confirmed the file belongs to this
+        # conversation; hold it here so a load can try to interleave.
+        replace_started.set()
+        assert allow_replace.wait(5)
+        return real_replace(src, dst, *args, **kwargs)
+
+    rename_done = Future()
+    load_done = Future()
+
+    def run_rename():
+        try:
+            rename_done.set_result(
+                interpreter.rename_conversation_file_from_llm_title(
+                    manual_title="Fresh title"
+                )
+            )
+        except BaseException as exc:
+            rename_done.set_exception(exc)
+
+    def run_load():
+        try:
+            magic_commands.handle_load_message(interpreter, str(loaded))
+            load_done.set_result(None)
+        except BaseException as exc:
+            load_done.set_exception(exc)
+
+    rename = threading.Thread(target=run_rename)
+    load = threading.Thread(target=run_load)
+
+    with mock.patch("interpreter.core.core.os.replace", side_effect=blocking_replace):
+        try:
+            rename.start()
+            assert replace_started.wait(5)
+            load.start()
+            # Observe the load's attempted acquisition instead of a timeout.
+            assert observing_lock.attempted.wait(5)
+            # The load takes the same lock, so it cannot land before the rename.
+            assert load.is_alive()
+        finally:
+            allow_replace.set()
+        rename.join(5)
+        load.join(5)
+
+    rename_done.result(timeout=1)
+    load_done.result(timeout=1)
+    assert not rename.is_alive()
+    assert not load.is_alive()
+    renamed_path = tmp_path / "Fresh_title__January_01_2025_12-00-00.json"
+    assert renamed_path.is_file()
+    assert not final_path.exists()
+    assert interpreter.messages == loaded_messages
+    assert interpreter.conversation_filename is None
 
 
 def test_handle_verbose_toggles_flag():
@@ -272,6 +372,16 @@ def test_handle_magic_command_debug_redirects_to_verbose():
             magic_commands.handle_magic_command(interpreter, "%debug true")
     sleep.assert_called_once_with(1.5)
     handle_verbose.assert_called_once_with(interpreter, "true")
+
+
+def test_handle_magic_command_splits_on_tab_whitespace():
+    """A tab between %rename and its title is command whitespace, not title text."""
+    interpreter = _interpreter()
+    with mock.patch.object(
+        magic_commands, "handle_rename_conversation"
+    ) as handle_rename:
+        magic_commands.handle_magic_command(interpreter, "%rename\tMy title")
+    handle_rename.assert_called_once_with(interpreter, "My title")
 
 
 def test_handle_magic_command_unknown_invokes_default():
@@ -584,3 +694,1826 @@ def test_jupyter_handles_assistant_markdown_and_default_language(tmp_path):
     cells = captured["nb"]["cells"]
     assert cells[0] == {"cell_type": "markdown", "source": "assistant note"}
     assert cells[1].metadata == {"language": "python"}
+
+
+def test_handle_rename_conversation_routes_manual_and_generated_titles():
+    """%rename passes a title through, or asks the model for a full-transcript title."""
+    interpreter = _interpreter(
+        rename_conversation_file_from_llm_title=mock.Mock()
+    )
+
+    magic_commands.handle_rename_conversation(interpreter, " My title ")
+    interpreter.rename_conversation_file_from_llm_title.assert_called_once_with(
+        manual_title="My title"
+    )
+
+    interpreter.rename_conversation_file_from_llm_title.reset_mock()
+    magic_commands.handle_rename_conversation(interpreter, "   ")
+    interpreter.rename_conversation_file_from_llm_title.assert_called_once_with(
+        use_full_transcript=True
+    )
+
+
+@pytest.mark.parametrize(
+    "arguments, expected_kwargs",
+    [
+        ("", {"use_full_transcript": True}),
+        (" My title ", {"manual_title": "My title"}),
+    ],
+)
+def test_handle_rename_conversation_survives_a_keyboard_interrupt(
+    arguments, expected_kwargs
+):
+    """Ctrl-C during title generation returns to the prompt, not exits.
+
+    %rename may wait on a model request; the magic-command handler catches
+    only Exception, so without this boundary KeyboardInterrupt would tear
+    down the terminal session and terminate the computer.
+    """
+    interpreter = _interpreter(
+        rename_conversation_file_from_llm_title=mock.Mock(
+            side_effect=KeyboardInterrupt
+        )
+    )
+
+    magic_commands.handle_rename_conversation(interpreter, arguments)
+
+    interpreter.rename_conversation_file_from_llm_title.assert_called_once_with(
+        **expected_kwargs
+    )
+    interpreter.display_message.assert_called_once_with("> Rename cancelled.")
+
+
+def test_handle_rename_conversation_does_not_cancel_after_commit():
+    """An interrupt after this invocation committed the rename is not a cancel."""
+
+    def commit_then_interrupt(**_kwargs):
+        state = magic_commands._conversation_rename_state.get()
+        state["committed"] = True
+        raise KeyboardInterrupt
+
+    interpreter = _interpreter()
+    interpreter.rename_conversation_file_from_llm_title = mock.Mock(
+        side_effect=commit_then_interrupt
+    )
+
+    magic_commands.handle_rename_conversation(interpreter, "My title")
+
+    interpreter.display_message.assert_not_called()
+
+
+def test_handle_rename_conversation_honors_exception_rename_committed():
+    """An interrupt carrying rename_committed=True is not reported as cancelled."""
+
+    def committed_then_interrupt(**_kwargs):
+        exc = KeyboardInterrupt()
+        exc.rename_committed = True
+        raise exc
+
+    interpreter = _interpreter()
+    interpreter.rename_conversation_file_from_llm_title = mock.Mock(
+        side_effect=committed_then_interrupt
+    )
+
+    magic_commands.handle_rename_conversation(interpreter, "My title")
+
+    interpreter.display_message.assert_not_called()
+
+
+def test_handle_rename_conversation_survives_interrupt_during_trailing_print(
+    monkeypatch,
+):
+    """Ctrl-C during the cosmetic newline after a rename does not escape %rename."""
+    interpreter = _interpreter(
+        rename_conversation_file_from_llm_title=mock.Mock()
+    )
+
+    def interrupt_print(*_args, **_kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("builtins.print", interrupt_print)
+    magic_commands.handle_rename_conversation(interpreter, "My title")
+
+    interpreter.rename_conversation_file_from_llm_title.assert_called_once_with(
+        manual_title="My title"
+    )
+
+
+def test_save_message_participates_in_reservation_protocol(tmp_path):
+    """A real interpreter export atomically publishes and releases its reservation."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "saved"}]
+    path = tmp_path / "export.json"
+
+    magic_commands.handle_save_message(interpreter, str(path))
+
+    assert json.loads(path.read_text(encoding="utf-8")) == interpreter.messages
+    assert list(tmp_path.glob("*.reserve")) == []
+    assert list(tmp_path.glob(".tmp-*")) == []
+
+
+def test_save_message_refuses_target_reserved_by_another_writer(tmp_path):
+    """%save_message must not write through a live history reservation."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    path = tmp_path / "shared.json"
+    path.write_text("original", encoding="utf-8")
+    reservation = interpreter._reserve_conversation_path(str(path))
+    assert reservation is not None
+    try:
+        magic_commands.handle_save_message(interpreter, str(path))
+
+        assert path.read_text(encoding="utf-8") == "original"
+        assert os.path.exists(reservation)
+        assert any(
+            "another process" in call.args[0]
+            for call in interpreter.display_message.call_args_list
+        )
+    finally:
+        interpreter._release_conversation_reservation(reservation)
+
+
+def test_save_message_preserves_existing_mode_and_refuses_chmod_failure(tmp_path):
+    """Exporting over an existing file keeps its mode and refuses to publish if chmod fails."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "first"}]
+    path = tmp_path / "export.json"
+    path.write_text("old", encoding="utf-8")
+    path.chmod(0o640)
+
+    magic_commands.handle_save_message(interpreter, str(path))
+
+    if os.name != "nt":
+        assert path.stat().st_mode & 0o777 == 0o640
+    assert json.loads(path.read_text(encoding="utf-8")) == interpreter.messages
+
+    previous = path.read_text(encoding="utf-8")
+    interpreter.messages = [{"role": "user", "type": "message", "content": "second"}]
+    with mock.patch.object(magic_commands.os, "chmod", side_effect=OSError("no chmod")):
+        magic_commands.handle_save_message(interpreter, str(path))
+
+    assert path.read_text(encoding="utf-8") == previous
+    assert list(tmp_path.glob("*.reserve")) == []
+    assert any(
+        "ACL" in call.args[0] and "not overwriting" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
+
+
+def test_save_message_ignores_temp_unlink_failure_after_replace_error(tmp_path):
+    """A failed atomic replace still clears its reservation when temp cleanup also fails."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "saved"}]
+    path = tmp_path / "export.json"
+
+    real_unlink = os.unlink
+
+    def fail_temp_unlink(target, *args, **kwargs):
+        if os.path.basename(str(target)).startswith(".tmp-"):
+            raise OSError("unlink failed")
+        return real_unlink(target, *args, **kwargs)
+
+    with mock.patch.object(
+        magic_commands.os, "replace", side_effect=OSError("replace failed")
+    ), mock.patch.object(magic_commands.os, "unlink", side_effect=fail_temp_unlink):
+        with pytest.raises(OSError, match="replace failed"):
+            magic_commands.handle_save_message(interpreter, str(path))
+
+    assert not path.exists()
+    assert list(tmp_path.glob("*.reserve")) == []
+
+
+def test_save_message_releases_reservation_if_content_read_is_interrupted(tmp_path):
+    """Cleanup starts before reservation metadata is read, so Ctrl-C cannot leak it."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.conversation_history_path = str(tmp_path)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "saved"}]
+    real_reserve = interpreter._reserve_conversation_path
+    captured = {}
+
+    def reserve_as_plain_path(path):
+        reserved = real_reserve(path)
+        captured["reservation"] = str(reserved)
+        return str(reserved)
+
+    with mock.patch.object(
+        interpreter, "_reserve_conversation_path", side_effect=reserve_as_plain_path
+    ), mock.patch.object(
+        interpreter, "_reservation_file_content", side_effect=KeyboardInterrupt
+    ):
+        with pytest.raises(KeyboardInterrupt):
+            magic_commands.handle_save_message(
+                interpreter, str(tmp_path / "export.json")
+            )
+
+    assert not os.path.exists(captured["reservation"])
+
+
+def test_save_message_releases_reservation_if_temp_cleanup_is_interrupted(tmp_path):
+    """Ctrl-C while removing a failed temp file still releases the reservation."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.conversation_history_path = str(tmp_path)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "saved"}]
+    path = tmp_path / "export.json"
+    real_unlink = os.unlink
+
+    def interrupt_temp_cleanup(target, *args, **kwargs):
+        if os.path.basename(str(target)).startswith(".tmp-"):
+            raise KeyboardInterrupt
+        return real_unlink(target, *args, **kwargs)
+
+    with mock.patch.object(
+        magic_commands.os, "replace", side_effect=OSError("replace failed")
+    ), mock.patch.object(
+        magic_commands.os, "unlink", side_effect=interrupt_temp_cleanup
+    ):
+        with pytest.raises(KeyboardInterrupt):
+            magic_commands.handle_save_message(interpreter, str(path))
+
+    assert list(tmp_path.glob("*.reserve")) == []
+
+
+def test_save_message_follows_leaf_symlink_without_replacing_alias(tmp_path):
+    """Exporting through a leaf symlink updates its target and keeps the alias."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    target = tmp_path / "target.json"
+    target.write_text("old", encoding="utf-8")
+    alias = tmp_path / "alias.json"
+    try:
+        alias.symlink_to(target)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"symlinks unavailable on this platform: {exc}")
+
+    magic_commands.handle_save_message(interpreter, str(alias))
+
+    assert alias.is_symlink()
+    assert json.loads(target.read_text(encoding="utf-8")) == interpreter.messages
+    assert list(tmp_path.glob("*.reserve")) == []
+
+
+def test_save_message_pins_symlinked_directory_during_dump(tmp_path):
+    """Repointing the export directory during dump cannot move publication."""
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    link = tmp_path / "out"
+    try:
+        link.symlink_to(dir_a, target_is_directory=True)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"directory symlinks unavailable on this platform: {exc}")
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "saved"}]
+    real_dump = json.dump
+
+    def retarget_during_dump(value, handle, *args, **kwargs):
+        link.unlink()
+        link.symlink_to(dir_b, target_is_directory=True)
+        return real_dump(value, handle, *args, **kwargs)
+
+    with mock.patch.object(
+        magic_commands.json, "dump", side_effect=retarget_during_dump
+    ):
+        magic_commands.handle_save_message(interpreter, str(link / "export.json"))
+
+    assert json.loads((dir_a / "export.json").read_text(encoding="utf-8")) == (
+        interpreter.messages
+    )
+    assert not (dir_b / "export.json").exists()
+    assert any(
+        os.path.realpath(dir_a / "export.json") in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
+    assert not any(
+        os.path.realpath(link / "export.json") in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
+    assert list(dir_a.glob("*.reserve")) == []
+    assert list(dir_b.glob("*.reserve")) == []
+
+
+def test_save_message_refuses_read_only_destination(tmp_path):
+    """%save_message must not replace a read-only target on POSIX."""
+    if os.name == "nt":
+        pytest.skip("POSIX mode bits do not describe read-only targets on Windows")
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    path = tmp_path / "readonly.json"
+    path.write_text("old", encoding="utf-8")
+    path.chmod(0o444)
+    real_access = os.access
+    real_replace = os.replace
+
+    def deny_target(candidate, mode):
+        if os.path.abspath(str(candidate)) == os.path.abspath(str(path)):
+            return False
+        return real_access(candidate, mode)
+
+    try:
+        with mock.patch.object(
+            magic_commands.os, "access", side_effect=deny_target
+        ), mock.patch.object(
+            magic_commands.os, "replace", wraps=real_replace
+        ) as replace:
+            magic_commands.handle_save_message(interpreter, str(path))
+
+        assert path.read_text(encoding="utf-8") == "old"
+        replace.assert_not_called()
+        assert any(
+            "read-only" in call.args[0]
+            for call in interpreter.display_message.call_args_list
+        )
+        assert list(tmp_path.glob("*.reserve")) == []
+        assert list(tmp_path.glob(".tmp-*")) == []
+    finally:
+        path.chmod(0o644)
+
+
+def test_save_message_aborts_when_acl_changes_after_copy(tmp_path):
+    """A revoked ACL during export is not restored by publishing the staged copy."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    path = tmp_path / "export.json"
+    path.write_text("old", encoding="utf-8")
+    snapshots = iter([("grant",), ("revoked",)])
+
+    with mock.patch.object(
+        magic_commands,
+        "_export_security_snapshot",
+        side_effect=lambda _path: next(snapshots),
+    ), mock.patch.object(magic_commands.os, "replace") as replace:
+        magic_commands.handle_save_message(interpreter, str(path))
+
+    assert path.read_text(encoding="utf-8") == "old"
+    replace.assert_not_called()
+    assert any(
+        "permissions changed during export" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
+    assert list(tmp_path.glob(".tmp-*")) == []
+    assert list(tmp_path.glob("*.reserve")) == []
+
+
+def test_save_message_partial_dump_failure_preserves_existing_target(tmp_path):
+    """A failed JSON dump leaves the previous export intact and removes its temp file."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    path = tmp_path / "export.json"
+    path.write_text("old", encoding="utf-8")
+
+    def write_partial(_value, handle, *_args, **_kwargs):
+        handle.write('{"partial":')
+        raise RuntimeError("disk full")
+
+    with mock.patch.object(magic_commands.json, "dump", side_effect=write_partial):
+        with pytest.raises(RuntimeError, match="disk full"):
+            magic_commands.handle_save_message(interpreter, str(path))
+
+    assert path.read_text(encoding="utf-8") == "old"
+    assert list(tmp_path.glob(".tmp-*")) == []
+    assert list(tmp_path.glob("*.reserve")) == []
+
+
+def test_save_message_updates_active_identity_only_for_matching_target(tmp_path):
+    """Exporting over the active conversation updates its identity; unrelated exports do not."""
+    name = "chat__January_01_2025_12-00-00.json"
+    active = tmp_path / name
+    active.write_text("[]", encoding="utf-8")
+    interpreter = OpenInterpreter(conversation_history=True, offline=True)
+    interpreter.conversation_history_path = str(tmp_path)
+    interpreter.conversation_filename = name
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "saved"}]
+    old_stat = active.stat()
+    old_identity = (old_stat.st_dev, old_stat.st_ino)
+    assert interpreter._conversation_file_identity == old_identity
+
+    magic_commands.handle_save_message(interpreter, str(active))
+
+    new_stat = active.stat()
+    new_identity = (new_stat.st_dev, new_stat.st_ino)
+    assert new_identity != old_identity
+    assert interpreter._conversation_file_identity == new_identity
+
+    other = tmp_path / "other.json"
+    magic_commands.handle_save_message(interpreter, str(other))
+    assert interpreter._conversation_file_identity == new_identity
+
+
+def test_save_message_rejects_untraversable_missing_parent(tmp_path):
+    """%save_message must not let a missing path component collapse away."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "saved"}]
+    path = tmp_path / "missing" / ".." / "export.json"
+    try:
+        os.stat(str(path.parent))
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        pytest.skip(f"native traversal failure unavailable on this platform: {exc}")
+    else:
+        pytest.skip("platform resolves .. before traversing the missing component")
+
+    magic_commands.handle_save_message(interpreter, str(path))
+
+    assert not (tmp_path / "export.json").exists()
+    assert list(tmp_path.glob("*.reserve")) == []
+    assert any(
+        "Could not export messages" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
+
+
+def test_save_message_reconciles_active_identity_if_replace_is_interrupted(tmp_path):
+    """Ctrl-C after os.replace commits still updates the active conversation identity."""
+    name = "chat__January_01_2025_12-00-00.json"
+    active = tmp_path / name
+    active.write_text("[]", encoding="utf-8")
+    interpreter = OpenInterpreter(conversation_history=True, offline=True)
+    interpreter.conversation_history_path = str(tmp_path)
+    interpreter.conversation_filename = name
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "saved"}]
+    old_stat = active.stat()
+    old_identity = (old_stat.st_dev, old_stat.st_ino)
+    real_replace = magic_commands.os.replace
+
+    def replace_then_interrupt(source, destination):
+        real_replace(source, destination)
+        raise KeyboardInterrupt
+
+    with mock.patch.object(
+        magic_commands.os, "replace", side_effect=replace_then_interrupt
+    ):
+        with pytest.raises(KeyboardInterrupt):
+            magic_commands.handle_save_message(interpreter, str(active))
+
+    new_stat = active.stat()
+    new_identity = (new_stat.st_dev, new_stat.st_ino)
+    assert new_identity != old_identity
+    assert interpreter._conversation_file_identity == new_identity
+    assert json.loads(active.read_text(encoding="utf-8")) == interpreter.messages
+    assert list(tmp_path.glob("*.reserve")) == []
+    assert list(tmp_path.glob(".tmp-*")) == []
+
+
+def test_save_message_preserves_acl_of_replaced_target(tmp_path):
+    """An atomic export copies ACL grants from the existing target inode."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "saved"}]
+    path = tmp_path / "export.json"
+    path.write_text("old", encoding="utf-8")
+    calls = []
+
+    def fake_setxattr(target, name, value, *args, **kwargs):
+        calls.append((str(target), name, value))
+
+    with mock.patch.object(
+        magic_commands.os,
+        "listxattr",
+        return_value=["system.posix_acl_access", "user.other"],
+        create=True,
+    ), mock.patch.object(
+        magic_commands.os,
+        "getxattr",
+        side_effect=lambda target, name, **_kwargs: b"acl-bytes"
+        if name == "system.posix_acl_access"
+        else b"user",
+        create=True,
+    ), mock.patch.object(
+        magic_commands.os,
+        "setxattr",
+        side_effect=fake_setxattr,
+        create=True,
+    ):
+        magic_commands.handle_save_message(interpreter, str(path))
+
+    assert calls
+    assert calls[-1][0] != str(path)
+    assert calls[-1][0].startswith(str(path.parent / ".tmp-"))
+    assert calls[-1][1:] == ("system.posix_acl_access", b"acl-bytes")
+    assert json.loads(path.read_text(encoding="utf-8")) == interpreter.messages
+
+
+def test_save_message_refuses_target_whose_acl_cannot_be_preserved(tmp_path):
+    """If named grants cannot be copied, export leaves the target untouched."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    path = tmp_path / "export.json"
+    path.write_text("old", encoding="utf-8")
+
+    with mock.patch.object(
+        magic_commands.os,
+        "listxattr",
+        return_value=["system.posix_acl_access"],
+        create=True,
+    ), mock.patch.object(
+        magic_commands.os,
+        "getxattr",
+        return_value=b"acl-bytes",
+        create=True,
+    ), mock.patch.object(
+        magic_commands.os,
+        "setxattr",
+        side_effect=PermissionError("cannot set ACL"),
+        create=True,
+    ):
+        magic_commands.handle_save_message(interpreter, str(path))
+
+    assert path.read_text(encoding="utf-8") == "old"
+    assert list(tmp_path.glob("*.reserve")) == []
+    assert list(tmp_path.glob(".tmp-*")) == []
+    assert any(
+        "ACL" in call.args[0] and "not overwriting" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
+
+
+@pytest.mark.parametrize("mode", ["owned", "plain", "no-content"])
+def test_save_message_uses_available_reservation_release_fallback(tmp_path, mode):
+    """Export release falls back between owned-content, plain, and empty reservation protocols."""
+    released = []
+    reservation = str(tmp_path / "fake.reserve")
+    interpreter = SimpleNamespace(
+        messages=[{"role": "user", "type": "message", "content": "saved"}],
+        display_message=mock.Mock(),
+        _reservation_file_content=lambda _path: None if mode == "no-content" else "owner",
+        _reserve_conversation_path=lambda _path: reservation,
+        _release_conversation_reservation=lambda path: released.append(("plain", path)),
+    )
+    if mode != "plain":
+        interpreter._release_owned_conversation_reservation = (
+            lambda path, content: released.append(("owned", path, content))
+        )
+
+    magic_commands.handle_save_message(interpreter, str(tmp_path / "export.json"))
+
+    if mode == "owned":
+        assert released == [("owned", reservation, "owner")]
+    else:
+        assert released == [("plain", reservation)]
+
+
+def test_save_message_closes_temp_fd_when_fdopen_fails(tmp_path):
+    """A failure to wrap the temp fd still closes it and removes the file."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.messages = [{"role": "user", "content": "x"}]
+    path = tmp_path / "out.json"
+    fd_holder = {}
+
+    def fail_fdopen(fd, *args, **kwargs):
+        fd_holder["fd"] = fd
+        raise RuntimeError("fdopen failed")
+
+    with mock.patch.object(magic_commands.os, "fdopen", side_effect=fail_fdopen):
+        with pytest.raises(RuntimeError, match="fdopen failed"):
+            magic_commands.handle_save_message(interpreter, str(path))
+
+    assert list(tmp_path.glob(".tmp-*")) == []
+    with pytest.raises(OSError):
+        os.fstat(fd_holder["fd"])
+
+
+def test_save_message_removes_inherited_acl_from_staged_export(tmp_path):
+    """Replacing a target without ACLs must not publish inherited temp ACLs."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    path = tmp_path / "export.json"
+    path.write_text("old", encoding="utf-8")
+    removed = []
+
+    def list_acl_names(target, **kwargs):
+        if os.path.basename(str(target)).startswith(".tmp-"):
+            return ["system.posix_acl_access"]
+        return []
+
+    def remove_acl(target, name, **kwargs):
+        removed.append((str(target), name))
+        return None
+
+    with mock.patch.object(
+        magic_commands.os, "listxattr", side_effect=list_acl_names, create=True
+    ), mock.patch.object(
+        magic_commands.os, "removexattr", side_effect=remove_acl, create=True
+    ):
+        magic_commands.handle_save_message(interpreter, str(path))
+
+    assert json.loads(path.read_text(encoding="utf-8")) == interpreter.messages
+    assert len(removed) == 1
+    assert removed[0][1] == "system.posix_acl_access"
+    assert os.path.basename(removed[0][0]).startswith(".tmp-")
+    assert list(tmp_path.glob("*.reserve")) == []
+
+
+def test_save_message_refuses_acl_transfer_across_different_ownership(tmp_path):
+    """An ACL tied to another owner is not copied onto the staged inode."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    path = tmp_path / "export.json"
+    path.write_text("old", encoding="utf-8")
+    real_stat = os.stat
+
+    def changed_temp_owner(target, *args, **kwargs):
+        info = real_stat(target, *args, **kwargs)
+        if os.path.basename(str(target)).startswith(".tmp-"):
+            return SimpleNamespace(
+                st_mode=info.st_mode,
+                st_uid=getattr(info, "st_uid", 0) + 1,
+                st_gid=getattr(info, "st_gid", 0),
+                st_dev=info.st_dev,
+                st_ino=info.st_ino,
+            )
+        return info
+
+    with mock.patch.object(
+        magic_commands.os,
+        "listxattr",
+        return_value=["system.posix_acl_access"],
+        create=True,
+    ), mock.patch.object(
+        magic_commands.os, "getxattr", return_value=b"acl", create=True
+    ), mock.patch.object(
+        magic_commands.os, "stat", side_effect=changed_temp_owner
+    ), mock.patch.object(
+        magic_commands.os, "setxattr", create=True
+    ) as setxattr:
+        magic_commands.handle_save_message(interpreter, str(path))
+
+    assert path.read_text(encoding="utf-8") == "old"
+    setxattr.assert_not_called()
+    assert list(tmp_path.glob(".tmp-*")) == []
+    assert list(tmp_path.glob("*.reserve")) == []
+    assert any(
+        "ownership" in call.args[0] and "not overwriting" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
+
+
+def test_save_message_refuses_fifo_export_target(tmp_path):
+    """A FIFO target is rejected without opening or replacing it."""
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("FIFOs unavailable on this platform")
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    path = tmp_path / "pipe.json"
+    try:
+        os.mkfifo(path)
+    except (AttributeError, NotImplementedError) as exc:
+        pytest.skip(f"FIFO creation unavailable on this platform: {exc}")
+    except OSError as exc:
+        if exc.errno not in {
+            errno.EPERM,
+            errno.ENOSYS,
+            getattr(errno, "EOPNOTSUPP", errno.ENOSYS),
+        }:
+            raise
+        pytest.skip(f"FIFO creation unsupported by this filesystem: {exc}")
+
+    magic_commands.handle_save_message(interpreter, str(path))
+
+    assert stat.S_ISFIFO(os.stat(path).st_mode)
+    assert list(tmp_path.glob(".tmp-*")) == []
+    assert list(tmp_path.glob("*.reserve")) == []
+    assert any(
+        "not a regular file" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
+
+
+def test_save_message_rejects_symlink_target_with_missing_traversal(tmp_path):
+    """A symlink whose target walks through a missing component is not followed."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    alias = tmp_path / "alias.json"
+    target = tmp_path / "target.json"
+    link_target = os.path.join("missing", "..", "target.json")
+    try:
+        alias.symlink_to(link_target)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"symlinks unavailable on this platform: {exc}")
+    resolved_parent = os.path.dirname(
+        os.path.join(str(tmp_path), link_target)
+    )
+    try:
+        os.stat(resolved_parent)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        pytest.skip(f"native symlink-target traversal unavailable: {exc}")
+    else:
+        pytest.skip(
+            "platform resolves .. before traversing the missing symlink target"
+        )
+
+    magic_commands.handle_save_message(interpreter, str(alias))
+
+    assert alias.is_symlink()
+    assert not target.exists()
+    assert list(tmp_path.glob(".tmp-*")) == []
+    assert list(tmp_path.glob("*.reserve")) == []
+    assert any(
+        "Could not export messages" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
+
+
+def test_save_message_retries_transient_reservation_release_failure(tmp_path):
+    """A transient ownership-checked release failure is retried after publishing."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    path = tmp_path / "export.json"
+    real_release = interpreter._release_owned_conversation_reservation
+    calls = []
+
+    def release_after_retry(reservation, content):
+        calls.append((reservation, content))
+        if len(calls) == 1:
+            return False
+        return real_release(reservation, content)
+
+    with mock.patch.object(
+        interpreter,
+        "_release_owned_conversation_reservation",
+        side_effect=release_after_retry,
+    ):
+        magic_commands.handle_save_message(interpreter, str(path))
+
+    assert len(calls) == 2
+    assert json.loads(path.read_text(encoding="utf-8")) == interpreter.messages
+    assert list(tmp_path.glob("*.reserve")) == []
+    assert not any(
+        "cleanup is unresolved" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
+
+
+def test_save_message_reports_unresolved_reservation_cleanup(tmp_path):
+    """Repeated release failure still publishes but reports the retained sentinel."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    path = tmp_path / "export.json"
+    retained = []
+    real_release = interpreter._release_owned_conversation_reservation
+
+    def never_confirm(reservation, content):
+        retained.append((reservation, content))
+        return False
+
+    try:
+        with mock.patch.object(
+            interpreter,
+            "_release_owned_conversation_reservation",
+            side_effect=never_confirm,
+        ):
+            magic_commands.handle_save_message(interpreter, str(path))
+
+        assert json.loads(path.read_text(encoding="utf-8")) == interpreter.messages
+        assert len(retained) == 2
+        assert os.path.exists(retained[0][0])
+        assert any(
+            "cleanup is unresolved" in call.args[0]
+            for call in interpreter.display_message.call_args_list
+        )
+    finally:
+        for reservation, content in retained:
+            real_release(reservation, content)
+
+
+def test_save_message_preserves_destination_security_descriptor(tmp_path):
+    """Replacing an export consults the destination's OS security descriptor."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    path = tmp_path / "export.json"
+    path.write_text("old", encoding="utf-8")
+
+    with mock.patch.object(
+        magic_commands, "_copy_windows_export_dacl"
+    ) as copy_descriptor:
+        magic_commands.handle_save_message(interpreter, str(path))
+
+    assert copy_descriptor.call_count == 1
+    source, temp = copy_descriptor.call_args.args
+    assert source == str(path)
+    assert os.path.basename(temp).startswith(".tmp-")
+    assert json.loads(path.read_text(encoding="utf-8")) == interpreter.messages
+
+
+def test_export_acl_names_handles_platform_xattr_variants(monkeypatch):
+    """ACL discovery returns no entries when the platform lacks xattr APIs."""
+    monkeypatch.setattr(magic_commands.os, "listxattr", None, raising=False)
+    assert magic_commands._export_acl_names("x") == []
+
+
+def test_export_acl_names_falls_back_when_follow_symlinks_is_unsupported(monkeypatch):
+    """Legacy xattr APIs that reject follow_symlinks still report ACL names."""
+    calls = []
+
+    def listxattr(path, *args, **kwargs):
+        calls.append((path, args, kwargs))
+        if kwargs:
+            raise TypeError("follow_symlinks unsupported")
+        return ["system.posix_acl_access", "user.preview", "trusted.ACL"]
+
+    monkeypatch.setattr(magic_commands.os, "listxattr", listxattr, raising=False)
+    assert magic_commands._export_acl_names("x") == [
+        "system.posix_acl_access",
+        "trusted.ACL",
+    ]
+    assert calls[0][2] == {"follow_symlinks": False}
+    assert calls[1][1:] == ((), {})
+
+
+@pytest.mark.parametrize("error_number", [magic_commands.errno.EINVAL, magic_commands.errno.ENODATA, magic_commands.errno.ENOTSUP])
+def test_export_acl_names_ignores_unsupported_attribute_errors(monkeypatch, error_number):
+    """Unsupported-filesystem xattr errors mean there are no ACL names."""
+    def listxattr(path, **kwargs):
+        raise OSError(error_number, "unsupported")
+
+    monkeypatch.setattr(magic_commands.os, "listxattr", listxattr, raising=False)
+    assert magic_commands._export_acl_names("x") == []
+
+
+def test_export_acl_names_propagates_other_errors(monkeypatch):
+    """Unexpected xattr failures are not mistaken for an ACL-free target."""
+    def listxattr(path, **kwargs):
+        raise OSError(magic_commands.errno.EACCES, "denied")
+
+    monkeypatch.setattr(magic_commands.os, "listxattr", listxattr, raising=False)
+    with pytest.raises(OSError):
+        magic_commands._export_acl_names("x")
+
+
+def test_remove_export_acl_supports_legacy_removexattr(monkeypatch):
+    """Removing an ACL retries the positional API when kwargs are unsupported."""
+    calls = []
+
+    def removexattr(path, name, **kwargs):
+        calls.append((path, name, kwargs))
+        if kwargs:
+            raise TypeError("follow_symlinks unsupported")
+
+    monkeypatch.setattr(
+        magic_commands.os,
+        "listxattr",
+        lambda *a, **k: ["system.posix_acl_access"],
+        raising=False,
+    )
+    monkeypatch.setattr(magic_commands.os, "removexattr", removexattr, raising=False)
+    magic_commands._remove_export_acl("staged")
+    assert calls == [
+        ("staged", "system.posix_acl_access", {"follow_symlinks": False}),
+        ("staged", "system.posix_acl_access", {}),
+    ]
+
+
+def test_remove_export_acl_skips_missing_attributes_and_propagates_denials(monkeypatch):
+    """Missing ACL attributes are harmless; permission failures stop publication."""
+    monkeypatch.setattr(
+        magic_commands.os,
+        "listxattr",
+        lambda *a, **k: ["system.posix_acl_access", "system.posix_acl_default"],
+        raising=False,
+    )
+    errors = iter([OSError(magic_commands.errno.ENODATA, "gone")])
+
+    def removexattr(path, name, **kwargs):
+        error = next(errors, OSError(magic_commands.errno.EPERM, "denied"))
+        raise error
+
+    monkeypatch.setattr(magic_commands.os, "removexattr", removexattr, raising=False)
+    with pytest.raises(OSError) as exc_info:
+        magic_commands._remove_export_acl("staged")
+    assert exc_info.value.errno == magic_commands.errno.EPERM
+
+
+def test_copy_export_acl_supports_legacy_get_and_set_xattr(monkeypatch):
+    """ACL copying retries positional xattr calls on older Python versions."""
+    existing = SimpleNamespace(st_uid=1, st_gid=2)
+    staged = SimpleNamespace(st_uid=1, st_gid=2)
+    stats = { "existing": existing, "staged": staged }
+    real_stat = os.stat
+
+    def stat(path, *args, **kwargs):
+        if path in stats:
+            return stats[path]
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(magic_commands, "_export_acl_names", lambda path: ["system.posix_acl_access"])
+    monkeypatch.setattr(magic_commands.os, "stat", stat)
+    get_calls, set_calls = [], []
+
+    def getxattr(path, name, **kwargs):
+        get_calls.append((path, name, kwargs))
+        if kwargs:
+            raise TypeError("follow_symlinks unsupported")
+        return b"acl"
+
+    def setxattr(path, name, value, **kwargs):
+        set_calls.append((path, name, value, kwargs))
+        if kwargs:
+            raise TypeError("follow_symlinks unsupported")
+
+    monkeypatch.setattr(magic_commands.os, "getxattr", getxattr, raising=False)
+    monkeypatch.setattr(magic_commands.os, "setxattr", setxattr, raising=False)
+    magic_commands._copy_export_acl("existing", "staged")
+    assert get_calls[-1] == ("existing", "system.posix_acl_access", {})
+    assert set_calls[-1] == ("staged", "system.posix_acl_access", b"acl", {})
+
+
+def test_copy_export_acl_ignores_missing_and_propagates_other_xattr_errors(monkeypatch):
+    """A vanished ACL is skipped, while access failures abort publication."""
+    stats = { "existing": SimpleNamespace(st_uid=1, st_gid=2), "staged": SimpleNamespace(st_uid=1, st_gid=2) }
+    real_stat = os.stat
+
+    def stat(path, *args, **kwargs):
+        if path in stats:
+            return stats[path]
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(magic_commands, "_export_acl_names", lambda path: ["system.posix_acl_access", "system.posix_acl_default"])
+    monkeypatch.setattr(magic_commands.os, "stat", stat)
+    monkeypatch.setattr(magic_commands.os, "getxattr", lambda path, name, **kwargs: b"acl", raising=False)
+    seen = []
+
+    def setxattr(path, name, value, **kwargs):
+        seen.append(path)
+        if len(seen) == 1:
+            raise OSError(magic_commands.errno.ENODATA, "gone")
+        raise OSError(magic_commands.errno.EACCES, "denied")
+
+    monkeypatch.setattr(magic_commands.os, "setxattr", setxattr, raising=False)
+    with pytest.raises(OSError) as exc_info:
+        magic_commands._copy_export_acl("existing", "staged")
+    assert exc_info.value.errno == magic_commands.errno.EACCES
+
+
+@pytest.mark.parametrize("protected", [True, False])
+def test_copy_windows_export_dacl_transfers_control_state(monkeypatch, protected):
+    """Windows export replacement copies the destination DACL and protection bit."""
+    import ctypes
+
+    advapi32 = mock.MagicMock()
+    kernel32 = mock.MagicMock()
+    advapi32.GetNamedSecurityInfoW.return_value = 0
+    advapi32.SetNamedSecurityInfoW.return_value = 0
+
+    def control(descriptor, control_ref, revision_ref):
+        control_ref._obj.value = 0x1000 if protected else 0
+        return 1
+
+    advapi32.GetSecurityDescriptorControl.side_effect = control
+    monkeypatch.setattr(magic_commands.os, "name", "nt")
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *args, **kwargs: advapi32 if "advapi" in args[0] else kernel32, raising=False)
+    monkeypatch.setattr(ctypes, "WinError", lambda code: OSError(str(code)), raising=False)
+    magic_commands._copy_windows_export_dacl("existing", "staged")
+    assert advapi32.GetNamedSecurityInfoW.call_args.args[0] == "existing"
+    assert advapi32.SetNamedSecurityInfoW.call_args.args[0] == "staged"
+    security_info = advapi32.SetNamedSecurityInfoW.call_args.args[2]
+    assert security_info == (4 | (0x80000000 if protected else 0x20000000))
+    kernel32.LocalFree.assert_called_once()
+
+
+@pytest.mark.parametrize("failure_stage", ["lookup", "control", "publish"])
+def test_copy_windows_export_dacl_reports_win32_failures(monkeypatch, failure_stage):
+    """Failed Win32 DACL calls abort before publishing and always free descriptors."""
+    import ctypes
+
+    advapi32 = mock.MagicMock()
+    kernel32 = mock.MagicMock()
+    advapi32.GetNamedSecurityInfoW.return_value = 5 if failure_stage == "lookup" else 0
+    advapi32.GetSecurityDescriptorControl.return_value = 0 if failure_stage == "control" else 1
+    advapi32.SetNamedSecurityInfoW.return_value = 5 if failure_stage == "publish" else 0
+    monkeypatch.setattr(magic_commands.os, "name", "nt")
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *args, **kwargs: advapi32 if "advapi" in args[0] else kernel32, raising=False)
+    monkeypatch.setattr(ctypes, "WinError", lambda code: OSError(f"win32 {code}"), raising=False)
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: 123, raising=False)
+    with pytest.raises(OSError):
+        magic_commands._copy_windows_export_dacl("existing", "staged")
+    if failure_stage == "lookup":
+        kernel32.LocalFree.assert_not_called()
+    else:
+        kernel32.LocalFree.assert_called_once()
+
+
+def test_handle_auto_run_unknown_and_disable(capsys):
+    """%auto_run reports unknown arguments and disables an already-enabled flag."""
+    interpreter = _interpreter(auto_run=True)
+    magic_commands.handle_auto_run(interpreter, "false")
+    assert interpreter.auto_run is False
+    assert any(
+        "Exited auto_run" in str(call.args[0])
+        for call in interpreter.display_message.call_args_list
+    )
+    magic_commands.handle_auto_run(interpreter, "maybe")
+    assert interpreter.auto_run is False
+    assert any(
+        "Unknown argument to auto_run" in str(call.args[0])
+        for call in interpreter.display_message.call_args_list
+    )
+
+
+def test_handle_debug_unknown_argument_reports_help(capsys):
+    """%debug rejects unknown arguments without changing debug state."""
+    interpreter = _interpreter(debug=False)
+    magic_commands.handle_debug(interpreter, "maybe")
+    assert interpreter.debug is False
+    assert "Unknown argument to debug command" in str(
+        interpreter.display_message.call_args.args[0]
+    )
+
+
+def test_export_acl_helpers_skip_when_platform_primitives_are_missing(monkeypatch):
+    """ACL helpers are no-ops where xattr primitives are unavailable."""
+    monkeypatch.setattr(magic_commands, "os", SimpleNamespace())
+    magic_commands._remove_export_acl("staged")
+
+    monkeypatch.setattr(magic_commands, "_export_acl_names", lambda path: [])
+    magic_commands._copy_export_acl("existing", "staged")
+
+
+def test_copy_macos_export_acl_transfers_native_acl(monkeypatch):
+    """macOS native extended ACLs are read and written through libc."""
+    import ctypes
+
+    calls = []
+    cdll_calls = []
+    libc = mock.MagicMock()
+    libc.acl_get_file.return_value = 123
+    libc.acl_set_file.return_value = 0
+    libc.acl_free.return_value = 0
+
+    def set_acl(path, acl_type, acl):
+        calls.append(("set", path, acl_type, acl))
+        return 0
+
+    def load_libc(*args, **kwargs):
+        cdll_calls.append((args, kwargs))
+        return libc
+
+    libc.acl_set_file.side_effect = set_acl
+    monkeypatch.setattr(magic_commands.sys, "platform", "darwin")
+    monkeypatch.setattr(ctypes, "CDLL", load_libc)
+    monkeypatch.setattr(
+        magic_commands.os,
+        "stat",
+        lambda path: SimpleNamespace(st_uid=1, st_gid=2),
+    )
+    magic_commands._copy_macos_export_acl("existing", "staged")
+    assert calls == [("set", b"staged", 0x100, 123)]
+    assert cdll_calls == [((None,), {"use_errno": True})]
+    libc.acl_free.assert_called_once_with(123)
+
+
+def test_copy_macos_export_acl_treats_empty_acl_as_noop(monkeypatch):
+    """A missing native ACL is ignored even when libc leaves errno cleared."""
+    import ctypes
+
+    libc = mock.MagicMock()
+    libc.acl_get_file.return_value = None
+    monkeypatch.setattr(magic_commands.sys, "platform", "darwin")
+    monkeypatch.setattr(ctypes, "CDLL", lambda *args, **kwargs: libc)
+    monkeypatch.setattr(ctypes, "set_errno", lambda value: None)
+    monkeypatch.setattr(ctypes, "get_errno", lambda: 0)
+    libc.acl_delete_file_np.return_value = 0
+
+    def reject_stat(_path):
+        raise AssertionError("an absent ACL has no ownership to compare")
+
+    monkeypatch.setattr(magic_commands.os, "stat", reject_stat)
+    magic_commands._copy_macos_export_acl("existing", "staged")
+    libc.acl_delete_file_np.assert_called_once_with(b"staged", 0x100)
+    libc.acl_set_file.assert_not_called()
+    libc.acl_free.assert_not_called()
+
+
+def test_macos_export_acl_snapshot_serializes_native_acl(monkeypatch):
+    """The macOS security snapshot compares native ACL text across copies."""
+    import ctypes
+
+    libc = mock.MagicMock()
+    libc.acl_get_file.return_value = 123
+    libc.acl_free.return_value = 0
+
+    def serialize(_acl, length_ref):
+        length_ref._obj.value = 9
+        return 456
+
+    libc.acl_to_text.side_effect = serialize
+    monkeypatch.setattr(magic_commands.sys, "platform", "darwin")
+    monkeypatch.setattr(ctypes, "CDLL", lambda *args, **kwargs: libc)
+    monkeypatch.setattr(ctypes, "set_errno", lambda value: None)
+    monkeypatch.setattr(ctypes, "get_errno", lambda: 0)
+    monkeypatch.setattr(
+        ctypes, "string_at", lambda ptr, length=None: b"user:alice" if length else b"all"
+    )
+
+    assert magic_commands._macos_export_acl_snapshot("existing") == b"user:alice"
+    assert libc.acl_get_file.call_args.args == (b"existing", 0x100)
+    assert libc.acl_free.call_args_list[0].args == (456,)
+    assert libc.acl_free.call_args_list[1].args == (123,)
+
+
+def test_macos_export_acl_snapshot_ignores_absent_acl(monkeypatch):
+    """A platform reporting no native ACL serializes as an empty snapshot."""
+    import ctypes
+
+    libc = mock.MagicMock()
+    libc.acl_get_file.return_value = None
+    monkeypatch.setattr(magic_commands.sys, "platform", "darwin")
+    monkeypatch.setattr(ctypes, "CDLL", lambda *args, **kwargs: libc)
+    monkeypatch.setattr(ctypes, "set_errno", lambda value: None)
+    monkeypatch.setattr(ctypes, "get_errno", lambda: magic_commands.errno.ENODATA)
+
+    assert magic_commands._macos_export_acl_snapshot("existing") == b""
+    libc.acl_free.assert_not_called()
+
+
+def test_macos_export_acl_snapshot_reports_serialization_errors(monkeypatch):
+    """Unexpected native ACL errors fail instead of comparing empty snapshots."""
+    import ctypes
+
+    libc = mock.MagicMock()
+    libc.acl_get_file.return_value = None
+    monkeypatch.setattr(magic_commands.sys, "platform", "darwin")
+    monkeypatch.setattr(ctypes, "CDLL", lambda *args, **kwargs: libc)
+    monkeypatch.setattr(ctypes, "set_errno", lambda value: None)
+    monkeypatch.setattr(ctypes, "get_errno", lambda: magic_commands.errno.EACCES)
+    with pytest.raises(OSError):
+        magic_commands._macos_export_acl_snapshot("existing")
+
+    libc.acl_get_file.return_value = 123
+    libc.acl_to_text.return_value = None
+    monkeypatch.setattr(ctypes, "get_errno", lambda: 0)
+    with pytest.raises(OSError):
+        magic_commands._macos_export_acl_snapshot("existing")
+
+
+def test_windows_export_dacl_snapshot_serializes_sddl(monkeypatch):
+    """The Windows security snapshot captures the DACL as SDDL."""
+    import ctypes
+
+    advapi32 = mock.MagicMock()
+    kernel32 = mock.MagicMock()
+    advapi32.GetNamedSecurityInfoW.return_value = 0
+    kernel32.LocalFree.return_value = 0
+
+    def convert(_descriptor, revision, info, sddl_ref, _length_ref):
+        sddl_ref._obj.value = "D:(A;;FA;;;SY)"
+        return 1
+
+    advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW.side_effect = convert
+    monkeypatch.setattr(magic_commands.os, "name", "nt")
+    monkeypatch.setattr(
+        ctypes,
+        "WinDLL",
+        lambda *args, **kwargs: advapi32 if "advapi" in args[0] else kernel32,
+        raising=False,
+    )
+
+    assert magic_commands._windows_export_dacl_snapshot("existing") == "D:(A;;FA;;;SY)"
+    assert kernel32.LocalFree.call_count == 2
+
+
+def test_windows_export_dacl_snapshot_reports_win32_failures(monkeypatch):
+    """Win32 failures while reading the DACL raise and still free descriptors."""
+    import ctypes
+
+    advapi32 = mock.MagicMock()
+    kernel32 = mock.MagicMock()
+    advapi32.GetNamedSecurityInfoW.return_value = 5
+    monkeypatch.setattr(magic_commands.os, "name", "nt")
+    monkeypatch.setattr(
+        ctypes,
+        "WinDLL",
+        lambda *args, **kwargs: advapi32 if "advapi" in args[0] else kernel32,
+        raising=False,
+    )
+    monkeypatch.setattr(ctypes, "WinError", lambda code: OSError(f"win32 {code}"), raising=False)
+    with pytest.raises(OSError):
+        magic_commands._windows_export_dacl_snapshot("existing")
+    kernel32.LocalFree.assert_not_called()
+
+    advapi32.GetNamedSecurityInfoW.return_value = 0
+    advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW.return_value = 0
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: 123, raising=False)
+    with pytest.raises(OSError):
+        magic_commands._windows_export_dacl_snapshot("existing")
+    kernel32.LocalFree.assert_called_once()
+
+
+def test_save_message_refuses_native_macos_acl_transfer_failure(tmp_path):
+    """A native ACL failure stops publication instead of dropping grants."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    path = tmp_path / "export.json"
+    path.write_text("old", encoding="utf-8")
+
+    with mock.patch.object(
+        magic_commands,
+        "_copy_macos_export_acl",
+        side_effect=PermissionError("native ACL denied"),
+    ), mock.patch.object(magic_commands.os, "replace") as replace:
+        magic_commands.handle_save_message(interpreter, str(path))
+
+    assert path.read_text(encoding="utf-8") == "old"
+    replace.assert_not_called()
+    assert list(tmp_path.glob(".tmp-*")) == []
+    assert list(tmp_path.glob("*.reserve")) == []
+    assert any(
+        "ACL" in call.args[0] and "not overwriting" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
+
+
+def test_save_message_follows_chain_of_leaf_symlinks(tmp_path):
+    """Export follows a chain of leaf symlinks and keeps every alias intact."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    target = tmp_path / "target.json"
+    target.write_text("old", encoding="utf-8")
+    middle = tmp_path / "middle.json"
+    alias = tmp_path / "alias.json"
+    try:
+        middle.symlink_to(target)
+        alias.symlink_to(middle)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"symlinks unavailable on this platform: {exc}")
+
+    magic_commands.handle_save_message(interpreter, str(alias))
+
+    assert alias.is_symlink()
+    assert middle.is_symlink()
+    assert json.loads(target.read_text(encoding="utf-8")) == interpreter.messages
+    assert list(tmp_path.glob(".tmp-*")) == []
+    assert list(tmp_path.glob("*.reserve")) == []
+
+
+def test_save_message_retries_interrupted_reservation_release_once(tmp_path):
+    """Ctrl-C during owned cleanup retries with the same token before propagating."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    path = tmp_path / "export.json"
+    real_release = interpreter._release_owned_conversation_reservation
+    calls = []
+
+    def interrupt_once(reservation, content):
+        calls.append((reservation, content))
+        if len(calls) == 1:
+            raise KeyboardInterrupt
+        return real_release(reservation, content)
+
+    with mock.patch.object(
+        interpreter,
+        "_release_owned_conversation_reservation",
+        side_effect=interrupt_once,
+    ):
+        with pytest.raises(KeyboardInterrupt):
+            magic_commands.handle_save_message(interpreter, str(path))
+
+    assert len(calls) == 2
+    assert json.loads(path.read_text(encoding="utf-8")) == interpreter.messages
+    assert list(tmp_path.glob("*.reserve")) == []
+
+
+def test_save_message_adopts_export_identity_through_case_insensitive_alias(tmp_path):
+    """An export spelled differently adopts when the active name resolves its new inode."""
+    name = "Chat__January_01_2025_12-00-00.json"
+    active = tmp_path / name
+    active.write_text("[]", encoding="utf-8")
+    interpreter = OpenInterpreter(conversation_history=True, offline=True)
+    interpreter.conversation_history_path = str(tmp_path)
+    interpreter.conversation_filename = name
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "saved"}]
+    old_identity = interpreter._conversation_file_identity
+
+    with mock.patch(
+        "interpreter.core.core.same_filesystem_path", return_value=False
+    ):
+        magic_commands.handle_save_message(interpreter, str(active))
+
+    assert interpreter._conversation_file_identity != old_identity
+    assert interpreter._conversation_file_identity == (
+        active.stat().st_dev,
+        active.stat().st_ino,
+    )
+
+
+def test_save_message_does_not_adopt_alias_hardlink_of_old_inode(tmp_path):
+    """Replacing a hard-link alias leaves the active path on its old identity."""
+    name = "Chat__January_01_2025_12-00-00.json"
+    active = tmp_path / name
+    active.write_text("[]", encoding="utf-8")
+    alias = tmp_path / "chat-alias.json"
+    try:
+        os.link(active, alias)
+    except OSError as exc:
+        pytest.skip(f"hard links unavailable on this filesystem: {exc}")
+    interpreter = OpenInterpreter(conversation_history=True, offline=True)
+    interpreter.conversation_history_path = str(tmp_path)
+    interpreter.conversation_filename = name
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "saved"}]
+    old_identity = interpreter._conversation_file_identity
+
+    with mock.patch(
+        "interpreter.core.core.same_filesystem_path", return_value=False
+    ):
+        magic_commands.handle_save_message(interpreter, str(alias))
+
+    assert interpreter._conversation_file_identity == old_identity
+    assert active.stat().st_ino == old_identity[1]
+
+
+def test_copy_macos_export_acl_rejects_ownership_mismatch(monkeypatch):
+    """Transferring a native ACL between different owners is refused."""
+    import ctypes
+
+    libc = mock.MagicMock()
+    libc.acl_get_file.return_value = 123
+    monkeypatch.setattr(magic_commands.sys, "platform", "darwin")
+    monkeypatch.setattr(ctypes, "CDLL", lambda *args, **kwargs: libc)
+    monkeypatch.setattr(
+        magic_commands.os,
+        "stat",
+        lambda path: SimpleNamespace(st_uid=1 if path == "existing" else 2, st_gid=2),
+    )
+    with pytest.raises(OSError, match="different file ownership"):
+        magic_commands._copy_macos_export_acl("existing", "staged")
+
+
+def test_save_message_refuses_destination_changed_during_export(tmp_path):
+    """An indeterminate destination stat prevents overwriting a changed target."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    path = tmp_path / "export.json"
+    path.write_text("old", encoding="utf-8")
+    real_stat = magic_commands.os.stat
+    calls = []
+
+    def unstable_stat(target, *args, **kwargs):
+        if os.path.abspath(target) == os.path.abspath(str(path)):
+            calls.append(target)
+            if len(calls) > 1:
+                raise OSError("destination became inaccessible")
+        return real_stat(target, *args, **kwargs)
+
+    with mock.patch.object(magic_commands.os, "stat", side_effect=unstable_stat):
+        magic_commands.handle_save_message(interpreter, str(path))
+
+    assert path.read_text(encoding="utf-8") == "old"
+    assert any(
+        "changed during export" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
+
+
+def test_save_message_retries_release_errors_and_warns_unresolved(tmp_path):
+    """OSError during owned release is retried once, then reported unresolved."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    path = tmp_path / "export.json"
+    attempts = []
+
+    def failing_release(reservation, content):
+        attempts.append(reservation)
+        raise OSError("release blocked")
+
+    with mock.patch.object(
+        interpreter,
+        "_release_owned_conversation_reservation",
+        side_effect=failing_release,
+    ):
+        magic_commands.handle_save_message(interpreter, str(path))
+
+    assert len(attempts) == 2
+    assert any(
+        "cleanup is unresolved" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
+
+
+def test_save_message_reports_retry_failure_after_interrupt(tmp_path):
+    """A Ctrl-C cleanup is retried; a retry OSError still propagates the interrupt."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    path = tmp_path / "export.json"
+    attempts = []
+
+    def interrupting_release(reservation, content):
+        attempts.append(reservation)
+        if len(attempts) == 1:
+            raise KeyboardInterrupt
+        raise OSError("retry blocked")
+
+    with mock.patch.object(
+        interpreter,
+        "_release_owned_conversation_reservation",
+        side_effect=interrupting_release,
+    ):
+        with pytest.raises(KeyboardInterrupt):
+            magic_commands.handle_save_message(interpreter, str(path))
+
+    assert len(attempts) == 2
+    assert any(
+        "cleanup is unresolved" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
+
+
+def test_save_message_flush_failure_and_uncommitted_cleanup_warning(tmp_path):
+    """Deferred flush errors are reported, as is failed cleanup before publication."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+
+    def fail_flush():
+        raise RuntimeError("deferred write failed")
+
+    interpreter._flush_deferred_conversation_saves = fail_flush
+    first = tmp_path / "first.json"
+    magic_commands.handle_save_message(interpreter, str(first))
+    assert any(
+        "Could not save a deferred conversation turn" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
+
+    interpreter._flush_deferred_conversation_saves = lambda: None
+    interpreter._release_owned_conversation_reservation = lambda reservation, content: False
+    second = tmp_path / "second.json"
+    second.write_text("old", encoding="utf-8")
+    with mock.patch.object(
+        magic_commands.os, "replace", side_effect=OSError("replace failed")
+    ):
+        with pytest.raises(OSError, match="replace failed"):
+            magic_commands.handle_save_message(interpreter, str(second))
+    assert any(
+        "Export did not overwrite the target, but reservation cleanup is unresolved"
+        in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
+
+
+def test_save_message_skips_cleanup_when_no_release_hook_exists(tmp_path):
+    """A minimal interpreter with only a reservation hook still exports cleanly."""
+    reservation = str(tmp_path / "fake.reserve")
+    interpreter = SimpleNamespace(
+        messages=[{"role": "user", "type": "message", "content": "saved"}],
+        display_message=mock.Mock(),
+        _reservation_file_content=lambda _path: None,
+        _reserve_conversation_path=lambda _path: reservation,
+    )
+    magic_commands.handle_save_message(interpreter, str(tmp_path / "export.json"))
+    assert json.loads((tmp_path / "export.json").read_text(encoding="utf-8")) == (
+        interpreter.messages
+    )
+
+
+def test_save_message_reports_reservation_failure(tmp_path):
+    """A reservation OSError is reported without leaving the target overwritten."""
+    interpreter = SimpleNamespace(
+        messages=[{"role": "user", "type": "message", "content": "saved"}],
+        display_message=mock.Mock(),
+        _reserve_conversation_path=mock.Mock(side_effect=OSError("reserve failed")),
+    )
+    path = tmp_path / "export.json"
+    path.write_text("old", encoding="utf-8")
+    magic_commands.handle_save_message(interpreter, str(path))
+    assert path.read_text(encoding="utf-8") == "old"
+    assert any(
+        "Could not export messages" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
+
+
+def test_macos_acl_copy_clears_inherited_acl_and_preserves_errors(monkeypatch):
+    """macOS ACL transfer clears absent source ACLs and reports transfer failures."""
+    import ctypes
+    from types import SimpleNamespace as NS
+
+    state = {"errno": 0}
+
+    def get_acl(path, kind):
+        state["errno"] = magic_commands.errno.ENOENT
+        return None
+
+    delete_acl = mock.Mock(return_value=-1)
+    delete_acl.side_effect = lambda path, kind: (
+        state.__setitem__("errno", magic_commands.errno.ENODATA) or -1
+    )
+    libc = NS(
+        acl_get_file=get_acl,
+        acl_set_file=mock.Mock(return_value=0),
+        acl_free=mock.Mock(return_value=0),
+        acl_delete_file_np=delete_acl,
+    )
+    monkeypatch.setattr(magic_commands.sys, "platform", "darwin")
+    monkeypatch.setattr(ctypes, "CDLL", lambda *a, **k: libc)
+    monkeypatch.setattr(
+        ctypes, "set_errno", lambda value: state.__setitem__("errno", value)
+    )
+    monkeypatch.setattr(ctypes, "get_errno", lambda: state["errno"])
+    magic_commands._copy_macos_export_acl("existing", "staged")
+    assert delete_acl.call_count == 1
+
+    def denied_delete(path, kind):
+        state["errno"] = magic_commands.errno.EACCES
+        return -1
+
+    delete_acl.side_effect = denied_delete
+    with pytest.raises(OSError, match="Cannot clear inherited macOS export ACL"):
+        magic_commands._copy_macos_export_acl("existing", "staged")
+
+
+def test_macos_acl_copy_reports_unreadable_acl_and_ownership_mismatch(
+    monkeypatch, tmp_path
+):
+    """ACL copy refuses unreadable source ACLs and cross-ownership transfers."""
+    import ctypes
+    from types import SimpleNamespace as NS
+
+    existing = tmp_path / "existing"
+    staged = tmp_path / "staged"
+    existing.write_text("old", encoding="utf-8")
+    staged.write_text("new", encoding="utf-8")
+    state = {"errno": 0}
+    libc = NS(
+        acl_get_file=mock.Mock(return_value=None),
+        acl_set_file=mock.Mock(return_value=0),
+        acl_free=mock.Mock(return_value=0),
+    )
+    monkeypatch.setattr(magic_commands.sys, "platform", "darwin")
+    monkeypatch.setattr(ctypes, "CDLL", lambda *a, **k: libc)
+    monkeypatch.setattr(
+        ctypes, "set_errno", lambda value: state.__setitem__("errno", value)
+    )
+    monkeypatch.setattr(ctypes, "get_errno", lambda: state["errno"])
+
+    def unreadable(path, kind):
+        state["errno"] = magic_commands.errno.EACCES
+        return None
+
+    libc.acl_get_file = unreadable
+    with pytest.raises(OSError, match="Cannot read macOS export ACL"):
+        magic_commands._copy_macos_export_acl(str(existing), str(staged))
+
+    libc.acl_get_file = mock.Mock(return_value=object())
+    real_stat = os.stat
+
+    def mismatched_stat(path, *args, **kwargs):
+        result = real_stat(path, *args, **kwargs)
+        return NS(
+            st_mode=result.st_mode,
+            st_uid=1 if path == str(existing) else 2,
+            st_gid=result.st_gid,
+        )
+
+    monkeypatch.setattr(magic_commands.os, "stat", mismatched_stat)
+    with pytest.raises(OSError, match="different file ownership"):
+        magic_commands._copy_macos_export_acl(str(existing), str(staged))
+
+    monkeypatch.setattr(magic_commands.os, "stat", real_stat)
+
+    def failed_set(path, kind, acl):
+        state["errno"] = magic_commands.errno.EIO
+        return -1
+
+    libc.acl_set_file = failed_set
+    with pytest.raises(OSError, match="Cannot transfer macOS export ACL"):
+        magic_commands._copy_macos_export_acl(str(existing), str(staged))
+    assert libc.acl_free.call_count == 2
+
+
+def test_resolve_export_path_preserves_case_for_distinct_symlinks(tmp_path):
+    """Case-distinct symlinks on a case-sensitive Windows directory are not a loop."""
+    first = str(tmp_path / "Alias.json")
+    second = str(tmp_path / "alias.json")
+    target = str(tmp_path / "target.json")
+    links = {first: "alias.json", second: "target.json"}
+
+    def islink(path):
+        return path in links
+
+    with mock.patch.object(magic_commands.os.path, "islink", side_effect=islink), \
+         mock.patch.object(
+             magic_commands.os, "readlink", side_effect=lambda path: links[path]
+         ), \
+         mock.patch.object(
+             magic_commands.os.path, "realpath", side_effect=lambda path: path
+         ), \
+         mock.patch.object(
+             magic_commands.os.path, "normcase", side_effect=str.lower
+         ), \
+         mock.patch.object(
+             magic_commands, "require_traversable_directory", lambda _path: None
+         ):
+        assert magic_commands._resolve_export_path(first) == target
+
+
+def test_resolve_export_path_rejects_symlink_loop(tmp_path):
+    """A self-referential export symlink is rejected instead of looping forever."""
+    if not hasattr(os, "symlink"):
+        pytest.skip("symlinks unavailable")
+    link = tmp_path / "loop.json"
+    try:
+        link.symlink_to(link.name)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"symlinks unavailable: {exc}")
+    with pytest.raises(OSError, match="Too many levels"):
+        magic_commands._resolve_export_path(str(link))
+
+
+def test_copy_macos_export_acl_removal_failure_aborts_before_exposure(monkeypatch):
+    """A real native-ACL removal failure raises instead of publishing the export.
+
+    Unsupported/absent ACL errors are ignored because the platform reports no
+    removable extended ACL. Any other error propagates, so staging never reaches
+    the rename/publication step with an unexpected inherited grant.
+    """
+    import sys
+    from types import SimpleNamespace
+
+    from interpreter.terminal_interface import magic_commands
+
+    libc = SimpleNamespace()
+    libc.acl_get_file = mock.Mock(return_value=None)
+    libc.acl_set_file = mock.Mock(return_value=0)
+    libc.acl_free = mock.Mock(return_value=0)
+    libc.acl_delete_file_np = mock.Mock(return_value=-1)
+    fake_ctypes = SimpleNamespace(
+        CDLL=mock.Mock(return_value=libc),
+        c_char_p=object,
+        c_uint=object,
+        c_void_p=object,
+        c_int=object,
+        set_errno=mock.Mock(),
+        get_errno=mock.Mock(side_effect=[errno.ENOENT, 5]),
+    )
+    monkeypatch.setitem(sys.modules, "ctypes", fake_ctypes)
+    monkeypatch.setattr(magic_commands.sys, "platform", "darwin")
+    with pytest.raises(OSError, match="Cannot clear inherited macOS export ACL"):
+        magic_commands._copy_macos_export_acl("existing.json", "staged.json")
+
+
+def test_save_message_refuses_replacing_another_owners_acl_free_file(tmp_path):
+    """Replacing an ACL-free file from another owner cannot transfer ownership."""
+    if os.name == "nt":
+        pytest.skip("POSIX ownership replacement applies on Unix hosts")
+    from types import SimpleNamespace
+
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    path = tmp_path / "export.json"
+    path.write_text("old", encoding="utf-8")
+    real_stat = magic_commands.os.stat
+
+    def changed_temp_owner(target, *args, **kwargs):
+        info = real_stat(target, *args, **kwargs)
+        if os.path.basename(str(target)).startswith(".tmp-"):
+            return SimpleNamespace(
+                st_mode=info.st_mode,
+                st_uid=getattr(info, "st_uid", 0) + 1,
+                st_gid=getattr(info, "st_gid", 0),
+                st_dev=info.st_dev,
+                st_ino=info.st_ino,
+            )
+        return info
+
+    with mock.patch.object(
+        magic_commands.os, "stat", side_effect=changed_temp_owner
+    ), mock.patch.object(
+        magic_commands.os, "chown", side_effect=PermissionError("denied")
+    ):
+        magic_commands.handle_save_message(interpreter, str(path))
+    assert path.read_text(encoding="utf-8") == "old"
+    assert any(
+        "ownership" in call.args[0] and "not overwriting" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
+    assert list(tmp_path.glob(".tmp-*")) == []
+
+
+def test_save_message_prepares_staged_permissions_before_writing(tmp_path):
+    """An export permission check sees the staged temp file before transcript bytes."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    path = tmp_path / "export.json"
+    path.write_text("old", encoding="utf-8")
+    observed = []
+    original = magic_commands._preserve_staged_ownership
+
+    def observe(existing_stat, temp_path):
+        observed.append(open(temp_path, "rb").read())
+        return original(existing_stat, temp_path)
+
+    with mock.patch.object(
+        magic_commands, "_preserve_staged_ownership", side_effect=observe
+    ):
+        magic_commands.handle_save_message(interpreter, str(path))
+    assert observed == [b""]
+    assert json.loads(path.read_text(encoding="utf-8")) == interpreter.messages
+
+
+def test_copy_macos_export_acl_verifies_ignored_delete_left_no_acl(monkeypatch):
+    """Ignored ACL deletion is confirmed by reading the staged inode back."""
+    import ctypes
+
+    state = {"errno": 0}
+    libc = mock.MagicMock()
+
+    def get_acl(path, kind):
+        state["errno"] = errno.ENOENT if path == b"existing.json" else 0
+        return None if path == b"existing.json" else 123
+
+    libc.acl_get_file.side_effect = get_acl
+    libc.acl_delete_file_np.side_effect = lambda path, kind: (
+        state.__setitem__("errno", errno.ENOTSUP) or -1
+    )
+    libc.acl_free.return_value = 0
+    monkeypatch.setattr(magic_commands.sys, "platform", "darwin")
+    monkeypatch.setattr(ctypes, "CDLL", lambda *args, **kwargs: libc)
+    monkeypatch.setattr(
+        ctypes, "set_errno", lambda value: state.__setitem__("errno", value)
+    )
+    monkeypatch.setattr(ctypes, "get_errno", lambda: state["errno"])
+    with pytest.raises(OSError, match="Inherited macOS export ACL remains"):
+        magic_commands._copy_macos_export_acl("existing.json", "staged.json")
+    libc.acl_free.assert_called_once_with(123)
+
+
+def test_save_message_uses_refreshed_owner_stat_for_replacement_mode(tmp_path):
+    """Restoring ownership refreshes the stat before choosing permissions."""
+    if os.name == "nt":
+        pytest.skip("POSIX ownership applies on Unix hosts")
+    from types import SimpleNamespace
+
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    path = tmp_path / "export.json"
+    path.write_text("old", encoding="utf-8")
+    os.chmod(path, 0o660)
+    existing = os.stat(path)
+    real_stat = magic_commands.os.stat
+    state = {
+        "uid": existing.st_uid + 1,
+        "gid": existing.st_gid + 1,
+    }
+
+    def fake_chown(target, uid, gid):
+        state["uid"] = uid
+        state["gid"] = gid
+
+    def fake_stat(target, *args, **kwargs):
+        info = real_stat(target, *args, **kwargs)
+        if os.path.basename(str(target)).startswith(".tmp-"):
+            return SimpleNamespace(
+                st_mode=info.st_mode,
+                st_uid=state["uid"],
+                st_gid=state["gid"],
+                st_dev=info.st_dev,
+                st_ino=info.st_ino,
+            )
+        return info
+
+    with mock.patch.object(
+        magic_commands.os, "stat", side_effect=fake_stat
+    ), mock.patch.object(
+        magic_commands.os, "chown", side_effect=fake_chown
+    ):
+        magic_commands.handle_save_message(interpreter, str(path))
+    assert stat.S_IMODE(os.stat(path).st_mode) == 0o660
+    assert not any(
+        "not overwriting" in call.args[0] or "could not be preserved" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )

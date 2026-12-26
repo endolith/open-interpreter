@@ -1,11 +1,18 @@
 import itertools
+import threading
+import weakref
 from types import SimpleNamespace
 from unittest import mock
 
 import pytest
 
 from interpreter import OpenInterpreter
-from interpreter.core.respond import _pending_code_message, respond
+from interpreter.core.respond import (
+    ResponseWriteTracker,
+    _pending_code_message,
+    respond,
+)
+from tests.helpers import ObservingRLock
 
 
 class FakeLanguage:
@@ -548,3 +555,1737 @@ def test_alias_normalization_updates_the_code_message_not_trailing_reasoning():
 
     assert code["format"] == "python"
     assert "format" not in reasoning
+
+
+def test_respond_quota_error_exits_even_in_loop_mode():
+    """A quota error breaks respond() instead of re-entering the loop mode retry."""
+    import litellm
+
+    interpreter = _message_interpreter()
+    interpreter.loop = True
+    interpreter.messages = [
+        {"role": "assistant", "type": "message", "content": "prior reply"}
+    ]
+    calls = {"n": 0}
+
+    def run(msgs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise litellm.exceptions.RateLimitError(
+                "You exceeded your current quota", "openai", "gpt-4o"
+            )
+        return iter([{"role": "assistant", "type": "message", "content": "retry"}])
+
+    interpreter.llm.run = run
+    owner = SimpleNamespace(response_cancelled=False, response_failed=False)
+    interpreter._conversation_owner = owner
+    with mock.patch("interpreter.core.respond.display_markdown_message"):
+        list(respond(interpreter))
+
+    assert calls["n"] == 1
+    assert owner.response_cancelled is True
+    assert owner.response_failed is False
+
+
+def test_respond_budget_error_marks_owner_failed_without_cancelling_it():
+    """Budget failure flags only its own response stream as failed."""
+    import litellm
+
+    interpreter = _message_interpreter()
+    interpreter.llm.max_budget = 5
+    owner = SimpleNamespace(response_cancelled=False, response_failed=False)
+
+    def run(msgs):
+        raise litellm.exceptions.BudgetExceededError(current_cost=0, max_budget=5)
+
+    interpreter.llm.run = run
+    interpreter._conversation_owner = owner
+    list(respond(interpreter))
+
+    assert owner.response_failed is True
+    assert owner.response_cancelled is False
+
+
+def test_respond_stale_stream_does_not_execute_code_after_replacement():
+    """A stream that loses ownership while awaiting confirmation runs no code."""
+    interpreter = _code_interpreter(code="1+1")
+    owner_a = SimpleNamespace(response_cancelled=False, response_failed=False)
+    owner_b = SimpleNamespace(response_cancelled=False, response_failed=False)
+    interpreter._conversation_owner = owner_a
+    ran = []
+
+    def run(lang, code_to_run, **run_kwargs):
+        ran.append((lang, code_to_run))
+        yield {"type": "console", "format": "output", "content": "42"}
+
+    interpreter.computer.run = run
+    generator = respond(interpreter)
+    confirmation = next(generator)
+    assert confirmation["type"] == "confirmation"
+    interpreter._conversation_owner = owner_b
+    assert list(generator) == []
+    assert ran == []
+
+
+def test_respond_keyboard_interrupt_marks_only_its_own_stream_cancelled():
+    """Ctrl-C during execution cancels only the token of the interrupted stream."""
+    interpreter = _code_interpreter(code="1+1")
+    owner_a = SimpleNamespace(response_cancelled=False, response_failed=False)
+    owner_b = SimpleNamespace(response_cancelled=False, response_failed=False)
+    interpreter._conversation_owner = owner_a
+
+    def run(lang, code_to_run, **run_kwargs):
+        interpreter._conversation_owner = owner_b
+        raise KeyboardInterrupt
+
+    interpreter.computer.run = run
+    generator = respond(interpreter)
+    assert next(generator)["type"] == "confirmation"
+    with pytest.raises(StopIteration):
+        next(generator)
+
+    assert owner_a.response_cancelled is True
+    assert owner_b.response_cancelled is False
+
+
+def test_respond_returns_when_ownership_changes_before_first_loop_guard():
+    """Ownership lost between token capture and the first loop guard exits cleanly."""
+    interpreter = _message_interpreter()
+    owner_a = SimpleNamespace(response_cancelled=False, response_failed=False)
+    owner_b = SimpleNamespace(response_cancelled=False, response_failed=False)
+
+    class SwitchingOwnerInterpreter(SimpleNamespace):
+        def __getattribute__(self, name):
+            if name == "_conversation_owner":
+                values = object.__getattribute__(self, "_owner_values")
+                return values.pop(0) if values else None
+            return super().__getattribute__(name)
+
+    trigger = SwitchingOwnerInterpreter(**interpreter.__dict__)
+    object.__setattr__(trigger, "_owner_values", [owner_a, owner_b])
+    assert list(respond(trigger)) == []
+
+
+def test_respond_returns_when_ownership_lost_after_llm_chunk():
+    """A stale stream exits after yielding an LLM chunk if its owner was replaced."""
+    interpreter = _message_interpreter()
+    owner_a = SimpleNamespace(response_cancelled=False, response_failed=False)
+    owner_b = SimpleNamespace(response_cancelled=False, response_failed=False)
+    interpreter._conversation_owner = owner_a
+    interpreter.llm.run = lambda msgs: iter(
+        [{"type": "message", "content": "hello"}]
+    )
+    generator = respond(interpreter)
+    assert next(generator)["content"] == "hello"
+    interpreter._conversation_owner = owner_b
+    assert list(generator) == []
+
+
+def test_respond_returns_when_ownership_lost_during_empty_llm_run():
+    """A stale stream exits after an LLM run that finished during a reset."""
+    interpreter = _message_interpreter()
+    owner_a = SimpleNamespace(response_cancelled=False, response_failed=False)
+    owner_b = SimpleNamespace(response_cancelled=False, response_failed=False)
+    interpreter._conversation_owner = owner_a
+
+    def run(_msgs):
+        interpreter._conversation_owner = owner_b
+        return iter(())
+
+    interpreter.llm.run = run
+    assert list(respond(interpreter)) == []
+
+
+def test_respond_returns_when_ownership_lost_after_computer_line():
+    """A stale stream stops after a computer output line when its owner changed."""
+    interpreter = _code_interpreter(code="1+1")
+    owner_a = SimpleNamespace(response_cancelled=False, response_failed=False)
+    owner_b = SimpleNamespace(response_cancelled=False, response_failed=False)
+    interpreter._conversation_owner = owner_a
+    generator = respond(interpreter)
+    assert next(generator)["type"] == "confirmation"
+    assert next(generator)["type"] == "console"
+    interpreter._conversation_owner = owner_b
+    assert list(generator) == []
+
+
+def test_respond_returns_before_loop_retry_when_ownership_lost():
+    """Loop mode checks ownership after the loop breakers are read."""
+    interpreter = _message_interpreter()
+    owner_a = SimpleNamespace(response_cancelled=False, response_failed=False)
+    owner_b = SimpleNamespace(response_cancelled=False, response_failed=False)
+    interpreter._conversation_owner = owner_a
+    interpreter.loop = True
+
+    class TriggerInterpreter(SimpleNamespace):
+        def __getattribute__(self, name):
+            if name == "loop_breakers":
+                object.__setattr__(self, "_conversation_owner", owner_b)
+            return super().__getattribute__(name)
+
+    trigger = TriggerInterpreter(**interpreter.__dict__)
+
+    def run(_msgs):
+        trigger.messages.append(
+            {"role": "assistant", "type": "message", "content": "done"}
+        )
+        yield {"type": "message", "content": "done"}
+
+    trigger.llm.run = run
+    assert len(list(respond(trigger))) == 1
+    assert trigger._conversation_owner is owner_b
+
+
+def test_respond_stops_if_ownership_lost_after_loop_separator_yield():
+    """A stale loop retry exits after the separator yield before calling the LLM again."""
+    interpreter = _message_interpreter()
+    owner_a = SimpleNamespace(response_cancelled=False, response_failed=False)
+    owner_b = SimpleNamespace(response_cancelled=False, response_failed=False)
+    interpreter._conversation_owner = owner_a
+    interpreter.loop = True
+    interpreter.loop_message = "continue"
+    interpreter.loop_breakers = ["stop"]
+    calls = []
+
+    def run(msgs):
+        calls.append(list(msgs))
+        if len(calls) == 1:
+            interpreter.messages.append(
+                {"role": "assistant", "type": "message", "content": "partial"}
+            )
+        return iter([])
+
+    interpreter.llm.run = run
+    generator = respond(interpreter)
+    assert next(generator)["content"] == "\n\n"
+    interpreter._conversation_owner = owner_b
+    assert list(generator) == []
+    assert len(calls) == 1
+
+
+def test_respond_stops_if_ownership_lost_before_terminal_run_launch():
+    """Ownership is rechecked at terminal launch after earlier confirmation checks pass."""
+    interpreter = _code_interpreter(code="1+1")
+    owner_a = SimpleNamespace(response_cancelled=False, response_failed=False)
+    owner_b = SimpleNamespace(response_cancelled=False, response_failed=False)
+    interpreter._conversation_owner = owner_a
+    ran = []
+
+    class SwitchingComputer(SimpleNamespace):
+        def __setattr__(self, name, value):
+            if name == "emit_images":
+                interpreter._conversation_owner = owner_b
+            super().__setattr__(name, value)
+
+    original_computer = interpreter.computer
+    switched = SwitchingComputer(**original_computer.__dict__)
+    interpreter.computer = switched
+
+    def run(lang, code_to_run, **run_kwargs):
+        ran.append((lang, code_to_run))
+        yield {"type": "console", "format": "output", "content": "42"}
+
+    switched.run = run
+    generator = respond(interpreter)
+    assert next(generator)["type"] == "confirmation"
+    assert list(generator) == []
+    assert ran == []
+
+
+def test_respond_reads_llm_progress_under_conversation_lock():
+    """The post-LLM progress check reads messages while holding the conversation lock."""
+    interpreter = _message_interpreter()
+    lock = ObservingRLock()
+    interpreter._conversation_lock = lock
+    original_messages = interpreter.messages
+
+    class SpyMessages(list):
+        def __init__(self, values):
+            super().__init__(values)
+            self.arm = False
+            self.states = []
+
+        def __len__(self):
+            if self.arm:
+                self.states.append(lock._depth > 0)
+                self.arm = False
+            return super().__len__()
+
+    messages = SpyMessages(original_messages)
+    interpreter.messages = messages
+    interpreter.llm.run = lambda msgs: iter(
+        [{"type": "message", "content": "hello"}]
+    )
+    generator = respond(interpreter)
+    assert next(generator)["content"] == "hello"
+    messages.arm = True
+    assert list(generator) == []
+    assert messages.states == [True]
+
+
+def test_respond_does_not_hold_conversation_lock_across_computer_run_call():
+    """Terminal launch holds the run lock but not the conversation lock during computer.run."""
+    interpreter = _code_interpreter(code="1+1")
+    interpreter._conversation_lock = threading.RLock()
+    interpreter.computer.terminal._run_lock = threading.RLock()
+    owner = SimpleNamespace(response_cancelled=False, response_failed=False)
+    interpreter._conversation_owner = owner
+    run_entered = threading.Event()
+    allow_run = threading.Event()
+
+    def blocking_run(lang, code_to_run, **run_kwargs):
+        run_entered.set()
+        assert allow_run.wait(5)
+        return iter([{"type": "console", "format": "output", "content": "42"}])
+
+    interpreter.computer.run = blocking_run
+    generator = respond(interpreter)
+    assert next(generator)["type"] == "confirmation"
+    chunks = []
+    errors = []
+    finished = threading.Event()
+
+    def consume():
+        try:
+            for chunk in generator:
+                chunks.append(chunk)
+                if chunk.get("format") == "active_line":
+                    break
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            finished.set()
+
+    worker = threading.Thread(target=consume)
+    worker.start()
+    try:
+        assert run_entered.wait(2)
+        acquired = interpreter._conversation_lock.acquire(blocking=False)
+        if acquired:
+            interpreter._conversation_lock.release()
+        assert acquired
+    finally:
+        allow_run.set()
+        worker.join(2)
+
+    assert finished.is_set()
+    assert errors == []
+    assert any(chunk.get("content") == "42" for chunk in chunks)
+
+
+def test_respond_stops_after_computer_iterator_ends_when_ownership_lost():
+    """A stale stream does not sync after an empty computer iterator ends."""
+    interpreter = _code_interpreter(code="1+1")
+    interpreter.sync_computer = True
+    interpreter.computer.to_dict = lambda: {}
+    owner_a = SimpleNamespace(response_cancelled=False, response_failed=False)
+    owner_b = SimpleNamespace(response_cancelled=False, response_failed=False)
+    interpreter._conversation_owner = owner_a
+    calls = []
+
+    def run(lang, code_to_run, **run_kwargs):
+        calls.append(bool(run_kwargs.get("stream")))
+        if run_kwargs.get("stream"):
+            interpreter._conversation_owner = owner_b
+        return iter(())
+
+    interpreter.computer.run = run
+    generator = respond(interpreter)
+    assert next(generator)["type"] == "confirmation"
+    assert list(generator) == []
+    assert calls == [False, True]
+
+
+def test_pre_execution_sync_rechecks_ownership_after_computer_dict_export():
+    """A reset during the pre-execution sync snapshot aborts before starting a sync run."""
+    interpreter = _code_interpreter(code="1+1")
+    interpreter.sync_computer = True
+    owner_a = SimpleNamespace(
+        response_cancelled=False, response_failed=False, response_incomplete=False
+    )
+    owner_b = SimpleNamespace(
+        response_cancelled=False, response_failed=False, response_incomplete=False
+    )
+    interpreter._conversation_owner = owner_a
+    calls = []
+
+    def to_dict():
+        interpreter._conversation_owner = owner_b
+        return {}
+
+    def run(lang, code_to_run, **run_kwargs):
+        calls.append((lang, code_to_run, run_kwargs))
+        return iter(())
+
+    interpreter.computer.to_dict = to_dict
+    interpreter.computer.run = run
+    generator = respond(interpreter)
+    assert next(generator)["type"] == "confirmation"
+    assert list(generator) == []
+    assert calls == []
+
+
+def test_pre_execution_sync_does_not_hold_conversation_lock_during_computer_run():
+    """The sync snapshot and its computer.run request execute outside the conversation lock."""
+    interpreter = _code_interpreter(code="1+1")
+    interpreter.sync_computer = True
+    interpreter._conversation_lock = threading.RLock()
+    owner = SimpleNamespace(
+        response_cancelled=False, response_failed=False, response_incomplete=False
+    )
+    interpreter._conversation_owner = owner
+    lock_states = []
+
+    def check_lock():
+        result = {}
+
+        def probe_from_another_thread():
+            acquired = interpreter._conversation_lock.acquire(blocking=False)
+            result["available"] = acquired
+            if acquired:
+                interpreter._conversation_lock.release()
+
+        thread = threading.Thread(target=probe_from_another_thread)
+        thread.start()
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+        return result["available"]
+
+    def to_dict():
+        lock_states.append(("to_dict", check_lock()))
+        return {}
+
+    def run(lang, code_to_run, **run_kwargs):
+        if not run_kwargs.get("stream"):
+            lock_states.append(("sync_run", check_lock()))
+            return iter(())
+        return iter([{"type": "console", "format": "output", "content": "42"}])
+
+    interpreter.computer.to_dict = to_dict
+    interpreter.computer.run = run
+    generator = respond(interpreter)
+    for chunk in generator:
+        if chunk.get("format") == "active_line":
+            break
+
+    assert lock_states[:2] == [("to_dict", True), ("sync_run", True)]
+    assert all(state for _, state in lock_states)
+
+
+def test_post_execution_sync_rechecks_ownership_before_loading_snapshot():
+    """If ownership changes during the post-run sync request, its result is not loaded."""
+    import json
+
+    interpreter = _code_interpreter(code="1+1")
+    interpreter.sync_computer = True
+    owner_a = SimpleNamespace(
+        response_cancelled=False, response_failed=False, response_incomplete=False
+    )
+    owner_b = SimpleNamespace(
+        response_cancelled=False, response_failed=False, response_incomplete=False
+    )
+    interpreter._conversation_owner = owner_a
+    interpreter.computer.to_dict = lambda: {}
+    loaded = []
+    interpreter.computer.load_dict = lambda data: loaded.append(data)
+
+    def run(lang, code_to_run, **run_kwargs):
+        if run_kwargs.get("stream"):
+            return iter([{"type": "console", "format": "output", "content": "42"}])
+        if "computer.load_dict" in code_to_run:
+            return iter(())
+        interpreter._conversation_owner = owner_b
+        return [
+            {
+                "type": "console",
+                "format": "output",
+                "content": json.dumps({"loaded": True}),
+            }
+        ]
+
+    interpreter.computer.run = run
+    generator = respond(interpreter)
+    assert next(generator)["type"] == "confirmation"
+    chunks = list(generator)
+
+    assert loaded == []
+    assert not any(chunk.get("format") == "active_line" for chunk in chunks)
+
+
+def test_llm_response_stops_when_ownership_is_lost_during_run():
+    """A response stream stops before completing its LLM loop after ownership changes."""
+    interpreter = _code_interpreter()
+    owner_a = SimpleNamespace(
+        response_cancelled=False, response_failed=False, response_incomplete=False
+    )
+    owner_b = SimpleNamespace(
+        response_cancelled=False, response_failed=False, response_incomplete=False
+    )
+    interpreter._conversation_owner = owner_a
+    interpreter.messages = [
+        {"role": "user", "type": "message", "content": "hello"}
+    ]
+
+    def run(messages):
+        interpreter._conversation_owner = owner_b
+        yield {"type": "message", "role": "assistant", "content": "hi"}
+
+    interpreter.llm.run = run
+    chunks = list(respond(interpreter))
+
+    assert any(chunk.get("content") == "hi" for chunk in chunks)
+
+
+def test_pre_execution_sync_stops_when_ownership_lost_before_snapshot():
+    """Ownership is checked before the pre-execution sync snapshot is exported."""
+    interpreter = _code_interpreter(code="1+1")
+    interpreter.sync_computer = True
+    owner_a = SimpleNamespace(
+        response_cancelled=False, response_failed=False, response_incomplete=False
+    )
+    owner_b = SimpleNamespace(
+        response_cancelled=False, response_failed=False, response_incomplete=False
+    )
+    interpreter._conversation_owner = owner_a
+    calls = []
+
+    class TriggerComputer(SimpleNamespace):
+        def __setattr__(self, name, value):
+            if name == "emit_images" and getattr(self, "_armed", False):
+                interpreter._conversation_owner = owner_b
+            super().__setattr__(name, value)
+
+    computer = TriggerComputer()
+    computer.__dict__.update(interpreter.computer.__dict__)
+    computer.to_dict = lambda: calls.append("to_dict") or {}
+    interpreter.computer = computer
+    generator = respond(interpreter)
+    assert next(generator)["type"] == "confirmation"
+    computer._armed = True
+    assert list(generator) == []
+    assert calls == []
+
+
+def test_pre_execution_sync_stops_when_ownership_lost_after_request():
+    """Ownership is rechecked after sending a pre-execution sync request."""
+    interpreter = _code_interpreter(code="1+1")
+    interpreter.sync_computer = True
+    owner_a = SimpleNamespace(
+        response_cancelled=False, response_failed=False, response_incomplete=False
+    )
+    owner_b = SimpleNamespace(
+        response_cancelled=False, response_failed=False, response_incomplete=False
+    )
+    interpreter._conversation_owner = owner_a
+    calls = []
+    interpreter.computer.to_dict = lambda: {}
+
+    def run(lang, code_to_run, **run_kwargs):
+        calls.append(code_to_run)
+        if "computer.load_dict" in code_to_run and not run_kwargs.get("stream"):
+            interpreter._conversation_owner = owner_b
+            return iter(())
+        if run_kwargs.get("stream"):
+            return iter(
+                [{"type": "console", "format": "output", "content": "42"}]
+            )
+        return iter(())
+
+    interpreter.computer.run = run
+    generator = respond(interpreter)
+    assert next(generator)["type"] == "confirmation"
+    assert list(generator) == []
+    assert len(calls) == 1
+    assert "computer.load_dict" in calls[0]
+
+
+def test_post_execution_sync_stops_when_ownership_lost_before_request():
+    """Ownership is checked before requesting the post-execution sync snapshot."""
+    interpreter = _code_interpreter(code="1+1")
+    interpreter.sync_computer = True
+    owner_a = SimpleNamespace(
+        response_cancelled=False, response_failed=False, response_incomplete=False
+    )
+    owner_b = SimpleNamespace(
+        response_cancelled=False, response_failed=False, response_incomplete=False
+    )
+    interpreter._conversation_owner = owner_a
+    reads = {"count": 0}
+
+    class TriggerInterpreter(SimpleNamespace):
+        def __getattribute__(self, name):
+            if name == "sync_computer":
+                reads["count"] += 1
+                if reads["count"] == 2:
+                    interpreter._conversation_owner = owner_b
+            return super().__getattribute__(name)
+
+    original = interpreter
+    interpreter = TriggerInterpreter()
+    interpreter.__dict__.update(original.__dict__)
+    calls = []
+    interpreter.computer.run = lambda lang, code, **kw: (
+        iter([{"type": "console", "format": "output", "content": "42"}])
+        if kw.get("stream")
+        else calls.append((code, kw)) or iter(())
+    )
+    generator = respond(interpreter)
+    assert next(generator)["type"] == "confirmation"
+    list(generator)
+
+    assert len(calls) == 1
+    assert "sync_code" not in calls[0][0]
+    assert "computer.load_dict" in calls[0][0]
+
+
+def test_pre_execution_sync_launch_blocks_reset_until_request_finishes():
+    """Reset cannot revoke ownership between the pre-sync check and its request."""
+    interpreter = _code_interpreter(code="1+1")
+    interpreter.sync_computer = True
+    terminal_lock = ObservingRLock()
+    interpreter.computer.terminal._run_lock = terminal_lock
+    interpreter.computer.terminate = lambda: None
+    interpreter._conversation_lock = threading.RLock()
+    owner = SimpleNamespace(
+        response_cancelled=False, response_failed=False, response_incomplete=False
+    )
+    interpreter._conversation_owner = owner
+    interpreter._conversation_reset_locked = lambda previous_lifecycle: None
+    interpreter.reset = lambda: OpenInterpreter.reset(interpreter)
+    entered = threading.Event()
+    release = threading.Event()
+    errors = []
+
+    def run(lang, code_to_run, **run_kwargs):
+        if run_kwargs.get("stream"):
+            return iter(
+                [{"type": "console", "format": "output", "content": "42"}]
+            )
+        if "computer.load_dict" in code_to_run:
+            entered.set()
+            assert release.wait(2)
+            assert interpreter._conversation_owner is owner
+            return iter(())
+        if "computer.to_dict()" in code_to_run:
+            return [{"type": "console", "format": "output", "content": "{}"}]
+        return iter(())
+
+    interpreter.computer.run = run
+    generator = respond(interpreter)
+    assert next(generator)["type"] == "confirmation"
+
+    def consume():
+        try:
+            list(generator)
+        except BaseException as exc:
+            errors.append(exc)
+
+    worker = threading.Thread(target=consume)
+    worker.start()
+    assert entered.wait(2)
+    reset_done = threading.Event()
+    reset_errors = []
+
+    def reset():
+        try:
+            interpreter.reset()
+        except BaseException as exc:
+            reset_errors.append(exc)
+        finally:
+            reset_done.set()
+
+    reset_thread = threading.Thread(target=reset)
+    reset_thread.start()
+    assert terminal_lock.attempted.wait(2)
+    assert interpreter._conversation_owner is owner
+    release.set()
+    worker.join(2)
+    reset_thread.join(2)
+
+    assert errors == []
+    assert reset_errors == []
+    assert reset_done.is_set()
+    assert interpreter._conversation_owner is None
+
+
+def test_post_execution_sync_applies_snapshot_atomically_against_reset():
+    """The final ownership check and load_dict hold the reset coordination locks."""
+    import json
+
+    interpreter = _code_interpreter(code="1+1")
+    interpreter.sync_computer = True
+    terminal_lock = ObservingRLock()
+    conversation_lock = ObservingRLock()
+    interpreter.computer.terminal._run_lock = terminal_lock
+    interpreter._conversation_lock = conversation_lock
+    interpreter.computer.terminate = lambda: None
+    owner = SimpleNamespace(
+        response_cancelled=False, response_failed=False, response_incomplete=False
+    )
+    interpreter._conversation_owner = owner
+    interpreter._conversation_reset_locked = lambda previous_lifecycle: None
+    interpreter.reset = lambda: OpenInterpreter.reset(interpreter)
+    loaded = threading.Event()
+    allow_load = threading.Event()
+    errors = []
+
+    def load_dict(data):
+        assert conversation_lock._owner == threading.get_ident()
+        assert terminal_lock._owner == threading.get_ident()
+        loaded.set()
+        assert allow_load.wait(2)
+
+    interpreter.computer.load_dict = load_dict
+
+    def run(lang, code_to_run, **run_kwargs):
+        if run_kwargs.get("stream"):
+            return iter(
+                [{"type": "console", "format": "output", "content": "42"}]
+            )
+        if "computer_dict = computer.to_dict()" in code_to_run:
+            return [
+                {
+                    "type": "console",
+                    "format": "output",
+                    "content": json.dumps({"loaded": True}),
+                }
+            ]
+        return iter(())
+
+    interpreter.computer.run = run
+    generator = respond(interpreter)
+    assert next(generator)["type"] == "confirmation"
+
+    def consume():
+        try:
+            list(generator)
+        except BaseException as exc:
+            errors.append(exc)
+
+    worker = threading.Thread(target=consume)
+    worker.start()
+    assert loaded.wait(2)
+    reset_done = threading.Event()
+    reset_errors = []
+
+    def reset():
+        try:
+            interpreter.reset()
+        except BaseException as exc:
+            reset_errors.append(exc)
+        finally:
+            reset_done.set()
+
+    reset_thread = threading.Thread(target=reset)
+    reset_thread.start()
+    assert terminal_lock.attempted.wait(2)
+    assert interpreter._conversation_owner is owner
+    allow_load.set()
+    worker.join(2)
+    reset_thread.join(2)
+
+    assert errors == []
+    assert reset_errors == []
+    assert reset_done.is_set()
+    assert interpreter._conversation_owner is None
+
+
+def test_respond_stale_model_access_error_skips_prompt_and_model_change():
+    """A superseded response must not handle a model-access error in the replacement."""
+    interpreter = _message_interpreter()
+    interpreter.offline = False
+    interpreter.llm.model = "gpt-4o"
+    owner_a = SimpleNamespace(response_cancelled=False, response_failed=False)
+    owner_b = SimpleNamespace(response_cancelled=False, response_failed=False)
+    interpreter._conversation_owner = owner_a
+
+    def run(_msgs):
+        interpreter._conversation_owner = owner_b
+        raise Exception("You do not have access to this model")
+
+    interpreter.llm.run = run
+    with mock.patch("builtins.input") as prompt:
+        assert list(respond(interpreter)) == []
+
+    prompt.assert_not_called()
+    assert interpreter.llm.model == "gpt-4o"
+
+
+def test_respond_model_access_prompt_rechecks_owner_before_applying_answer():
+    """Consent given after a reset must not change the replacement conversation's model."""
+    interpreter = _message_interpreter()
+    interpreter.offline = False
+    interpreter.llm.model = "gpt-4o"
+    owner_a = SimpleNamespace(response_cancelled=False, response_failed=False)
+    owner_b = SimpleNamespace(response_cancelled=False, response_failed=False)
+    interpreter._conversation_owner = owner_a
+
+    def run(_msgs):
+        raise Exception("You do not have access to this model")
+
+    def answer():
+        interpreter._conversation_owner = owner_b
+        return "y"
+
+    interpreter.llm.run = run
+    with mock.patch("builtins.input", side_effect=answer):
+        assert list(respond(interpreter)) == []
+
+    assert interpreter.llm.model == "gpt-4o"
+    assert not any(
+        "Model set to `i`" in str(call.args[0])
+        for call in interpreter.display_message.call_args_list
+    )
+
+
+def test_stale_budget_error_does_not_display_budget_notice():
+    """A budget failure from a superseded response is discarded without notifying."""
+    import litellm
+
+    interpreter = _message_interpreter()
+    owner_a = SimpleNamespace(response_cancelled=False, response_failed=False)
+    owner_b = SimpleNamespace(response_cancelled=False, response_failed=False)
+    interpreter._conversation_owner = owner_a
+
+    def run(_messages):
+        interpreter._conversation_owner = owner_b
+        raise litellm.exceptions.BudgetExceededError(current_cost=0, max_budget=5)
+        yield
+
+    interpreter.llm.run = run
+    assert list(respond(interpreter)) == []
+
+    interpreter.display_message.assert_not_called()
+    assert owner_a.response_failed is True
+
+
+def test_provider_failure_rolls_back_last_message_in_place():
+    """Failed turns restore the earlier assistant message without replacing its dict."""
+    interpreter = _message_interpreter()
+    original = {"role": "assistant", "type": "message", "content": "previous reply"}
+    interpreter.messages = [original]
+
+    def run(messages):
+        messages[-1]["content"] = "mutated before failure"
+        raise RuntimeError("provider failed before output")
+        yield
+
+    interpreter.llm.run = run
+    with pytest.raises(RuntimeError, match="provider failed before output"):
+        list(respond(interpreter))
+
+    assert interpreter.messages == [original]
+    assert interpreter.messages[-1] is original
+    assert original["content"] == "previous reply"
+
+
+def test_provider_failure_does_not_roll_back_replaced_transcript():
+    """A failure from an old transcript must not rewrite the replacement transcript."""
+    interpreter = _message_interpreter()
+    interpreter._conversation_lock = threading.RLock()
+    replacement = [{"role": "user", "type": "message", "content": "new turn"}]
+
+    def run(_messages):
+        interpreter.messages = replacement
+        raise RuntimeError("provider failed after reset")
+        yield
+
+    interpreter.llm.run = run
+    with pytest.raises(RuntimeError, match="provider failed after reset"):
+        list(respond(interpreter))
+
+    assert interpreter.messages is replacement
+    assert replacement == [
+        {"role": "user", "type": "message", "content": "new turn"}
+    ]
+
+
+def test_provider_failure_does_not_restore_replaced_message_at_saved_index():
+    """Rollback must not overwrite a replacement message at the saved index."""
+    interpreter = _message_interpreter()
+    replacement = {"role": "user", "type": "message", "content": "new speaker"}
+
+    def run(_messages):
+        interpreter.messages[0] = replacement
+        raise RuntimeError("provider failed after replacement")
+        yield
+
+    interpreter.llm.run = run
+    with pytest.raises(RuntimeError, match="provider failed after replacement"):
+        list(respond(interpreter))
+
+    assert interpreter.messages == [replacement]
+    assert interpreter.messages[0] is replacement
+
+
+def test_provider_failure_rolls_back_message_with_uncopyable_metadata():
+    """Shallow rollback keeps opaque metadata without demanding it be copyable."""
+    interpreter = _message_interpreter()
+    metadata = threading.Lock()
+    original = {
+        "role": "assistant",
+        "type": "message",
+        "content": "previous reply",
+        "metadata": metadata,
+    }
+    interpreter.messages = [original]
+
+    def run(messages):
+        messages[-1]["content"] = "mutated before failure"
+        raise RuntimeError("provider failed with metadata")
+        yield
+
+    interpreter.llm.run = run
+    with pytest.raises(RuntimeError, match="provider failed with metadata"):
+        list(respond(interpreter))
+
+    assert interpreter.messages == [original]
+    assert interpreter.messages[-1] is original
+    assert original["content"] == "previous reply"
+    assert original["metadata"] is metadata
+
+
+def test_provider_failure_does_not_restore_empty_transport_command_snapshot():
+    """Rollback must not replace a command completed during a failed request."""
+    interpreter = _message_interpreter()
+    command = {"role": "user", "type": "command", "content": ""}
+    interpreter.messages = [command]
+
+    def run(messages):
+        messages[-1]["content"] = "stop"
+        raise RuntimeError("provider failed after command input")
+        yield
+
+    interpreter.llm.run = run
+    with pytest.raises(RuntimeError, match="provider failed after command input"):
+        list(respond(interpreter))
+
+    assert interpreter.messages == [command]
+    assert interpreter.messages[0] is command
+    assert command["content"] == "stop"
+
+
+def test_provider_failure_keeps_user_submission_appended_during_request():
+    """Rollback drops partial output but retains user input received mid-request."""
+    interpreter = _message_interpreter()
+    previous = {"role": "assistant", "type": "message", "content": "previous reply"}
+    interpreter.messages = [previous]
+    queued = {"role": "user", "type": "message", "content": "queued submission"}
+
+    def run(messages):
+        messages[-1]["content"] = "partial reply"
+        interpreter.messages.append(queued)
+        raise RuntimeError("provider failed after user input")
+        yield
+
+    interpreter.llm.run = run
+    with pytest.raises(RuntimeError, match="provider failed after user input"):
+        list(respond(interpreter))
+
+    assert interpreter.messages[0] is previous
+    assert interpreter.messages[0]["content"] == "previous reply"
+    assert interpreter.messages[1] is queued
+    assert queued["content"] == "queued submission"
+
+
+def test_current_stream_normalizes_backtick_fenced_code():
+    """A current pending code block strips its leading backtick fence before running."""
+    interpreter = _code_interpreter(language="python", code="`\nx = 1")
+
+    list(itertools.islice(respond(interpreter), 10))
+
+    assert interpreter.messages[0]["content"] == "x = 1"
+    assert interpreter.messages[0]["format"] == "python"
+
+
+@pytest.mark.parametrize("change", ["owner", "transcript", "message"])
+def test_stale_stream_skips_pending_code_normalization(change):
+    """A reset between pending-code selection and normalization stops mutation."""
+    interpreter = _code_interpreter(language="python", code="`\nx = 1")
+    code = interpreter.messages[0]
+    owner_a = SimpleNamespace(response_cancelled=False, response_failed=False)
+    owner_b = SimpleNamespace(response_cancelled=False, response_failed=False)
+    interpreter._conversation_owner = owner_a
+
+    class ResetOnNormalizationLock:
+        def __init__(self):
+            self.entries = 0
+            self.lock = threading.RLock()
+
+        def __enter__(self):
+            self.entries += 1
+            if self.entries == 3:
+                if change == "owner":
+                    interpreter._conversation_owner = owner_b
+                elif change == "transcript":
+                    interpreter.messages = [code]
+                else:
+                    interpreter.messages[-1] = {
+                        **code,
+                        "content": "replacement",
+                    }
+            self.lock.acquire()
+            return self
+
+        def __exit__(self, *exc_info):
+            self.lock.release()
+
+    interpreter._conversation_lock = ResetOnNormalizationLock()
+    result = list(respond(interpreter))
+
+    assert result == []
+    assert code["format"] == "python"
+    assert code["content"] == "`\nx = 1"
+    assert interpreter._conversation_owner is (owner_b if change == "owner" else owner_a)
+
+
+def test_provider_failure_rollback_preserves_transport_commands_in_place():
+    """Rollback drops partial provider output but keeps an in-flight command queued."""
+    interpreter = _message_interpreter()
+    previous = {
+        "role": "assistant",
+        "type": "message",
+        "content": "previous reply",
+    }
+    interpreter.messages = [previous]
+    command = {"role": "user", "type": "command", "content": "stop"}
+
+    def run(messages):
+        messages[-1]["content"] = "partial reply"
+        interpreter.messages.append(command)
+        raise RuntimeError("provider failed")
+
+    interpreter.llm.run = run
+    with pytest.raises(RuntimeError, match="provider failed"):
+        list(respond(interpreter))
+
+    assert interpreter.messages[0] is previous
+    assert interpreter.messages[0]["content"] == "previous reply"
+    assert len(interpreter.messages) == 2
+    assert interpreter.messages[1] is command
+
+
+@pytest.mark.parametrize("changed", ["transcript", "pending_code"])
+def test_ownerless_launch_stops_if_transcript_changes_after_confirmation(changed):
+    """An ownerless response does not execute after its transcript or pending code is replaced."""
+    interpreter = _code_interpreter(code="1+1")
+    ran = []
+
+    class SwitchingComputer(SimpleNamespace):
+        def __setattr__(self, name, value):
+            if name == "emit_images" and getattr(self, "_armed", False):
+                if changed == "transcript":
+                    interpreter.messages = [dict(interpreter.messages[-1])]
+                else:
+                    interpreter.messages[-1] = dict(interpreter.messages[-1])
+            super().__setattr__(name, value)
+
+    original_computer = interpreter.computer
+    switched = SwitchingComputer(**original_computer.__dict__)
+    switched._armed = False
+    interpreter.computer = switched
+
+    def run(lang, code_to_run, **run_kwargs):
+        ran.append((lang, code_to_run))
+        yield {"type": "console", "format": "output", "content": "42"}
+
+    switched.run = run
+    generator = respond(interpreter)
+    assert next(generator)["type"] == "confirmation"
+    switched._armed = True
+    assert list(generator) == []
+    assert ran == []
+
+
+def test_ownerless_post_execution_sync_does_not_load_snapshot_after_transcript_replaced():
+    """An ownerless response skips applying the post-run sync after the transcript is replaced."""
+    import json
+
+    interpreter = _code_interpreter(code="1+1")
+    interpreter.sync_computer = True
+    interpreter._conversation_lock = threading.RLock()
+    loaded = []
+
+    def run(lang, code_to_run, **run_kwargs):
+        if run_kwargs.get("stream"):
+            return iter(
+                [{"type": "console", "format": "output", "content": "42"}]
+            )
+        if "computer.load_dict" in code_to_run:
+            return iter(())
+        interpreter.messages = [
+            {"role": "assistant", "type": "message", "content": "replacement"}
+        ]
+        return [
+            {
+                "type": "console",
+                "format": "output",
+                "content": json.dumps({"loaded": True}),
+            }
+        ]
+
+    interpreter.computer.run = run
+    interpreter.computer.load_dict = loaded.append
+    generator = respond(interpreter)
+    assert next(generator)["type"] == "confirmation"
+    chunks = list(generator)
+
+    assert loaded == []
+    assert any(chunk.get("content") == "42" for chunk in chunks)
+
+
+def test_hosted_model_recovery_failure_marks_turn_and_does_not_reprompt():
+    """A failed hosted retry records terminal failure without offering the same prompt again."""
+    interpreter = _message_interpreter()
+    interpreter.offline = False
+    interpreter.llm.model = "gpt-4o"
+    interpreter.loop = True
+    interpreter.loop_breakers = ["done"]
+    interpreter.messages = [
+        {"role": "assistant", "type": "message", "content": "working"}
+    ]
+    calls = {"n": 0}
+
+    def run(_messages):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise Exception("You do not have access to this model")
+        raise RuntimeError("hosted retry failed")
+
+    interpreter.llm.run = run
+    with mock.patch("builtins.input", return_value="y") as prompt:
+        with pytest.raises(RuntimeError, match="hosted retry failed"):
+            list(respond(interpreter))
+
+    assert calls["n"] == 2
+    prompt.assert_called_once()
+    assert interpreter.llm.model == "i"
+    assert interpreter._response_failed is True
+    assert interpreter._response_incomplete is True
+
+
+def test_respond_rejects_explicit_stale_lifecycle_before_prompt():
+    """A lifecycle captured on submission cannot reach a replacement transcript."""
+    interpreter = _message_interpreter()
+    submitted_lifecycle = object()
+    interpreter._conversation_lifecycle = object()
+    calls = {"n": 0}
+
+    def run(_messages):
+        calls["n"] += 1
+        return iter(())
+
+    interpreter.llm.run = run
+    assert (
+        list(respond(interpreter, conversation_lifecycle=submitted_lifecycle)) == []
+    )
+    assert calls["n"] == 0
+
+
+def test_ownerless_respond_rejects_chunk_after_conversation_reset():
+    """A reset lifecycle token prevents an old ownerless chunk from reaching the new turn."""
+    interpreter = _message_interpreter()
+    interpreter._conversation_lifecycle = object()
+    calls = {"n": 0}
+
+    def run(_messages):
+        calls["n"] += 1
+        yield {"role": "assistant", "type": "message", "content": "first"}
+        interpreter._conversation_lifecycle = object()
+        interpreter.messages = [
+            {"role": "user", "type": "message", "content": "replacement"}
+        ]
+        yield {"role": "assistant", "type": "message", "content": "stale"}
+
+    interpreter.llm.run = run
+    generator = respond(interpreter)
+    first = next(generator)
+    assert first["content"] == "first"
+    assert list(generator) == []
+    assert calls["n"] == 1
+
+
+def test_ownerless_respond_and_store_does_not_append_after_reset():
+    """A suspended start marker cannot resume storage into a replacement transcript."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.messages = [
+        {"role": "user", "type": "message", "content": "before"}
+    ]
+
+    def fake_respond(_interpreter, stream_owner=None):
+        yield {"role": "assistant", "type": "message", "content": "stale reply"}
+
+    with mock.patch("interpreter.core.core.respond", fake_respond):
+        stream = interpreter._respond_and_store(stream_owner=None)
+        start = next(stream)
+        assert start.get("start") is True
+        interpreter._conversation_lifecycle = object()
+        replacement = [{"role": "user", "type": "message", "content": "new"}]
+        interpreter.messages = replacement
+
+        assert list(stream) == []
+
+    assert interpreter.messages == replacement
+
+
+def test_hosted_recovery_retry_without_reply_stays_incomplete():
+    """A retry that yields no reply must not be treated as a completed recovery."""
+    interpreter = _message_interpreter()
+    interpreter.offline = False
+    interpreter.llm.model = "gpt-4o"
+    interpreter.loop = True
+    interpreter.loop_breakers = ["done"]
+    interpreter.messages = [
+        {"role": "assistant", "type": "message", "content": "working"}
+    ]
+    calls = {"n": 0}
+
+    def run(_messages):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise Exception("You do not have access to this model")
+        return iter(())
+
+    interpreter.llm.run = run
+    with mock.patch("builtins.input", return_value="y") as prompt:
+        list(respond(interpreter))
+
+    assert calls["n"] == 2
+    prompt.assert_called_once()
+    assert interpreter.llm.model == "i"
+    assert interpreter._response_failed is True
+    assert interpreter._response_incomplete is True
+
+
+def test_verbose_backtick_fence_prefix_is_stripped_before_confirmation(capsys):
+    """A leading fenced newline on code content is removed even in verbose mode."""
+    interpreter = _code_interpreter(code="`\nprint(1)")
+    interpreter.verbose = True
+    generator = respond(interpreter)
+    chunk = next(generator)
+    generator.close()
+
+    assert chunk["type"] == "confirmation"
+    assert interpreter.messages[0]["content"] == "print(1)"
+    assert "Removing `\n" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "functions.execute({not valid json)",
+        '{"language": "python", broken}',
+        "{language: python, broken}",
+    ],
+)
+def test_malformed_wrapped_code_still_reaches_confirmation(code):
+    """Malformed wrapper payloads leave the original code in place for execution."""
+    interpreter = _code_interpreter(code=code)
+    generator = respond(interpreter)
+    chunk = next(generator)
+    generator.close()
+
+    assert chunk["type"] == "confirmation"
+    assert interpreter.messages[0]["content"] == code
+
+
+def test_empty_code_block_yields_notice_and_stops():
+    """A whitespace-only code block yields one empty-code notice and breaks the loop."""
+    interpreter = _code_interpreter(code="   ")
+    chunks = list(respond(interpreter))
+
+    assert len(chunks) == 1
+    assert chunks[0]["role"] == "computer"
+    assert "Code block was empty" in chunks[0]["content"]
+
+
+def test_respond_stops_before_confirmation_if_owner_changes_during_normalization():
+    """Ownership lost while normalizing a code block prevents confirmation and execution."""
+    interpreter = _code_interpreter(code="1+1")
+    owner_a = SimpleNamespace(response_cancelled=False, response_failed=False)
+    owner_b = SimpleNamespace(response_cancelled=False, response_failed=False)
+    interpreter._conversation_owner = owner_a
+    ran = []
+
+    class SwitchingLanguage(FakeLanguage):
+        @property
+        def name(self):
+            interpreter._conversation_owner = owner_b
+            return "python"
+
+    interpreter.computer.terminal = SimpleNamespace(
+        languages=[SwitchingLanguage()],
+        get_language=lambda lang: SwitchingLanguage() if lang == "python" else None,
+    )
+    interpreter.computer.run = lambda *args, **kwargs: ran.append(args) or iter(())
+
+    assert list(respond(interpreter)) == []
+    assert ran == []
+
+
+def test_respond_stops_between_computer_chunks_after_owner_change():
+    """A stale stream does not forward a second computer chunk after losing ownership."""
+    interpreter = _code_interpreter(code="1+1")
+    owner_a = SimpleNamespace(response_cancelled=False, response_failed=False)
+    owner_b = SimpleNamespace(response_cancelled=False, response_failed=False)
+    interpreter._conversation_owner = owner_a
+
+    def run(_language, _code, **_kwargs):
+        yield {"type": "console", "format": "output", "content": "first"}
+        interpreter._conversation_owner = owner_b
+        yield {"type": "console", "format": "output", "content": "stale"}
+
+    interpreter.computer.run = run
+    chunks = list(respond(interpreter))
+
+    assert [chunk.get("content") for chunk in chunks if chunk.get("role") == "computer"] == [
+        {"type": "code", "format": "python", "content": "1+1"},
+        "first",
+    ]
+
+
+def test_respond_drops_traceback_chunk_when_execution_fails_after_owner_change():
+    """An execution failure after ownership changed returns without yielding a traceback."""
+    interpreter = _code_interpreter(code="1+1")
+    owner_a = SimpleNamespace(response_cancelled=False, response_failed=False)
+    owner_b = SimpleNamespace(response_cancelled=False, response_failed=False)
+    interpreter._conversation_owner = owner_a
+
+    def run(_language, _code, **_kwargs):
+        interpreter._conversation_owner = owner_b
+        raise RuntimeError("boom")
+        yield  # pragma: no cover - keeps this a generator
+
+    interpreter.computer.run = run
+    chunks = list(respond(interpreter))
+
+    assert len(chunks) == 1
+    assert chunks[0]["type"] == "confirmation"
+
+
+def test_respond_survives_owner_without_incomplete_flag_attribute():
+    """An owner object that cannot record response_incomplete does not mask a budget stop."""
+    import litellm
+
+    class SlottedOwner:
+        __slots__ = ("response_cancelled", "response_failed")
+
+        def __init__(self):
+            self.response_cancelled = False
+            self.response_failed = False
+
+    interpreter = _message_interpreter()
+    owner = SlottedOwner()
+    interpreter._conversation_owner = owner
+    interpreter.llm.max_budget = 5
+    interpreter.llm.run = lambda _messages: (_ for _ in ()).throw(
+        litellm.exceptions.BudgetExceededError(current_cost=0, max_budget=5)
+    )
+
+    list(respond(interpreter))
+
+    assert owner.response_failed is True
+
+
+def test_respond_rejects_chunk_when_lifecycle_changes_after_yield():
+    """An ownerless stream exits at its post-yield ownership check after a reset."""
+    interpreter = _message_interpreter()
+    interpreter._conversation_lifecycle = object()
+    interpreter.llm.run = lambda _messages: iter(
+        [{"type": "message", "content": "first"}]
+    )
+    generator = respond(interpreter)
+    assert next(generator)["content"] == "first"
+
+    interpreter._conversation_lifecycle = object()
+
+    assert list(generator) == []
+
+
+def test_provider_failure_removes_partial_reply_after_command_pop_shifts_transcript():
+    """Rollback identifies failed output by identity even if command consumption shifts it."""
+    interpreter = _message_interpreter()
+    user = {"role": "user", "type": "message", "content": "hello"}
+    command = {"role": "user", "type": "command", "content": "go"}
+    interpreter.messages = [user, command]
+
+    def run(_messages):
+        interpreter.messages.pop()
+        interpreter.messages.append(
+            {"role": "assistant", "type": "message", "content": "partial"}
+        )
+        raise RuntimeError("provider failed after command consumption")
+        yield
+
+    interpreter.llm.run = run
+    with pytest.raises(RuntimeError, match="provider failed after command consumption"):
+        list(respond(interpreter))
+
+    assert interpreter.messages == [user]
+    assert interpreter.messages[0] is user
+
+@pytest.mark.parametrize("stop_at", ["output", "active_line"])
+def test_closing_respond_at_execution_output_propagates_generator_exit(stop_at):
+    """Closing on script output or final active_line propagates GeneratorExit cleanly."""
+    interpreter = _code_interpreter()
+    generator = respond(interpreter)
+    reached = False
+    for chunk in generator:
+        if stop_at == "output" and chunk.get("content") == "42":
+            reached = True
+            break
+        if stop_at == "active_line" and chunk.get("format") == "active_line":
+            reached = True
+            break
+    assert reached, f"respond() never yielded the requested {stop_at} chunk"
+    generator.close()
+
+def test_provider_failure_preserves_overlapping_response_reply():
+    """Rollback removes only the failed attempt's stored output."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    user = {"role": "user", "type": "message", "content": "shared prompt"}
+    overlapping_reply = {
+        "role": "assistant",
+        "type": "message",
+        "content": "another response's reply",
+    }
+    interpreter.messages = [user]
+
+    def run(_messages):
+        yield {"type": "message", "content": "failed partial"}
+        interpreter.messages.append(overlapping_reply)
+        raise RuntimeError("provider failed after overlap")
+        yield
+
+    interpreter.llm.run = run
+    with pytest.raises(RuntimeError, match="provider failed after overlap"):
+        list(interpreter._respond_and_store())
+
+    assert interpreter.messages == [user, overlapping_reply]
+    assert interpreter.messages[0] is user
+    assert interpreter.messages[1] is overlapping_reply
+
+
+def test_pending_code_message_ignores_trailing_reasoning_and_non_code_messages():
+    """Only a code block, possibly followed by reasoning-only text, is pending."""
+    assert _pending_code_message([]) is None
+    code = {"role": "assistant", "type": "code", "content": "1+1"}
+    reasoning = {
+        "role": "assistant",
+        "type": "message",
+        "content": "",
+        "reasoning_content": "thinking",
+    }
+    assert _pending_code_message([code, reasoning]) is code
+    assert _pending_code_message([{"role": "user", "type": "message", "content": "hi"}]) is None
+
+
+def test_response_write_tracker_restores_only_its_own_mutations():
+    """Rollback snapshots modified messages and removes only attempt-created ones."""
+    tracker = ResponseWriteTracker()
+    original = {"role": "assistant", "type": "message", "content": "before"}
+    tracker.message_modified(original)
+    original["content"] = "partial"
+    tracker.message_modified(original)
+    assert len(tracker._originals) == 1
+
+    opaque = object()
+    tracker.message_modified(opaque)
+    created = {"role": "assistant", "type": "message", "content": "new"}
+    tracker.message_created(created)
+    tracker.message_modified(created)
+
+    transcript = [original, opaque, created]
+    tracker.undo(transcript)
+
+    assert original == {
+        "role": "assistant",
+        "type": "message",
+        "content": "before",
+    }
+    assert transcript == [original, opaque]
+
+
+def test_response_write_tracker_does_not_restore_opaque_snapshot():
+    """Non-dict originals are left untouched by shallow rollback."""
+    tracker = ResponseWriteTracker()
+    message = "opaque"
+    tracker.message_modified(message)
+    transcript = [message]
+    tracker.undo(transcript)
+    assert transcript == [message]
+
+
+def test_response_write_tracker_preserves_interleaved_overlapping_append():
+    """Undo removes only the tracked slice even when another writer extends it."""
+    message = {"role": "assistant", "type": "message", "content": "B1"}
+    transcript = [message]
+    tracker = ResponseWriteTracker()
+    tracker.message_appended(message, "content", len(message["content"]), "A2")
+    message["content"] += "A2"
+    message["content"] += "B2"
+    assert message["content"] == "B1A2B2"
+
+    tracker.undo(transcript)
+
+    assert message["content"] == "B1B2"
+    assert transcript == [message]
+
+
+def test_response_write_tracker_commit_protects_completed_request_output():
+    """A request committed before the next provider call is not rolled back later."""
+    user = {"role": "user", "type": "message", "content": "hi"}
+    completed = {"role": "assistant", "type": "message", "content": "code"}
+    next_reply = {"role": "assistant", "type": "message", "content": "partial"}
+    transcript = [user, completed]
+    tracker = ResponseWriteTracker()
+    tracker.message_appended(next_reply, "content", 0, "partial")
+    transcript.append(next_reply)
+    tracker.commit_request()
+
+    tracker.undo(transcript)
+
+    assert transcript == [user, completed, {"role": "assistant", "type": "message", "content": "partial"}]
+
+
+def test_provider_failure_after_completed_execution_keeps_code_and_output():
+    """Per-request journaling preserves completed code/output when the next provider fails."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.auto_run = True
+    interpreter.messages = [
+        {"role": "user", "type": "message", "content": "run it"},
+    ]
+    calls = {"n": 0}
+
+    def run(messages):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            yield {"type": "code", "format": "python", "content": "1+1"}
+            return
+        yield {"type": "message", "content": "partial continuation"}
+        raise RuntimeError("provider request failed after completed execution")
+
+    def computer_run(lang, code_to_run, **kwargs):
+        yield {"type": "console", "format": "output", "content": "42"}
+
+    interpreter.computer.run = computer_run
+    interpreter.llm.run = run
+    with pytest.raises(
+        RuntimeError, match="provider request failed after completed execution"
+    ):
+        list(interpreter._respond_and_store())
+
+    assert calls["n"] == 2
+    assert interpreter.messages[0]["content"] == "run it"
+    assert any(
+        message.get("role") == "assistant"
+        and message.get("type") == "code"
+        and message.get("content") == "1+1"
+        for message in interpreter.messages
+    )
+    assert any(
+        message.get("role") == "computer"
+        and message.get("content") == "42"
+        for message in interpreter.messages
+    )
+    assert not any(
+        message.get("content") == "partial continuation"
+        for message in interpreter.messages
+    )
+
+
+def test_response_write_tracker_does_not_delete_shifted_foreign_text():
+    """Rollback preserves another writer's text when its recorded offset shifted."""
+    message = {"role": "assistant", "type": "message", "content": "Xz"}
+    transcript = [message]
+    first = ResponseWriteTracker()
+    first.message_appended(message, "content", 2, "aa")
+    message["content"] += "aa"
+    second = ResponseWriteTracker()
+    second.message_appended(message, "content", 4, "X")
+    message["content"] += "X"
+    assert message["content"] == "XzaaX"
+
+    first.undo(transcript)
+    assert message["content"] == "XzX"
+
+    second.undo(transcript)
+    assert message["content"] == "Xz"
+    assert transcript == [message]
+
+
+def test_response_write_tracker_does_not_rescan_own_operations_on_undo():
+    """Undo skips its own journal while shifting other writers' append offsets."""
+    class CountingOperations(list):
+        def __init__(self, values=()):
+            super().__init__(values)
+            self.iterations = 0
+
+        def __iter__(self):
+            self.iterations += 1
+            return super().__iter__()
+
+    message = {"role": "assistant", "type": "message", "content": "base"}
+    tracker = ResponseWriteTracker()
+    tracker._operations = CountingOperations()
+    tracker.message_appended(message, "content", 4, "a")
+    message["content"] += "a"
+    tracker.message_appended(message, "content", 5, "b")
+    message["content"] += "b"
+    tracker._operations.iterations = 0
+
+    tracker.undo([message])
+
+    assert message["content"] == "base"
+    assert tracker._operations.iterations == 0
+
+
+def test_provider_failure_rolls_back_replaced_compacted_transcript():
+    """Rollback removes failed output from the live transcript after list replacement."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    user = {"role": "user", "type": "message", "content": "hello"}
+    interpreter.messages = [user]
+
+    def run(_messages):
+        yield {"type": "message", "content": "partial"}
+        interpreter.messages = list(interpreter.messages)
+        raise RuntimeError("failed after compaction")
+        yield
+
+    interpreter.llm.run = run
+    with pytest.raises(RuntimeError, match="failed after compaction"):
+        list(interpreter._respond_and_store())
+
+    assert interpreter.messages == [user]
+    assert interpreter.messages[0] is user
+    assert all(message.get("content") != "partial" for message in interpreter.messages)
+
+
+def test_response_write_tracker_handles_legacy_and_missing_operations():
+    """Undo safely skips non-dict targets and ignores writes created by this request."""
+    tracker = ResponseWriteTracker()
+    created = {"role": "assistant", "type": "message", "content": "new"}
+    tracker.message_created(created)
+    tracker.message_appended(created, "content", 3, "ignored")
+    tracker.message_replaced(created, "content", "old", "ignored")
+    tracker.message_appended("not-a-message", "content", 0, "text")
+    tracker.message_replaced("not-a-message", "content", "old", "new")
+    transcript = ["not-a-message", created]
+    tracker.undo(transcript)
+    assert transcript == ["not-a-message"]
+    assert created["content"] == "new"
+
+
+def test_response_write_tracker_undoes_appends_replaces_and_snapshots():
+    """Undo restores exact appended spans, replaced prefixes, and snapshot originals."""
+    tracker = ResponseWriteTracker()
+    appended = {"role": "assistant", "content": "prefix!"}
+    tracker.message_appended(appended, "content", 6, "!")
+    replaced = {"role": "assistant", "content": "new tail"}
+    tracker.message_replaced(replaced, "content", "old", "new")
+    modified = {"role": "assistant", "content": "before"}
+    tracker.message_modified(modified)
+    modified["content"] = "after"
+
+    tracker.undo([appended, replaced, modified])
+
+    assert appended["content"] == "prefix"
+    assert replaced["content"] == "old tail"
+    assert modified["content"] == "before"
+
+
+def test_loop_compaction_skips_messages_with_uncommitted_provider_text():
+    """A concurrent request's partial reply is not copied into a completed reply."""
+    interpreter = _code_interpreter()
+    partial = {
+        "role": "assistant",
+        "type": "message",
+        "content": "uncommitted partial",
+    }
+    interpreter.messages = [
+        {"role": "user", "type": "message", "content": "task"},
+        partial,
+    ]
+    tracker = ResponseWriteTracker()
+    tracker.message_created(partial)
+    interpreter._active_response_write_trackers = weakref.WeakSet([tracker])
+    interpreter.loop = True
+    interpreter.loop_message = "continue"
+    interpreter.loop_breakers = ["done"]
+    calls = {"n": 0}
+
+    def run(_messages):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            interpreter.messages.append(
+                {
+                    "role": "assistant",
+                    "type": "message",
+                    "content": "completed reply",
+                }
+            )
+        else:
+            interpreter.messages.append(
+                {"role": "assistant", "type": "message", "content": "done"}
+            )
+        return iter(())
+
+    interpreter.llm.run = run
+    list(respond(interpreter))
+
+    assert partial["content"] == "uncommitted partial"
+    assert any(
+        message.get("content") == "completed reply"
+        for message in interpreter.messages
+    )
+
+
+def test_response_tracker_undo_skips_non_dicts_and_preserves_changed_append_span():
+    """Undo leaves parsed non-dict payloads and changed append text untouched."""
+    tracker = ResponseWriteTracker()
+    changed = {"content": "changed"}
+    tracker.message_appended(changed, "content", 0, "abc")
+    tracker.message_appended(object(), "content", 0, "x")
+    tracker.message_replaced({"content": None}, "content", "old", "new")
+    tracker.message_replaced({"content": "different"}, "content", "old", "new")
+    transcript = [changed]
+    tracker.undo(transcript)
+    assert changed["content"] == "changed"
+    assert transcript == [changed]
+
+
+def test_loop_compaction_preserves_transcript_identity_for_current_response():
+    """Compacting loop history mutates the transcript in place so the response continues."""
+    interpreter = _code_interpreter()
+    interpreter.messages = [
+        {"role": "assistant", "type": "message", "content": "Proceed."}
+    ]
+    interpreter.loop = True
+    interpreter.loop_message = "Proceed."
+    interpreter.loop_breakers = ["The task is complete"]
+    original_messages = interpreter.messages
+    calls = []
+
+    def run(_messages):
+        calls.append(1)
+        if len(calls) == 1:
+            interpreter.messages.append(
+                {"role": "assistant", "type": "message", "content": "working"}
+            )
+        else:
+            interpreter.messages.append(
+                {
+                    "role": "assistant",
+                    "type": "message",
+                    "content": "The task is complete",
+                }
+            )
+        return iter([])
+
+    interpreter.llm.run = run
+    list(respond(interpreter))
+
+    assert len(calls) == 2
+    assert interpreter.messages is original_messages
+    assert original_messages[-1]["content"] == "The task is complete"
+    assert all(message["content"] != "Proceed." for message in original_messages)

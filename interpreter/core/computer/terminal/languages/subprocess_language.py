@@ -1,6 +1,10 @@
+import contextlib
+from collections import deque
+import errno
 import os
 import queue
 import re
+import select
 import subprocess
 import threading
 import time
@@ -22,6 +26,18 @@ class SubprocessLanguage(BaseLanguage):
         # Kept so run() can wait for them to drain the pipes when the process
         # dies without printing the end-of-execution marker.
         self.stream_threads = []
+        # Serialize writers sharing one stdin pipe and its blocking mode.
+        self._stdin_write_lock = threading.Lock()
+        # Echoed-input line counts for accepted blocks, oldest first. The
+        # reader consumes these in order so a rejected submission cannot
+        # replace a running block's filter.
+        self._echoed_input_counts = deque()
+        self._echoed_input_lock = threading.Lock()
+        # Each replacement process gets fresh echo bookkeeping. Reader threads
+        # carry their own generation so an old reader cannot consume a new
+        # submission's echo count while its pipe drains.
+        self._process_generation = 0
+        self._reader_local = threading.local()
 
     def detect_active_line(self, line):
         return None
@@ -41,7 +57,63 @@ class SubprocessLanguage(BaseLanguage):
         """
         return code
 
+    def prepare_code(self, code):
+        """Return processed code and optional echoed-input line count metadata."""
+        return self.preprocess_code(code), None
+
+    def _echoed_input_state(self):
+        counts = getattr(self, "_echoed_input_counts", None)
+        if counts is None:
+            counts = self._echoed_input_counts = deque()
+        lock = getattr(self, "_echoed_input_lock", None)
+        if lock is None:
+            lock = self._echoed_input_lock = threading.Lock()
+        return counts, lock
+
+    def _queue_echoed_input_lines(self, count):
+        if count:
+            counts, lock = self._echoed_input_state()
+            with lock:
+                counts.append(count)
+
+    def _remove_last_queued_echoed_input_lines(self, count):
+        if not count:
+            return
+        counts, lock = self._echoed_input_state()
+        with lock:
+            if counts and counts[-1] == count:
+                counts.pop()
+
+    def _clear_echoed_input_lines(self):
+        counts, lock = self._echoed_input_state()
+        with lock:
+            counts.clear()
+
+    def _consume_echoed_input_line(self):
+        reader_local = getattr(self, "_reader_local", None)
+        reader_generation = getattr(reader_local, "generation", None)
+        if (
+            reader_generation is not None
+            and reader_generation != getattr(self, "_process_generation", 0)
+        ):
+            return False
+        counts, lock = self._echoed_input_state()
+        with lock:
+            while counts:
+                count = counts[0]
+                if count <= 0:
+                    counts.popleft()
+                    continue
+                count -= 1
+                if count <= 0:
+                    counts.popleft()
+                else:
+                    counts[0] = count
+                return True
+        return False
+
     def terminate(self):
+        self._clear_echoed_input_lines()
         if self.process:
             self.process.terminate()
             self.process.stdin.close()
@@ -51,6 +123,9 @@ class SubprocessLanguage(BaseLanguage):
         if self.process:
             self.terminate()
 
+        self._process_generation = getattr(self, "_process_generation", 0) + 1
+        self._clear_echoed_input_lines()
+        process_generation = self._process_generation
         my_env = os.environ.copy()
         my_env["PYTHONIOENCODING"] = "utf-8"
         self.process = subprocess.Popen(
@@ -68,19 +143,331 @@ class SubprocessLanguage(BaseLanguage):
         self.stream_threads = [
             threading.Thread(
                 target=self.handle_stream_output,
-                args=(self.process.stdout, False),
+                args=(self.process.stdout, False, process_generation),
                 daemon=True,
             ),
             threading.Thread(
                 target=self.handle_stream_output,
-                args=(self.process.stderr, True),
+                args=(self.process.stderr, True, process_generation),
                 daemon=True,
             ),
         ]
         for thread in self.stream_threads:
             thread.start()
 
+    def begin_run(self, code, admission):
+        """Start a run only while Terminal's launch lock still owns this runtime.
+
+        The initial process dispatch happens before Terminal releases its reset
+        lock, so reset either sees and terminates the process or rejects this
+        run instead of leaving a stale consumer able to spawn one afterward.
+        """
+        try:
+            prepare_code = getattr(type(self), "prepare_code", None)
+            if prepare_code is not None and prepare_code is not SubprocessLanguage.prepare_code:
+                code, echoed_line_count = self.prepare_code(code)
+            else:
+                code = self.preprocess_code(code)
+                echoed_line_count = None
+
+            def start_if_missing():
+                if self.process is None:
+                    self.start_process()
+
+            if not self.process and not self._dispatch_admitted(
+                admission, start_if_missing, activate=False
+            ):
+                return iter(())
+        except BaseException:
+            return iter((
+                {
+                    "type": "console",
+                    "format": "output",
+                    "content": traceback.format_exc(),
+                },
+            ))
+        return self._stream_processed_code(
+            code, admission, echoed_line_count=echoed_line_count
+        )
+
     def run(self, code):
+        def lazy_stream():
+            yield from self.begin_run(code, None)
+
+        return lazy_stream()
+
+    def _dispatch_admitted(self, admission, callback, *, activate=True):
+        if admission is None:
+            callback()
+            return True
+        if activate:
+            return admission.dispatch(callback)
+        run_if_current = getattr(admission, "run_if_current", None)
+        if run_if_current is not None:
+            return run_if_current(callback)
+        return admission.dispatch(callback)
+
+    def _admission_lock(self, admission):
+        terminal = getattr(admission, "_terminal", None)
+        lock = getattr(terminal, "_run_lock", None)
+        return lock if lock is not None else contextlib.nullcontext()
+
+    def _admitted_locked(self, admission, callback):
+        """Run callback under the lifecycle lock while admission still owns it.
+
+        Returns (None, None) for legacy test doubles with no ownership check,
+        (False, None) when revoked, and (True, callback_result) when admitted.
+        """
+        has_locked_check = hasattr(admission, "_is_current_locked")
+        is_current = getattr(admission, "is_current", None)
+        if not has_locked_check and not callable(is_current):
+            return None, None
+        with self._admission_lock(admission):
+            if has_locked_check:
+                if not admission._is_current_locked():
+                    return False, None
+            elif not is_current():
+                return False, None
+            return True, callback()
+
+    @staticmethod
+    def _wait_writable(fd, timeout):
+        if os.name == "nt":
+            # select() on Windows accepts only sockets, not pipe descriptors.
+            time.sleep(timeout)
+            return
+        poll_factory = getattr(select, "poll", None)
+        if poll_factory is not None:
+            poller = poll_factory()
+            poller.register(fd, getattr(select, "POLLOUT", 1))
+            poller.poll(max(1, int(timeout * 1000)))
+        else:
+            select.select([], [fd], [], timeout)
+
+    def _write_submission(
+        self,
+        code,
+        admission,
+        *,
+        clear_done=False,
+        on_write_started=None,
+        on_write_aborted=None,
+    ):
+        """Write a block without holding the launch lock on a full stdin pipe."""
+        data = code + "\n"
+        if admission is None:
+            if clear_done:
+                self.done.clear()
+            self.process.stdin.write(data)
+            self.process.stdin.flush()
+            return True
+        write_lock = getattr(self, "_stdin_write_lock", None)
+        if write_lock is None:
+            write_lock = threading.Lock()
+            self._stdin_write_lock = write_lock
+        with write_lock:
+            holder = {}
+
+            def acquire_writer_handle():
+                stdin = getattr(self.process, "stdin", None)
+                holder["stdin"] = stdin
+                if stdin is None or not hasattr(stdin, "fileno"):
+                    return
+                if not hasattr(os, "set_blocking"):
+                    return
+                try:
+                    fd = stdin.fileno()
+                except (AttributeError, OSError, ValueError):
+                    return
+                if not isinstance(fd, int):
+                    return
+                try:
+                    # Pin the pipe with our own descriptor under the lifecycle
+                    # lock, so reset cannot close/reuse the integer we write to.
+                    holder["fd"] = os.dup(fd)
+                except OSError:
+                    return
+
+            admitted, _ = self._admitted_locked(admission, acquire_writer_handle)
+            if admitted is False:
+                return False
+            stdin = holder.get("stdin", getattr(self.process, "stdin", None))
+            if stdin is None:
+                raise OSError("stdin is not available")
+
+            def buffered_submission():
+                if admitted is True and (
+                    callable(getattr(admission, "_is_current_locked", None))
+                    or callable(getattr(admission, "is_current", None))
+                ):
+                    current, _ = self._admitted_locked(admission, lambda: None)
+                    if current is False:
+                        return False
+                if clear_done:
+                    self.done.clear()
+                installed_filter = False
+                try:
+                    if on_write_started is not None:
+                        on_write_started()
+                        installed_filter = True
+                    stdin.write(data)
+                except BaseException:
+                    if installed_filter and on_write_aborted is not None:
+                        on_write_aborted()
+                    raise
+                stdin.flush()
+                activate_locked = getattr(admission, "_activate_locked", None)
+                if admitted is True and callable(activate_locked):
+                    activated, _ = self._admitted_locked(
+                        admission, activate_locked
+                    )
+                    if activated is False:
+                        raise OSError(
+                            "stdin submission is unavailable: launch was revoked"
+                        )
+                return True
+
+            if admitted is None:
+                # Legacy admission doubles may expose only dispatch().
+                dispatch = getattr(admission, "dispatch", None)
+                if callable(dispatch):
+                    return dispatch(buffered_submission)
+                if callable(getattr(admission, "is_current", None)):
+                    if not admission.is_current():
+                        return False
+                    return buffered_submission()
+                return buffered_submission()
+
+            owned_fd = holder.get("fd")
+            if owned_fd is not None:
+                try:
+                    was_blocking = os.get_blocking(owned_fd)
+                    os.set_blocking(owned_fd, False)
+                except (AttributeError, OSError):
+                    try:
+                        os.close(owned_fd)
+                    except OSError:
+                        pass
+                    owned_fd = None
+            if owned_fd is None:
+                return buffered_submission()
+
+            try:
+                encoding = getattr(stdin, "encoding", None) or "utf-8"
+                errors = getattr(stdin, "errors", None) or "replace"
+                payload = memoryview(data.encode(encoding, errors))
+                offset = 0
+                filter_installed = False
+
+                def write_once():
+                    nonlocal offset, filter_installed
+                    previous_done = None
+                    if offset == 0 and clear_done:
+                        previous_done = self.done.is_set()
+                        self.done.clear()
+                    installed_now = False
+                    if not filter_installed and offset == 0 and on_write_started is not None:
+                        on_write_started()
+                        installed_now = True
+                        filter_installed = True
+                    try:
+                        written = os.write(owned_fd, payload[offset:])
+                    except OSError as exc:
+                        if installed_now and on_write_aborted is not None:
+                            on_write_aborted()
+                            filter_installed = False
+                        if os.name == "nt" and exc.errno in (
+                            errno.EAGAIN,
+                            errno.EWOULDBLOCK,
+                            errno.EINVAL,
+                            errno.ENOSPC,
+                        ):
+                            # Windows reports a full nonblocking pipe with
+                            # EINVAL/ENOSPC or no Win32 error instead of EAGAIN.
+                            written = 0
+                        else:
+                            if offset == 0 and clear_done and previous_done:
+                                self.done.set()
+                            raise
+                    except BaseException:
+                        if installed_now and on_write_aborted is not None:
+                            on_write_aborted()
+                            filter_installed = False
+                        if offset == 0 and clear_done and previous_done:
+                            self.done.set()
+                        raise
+                    if written == 0 and os.name == "nt":
+                        if installed_now and on_write_aborted is not None:
+                            on_write_aborted()
+                            filter_installed = False
+                        # A full Windows pipe can report zero bytes without an
+                        # exception. Treat it like EAGAIN so the caller waits
+                        # outside the lifecycle lock and retries.
+                        if offset == 0 and clear_done and previous_done:
+                            self.done.set()
+                        raise BlockingIOError(
+                            errno.EAGAIN, "stdin pipe is full"
+                        )
+                    if written <= 0:
+                        if installed_now and on_write_aborted is not None:
+                            on_write_aborted()
+                            filter_installed = False
+                        if offset == 0 and clear_done and previous_done:
+                            self.done.set()
+                        raise OSError("Incomplete stdin write")
+                    if offset == 0:
+                        # Record acceptance before activation so Ctrl-C in
+                        # either step still discards the partially written run.
+                        offset += written
+                        # The pipe accepted bytes: this submission is now
+                        # active and owns cancellation of the new command.
+                        activate_locked = getattr(
+                            admission, "_activate_locked", None
+                        )
+                        if activate_locked is not None:
+                            activate_locked()
+                    else:
+                        offset += written
+                    return written
+
+                try:
+                    while offset < len(payload):
+                        try:
+                            admitted, _accepted = self._admitted_locked(
+                                admission, write_once
+                            )
+                        except BlockingIOError:
+                            # Wait outside the lifecycle lock, then recheck
+                            # ownership before attempting another write.
+                            self._wait_writable(owned_fd, 0.05)
+                            continue
+                        except InterruptedError:
+                            continue
+                        if not admitted:
+                            return False
+                except KeyboardInterrupt:
+                    if offset > 0:
+                        # Ctrl-C after bytes reached the pipe leaves the command
+                        # partially typed on stdin. Discard that process so the
+                        # next submission starts from a clean prompt.
+                        self._dispatch_admitted(
+                            admission, self.start_process, activate=False
+                        )
+                    raise
+                return True
+            finally:
+                try:
+                    os.set_blocking(owned_fd, was_blocking)
+                except OSError:
+                    pass
+                try:
+                    os.close(owned_fd)
+                except OSError:
+                    pass
+
+    def _stream_processed_code(
+        self, code, admission, *, echoed_line_count=None
+    ):
         # WARNING: Do not add a wall-clock timeout to this method.
         # Long-running shell jobs (btrfs scrub, model downloads, training)
         # are valid use cases that can take hours or days.
@@ -89,30 +476,43 @@ class SubprocessLanguage(BaseLanguage):
         retry_count = 0
         max_retries = 3
 
-        # Setup
-        try:
-            code = self.preprocess_code(code)
-            if not self.process:
-                self.start_process()
-        except:
-            yield {
-                "type": "console",
-                "format": "output",
-                "content": traceback.format_exc(),
-            }
-            return
-
         while retry_count <= max_retries:
             if self.verbose:
                 print(f"(after processing) Running processed code:\n{code}\n---")
 
-            self.done.clear()
+            def install_echo_filter():
+                self._queue_echoed_input_lines(echoed_line_count)
+
+            def revert_echo_filter():
+                self._remove_last_queued_echoed_input_lines(echoed_line_count)
 
             try:
-                self.process.stdin.write(code + "\n")
-                self.process.stdin.flush()
+                if admission is None:
+                    self.done.clear()
+                    install_echo_filter()
+                    try:
+                        self.process.stdin.write(code + "\n")
+                        self.process.stdin.flush()
+                    except BaseException:
+                        revert_echo_filter()
+                        raise
+                else:
+                    # Activation belongs to the first accepted bytes, not to
+                    # starting an idle process or announcing a blocked write.
+                    if not self._write_submission(
+                        code,
+                        admission,
+                        clear_done=True,
+                        on_write_started=(
+                            install_echo_filter if echoed_line_count else None
+                        ),
+                        on_write_aborted=(
+                            revert_echo_filter if echoed_line_count else None
+                        ),
+                    ):
+                        return
                 break
-            except:
+            except Exception:
                 if retry_count != 0:
                     # For UX, I like to hide this if it happens once. Obviously feels better to not see errors
                     # Most of the time it doesn't matter, but we should figure out why it happens frequently with:
@@ -123,7 +523,10 @@ class SubprocessLanguage(BaseLanguage):
                         "content": f"{traceback.format_exc()}\nRetrying... ({retry_count}/{max_retries})\nRestarting process.",
                     }
 
-                self.start_process()
+                if not self._dispatch_admitted(
+                    admission, self.start_process, activate=False
+                ):
+                    return
 
                 retry_count += 1
                 if retry_count > max_retries:
@@ -206,7 +609,10 @@ class SubprocessLanguage(BaseLanguage):
             return None
         return self.process.poll()
 
-    def handle_stream_output(self, stream, is_error_stream):
+    def handle_stream_output(self, stream, is_error_stream, generation=None):
+        reader_local = getattr(self, "_reader_local", None)
+        if reader_local is not None and generation is not None:
+            reader_local.generation = generation
         try:
             for line in iter(stream.readline, ""):
                 if self.verbose:
