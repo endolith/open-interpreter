@@ -75,6 +75,15 @@ class ResponseWriteTracker:
         with _RESPONSE_WRITE_TRACKERS_LOCK:
             self.created[id(message)] = message
 
+    def touches_message(self, message):
+        """Return whether this request has uncommitted writes to ``message``."""
+        with _RESPONSE_WRITE_TRACKERS_LOCK:
+            return (
+                any(created is message for created in self.created.values())
+                or any(operation[1] is message for operation in self._operations)
+                or any(original is message for original, _ in self._originals)
+            )
+
     def message_modified(self, message):
         """Legacy shallow snapshot hook for callers that mutate without deltas."""
         with _RESPONSE_WRITE_TRACKERS_LOCK:
@@ -1002,12 +1011,7 @@ def respond(
 
                     def has_uncommitted_text(message):
                         return any(
-                            any(
-                                created is message
-                                for created in getattr(
-                                    tracker, "created", {}
-                                ).values()
-                            )
+                            tracker.touches_message(message)
                             for tracker in active_trackers
                         )
 

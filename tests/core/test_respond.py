@@ -2240,6 +2240,64 @@ def test_loop_compaction_skips_messages_with_uncommitted_provider_text():
     )
 
 
+@pytest.mark.parametrize(
+    "record",
+    [
+        lambda tracker, message: tracker.message_appended(
+            message, "content", 5, "!"
+        ),
+        lambda tracker, message: tracker.message_replaced(
+            message, "content", "base", "updated"
+        ),
+        lambda tracker, message: tracker.message_modified(message),
+    ],
+)
+def test_loop_compaction_skips_messages_with_uncommitted_operations(record):
+    """Compaction must not combine messages with any uncommitted tracker operation."""
+    interpreter = _code_interpreter()
+    partial = {
+        "role": "assistant",
+        "type": "message",
+        "content": "base!",
+    }
+    interpreter.messages = [
+        {"role": "user", "type": "message", "content": "task"},
+        partial,
+    ]
+    tracker = ResponseWriteTracker()
+    record(tracker, partial)
+    interpreter._active_response_write_trackers = weakref.WeakSet([tracker])
+    interpreter.loop = True
+    interpreter.loop_message = "continue"
+    interpreter.loop_breakers = ["done"]
+    calls = {"n": 0}
+
+    def run(_messages):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            interpreter.messages.append(
+                {
+                    "role": "assistant",
+                    "type": "message",
+                    "content": "completed reply",
+                }
+            )
+        else:
+            interpreter.messages.append(
+                {"role": "assistant", "type": "message", "content": "done"}
+            )
+        return iter(())
+
+    interpreter.llm.run = run
+    list(respond(interpreter))
+
+    assert partial in interpreter.messages
+    assert any(
+        message.get("content") == "completed reply"
+        for message in interpreter.messages
+    )
+
+
 def test_response_tracker_undo_skips_non_dicts_and_preserves_changed_append_span():
     """Undo leaves parsed non-dict payloads and changed append text untouched."""
     tracker = ResponseWriteTracker()
