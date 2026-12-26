@@ -226,8 +226,7 @@ import matplotlib.pyplot as plt
             if starting_requests is None:
                 starting_requests = []
                 self._starting_requests = starting_requests
-            if request not in starting_requests:
-                starting_requests.append(request)
+            starting_requests.append(request)
             if admission is None:
                 self.finish_flag = False
         try:

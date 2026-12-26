@@ -713,6 +713,51 @@ def test_jupyter_interrupted_successor_preserves_pending_predecessor_stop():
     assert not lang._starting_requests
 
 
+def test_jupyter_pauses_two_requests_with_equal_Payloads_keeps_both():
+    """Distinct live requests with equal dictionaries both stay tracked by identity."""
+    lang = _language()
+    started = {code: threading.Event() for code in ("A", "B")}
+    release = threading.Event()
+
+    def preprocess(code):
+        started[code].set()
+        assert release.wait(5)
+        return code
+
+    lang.preprocess_code = preprocess
+    lang._execute_code = mock.Mock(return_value=False)
+    errors = []
+
+    def run(code):
+        try:
+            list(lang._run(code, None))
+        except BaseException as exc:  # pragma: no cover - asserted below
+            errors.append(exc)
+
+    thread_a = threading.Thread(target=run, args=("A",))
+    thread_b = threading.Thread(target=run, args=("B",))
+    thread_a.start()
+    assert started["A"].wait(5)
+    request_a = lang._starting_request
+    thread_b.start()
+    assert started["B"].wait(5)
+    assert len(lang._starting_requests) == 2
+    request_b = lang._starting_request
+    assert request_b is not request_a
+    assert [id(item) for item in lang._starting_requests] == [
+        id(request_a),
+        id(request_b),
+    ]
+
+    release.set()
+    thread_a.join(5)
+    thread_b.join(5)
+    assert not thread_a.is_alive()
+    assert not thread_b.is_alive()
+    assert errors == []
+    assert lang._starting_requests == []
+
+
 def test_jupyter_new_request_clears_previous_stop_flag():
     """A new request owns a fresh finish flag even after a stop of the old listener."""
     lang = _language()
