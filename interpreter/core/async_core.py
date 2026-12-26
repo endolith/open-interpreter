@@ -253,48 +253,56 @@ class AsyncInterpreter(OpenInterpreter):
             self._close_detached_output_queue(queue_to_close)
 
     def _clear_pending_confirmation(self, owner=_ANY_WORKER):
-        if owner is not _ANY_WORKER and self._confirmation_owner is not owner:
-            return False
-        self.pending_confirmation = None
-        self.pending_confirmation_digest = None
-        self._confirmation_owner = None
-        self._confirmation_lifecycle = None
-        return True
+        lock = getattr(self, "_conversation_lock", None)
+        with lock or contextlib.nullcontext():
+            if owner is not _ANY_WORKER and self._confirmation_owner is not owner:
+                return False
+            self.pending_confirmation = None
+            self.pending_confirmation_digest = None
+            self._confirmation_owner = None
+            self._confirmation_lifecycle = None
+            return True
 
     def _cancel_pending_approval(self, owner=_ANY_WORKER):
-        if owner is not _ANY_WORKER and self._approval_owner is not owner:
-            return False
-        self._approval_granted = False
-        self._approval_lifecycle = None
-        self._approval_event.set()
-        return True
+        lock = getattr(self, "_conversation_lock", None)
+        with lock or contextlib.nullcontext():
+            if owner is not _ANY_WORKER and self._approval_owner is not owner:
+                return False
+            self._approval_granted = False
+            self._approval_lifecycle = None
+            self._approval_event.set()
+            return True
 
     def _reset_respond_iterator(self, owner=_ANY_WORKER):
-        if owner is _ANY_WORKER:
-            self._respond_iterator = None
-            self._respond_iterator_owner = None
-            self._approval_owner = None
-            self._approval_lifecycle = None
-            self._clear_pending_confirmation()
-            return
-        if self._respond_iterator_owner is owner:
-            self._respond_iterator = None
-            self._respond_iterator_owner = None
-        if self._approval_owner is owner:
-            self._approval_owner = None
-            self._approval_lifecycle = None
-        self._clear_pending_confirmation(owner=owner)
+        lock = getattr(self, "_conversation_lock", None)
+        with lock or contextlib.nullcontext():
+            if owner is _ANY_WORKER:
+                self._respond_iterator = None
+                self._respond_iterator_owner = None
+                self._approval_owner = None
+                self._approval_lifecycle = None
+                self._clear_pending_confirmation()
+                return
+            if self._respond_iterator_owner is owner:
+                self._respond_iterator = None
+                self._respond_iterator_owner = None
+            if self._approval_owner is owner:
+                self._approval_owner = None
+                self._approval_lifecycle = None
+            self._clear_pending_confirmation(owner=owner)
 
     def _approve_pending_confirmation(self, digest: Optional[str] = None) -> bool:
-        if self.pending_confirmation is None:
-            return False
+        lock = getattr(self, "_conversation_lock", None)
+        with lock or contextlib.nullcontext():
+            if self.pending_confirmation is None:
+                return False
 
-        if digest is not None and digest != self.pending_confirmation_digest:
-            return False
+            if digest is not None and digest != self.pending_confirmation_digest:
+                return False
 
-        self._approval_granted = True
-        self._approval_event.set()
-        return True
+            self._approval_granted = True
+            self._approval_event.set()
+            return True
 
     async def input(self, chunk):
         """
@@ -1107,7 +1115,7 @@ def create_router(async_interpreter):
                                 output = await async_interpreter.output()
                                 source_queue = async_interpreter.output_queue
                             try:
-                                success = await send_message(output)
+                                success = await send_message(output, source_queue)
                             except asyncio.CancelledError:
                                 # Cancelled mid-delivery (e.g. the client went
                                 # away while awaiting acknowledgement): park only
@@ -1137,7 +1145,8 @@ def create_router(async_interpreter):
                             "\n\n--- (ERROR ABOVE WILL BE SENT WHEN POSSIBLE) ---\n\n"
                         )
 
-            async def send_message(output):
+            async def send_message(output, source_queue=None):
+                retry_lock = getattr(async_interpreter, "_conversation_lock", None)
                 if isinstance(output, dict) and "id" in output:
                     id = output["id"]
                 else:
@@ -1153,6 +1162,10 @@ def create_router(async_interpreter):
 
                     if websocket.client_state != WebSocketState.CONNECTED:
                         return False
+                    if source_queue is not None:
+                        with retry_lock or contextlib.nullcontext():
+                            if async_interpreter.output_queue is not source_queue:
+                                return False
 
                     try:
                         # print("sending:", output)

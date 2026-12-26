@@ -13,6 +13,7 @@ import time
 from unittest import mock
 
 import pytest
+import janus
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
@@ -506,3 +507,43 @@ def test_unacked_fresh_output_survives_disconnect(ws_pair, monkeypatch):
     assert any(
         m.get("content") == "hello" for m in interp.unsent_messages
     ), "unacknowledged fresh output must be parked for the next connection"
+
+
+def test_reset_during_output_retrieval_drops_stale_channel_frame(ws_pair):
+    """Output obtained before a channel switch is not delivered after the reset."""
+    client, interp, _ = ws_pair
+    stale_queue = object()
+    fresh_queue = janus.Queue()
+    interp.output_queue = stale_queue
+    calls = 0
+
+    async def output_with_channel():
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            interp.output_queue = fresh_queue
+            return (
+                {"role": "assistant", "type": "message", "content": "stale"},
+                stale_queue,
+            )
+        if calls == 2:
+            return (
+                {"role": "assistant", "type": "message", "content": "fresh"},
+                fresh_queue,
+            )
+        await asyncio.sleep(3600)
+
+    # The ws_pair fixture installs instance output(); remove it so send_output
+    # takes the channel-aware branch that preserves the retrieved queue.
+    delattr(interp, "output")
+    interp._output_with_channel = output_with_channel
+    with client.websocket_connect("/") as ws:
+        ws.send_text(json.dumps({"auth": "not-checked-without-api-key"}))
+        first = ws.receive_json()
+        second = ws.receive_json()
+        messages = [first, second]
+        assert {"auth": True} in messages
+        delivered = [m for m in messages if m != {"auth": True}]
+        assert delivered == [
+            {"role": "assistant", "type": "message", "content": "fresh"}
+        ]

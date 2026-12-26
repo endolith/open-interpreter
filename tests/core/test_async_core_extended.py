@@ -6,6 +6,9 @@ from types import SimpleNamespace
 from unittest import mock
 
 import pytest
+from unittest import mock
+
+from tests.helpers import ObservingRLock
 
 from interpreter.core.async_core import (
     AsyncInterpreter,
@@ -713,3 +716,42 @@ def test_overlapping_resets_close_their_own_detached_output_queues():
     assert second_queue in closed
     assert first_queue.closed
     assert second_queue.closed
+
+
+@pytest.mark.parametrize(
+    "method_name",
+    [
+        "_clear_pending_confirmation",
+        "_cancel_pending_approval",
+        "_reset_respond_iterator",
+        "_approve_pending_confirmation",
+    ],
+)
+def test_pending_confirmation_helpers_hold_conversation_lock(method_name):
+    """Every owner-scoped pending-state helper serializes with conversation reset."""
+    async_i = AsyncInterpreter()
+    observing_lock = ObservingRLock()
+    async_i._conversation_lock = observing_lock
+    entered = threading.Event()
+    release = threading.Event()
+
+    def hold_lock():
+        with observing_lock:
+            entered.set()
+            release.wait(5)
+
+    holder = threading.Thread(target=hold_lock)
+    holder.start()
+    assert entered.wait(5)
+    results = []
+    caller = threading.Thread(
+        target=lambda: results.append(getattr(async_i, method_name)())
+    )
+    caller.start()
+    try:
+        assert observing_lock.attempted.wait(5)
+    finally:
+        release.set()
+    caller.join(5)
+    holder.join(5)
+    assert len(results) == 1
