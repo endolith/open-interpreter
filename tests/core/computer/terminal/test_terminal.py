@@ -1078,6 +1078,29 @@ def test_active_run_admission_survives_parent_token_revocation_after_dispatch():
     assert cancelled == [True]
 
 
+def test_run_admission_repeated_activation_preserves_newer_pending_launch():
+    """Repeated activation of the same run must not revoke a newer prepared run."""
+    terminal = Terminal(computer=_bare_computer())
+    runtime = object()
+    first_token = object()
+    second_token = object()
+    terminal._pending_run_tokens["x"] = {
+        first_token: runtime,
+        second_token: runtime,
+    }
+    terminal._pending_run_order = {first_token: 1, second_token: 2}
+    admission = _RunAdmission(terminal, "x", runtime, first_token)
+
+    admission._activate_locked()
+    assert terminal._pending_run_tokens["x"] == {second_token: runtime}
+    assert terminal._pending_run_order == {second_token: 2}
+
+    admission._activate_locked()
+    assert terminal._pending_run_tokens["x"] == {second_token: runtime}
+    assert terminal._pending_run_order == {second_token: 2}
+    assert terminal._active_run_tokens["x"] is first_token
+
+
 def test_run_admission_activation_preserves_waiting_launches_for_setup():
     """Setup dispatch keeps waiting blocks; user dispatch supersedes them."""
     terminal = Terminal(computer=_bare_computer())

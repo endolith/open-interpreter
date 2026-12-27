@@ -149,6 +149,10 @@ class _RunAdmission:
 
     def _activate_locked(self):
         terminal = self._terminal
+        already_active = (
+            self._activated
+            and terminal._active_run_tokens.get(self._language) is self._run_token
+        )
         pending = terminal._pending_run_tokens.get(self._language)
         if pending is not None:
             # A dispatch supersedes other unsubmitted launches on this runtime.
@@ -160,23 +164,31 @@ class _RunAdmission:
                 allowed.add(guard._run_token)
                 guard = guard._parent_guard
             if self._parent_guard is None:
-                # A user block supersedes older launches. Keep newer prepared
-                # runs so sequential callers that prepared B after A can still
-                # consume B; an internal initializer dispatch leaves unrelated
-                # Python blocks waiting for setup instead of revoking them.
-                dispatch_order = terminal._pending_run_order.get(self._run_token)
-                for token in list(pending):
-                    if token in allowed:
-                        continue
-                    token_order = terminal._pending_run_order.get(token)
-                    if (
-                        dispatch_order is None
-                        or token_order is None
-                        or token_order < dispatch_order
-                    ):
-                        pending.pop(token, None)
-                        terminal._pending_run_order.pop(token, None)
-                        terminal._pending_run_conversations.pop(token, None)
+                # Some callers activate after submission and dispatch activates
+                # the same admission again. A repeated activation must not
+                # revoke newer prepared runs, so only the first dispatch
+                # supersedes older launches.
+                if not already_active:
+                    # A user block supersedes older launches. Keep newer
+                    # prepared runs so sequential callers that prepared B after
+                    # A can still consume B; an internal initializer dispatch
+                    # leaves unrelated Python blocks waiting for setup instead
+                    # of revoking them.
+                    dispatch_order = terminal._pending_run_order.get(
+                        self._run_token
+                    )
+                    for token in list(pending):
+                        if token in allowed:
+                            continue
+                        token_order = terminal._pending_run_order.get(token)
+                        if (
+                            dispatch_order is None
+                            or token_order is None
+                            or token_order < dispatch_order
+                        ):
+                            pending.pop(token, None)
+                            terminal._pending_run_order.pop(token, None)
+                            terminal._pending_run_conversations.pop(token, None)
                 pending.pop(self._run_token, None)
                 terminal._pending_run_order.pop(self._run_token, None)
                 terminal._pending_run_conversations.pop(self._run_token, None)
