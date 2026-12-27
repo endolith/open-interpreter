@@ -501,6 +501,37 @@ def test_streaming_admission_revocation_skips_submission_and_logs_verbose(monkey
     assert lang.process.stdin.write.call_count == 0
 
 
+def test_write_submission_rechecks_admission_while_waiting_for_writer_lock():
+    """A revoked submission must exit while another submission holds the writer lock."""
+    lang = _language()
+    stdin = _Stdin(fileno_value=7)
+    lang.process = SimpleNamespace(stdin=stdin)
+
+    class ContendedLock:
+        def __init__(self):
+            self.timeouts = []
+
+        def acquire(self, timeout=None):
+            assert timeout is not None, "writer lock waits must be bounded"
+            self.timeouts.append(timeout)
+            return False
+
+        def __enter__(self):
+            raise AssertionError("writer lock acquisition must be bounded")
+
+        def release(self):
+            raise AssertionError("unacquired writer lock was released")
+
+    lock = ContendedLock()
+    lang._stdin_write_lock = lock
+    checks = iter((True, False))
+    admission = SimpleNamespace(_is_current_locked=lambda: next(checks))
+
+    assert lang._write_submission("code", admission) is False
+    assert lock.timeouts == [0.05, 0.05]
+    assert stdin.writes == []
+
+
 def test_write_submission_pins_pipe_descriptor_and_closes_own_copy(monkeypatch):
     """Writes use a duplicated descriptor so forgetting/copying cannot hit a reused fd."""
     from interpreter.core.computer.terminal.languages import subprocess_language

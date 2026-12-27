@@ -285,7 +285,11 @@ class SubprocessLanguage(BaseLanguage):
         if write_lock is None:
             write_lock = threading.Lock()
             self._stdin_write_lock = write_lock
-        with write_lock:
+        while not write_lock.acquire(timeout=0.05):
+            admitted, _ = self._admitted_locked(admission, lambda: True)
+            if admitted is False:
+                return False
+        try:
             holder = {}
             owned_fd = None
             was_blocking = None
@@ -487,6 +491,8 @@ class SubprocessLanguage(BaseLanguage):
                         os.close(fd_to_close)
                     except OSError:
                         pass
+        finally:
+            write_lock.release()
 
     def _stream_processed_code(
         self, code, admission, *, echoed_line_count=None
