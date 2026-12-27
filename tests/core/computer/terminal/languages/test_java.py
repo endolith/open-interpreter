@@ -686,6 +686,22 @@ def test_java_run_passes_java_options_classpath_to_jvm_only(tmp_path, monkeypatc
     )
 
 
+def test_java_argument_file_comment_discards_partial_token(tmp_path, monkeypatch):
+    """An unquoted @argfile # comment drops a preceding partial option token."""
+    assert _split_java_options("-cp a#comment\nb:.\n", argfile=True) == [
+        "-cp",
+        "b:.",
+    ]
+    assert _split_java_options('-cp "a#b"', argfile=True) == ["-cp", "a#b"]
+
+    argfile = tmp_path / "options.args"
+    argfile.write_text("-cp a#comment\nb:.\n", encoding="utf-8")
+    monkeypatch.delenv("CLASSPATH", raising=False)
+    monkeypatch.delenv("JAVA_TOOL_OPTIONS", raising=False)
+    monkeypatch.setenv("JDK_JAVA_OPTIONS", _argfile_option(argfile))
+    assert _effective_launcher_classpath() == "b:."
+
+
 def test_java_argument_files_fold_quoted_line_continuations():
     """Quoted backslash-newline folds the newline and next-line indent in @argfiles."""
     from interpreter.core.computer.terminal.languages.java import (

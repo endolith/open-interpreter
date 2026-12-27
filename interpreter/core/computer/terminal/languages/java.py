@@ -111,6 +111,8 @@ def _split_java_options(text, *, argfile=False):
             index += 1
             continue
         if argfile and char == "#":
+            token = []
+            started = False
             while index < length and text[index] not in "\r\n":
                 index += 1
             continue
