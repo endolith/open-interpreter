@@ -896,6 +896,47 @@ class OpenInterpreter:
                 # to the old inode must not be mistaken for the replaced entry.
                 return
             self._conversation_file_identity = new_identity
+            self._update_deferred_export_identity(
+                active_path, export_path, new_identity
+            )
+
+    def _update_deferred_export_identity(self, active_path, export_path, new_identity):
+        """Give queued no-baseline saves this interpreter's export inode.
+
+        Entries that already recorded an identity deliberately treat any
+        replacement, including an export, as an external change. Entries for
+        an absent file had no identity to compare against, so adopt only the
+        inode this interpreter published; a foreign replacement still differs.
+        """
+        pending = getattr(self, "_deferred_conversation_saves", None)
+        if not pending:
+            return
+        keys = {
+            self._deferred_conversation_save_key(active_path),
+            self._deferred_conversation_save_key(export_path),
+        }
+
+        def adopt(value):
+            return new_identity if value is None else value
+
+        def adopt_item(item):
+            if not isinstance(item, tuple) or len(item) < 7:
+                return item
+            item = item[:6] + (adopt(item[6]),) + item[7:]
+            checkpoint = item[7] if len(item) > 7 else None
+            if isinstance(checkpoint, tuple) and len(checkpoint) >= 7:
+                checkpoint = (
+                    checkpoint[:6]
+                    + (adopt(checkpoint[6]),)
+                    + checkpoint[7:]
+                )
+                item = item[:7] + (checkpoint,) + item[8:]
+            return item
+
+        for key in keys:
+            item = pending.get(key)
+            if item is not None:
+                pending[key] = adopt_item(item)
 
     @staticmethod
     def _conversation_file_identity_at(path):

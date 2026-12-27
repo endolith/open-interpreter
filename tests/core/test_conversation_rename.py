@@ -5291,6 +5291,57 @@ def test_foreign_export_reservation_saves_to_sibling_without_deferring(tmp_path)
             exporter._release_conversation_reservation(reservation)
 
 
+def test_deferred_save_tracks_local_export_identity_for_absent_path(tmp_path):
+    """A queued absent-path save adopts its own export inode and rejects a foreign replacement."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    notices = []
+    oi.display_message = notices.append
+    name = "chat__January_01_2025_12-00-00.json"
+    path = tmp_path / name
+    oi.conversation_filename = name
+    oi._conversation_file_identity = None
+    reservation = oi._reserve_export_path(str(path))
+    assert reservation is not None
+    try:
+        key = oi._deferred_conversation_save_key(str(path))
+        oi._queue_deferred_conversation_save(
+            str(path),
+            name,
+            [{"role": "user", "type": "message", "content": "turn"}],
+            completed=True,
+            lifecycle=oi._conversation_lifecycle,
+        )
+        assert oi._deferred_conversation_saves[key][6] is None
+
+        staged = tmp_path / ".staged-local-export.tmp"
+        staged.write_text(
+            json.dumps(
+                [{"role": "assistant", "type": "message", "content": "local export"}]
+            ),
+            encoding="utf-8",
+        )
+        staged_stat = staged.stat()
+        local_identity = (staged_stat.st_dev, staged_stat.st_ino)
+        os.replace(staged, path)
+        oi._adopt_exported_conversation_identity(str(path), None, local_identity)
+        assert oi._deferred_conversation_saves[key][6] == local_identity
+
+        oi._release_conversation_reservation(reservation)
+        foreign = [{"role": "assistant", "type": "message", "content": "foreign"}]
+        staged_foreign = tmp_path / ".staged-foreign-export.tmp"
+        staged_foreign.write_text(json.dumps(foreign), encoding="utf-8")
+        os.replace(staged_foreign, path)
+
+        oi._flush_deferred_conversation_save(key)
+
+        assert key not in oi._deferred_conversation_saves
+        assert json.loads(path.read_text(encoding="utf-8")) == foreign
+        assert any("changed on disk" in notice for notice in notices)
+    finally:
+        oi._release_conversation_reservation(reservation)
+
+
 def test_deferred_autosave_reports_incomplete_when_export_replaces_file(tmp_path):
     """A published export makes the paused turn report an incomplete deferred save."""
     oi = OpenInterpreter(conversation_history=True, offline=True)
