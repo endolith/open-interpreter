@@ -510,6 +510,32 @@ def test_unacked_fresh_output_survives_disconnect(ws_pair, monkeypatch):
     ), "unacknowledged fresh output must be parked for the next connection"
 
 
+def test_subclass_output_override_bypasses_channel_internal(ws_pair):
+    """An AsyncInterpreter subclass output override is awaited instead of bypassed."""
+    client, interp, _ = ws_pair
+
+    calls = 0
+
+    class SubclassOutputInterpreter(AsyncInterpreter):
+        async def output(self):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return {"role": "assistant", "content": "subclass"}
+            await asyncio.sleep(3600)
+
+    del interp.output
+    interp.__class__ = SubclassOutputInterpreter
+    interp._output_with_channel = mock.AsyncMock(
+        side_effect=AssertionError("channel internal bypassed subclass output")
+    )
+    with client.websocket_connect("/") as ws:
+        ws.send_text(json.dumps({"auth": "not-checked-without-api-key"}))
+        messages = [ws.receive_json(), ws.receive_json()]
+        assert {"auth": True} in messages
+        assert any(message.get("content") == "subclass" for message in messages)
+
+
 def test_reset_during_output_retrieval_drops_stale_channel_frame(ws_pair):
     """Output obtained before a channel switch is not delivered after the reset."""
     client, interp, _ = ws_pair

@@ -1236,6 +1236,8 @@ def create_router(async_interpreter):
                         if not has_unsent:
                             if (
                                 "output" not in vars(async_interpreter)
+                                and getattr(type(async_interpreter), "output", None)
+                                is AsyncInterpreter.output
                                 and callable(
                                     getattr(
                                         async_interpreter,
