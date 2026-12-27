@@ -1,4 +1,5 @@
 import atexit
+import contextlib
 import contextvars
 import inspect
 import os
@@ -55,6 +56,9 @@ def _terminate_live_terminals():
 atexit.register(_terminate_live_terminals)
 
 
+_RUN_LIFECYCLE_UNSET = object()
+
+
 class _LaunchGuard:
     """Authorization for a pending launch, including nested initialization runs."""
 
@@ -92,12 +96,21 @@ class _RunAdmission:
     the predecessor keeps its token.
     """
 
-    def __init__(self, terminal, language, runtime, run_token, parent_guard=None):
+    def __init__(
+        self,
+        terminal,
+        language,
+        runtime,
+        run_token,
+        parent_guard=None,
+        conversation_lifecycle=_RUN_LIFECYCLE_UNSET,
+    ):
         self._terminal = terminal
         self._language = language
         self._runtime = runtime
         self._run_token = run_token
         self._parent_guard = parent_guard
+        self._conversation_lifecycle = conversation_lifecycle
         self._activated = False
         self._previous_run_token = None
 
@@ -118,6 +131,15 @@ class _RunAdmission:
     def is_current(self):
         with self._terminal._run_lock:
             return self._is_current_locked()
+
+    @contextlib.contextmanager
+    def nested_run_context(self):
+        """Keep preprocessing inside this launch's nested setup scope."""
+        tokens = _enter_nested_run_context(self, self._conversation_lifecycle)
+        try:
+            yield
+        finally:
+            _reset_nested_run_context(tokens)
 
     def run_if_current(self, callback):
         """Change shared state only while this run still owns its launch token."""
@@ -279,7 +301,6 @@ def _uses_admission_starter(runtime):
 _NESTED_RUN_GUARD = contextvars.ContextVar(
     "open_interpreter_nested_run_guard", default=None
 )
-_RUN_LIFECYCLE_UNSET = object()
 _NESTED_RUN_LIFECYCLE = contextvars.ContextVar(
     "open_interpreter_nested_run_lifecycle", default=_RUN_LIFECYCLE_UNSET
 )
@@ -731,7 +752,12 @@ class Terminal:
                             in_progress_flags.remove(flag_name)
 
                 admission = _RunAdmission(
-                    self, language, runtime, run_token, parent_guard
+                    self,
+                    language,
+                    runtime,
+                    run_token,
+                    parent_guard=parent_guard,
+                    conversation_lifecycle=conversation_lifecycle,
                 )
                 deferred_activation = False
                 if package_install is not None:

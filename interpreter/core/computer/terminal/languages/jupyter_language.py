@@ -231,15 +231,16 @@ import matplotlib.pyplot as plt
                 self.finish_flag = False
         try:
             try:
-                try:
-                    preprocessed_code = self.preprocess_code(code)
-                except Exception:
-                    # Any errors produced here are our fault.
-                    # Also, for python, you don't need them! It's just for active_line and stuff. Just looks pretty.
-                    # Exception-only: a bare except also catches KeyboardInterrupt,
-                    # which would fall through and execute the block the user just
-                    # cancelled. The interrupt has to reach the handler below.
-                    preprocessed_code = code
+                with self._admission_context(admission):
+                    try:
+                        preprocessed_code = self.preprocess_code(code)
+                    except Exception:
+                        # Any errors produced here are our fault.
+                        # Also, for python, you don't need them! It's just for active_line and stuff. Just looks pretty.
+                        # Exception-only: a bare except also catches KeyboardInterrupt,
+                        # which would fall through and execute the block the user just
+                        # cancelled. The interrupt has to reach the handler below.
+                        preprocessed_code = code
                 message_queue = queue.Queue()
                 if admission is None:
                     executed = self._execute_code(

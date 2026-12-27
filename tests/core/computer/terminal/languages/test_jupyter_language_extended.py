@@ -14,6 +14,12 @@ from interpreter.core.computer.terminal.languages.jupyter_language import (
     preprocess_python,
     string_to_python,
 )
+from interpreter.core.computer.terminal.terminal import (
+    _NESTED_RUN_GUARD,
+    _NESTED_RUN_LIFECYCLE,
+    _RUN_LIFECYCLE_UNSET,
+    _RunAdmission,
+)
 
 
 def _make_language():
@@ -769,6 +775,41 @@ def test_stop_during_preprocessing_survives_request_submission():
     assert seen == [True]
     assert lang.finish_flag is True
     assert lang._stop_epoch == 1
+
+
+def test_preprocess_uses_admission_nested_context():
+    """Lazy Jupyter preprocessing runs inside the outer launch's nested scope."""
+    lang = _scripted_language([])
+    lifecycle = object()
+    token = object()
+    terminal = SimpleNamespace(
+        _run_lock=threading.RLock(),
+        _active_languages={"python": lang},
+        _active_run_tokens={"python": token},
+    )
+    admission = _RunAdmission(
+        terminal,
+        "python",
+        lang,
+        token,
+        conversation_lifecycle=lifecycle,
+    )
+    seen = []
+
+    def record_then_interrupt(code):
+        seen.append(
+            (_NESTED_RUN_GUARD.get(), _NESTED_RUN_LIFECYCLE.get())
+        )
+        raise KeyboardInterrupt
+
+    lang.preprocess_code = record_then_interrupt
+    lang.kc.is_alive = lambda: True
+    with pytest.raises(KeyboardInterrupt):
+        list(lang._run("x = 1", admission))
+
+    assert seen == [(admission, lifecycle)]
+    assert _NESTED_RUN_GUARD.get() is None
+    assert _NESTED_RUN_LIFECYCLE.get() is _RUN_LIFECYCLE_UNSET
 
 
 def test_admitted_stop_during_preprocessing_survives_submission():

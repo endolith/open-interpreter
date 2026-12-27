@@ -24,6 +24,12 @@ import pytest
 from interpreter.core.computer.terminal.languages.subprocess_language import (
     SubprocessLanguage,
 )
+from interpreter.core.computer.terminal.terminal import (
+    _NESTED_RUN_GUARD,
+    _NESTED_RUN_LIFECYCLE,
+    _RUN_LIFECYCLE_UNSET,
+    _RunAdmission,
+)
 
 
 def _use_os_proxy(monkeypatch, *, name):
@@ -216,6 +222,30 @@ def test_begin_run_skips_initial_process_when_admission_is_revoked():
 
     assert list(lang.begin_run("echo hi", RevokedAdmission())) == []
     lang.start_process.assert_not_called()
+
+
+def test_begin_run_preprocess_uses_admission_nested_context():
+    """Eager preprocessing runs inside the outer launch's nested-run scope."""
+    lang = _language()
+    lifecycle = object()
+    admission = _RunAdmission(
+        None, "shell", lang, object(), conversation_lifecycle=lifecycle
+    )
+    seen = []
+
+    def record_and_preprocess(code):
+        seen.append(
+            (_NESTED_RUN_GUARD.get(), _NESTED_RUN_LIFECYCLE.get())
+        )
+        return code
+
+    lang.preprocess_code = record_and_preprocess
+    lang._dispatch_admitted = mock.Mock(return_value=False)
+
+    assert list(lang.begin_run("echo hi", admission)) == []
+    assert seen == [(admission, lifecycle)]
+    assert _NESTED_RUN_GUARD.get() is None
+    assert _NESTED_RUN_LIFECYCLE.get() is _RUN_LIFECYCLE_UNSET
 
 
 def test_begin_run_stops_when_restart_dispatch_is_revoked():

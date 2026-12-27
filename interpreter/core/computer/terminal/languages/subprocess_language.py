@@ -188,7 +188,8 @@ class SubprocessLanguage(BaseLanguage):
         run instead of leaving a stale consumer able to spawn one afterward.
         """
         try:
-            code, echoed_line_count = self._prepare_submission(code)
+            with self._admission_context(admission):
+                code, echoed_line_count = self._prepare_submission(code)
 
             def start_if_missing():
                 if self.process is None:
