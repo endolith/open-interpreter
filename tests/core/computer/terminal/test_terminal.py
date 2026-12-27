@@ -1523,10 +1523,8 @@ def test_python_setup_is_reselected_when_flags_clear_before_consumption():
     assert computer._has_imported_skills is True
 
 
-def test_concurrent_python_run_waits_for_initializer_on_same_runtime():
+def test_concurrent_python_run_waits_for_initializer_on_same_runtime(monkeypatch):
     """A second launch cannot dispatch before another launch finishes setup."""
-    import time
-
     computer = _bare_computer()
     computer.import_skills = True
     initialized = threading.Event()
@@ -1553,10 +1551,20 @@ def test_concurrent_python_run_waits_for_initializer_on_same_runtime():
     )
     assert initialized.wait(2)
 
+    second_waiting = threading.Event()
+    real_wait = terminal._initialization_condition.wait
+
+    def observed_wait(*args, **kwargs):
+        second_waiting.set()
+        return real_wait(*args, **kwargs)
+
+    monkeypatch.setattr(
+        terminal._initialization_condition, "wait", observed_wait
+    )
     second, second_outcome = _start_captured_thread(
         lambda: list(terminal.run("python", "b", stream=True))
     )
-    time.sleep(0.05)
+    assert second_waiting.wait(2)
     assert runs == []
 
     release_initializer.set()
