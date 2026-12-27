@@ -3092,6 +3092,15 @@ class OpenInterpreter:
                                             captured_identity
                                             == self._conversation_file_identity
                                         ):
+                                            # A recovery sibling is a new file,
+                                            # so it would be plaintext even when
+                                            # the established transcript is
+                                            # EFS-encrypted. Refuse before
+                                            # creating the staged snapshot or
+                                            # reserving the sibling.
+                                            _reject_windows_encrypted_replacement(
+                                                final_path
+                                            )
                                             inherited_policy = (
                                                 final_path,
                                                 captured_identity,

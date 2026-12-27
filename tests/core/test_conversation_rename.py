@@ -7659,3 +7659,35 @@ def test_deferred_replay_refuses_efs_encrypted_conversation_target(
         "EFS-encrypted" in call.args[0]
         for call in oi.display_message.call_args_list
     )
+
+
+def test_streaming_save_recovery_refuses_efs_encrypted_source(
+    tmp_path, monkeypatch
+):
+    """A sibling recovery save refuses to publish plaintext from an EFS source."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    name = "chat__January_01_2025_12-00-00.json"
+    path = tmp_path / name
+    old_messages = [{"role": "user", "type": "message", "content": "old"}]
+    path.write_text(json.dumps(old_messages), encoding="utf-8")
+    oi.conversation_filename = name
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(path))
+    oi.messages = list(old_messages)
+    oi.display_message = lambda _message: None
+
+    def fake_respond(_interpreter, stream_owner=None):
+        yield {"role": "assistant", "type": "message", "content": "new"}
+
+    monkeypatch.setattr(oi, "_reserve_conversation_path", lambda _path: None)
+    monkeypatch.setattr(oi, "_export_reservation_is_local", lambda _path: False)
+    monkeypatch.setattr(
+        "interpreter.terminal_interface.magic_commands._windows_file_attributes",
+        lambda _path: 0x4000,
+    )
+    with mock.patch("interpreter.core.core.respond", fake_respond):
+        with pytest.raises(OSError, match="EFS-encrypted"):
+            list(oi._streaming_chat(message="hi", display=False))
+
+    assert json.loads(path.read_text(encoding="utf-8")) == old_messages
+    assert [entry.name for entry in tmp_path.iterdir()] == [name]
