@@ -1032,12 +1032,30 @@ def handle_save_message(self, json_path):
                             f"preserved; not overwriting it: {exc}"
                         )
                         return
+                version_at = getattr(self, "_conversation_file_version_at", None)
+                adopt_with_version = callable(adopt) and callable(version_at)
+                staged_version = (
+                    version_at(temp_path) if adopt_with_version else None
+                )
+
+                def adopt_exported(identity):
+                    if not callable(adopt):
+                        return
+                    if adopt_with_version:
+                        adopt(
+                            export_path,
+                            existing_identity,
+                            identity,
+                            staged_version,
+                        )
+                    else:
+                        adopt(export_path, existing_identity, identity)
+
                 try:
                     os.replace(temp_path, export_path)
                     temp_path = None
                     export_committed = True
-                    if callable(adopt):
-                        adopt(export_path, existing_identity, file_identity)
+                    adopt_exported(file_identity)
                 except BaseException:
                     # Ctrl-C can land after replace committed but before adoption.
                     # Reconcile while the destination reservation is still held,
@@ -1053,12 +1071,7 @@ def handle_save_message(self, json_path):
                                 destination_stat.st_ino,
                             ) == staged_identity:
                                 export_committed = True
-                                if callable(adopt):
-                                    adopt(
-                                        export_path,
-                                        existing_identity,
-                                        staged_identity,
-                                    )
+                                adopt_exported(staged_identity)
                     raise
         finally:
             if temp_path is not None and os.path.exists(temp_path):

@@ -5944,6 +5944,50 @@ def test_deferred_export_identity_adopts_checkpoint_content_version(tmp_path):
     assert item[7][7] == version
 
 
+def test_deferred_export_identity_uses_captured_content_version(tmp_path):
+    """Adoption records the caller's staged version rather than rereading the destination."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    export_path = tmp_path / "chat.json"
+    export_path.write_text(json.dumps([]), encoding="utf-8")
+    key = oi._deferred_conversation_save_key(str(export_path))
+    checkpoint = (
+        str(export_path),
+        export_path.name,
+        [{"role": "user", "type": "message", "content": "completed"}],
+        True,
+        None,
+        1,
+        None,
+        "old-version",
+    )
+    pending = {
+        key: (
+            str(export_path),
+            export_path.name,
+            [{"role": "assistant", "type": "message", "content": "partial"}],
+            True,
+            None,
+            1,
+            None,
+            checkpoint,
+            "queued-version",
+        )
+    }
+    oi._deferred_conversation_saves = pending
+    identity = oi._conversation_file_identity_at(str(export_path))
+    captured_version = ("staged", 1, "digest")
+
+    oi._adopt_exported_conversation_identity(
+        str(export_path), None, identity, captured_version
+    )
+
+    item = pending[key]
+    assert item[6] == identity
+    assert item[8] == captured_version
+    assert item[7][6] == identity
+    assert item[7][7] == captured_version
+
+
 def test_conversation_file_version_tolerates_unreadable_contents(
     tmp_path, monkeypatch
 ):

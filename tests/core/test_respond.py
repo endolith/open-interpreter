@@ -2422,3 +2422,61 @@ def test_response_write_tracker_commit_holds_tracker_lock():
         holder.join(5)
     assert tracker._operations == []
     assert tracker.created == {}
+
+
+def test_respond_and_store_retires_tracker_when_closed():
+    """Closing a response retires its tracker so later snapshots retain its output."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    owner = SimpleNamespace(result_messages=[])
+    interpreter._conversation_owner = owner
+
+    def fake_respond(_interpreter, stream_owner=None, **_kwargs):
+        yield {"role": "assistant", "type": "message", "content": "partial"}
+
+    with mock.patch("interpreter.core.core.respond", fake_respond):
+        stream = interpreter._respond_and_store(stream_owner=owner)
+        assert next(
+            chunk for chunk in stream if chunk.get("content") == "partial"
+        )["content"] == "partial"
+        tracker = owner.write_tracker
+        assert tracker in interpreter._active_response_write_trackers
+        stream.close()
+
+    assert owner.write_tracker is None
+    assert tracker not in interpreter._active_response_write_trackers
+    assert any(
+        message.get("content") == "partial"
+        for message in interpreter._conversation_save_snapshot(None)
+    )
+
+
+def test_chat_result_survives_other_response_rollback():
+    """A reply keeps its result when another response removes an earlier partial."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    partial = {
+        "role": "assistant",
+        "type": "message",
+        "content": "async partial",
+    }
+    tracker = ResponseWriteTracker()
+    tracker.message_created(partial)
+    interpreter._active_response_write_trackers = weakref.WeakSet([tracker])
+    interpreter.messages = [
+        {"role": "user", "type": "message", "content": "prior"},
+        partial,
+    ]
+
+    def fake_respond(_interpreter, stream_owner=None, **_kwargs):
+        tracker.undo(interpreter.messages)
+        yield {"role": "assistant", "type": "message", "content": "chat reply"}
+
+    with mock.patch("interpreter.core.core.respond", fake_respond):
+        result = interpreter.chat("chat user", display=False)
+
+    assert [message["content"] for message in result] == ["chat reply"]
+    assert all(
+        message.get("content") != "async partial"
+        for message in interpreter.messages
+    )

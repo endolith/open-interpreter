@@ -2984,3 +2984,76 @@ def test_save_message_uses_refreshed_owner_stat_for_replacement_mode(tmp_path):
         "not overwriting" in call.args[0] or "could not be preserved" in call.args[0]
         for call in interpreter.display_message.call_args_list
     )
+
+
+def test_save_message_adopts_staged_version_before_destination_read(tmp_path):
+    """Export adoption uses the staged content version, not a later destination edit."""
+    interpreter = OpenInterpreter(conversation_history=True, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [
+        {"role": "user", "type": "message", "content": "exported"}
+    ]
+    path = tmp_path / "export.json"
+    key = interpreter._deferred_conversation_save_key(str(path))
+    interpreter._deferred_conversation_saves = {
+        key: (
+            str(path),
+            path.name,
+            [],
+            True,
+            None,
+            1,
+            None,
+            None,
+            "queued-version",
+        )
+    }
+    captured = {}
+    real_adopt = interpreter._adopt_exported_conversation_identity
+
+    def spy(export_path, previous_identity, new_identity, content_version=None):
+        captured["version"] = content_version
+        if content_version is None:
+            result = real_adopt(export_path, previous_identity, new_identity)
+        else:
+            result = real_adopt(
+                export_path, previous_identity, new_identity, content_version
+            )
+        captured["deferred_version"] = interpreter._deferred_conversation_saves[key][8]
+        return result
+
+    real_replace = magic_commands.os.replace
+
+    def replace_then_edit(source, destination):
+        result = real_replace(source, destination)
+        with open(destination, "w", encoding="utf-8") as file:
+            json.dump(
+                [
+                    {
+                        "role": "assistant",
+                        "type": "message",
+                        "content": "foreign edit",
+                    }
+                ],
+                file,
+            )
+        return result
+
+    with mock.patch.object(
+        interpreter, "_adopt_exported_conversation_identity", side_effect=spy
+    ), mock.patch.object(
+        magic_commands.os, "replace", side_effect=replace_then_edit
+    ):
+        magic_commands.handle_save_message(interpreter, str(path))
+
+    destination_version = interpreter._conversation_file_version_at(str(path))
+    assert captured["version"] is not None
+    assert captured["version"] != destination_version
+    assert captured["deferred_version"] == captured["version"]
+    assert json.loads(path.read_text(encoding="utf-8")) == [
+        {
+            "role": "assistant",
+            "type": "message",
+            "content": "foreign edit",
+        }
+    ]

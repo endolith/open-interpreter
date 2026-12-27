@@ -189,6 +189,7 @@ class _StreamOwner:
         "response_failed",
         "response_incomplete",
         "result_messages",
+        "result_tracked",
         "write_tracker",
     )
 
@@ -197,6 +198,7 @@ class _StreamOwner:
         self.response_failed = False
         self.response_incomplete = False
         self.result_messages = []
+        self.result_tracked = False
         self.write_tracker = None
 
 
@@ -879,7 +881,11 @@ class OpenInterpreter:
         )
 
     def _adopt_exported_conversation_identity(
-        self, export_path, previous_identity, new_identity
+        self,
+        export_path,
+        previous_identity,
+        new_identity,
+        content_version=_CONVERSATION_IDENTITY_UNSET,
     ):
         """Record an export over the active conversation under the same lock."""
         with self._conversation_lock:
@@ -896,10 +902,19 @@ class OpenInterpreter:
             # this interpreter publishes, or replay would overwrite a later
             # foreign replacement without an identity check.
             self._update_deferred_export_identity(
-                active_path, export_path, new_identity
+                active_path,
+                export_path,
+                new_identity,
+                content_version=content_version,
             )
 
-    def _update_deferred_export_identity(self, active_path, export_path, new_identity):
+    def _update_deferred_export_identity(
+        self,
+        active_path,
+        export_path,
+        new_identity,
+        content_version=_CONVERSATION_IDENTITY_UNSET,
+    ):
         """Give queued no-baseline saves this interpreter's export inode.
 
         Entries that already recorded an identity deliberately treat any
@@ -911,7 +926,11 @@ class OpenInterpreter:
         pending = getattr(self, "_deferred_conversation_saves", None)
         if not pending:
             return
-        new_version = self._conversation_file_version_at(export_path)
+        new_version = (
+            self._conversation_file_version_at(export_path)
+            if content_version is _CONVERSATION_IDENTITY_UNSET
+            else content_version
+        )
         keys = {self._deferred_conversation_save_key(export_path)}
         if (
             active_path is not None
@@ -974,7 +993,7 @@ class OpenInterpreter:
             pass
         else:
             digest = hasher.hexdigest()
-        return (st.st_size, getattr(st, "st_mtime_ns", None), digest)
+        return (getattr(st, "st_size", None), getattr(st, "st_mtime_ns", None), digest)
 
     @staticmethod
     def _conversation_regular_file_identity_at(path):
@@ -3298,9 +3317,23 @@ class OpenInterpreter:
                             released_stream_owner = False
                             with self._conversation_lock:
                                 if self._conversation_owner is stream_owner:
-                                    stream_owner.result_messages = list(
-                                        self.messages[self.last_messages_count :]
-                                    )
+                                    if getattr(
+                                        stream_owner, "result_tracked", False
+                                    ):
+                                        live_message_ids = {
+                                            id(message) for message in self.messages
+                                        }
+                                        stream_owner.result_messages = [
+                                            message
+                                            for message in stream_owner.result_messages
+                                            if id(message) in live_message_ids
+                                        ]
+                                    else:
+                                        # A substituted responder may append directly
+                                        # without _respond_and_store's bookkeeping.
+                                        stream_owner.result_messages = list(
+                                            self.messages[self.last_messages_count :]
+                                        )
                                     self._conversation_owner = None
                                     self.responding = False
                                     released_stream_owner = True
@@ -3372,6 +3405,14 @@ class OpenInterpreter:
                 return False
             return stream_owner is None or self._conversation_owner is stream_owner
 
+        def record_result_message(stored_message):
+            if stream_owner is None:
+                return
+            result_messages = getattr(stream_owner, "result_messages", None)
+            if isinstance(result_messages, list):
+                result_messages.append(stored_message)
+
+        write_tracker = None
         try:
             with self._conversation_lock:
                 if not owns_stream():
@@ -3388,6 +3429,7 @@ class OpenInterpreter:
             if stream_owner is not None:
                 try:
                     stream_owner.write_tracker = write_tracker
+                    stream_owner.result_tracked = True
                 except AttributeError:
                     pass
             try:
@@ -3460,6 +3502,7 @@ class OpenInterpreter:
                             self.messages.append(empty_output)
                             response_message = empty_output
                             write_tracker.message_created(empty_output)
+                            record_result_message(empty_output)
 
                 # Handle the special "confirmation" chunk, which neither triggers a flag or creates a message
                 if chunk["type"] == "confirmation":
@@ -3561,6 +3604,7 @@ class OpenInterpreter:
                                 self.messages.append(stored_chunk)
                                 response_message = stored_chunk
                                 write_tracker.message_created(stored_chunk)
+                                record_result_message(stored_chunk)
                             else:
                                 content_start = len(target_message.get("content", ""))
                                 content_delta = chunk["content"]
@@ -3620,6 +3664,7 @@ class OpenInterpreter:
                             self.messages.append(stored_chunk)
                             response_message = stored_chunk
                             write_tracker.message_created(stored_chunk)
+                            record_result_message(stored_chunk)
 
                 # Truncate the stored output before yielding control so an
                 # early-close save persists the same text as a completed
@@ -3652,6 +3697,20 @@ class OpenInterpreter:
                 yield {**last_flag_base, "end": True}
         except GeneratorExit:
             raise  # gotta pass this up!
+        finally:
+            if write_tracker is not None:
+                with self._conversation_lock:
+                    active_trackers = getattr(
+                        self, "_active_response_write_trackers", None
+                    )
+                    if active_trackers is not None:
+                        active_trackers.discard(write_tracker)
+                    if (
+                        stream_owner is not None
+                        and getattr(stream_owner, "write_tracker", None)
+                        is write_tracker
+                    ):
+                        stream_owner.write_tracker = None
 
     def _conversation_reset_locked(self, previous_lifecycle):
         """Hook for subclasses to revoke lifecycle-owned state under the lock."""
