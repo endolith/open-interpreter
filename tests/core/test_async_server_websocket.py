@@ -708,20 +708,24 @@ def test_reset_before_channel_selection_settles_without_successor(ws_pair):
     async def reset_before_select(settled_reset_serial=None):
         nonlocal calls
         calls += 1
-        if calls == 1:
-            assert settled_reset_serial is not None
+        if calls == 2:
+            # The first reset settled; reset again in the gap before the
+            # sender selects the replacement queue.
             interp.reset()
         return await original(settled_reset_serial=settled_reset_serial)
 
     interp._output_with_channel = reset_before_select
     with client.websocket_connect("/") as ws:
         _handshake(ws)
-        first = ws.receive_json()
-        second = ws.receive_json()
-        assert [first, second] == [
+        interp.reset()
+        settled_first = [ws.receive_json(), ws.receive_json()]
+        settled_second = [ws.receive_json(), ws.receive_json()]
+        assert settled_first == [
             {"role": "server", "type": "status", "content": "cancelled"},
             {"role": "server", "type": "status", "content": "complete"},
         ]
+        assert settled_second == settled_first
+        assert calls >= 3
 
 
 def test_reset_terminal_frames_retry_before_successor_after_send_failure(ws_pair):
