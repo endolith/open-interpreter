@@ -533,6 +533,7 @@ def test_effective_launcher_classpath_expands_argument_files_in_order(
         encoding="utf-8",
     )
     monkeypatch.setenv("CLASSPATH", "fallback.jar")
+    monkeypatch.delenv("JAVA_TOOL_OPTIONS", raising=False)
     monkeypatch.setenv("JDK_JAVA_OPTIONS", _argfile_option(second))
     assert _effective_launcher_classpath() == "last path.jar"
 
@@ -595,6 +596,23 @@ def test_java_launch_environment_prepends_staging_to_java_options_classpath(
     assert classpath_properties[-1] == (
         "-Djava.class.path="
         f"{staging}{os.pathsep}override.jar"
+    )
+
+
+def test_java_launch_environment_keeps_current_directory_for_empty_override(monkeypatch):
+    """An empty _JAVA_OPTIONS classpath still includes the working directory."""
+    monkeypatch.setenv("_JAVA_OPTIONS", "-Djava.class.path=")
+    staging = "/tmp/stage with spaces"
+
+    environment = _java_launch_environment(staging)
+
+    assert environment is not None
+    tokens = _split_java_options(environment["_JAVA_OPTIONS"])
+    classpath_properties = [
+        token for token in tokens if token.startswith("-Djava.class.path=")
+    ]
+    assert classpath_properties[-1] == (
+        f"-Djava.class.path={staging}{os.pathsep}{os.curdir}"
     )
 
 

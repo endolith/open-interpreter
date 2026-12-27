@@ -199,11 +199,11 @@ def _java_launch_environment(staging_directory):
             override = token.split("=", 1)[1]
     if override is None:
         return None
-    classpath = (
-        os.pathsep.join([staging_directory, override])
-        if override
-        else staging_directory
-    )
+    # An empty -Djava.class.path means the working directory; retain that entry
+    # so staged classes can still load helpers from the current directory.
+    if not override:
+        override = os.curdir
+    classpath = os.pathsep.join([staging_directory, override])
     environment = os.environ.copy()
     environment["_JAVA_OPTIONS"] = (
         f"{options} -Djava.class.path={_quote_java_env_value(classpath)}"
