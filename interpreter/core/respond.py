@@ -1,5 +1,6 @@
 import json
 import contextlib
+import inspect
 import os
 import re
 import threading
@@ -23,6 +24,9 @@ def _pending_code_message(messages):
     from running.
     """
     for message in reversed(messages):
+        # Transport commands are not conversation content.
+        if message.get("type") == "command":
+            continue
         if message.get("type") == "code":
             return message
         if (
@@ -333,9 +337,18 @@ def respond(
         )
 
     def run_computer(language, code, **kwargs):
-        if conversation_lifecycle is not None:
+        run = interpreter.computer.run
+        try:
+            parameters = inspect.signature(run).parameters
+            accepts_lifecycle = "conversation_lifecycle" in parameters or any(
+                parameter.kind is inspect.Parameter.VAR_KEYWORD
+                for parameter in parameters.values()
+            )
+        except (TypeError, ValueError):
+            accepts_lifecycle = True
+        if conversation_lifecycle is not None and accepts_lifecycle:
             kwargs["conversation_lifecycle"] = conversation_lifecycle
-        return interpreter.computer.run(language, code, **kwargs)
+        return run(language, code, **kwargs)
 
     def launch_is_current(transcript, pending=None):
         """Check ownership and the captured transcript under the conversation lock.

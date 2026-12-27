@@ -1998,6 +1998,66 @@ def test_pending_code_message_ignores_trailing_reasoning_and_non_code_messages()
     }
     assert _pending_code_message([code, reasoning]) is code
     assert _pending_code_message([{"role": "user", "type": "message", "content": "hi"}]) is None
+    command = {"role": "user", "type": "command", "content": ""}
+    assert _pending_code_message([code, command]) is code
+
+
+def test_respond_runs_approved_code_when_transport_command_is_queued():
+    """A queued transport command must not cancel an approved code block."""
+    interpreter = _code_interpreter(code="1+1")
+    ran = []
+
+    def run(lang, code_to_run, **run_kwargs):
+        ran.append((lang, code_to_run))
+        yield {"type": "console", "format": "output", "content": "42"}
+
+    interpreter.computer.run = run
+    generator = respond(interpreter)
+    assert next(generator)["type"] == "confirmation"
+    interpreter.messages.append(
+        {"role": "user", "type": "command", "content": "go"}
+    )
+
+    chunks = list(itertools.islice(generator, 2))
+
+    assert ran == [("python", "1+1")]
+    assert any(chunk.get("content") == "42" for chunk in chunks)
+
+
+def test_respond_skips_lifecycle_for_fixed_signature_computer_run():
+    """A custom computer.run() without lifecycle kwargs still executes approved code."""
+    interpreter = _code_interpreter(code="1+1")
+    interpreter._conversation_lifecycle = object()
+    calls = []
+
+    def legacy(language, code, stream=False, display=False):
+        calls.append((language, code, stream, display))
+        yield {"type": "console", "format": "output", "content": "legacy ok"}
+
+    interpreter.computer.run = legacy
+    chunks = list(itertools.islice(respond(interpreter), 3))
+
+    assert calls == [("python", "1+1", True, False)]
+    assert any(chunk.get("content") == "legacy ok" for chunk in chunks)
+
+
+def test_respond_passes_lifecycle_to_computer_run_accepting_kwargs():
+    """A custom computer.run() accepting **kwargs still receives the lifecycle token."""
+    interpreter = _code_interpreter(code="1+1")
+    lifecycle = object()
+    interpreter._conversation_lifecycle = lifecycle
+    seen = []
+
+    def modern(language, code, **kwargs):
+        seen.append((language, code, kwargs))
+        yield {"type": "console", "format": "output", "content": "modern ok"}
+
+    interpreter.computer.run = modern
+    chunks = list(itertools.islice(respond(interpreter), 3))
+
+    assert seen and seen[0][0] == "python"
+    assert seen[0][2]["conversation_lifecycle"] is lifecycle
+    assert any(chunk.get("content") == "modern ok" for chunk in chunks)
 
 
 def test_response_write_tracker_restores_only_its_own_mutations():
