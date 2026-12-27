@@ -983,10 +983,11 @@ def test_run_reserves_completion_budget_when_trimming_an_auxiliary_title_request
     """A title request must leave room in the context window for its own reply.
 
     With max_tokens unset the prompt is trimmed to the whole context window, but
-    a title request still asks for up to 2048 completion tokens. Sending both
-    makes prompt plus completion exceed the window, which providers reject, so
-    the auxiliary trim has to subtract the completion budget (and LiteLLM's
-    buffer) from the prompt budget. Ordinary turns keep the full window.
+    a title request still asks for a completion reserve capped at 20% of that
+    window. Sending both makes prompt plus completion exceed the window, which
+    providers reject, so the auxiliary trim has to subtract the completion
+    budget (and LiteLLM's buffer) from the prompt budget. Ordinary turns keep
+    the full window.
     """
     trim_max_tokens = {}
 
@@ -1031,12 +1032,12 @@ def test_run_reserves_completion_budget_when_trimming_an_auxiliary_title_request
     trim_max_tokens["auxiliary"] = run_with(True)
 
     assert trim_max_tokens["ordinary"] == 4000
-    # 2048 completion tokens plus the 25-token buffer, minus the marginal cost
+    # 20% completion reserve plus the 25-token buffer, minus the marginal cost
     # of budgeting the system message once.
     system_tokens = _title_count(
         [{"role": "system", "content": "s"}]
     ) - _title_count([])
-    assert trim_max_tokens["auxiliary"] == 4000 - 2048 - 25 - system_tokens
+    assert trim_max_tokens["auxiliary"] == 4000 - 800 - 25 - system_tokens
 
 
 def test_run_shows_terminal_hint_when_trim_unknown_model():
@@ -1486,7 +1487,7 @@ def test_auxiliary_title_request_skips_the_profile_user_template():
 
 
 def _capture_auxiliary_title_params(
-    context_window, max_tokens, user_content="hi", model="gpt-4o"
+    context_window, max_tokens, user_content="hi", model="gpt-4o", system_content="s"
 ):
     """Run one auxiliary title request with the trim and runner stubbed."""
     captured = {"params": None, "trim": []}
@@ -1522,7 +1523,7 @@ def _capture_auxiliary_title_params(
         _run_title(
             llm,
             [
-                {"role": "system", "type": "message", "content": "s"},
+                {"role": "system", "type": "message", "content": system_content},
                 {"role": "user", "type": "message", "content": user_content},
             ],
         )
@@ -1551,8 +1552,8 @@ def test_auxiliary_title_request_skips_when_prompt_cannot_fit():
 
     With max_tokens set, the prompt budget is context_window minus the capped
     output and the 25-token buffer; a transcript that cannot fit inside it
-    must not be sent. With max_tokens unset, a window smaller than the output
-    cap leaves a zero budget and also skips the request.
+    must not be sent. With max_tokens unset, a window too small to fit the
+    title prompt after its scaled reserve and buffer also skips the request.
     """
     oversized = _capture_auxiliary_title_params(
         context_window=3000,
@@ -1562,7 +1563,7 @@ def test_auxiliary_title_request_skips_when_prompt_cannot_fit():
     assert len(oversized["trim"]) == 1
     assert oversized["params"] is None
 
-    too_small = _capture_auxiliary_title_params(context_window=1024, max_tokens=None)
+    too_small = _capture_auxiliary_title_params(context_window=25, max_tokens=None)
     assert too_small["trim"] == []
     assert too_small["params"] is None
 
@@ -3089,26 +3090,38 @@ def test_metadata_endpoint_is_released_before_done_wakes_waiter():
     assert endpoint not in llm_module._OLLAMA_METADATA_IN_FLIGHT
 
 
-def test_load_ollama_unresolved_metadata_worker_is_retryable_not_missing():
-    """Endpoint contention returns False for interactive load and re-raises for titles."""
+def test_load_ollama_unresolved_metadata_worker_blocks_only_titles():
+    """Ordinary Ollama loads bypass title metadata reservations while titles stay bounded."""
     import requests
     from interpreter.core.llm import llm as llm_module
 
     interp = _interp()
+    interp.computer.ai = SimpleNamespace(
+        _warm_up_ollama=mock.Mock(return_value=True)
+    )
     llm = Llm(interp)
     llm.model = "ollama/llama3"
     endpoint = "http://busy-load:11434"
     llm.api_base = endpoint
+    tags_response = mock.Mock()
+    tags_response.ok = True
+    tags_response.json.return_value = {"models": [{"name": "llama3:latest"}]}
+    show_response = mock.Mock()
+    show_response.json.return_value = {"model_info": {"llama3.context_length": 8192}}
     with llm_module._OLLAMA_METADATA_IN_FLIGHT_LOCK:
         llm_module._OLLAMA_METADATA_IN_FLIGHT.add(endpoint)
     try:
-        with mock.patch("builtins.exit", side_effect=AssertionError("must not exit")):
-            assert llm.load(announce=False) is False
-        assert llm._is_loaded is False
-        assert interp.display_message.call_count == 0
-        assert endpoint in llm_module._OLLAMA_METADATA_IN_FLIGHT
+        with mock.patch("builtins.exit", side_effect=AssertionError("must not exit")), mock.patch(
+            "interpreter.core.llm.llm.requests.get", return_value=tags_response
+        ), mock.patch(
+            "interpreter.core.llm.llm.requests.post", return_value=show_response
+        ):
+            assert llm.load(announce=False) is True
+            assert endpoint in llm_module._OLLAMA_METADATA_IN_FLIGHT
+            assert interp.display_message.call_count == 0
 
-        with mock.patch("builtins.exit", side_effect=AssertionError("must not exit")):
+            llm._is_loaded = False
+            llm.context_window = None
             with pytest.raises(requests.Timeout, match="still unresolved"):
                 llm.load(auxiliary_title_request=True, announce=False)
         assert llm._is_loaded is False
@@ -3116,3 +3129,136 @@ def test_load_ollama_unresolved_metadata_worker_is_retryable_not_missing():
     finally:
         with llm_module._OLLAMA_METADATA_IN_FLIGHT_LOCK:
             llm_module._OLLAMA_METADATA_IN_FLIGHT.discard(endpoint)
+
+
+def test_auxiliary_title_scales_default_output_reserve_to_small_windows():
+    """A one-line title reserves 20% of a small window instead of a fixed 2048 tokens."""
+    from interpreter.core.core import _CONVERSATION_TITLE_SYSTEM_PROMPT
+
+    fitted = _capture_auxiliary_title_params(
+        context_window=3900,
+        max_tokens=None,
+        system_content=_CONVERSATION_TITLE_SYSTEM_PROMPT,
+    )
+    assert fitted["params"] is not None
+    assert fitted["params"]["max_tokens"] == int(3900 * 0.2)
+
+    still_too_small = _capture_auxiliary_title_params(
+        context_window=2048,
+        max_tokens=None,
+        system_content=_CONVERSATION_TITLE_SYSTEM_PROMPT,
+    )
+    assert still_too_small["params"] is None
+
+    large = _capture_auxiliary_title_params(
+        context_window=20000,
+        max_tokens=None,
+    )
+    assert large["params"]["max_tokens"] == 2048
+
+
+def test_auxiliary_title_internal_flags_only_for_fixed_completions():
+    """The default LiteLLM wrapper receives its internal flags and 120-second timeout."""
+    captured = _capture_auxiliary_title_params(context_window=10000, max_tokens=None)
+
+    assert captured["params"]["timeout"] == 120
+    assert captured["params"]["preserve_keyboard_interrupt"] is True
+    assert captured["params"]["suppress_dummy_key_notice"] is True
+
+
+def test_auxiliary_title_custom_completions_fixed_signature_receives_supported_kwargs():
+    """A custom completions callable with no timeout parameter still accepts title requests."""
+    interp = _interp()
+    llm = Llm(interp)
+    llm._is_loaded = True
+    llm.supports_functions = False
+    llm.supports_vision = False
+    received = []
+
+    def legacy(messages, model, stream, max_tokens, temperature):
+        received.append(
+            {
+                "messages": messages,
+                "model": model,
+                "stream": stream,
+                "max_tokens": max_tokens,
+                "temperature": temperature,
+            }
+        )
+        return iter(())
+
+    llm.completions = legacy
+    messages = [
+        {"role": "system", "type": "message", "content": "s"},
+        {"role": "user", "type": "message", "content": "hi"},
+    ]
+
+    assert _run_title(llm, messages) == []
+
+    assert len(received) == 1
+    assert set(received[0]) == {
+        "messages",
+        "model",
+        "stream",
+        "max_tokens",
+        "temperature",
+    }
+
+
+def test_auxiliary_title_custom_completions_with_timeout_receives_only_timeout():
+    """A custom completions callable declaring timeout gets 120s but no internal flags."""
+    llm = Llm(_interp())
+    llm._is_loaded = True
+    llm.supports_functions = False
+    llm.supports_vision = False
+    received = []
+
+    def with_timeout(messages, model, stream, max_tokens, temperature, timeout):
+        received.append({"timeout": timeout, "max_tokens": max_tokens})
+        return iter(())
+
+    llm.completions = with_timeout
+    messages = [
+        {"role": "system", "type": "message", "content": "s"},
+        {"role": "user", "type": "message", "content": "hi"},
+    ]
+
+    assert _run_title(llm, messages) == []
+
+    assert received == [{"timeout": 120, "max_tokens": 2048}]
+
+
+def test_ollama_metadata_endpoint_reservation_only_for_title_requests():
+    """Ordinary Ollama loads do not contend with title metadata reservations."""
+    interp = _interp()
+    interp.computer.ai = SimpleNamespace(_warm_up_ollama=mock.Mock())
+    llm = Llm(interp)
+    llm.model = "ollama/llama3"
+    endpoint = "http://ollama-reservation-test:11434"
+    llm.api_base = endpoint
+    tags_response = mock.Mock()
+    tags_response.ok = True
+    tags_response.json.return_value = {"models": [{"name": "llama3:latest"}]}
+    show_response = mock.Mock()
+    show_response.json.return_value = {"model_info": {"llama3.context_length": 8192}}
+    endpoint_keys = []
+
+    def record_endpoint(callback, timeout=None, *, endpoint_key=None):
+        endpoint_keys.append(endpoint_key)
+        return callback()
+
+    monkeypatch = mock.patch.object(
+        llm_module, "_run_with_metadata_deadline", side_effect=record_endpoint
+    )
+    with monkeypatch, mock.patch(
+        "interpreter.core.llm.llm.requests.get", return_value=tags_response
+    ), mock.patch(
+        "interpreter.core.llm.llm.requests.post", return_value=show_response
+    ):
+        assert llm.load(announce=False) is True
+        assert endpoint_keys == [None, None]
+        endpoint_keys.clear()
+        llm._is_loaded = False
+        llm.context_window = None
+        assert llm.load(auxiliary_title_request=True, announce=False) is True
+        assert endpoint_keys == [endpoint, endpoint]

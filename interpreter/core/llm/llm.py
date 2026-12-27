@@ -1,5 +1,6 @@
 import contextlib
 import contextvars
+import inspect
 import json
 import os
 
@@ -388,6 +389,24 @@ def _supports_vision(model: str) -> bool | None:
     return False
 
 
+def _callable_accepts_keyword(callback, keyword):
+    """Return whether passing keyword by name is valid for callback."""
+    try:
+        parameters = inspect.signature(callback).parameters
+    except (TypeError, ValueError):
+        return True
+    parameter = parameters.get(keyword)
+    if parameter is not None and parameter.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    ):
+        return True
+    return any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters.values()
+    )
+
+
 class Llm:
     """
     A stateless LMC-style LLM with some helpful properties.
@@ -725,11 +744,21 @@ class Llm:
         if auxiliary_title_request:
             # One capped output limit drives both the completion request and
             # the prompt budget, so their sum cannot exceed the context window.
-            title_output_tokens = (
-                min(int(effective_max_tokens), AUXILIARY_TITLE_MAX_TOKENS)
-                if effective_max_tokens
-                else AUXILIARY_TITLE_MAX_TOKENS
-            )
+            if effective_max_tokens:
+                title_output_tokens = min(
+                    int(effective_max_tokens), AUXILIARY_TITLE_MAX_TOKENS
+                )
+            elif context_window:
+                # A small configured window cannot spare a fixed 2048-token
+                # completion reserve for a one-line title. Cap the default
+                # reserve at 20% so the prompt still fits; the existing guard
+                # keeps rejecting prompts that remain too large.
+                title_output_tokens = min(
+                    AUXILIARY_TITLE_MAX_TOKENS,
+                    max(1, int(0.2 * context_window)),
+                )
+            else:
+                title_output_tokens = AUXILIARY_TITLE_MAX_TOKENS
             if context_window and effective_max_tokens:
                 title_prompt_budget = (
                     context_window - title_output_tokens - 25
@@ -962,13 +991,18 @@ Continuing...
                 )
 
         if auxiliary_title_request:
-            params["timeout"] = 120
+            fixed_completions = self.completions is fixed_litellm_completions
+            if fixed_completions or _callable_accepts_keyword(
+                self.completions, "timeout"
+            ):
+                params["timeout"] = 120
             params["max_tokens"] = title_output_tokens
-            # A title is best-effort: Ctrl-C while waiting for it must abort the
-            # request, not the whole interpreter session. The flag is not a
-            # LiteLLM kwarg; ``fixed_litellm_completions`` pops it.
-            params["preserve_keyboard_interrupt"] = True
-            params["suppress_dummy_key_notice"] = True
+            if fixed_completions:
+                # A title is best-effort: Ctrl-C while waiting for it must abort
+                # the request, not the whole interpreter session. These flags
+                # are not LiteLLM kwargs; ``fixed_litellm_completions`` pops them.
+                params["preserve_keyboard_interrupt"] = True
+                params["suppress_dummy_key_notice"] = True
             params["skip_execution_instructions"] = True
             # ``run_text_llm`` treats ```...``` as executable code blocks and can yield zero
             # chunks when the model returns a one-line fenced title (no newline after the
@@ -1097,7 +1131,7 @@ Continuing...
                     response, data = _run_with_metadata_deadline(
                         fetch_tags,
                         remaining_metadata_timeout(),
-                        endpoint_key=api_base,
+                        endpoint_key=api_base if auxiliary_title_request else None,
                     )
                     if data is not None:
                         names = [
@@ -1160,7 +1194,7 @@ Continuing...
                     response, show_data = _run_with_metadata_deadline(
                         fetch_show,
                         remaining_metadata_timeout(),
-                        endpoint_key=api_base,
+                        endpoint_key=api_base if auxiliary_title_request else None,
                     )
                     if self.model != loading_model:
                         return False
