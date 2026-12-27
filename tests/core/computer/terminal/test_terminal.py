@@ -1523,6 +1523,43 @@ def test_python_setup_is_reselected_when_flags_clear_before_consumption():
     assert computer._has_imported_skills is True
 
 
+def test_replacement_python_runtime_resets_setup_flags_for_new_kernel():
+    """Installing a replacement Python runtime reruns setup while reuse preserves it."""
+    computer = _bare_computer()
+    computer.import_skills = True
+    computer._has_imported_computer_api = True
+    computer._has_imported_skills = True
+    imported = []
+    computer.skills.import_skills = lambda: imported.append(True)
+    terminal = Terminal(computer=computer)
+
+    class Runtime:
+        name = "Python"
+
+        def __init__(self):
+            pass
+
+        def run(self, code):
+            yield {"type": "console", "format": "output", "content": "ran"}
+
+    terminal.get_language = lambda language: Runtime
+    stream = terminal.run("python", "print(1)", stream=True)
+    assert computer._has_imported_computer_api is False
+    assert computer._has_imported_skills is False
+    assert list(stream) == [
+        {"type": "console", "format": "output", "content": "ran"}
+    ]
+    assert imported == [True]
+    assert computer._has_imported_skills is True
+
+    reused_stream = terminal.run("python", "print(2)", stream=True)
+    assert computer._has_imported_skills is True
+    assert list(reused_stream) == [
+        {"type": "console", "format": "output", "content": "ran"}
+    ]
+    assert imported == [True]
+
+
 def test_concurrent_python_run_waits_for_initializer_on_same_runtime(monkeypatch):
     """A second launch cannot dispatch before another launch finishes setup."""
     computer = _bare_computer()
@@ -1860,6 +1897,54 @@ def test_stream_close_gives_successor_a_fresh_runtime_while_stopping():
     assert old_runtime in stopped
     assert successor_runtime in stopped
     assert stopped.count(old_runtime) == 1
+
+
+def test_detached_runtime_is_terminated_after_successor_replaces_mapping():
+    """A superseded stream runtime stays reachable for later terminal teardown."""
+    terminal = Terminal(computer=_bare_computer())
+    stop_started = threading.Event()
+    allow_stop = threading.Event()
+    terminated = []
+
+    class Runtime:
+        name = "Custom"
+
+        def __init__(self):
+            self.label = "new"
+
+        def run(self, code):
+            yield {"type": "console", "format": "output", "content": code}
+
+        def stop(self):
+            if self.label == "old":
+                stop_started.set()
+                assert allow_stop.wait(2)
+
+        def terminate(self):
+            terminated.append(self.label)
+
+    terminal.get_language = lambda language: Runtime
+    old_runtime = Runtime()
+    old_runtime.label = "old"
+    terminal._active_languages["custom"] = old_runtime
+    old_stream = terminal._streaming_run("custom", "old", display=False)
+    assert next(old_stream)["content"] == "old"
+    closer, closer_outcome = _start_captured_thread(old_stream.close)
+    assert stop_started.wait(2)
+
+    successor = terminal._streaming_run("custom", "new", display=False)
+    assert next(successor)["content"] == "new"
+    successor_runtime = terminal._active_languages["custom"]
+    assert successor_runtime is not old_runtime
+
+    allow_stop.set()
+    assert _join_captured_thread(closer, closer_outcome) is None
+    assert any(runtime is old_runtime for _, runtime in terminal._detached_languages)
+    terminal.terminate()
+
+    assert sorted(terminated) == ["new", "old"]
+    assert terminal._detached_languages == []
+    successor.close()
 
 
 def test_terminate_runs_hooks_outside_launch_lock():

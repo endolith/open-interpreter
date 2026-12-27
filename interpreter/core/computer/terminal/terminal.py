@@ -416,6 +416,9 @@ class Terminal:
         ]
         self._active_languages = {}
         self._active_run_tokens = {}
+        # Runtimes detached while their closing stream stops them, tracked until
+        # they are restored or terminal teardown can dispose of them.
+        self._detached_languages = []
         # A prepared stream is not allowed to take cancellation ownership from
         # an already-running stream until iteration actually starts.
         self._pending_run_tokens = {}
@@ -631,9 +634,15 @@ class Terminal:
                 # but pass in nothing if it doesn't. This makes custom languages easier to add / understand.
                 lang_class = self.get_language(language)
                 if lang_class.__init__.__code__.co_argcount > 1:
-                    self._active_languages[language] = lang_class(self.computer)
+                    runtime = lang_class(self.computer)
                 else:
-                    self._active_languages[language] = lang_class()
+                    runtime = lang_class()
+                self._active_languages[language] = runtime
+                if language == "python":
+                    # A replacement Python runtime has not imported the setup
+                    # yet; keeping the predecessor's flags would skip it.
+                    self.computer._has_imported_computer_api = False
+                    self.computer._has_imported_skills = False
             runtime = self._active_languages[language]
             run_token = object()
             self._prepared_run_sequence += 1
@@ -874,6 +883,10 @@ class Terminal:
                 with self._run_lock:
                     if self._active_run_tokens.get(language) is run_token:
                         claimed_runtime = self._active_languages.pop(language, None)
+                        if claimed_runtime is not None:
+                            self._retain_detached_language_locked(
+                                language, claimed_runtime
+                            )
                 if claimed_runtime is not None:
                     claimed_runtime.stop()
             finally:
@@ -897,6 +910,11 @@ class Terminal:
                             # restore the stopped runtime so a still-live
                             # predecessor stream can stop it again when it closes.
                             self._active_languages[language] = claimed_runtime
+                            self._detached_languages[:] = [
+                                item
+                                for item in self._detached_languages
+                                if item[1] is not claimed_runtime
+                            ]
                         if self._active_languages.get(language) is runtime:
                             previous = (
                                 admission._previous_run_token
@@ -944,10 +962,19 @@ class Terminal:
 
         return _PreparedRun(consume(), discard_pending)
 
+    def _retain_detached_language_locked(self, language_name, runtime):
+        if not any(item[1] is runtime for item in self._detached_languages):
+            self._detached_languages.append((language_name, runtime))
+
     def stop(self):
         with self._run_lock:
             languages = list(self._active_languages.values())
+            languages.extend(runtime for _, runtime in self._detached_languages)
+        seen = set()
         for language in languages:
+            if id(language) in seen:
+                continue
+            seen.add(id(language))
             language.stop()
 
     def invalidate_pending_runs(self):
@@ -971,27 +998,36 @@ class Terminal:
                     self._pending_run_tokens.pop(language, None)
             self._initialization_condition.notify_all()
 
-    def terminate(self):
-        with self._run_lock:
-            # Revoke prepared launches before shutdown: if a runtime's
-            # terminate() raises, a later consume must not launch it.
-            self._pending_run_tokens.clear()
-            self._pending_run_order.clear()
-            self._pending_run_conversations.clear()
-            # Claim active runtimes out of the mapping before invoking hooks.
-            # A new run therefore constructs a fresh runtime instead of racing
-            # a runtime whose teardown is still in progress.
-            claims = []
-            for language_name in list(self._active_languages.keys()):
-                language = self._active_languages.pop(language_name)
-                run_token = self._active_run_tokens.pop(language_name, None)
-                if language is not None:
-                    claims.append((language_name, language, run_token))
-            self._initialization_condition.notify_all()
+    def _claim_runtimes_for_terminate_locked(self):
+        """Atomically revoke launches and claim runtimes; hold ``_run_lock``."""
+        # Revoke prepared launches before shutdown: if a runtime's
+        # terminate() raises, a later consume must not launch it.
+        self._pending_run_tokens.clear()
+        self._pending_run_order.clear()
+        self._pending_run_conversations.clear()
+        # Claim active runtimes out of the mapping before invoking hooks.
+        # A new run therefore constructs a fresh runtime instead of racing
+        # a runtime whose teardown is still in progress.
+        claims = []
+        for language_name in list(self._active_languages.keys()):
+            language = self._active_languages.pop(language_name)
+            run_token = self._active_run_tokens.pop(language_name, None)
+            if language is not None:
+                claims.append((language_name, language, run_token, False))
+        detached = list(self._detached_languages)
+        self._detached_languages.clear()
+        for language_name, language in detached:
+            if all(claim[1] is not language for claim in claims):
+                claims.append((language_name, language, None, True))
+        self._initialization_condition.notify_all()
+        return claims
+
+    def _terminate_claimed_runtimes(self, claims):
+        """Invoke teardown for runtimes claimed under the launch lock."""
         pending = list(claims)
         try:
             while pending:
-                language_name, language, run_token = pending[0]
+                language_name, language, run_token, detached = pending[0]
                 # Invoke teardown outside the lock: a custom hook may wait for
                 # a cleanup worker that calls computer.run() and needs this
                 # terminal's launch lock.
@@ -1001,10 +1037,19 @@ class Terminal:
             # Keep an interrupted terminate's runtime stoppable by its stream,
             # unless a successor runtime already replaced the mapping.
             with self._run_lock:
-                for language_name, language, run_token in pending:
-                    if language_name not in self._active_languages:
+                for language_name, language, run_token, detached in pending:
+                    if detached:
+                        self._retain_detached_language_locked(
+                            language_name, language
+                        )
+                    elif language_name not in self._active_languages:
                         self._active_languages[language_name] = language
                         if run_token is not None:
                             self._active_run_tokens[language_name] = run_token
                 self._initialization_condition.notify_all()
             raise
+
+    def terminate(self):
+        with self._run_lock:
+            claims = self._claim_runtimes_for_terminate_locked()
+        self._terminate_claimed_runtimes(claims)
