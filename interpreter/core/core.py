@@ -917,6 +917,7 @@ class OpenInterpreter:
                 new_identity,
                 content_version=content_version,
                 previous_identity=previous_identity,
+                expected_lifecycle=expected_lifecycle,
             )
 
     def _update_deferred_export_identity(
@@ -926,6 +927,7 @@ class OpenInterpreter:
         new_identity,
         content_version=_CONVERSATION_IDENTITY_UNSET,
         previous_identity=None,
+        expected_lifecycle=_CONVERSATION_LIFECYCLE_UNSET,
     ):
         """Advance queued saves whose baseline was the export's previous inode.
 
@@ -951,6 +953,14 @@ class OpenInterpreter:
         ):
             keys.add(self._deferred_conversation_save_key(active_path))
 
+        def matches_lifecycle(fields):
+            return (
+                expected_lifecycle is _CONVERSATION_LIFECYCLE_UNSET
+                or len(fields) <= 4
+                or fields[4] is None
+                or fields[4] is expected_lifecycle
+            )
+
         def adopt_item(item):
             if not isinstance(item, tuple) or len(item) < 7:
                 return item
@@ -958,12 +968,16 @@ class OpenInterpreter:
             if len(fields) > 7 and isinstance(fields[7], tuple):
                 checkpoint = fields[7]
                 cp_fields = list(checkpoint)
-                if len(cp_fields) > 6 and cp_fields[6] == previous_identity:
+                if (
+                    len(cp_fields) > 6
+                    and cp_fields[6] == previous_identity
+                    and matches_lifecycle(cp_fields)
+                ):
                     cp_fields[6] = new_identity
                     if len(cp_fields) > 7:
                         cp_fields[7] = new_version
                 fields[7] = tuple(cp_fields)
-            if fields[6] == previous_identity:
+            if fields[6] == previous_identity and matches_lifecycle(fields):
                 fields[6] = new_identity
                 if len(fields) > 8:
                     fields[8] = new_version
@@ -1400,11 +1414,25 @@ class OpenInterpreter:
         """Return how many newer turns have committed to this path."""
         return getattr(self, "_conversation_save_generations", {}).get(key, 0)
 
-    def _advance_conversation_save_generation(self, path):
+    def _advance_conversation_save_generation(
+        self, path, lifecycle=_CONVERSATION_LIFECYCLE_UNSET
+    ):
         """Mark deferred snapshots for this path as superseded by a newer turn."""
         key = self._deferred_conversation_save_key(path)
         pending = getattr(self, "_deferred_conversation_saves", None)
         if not pending or key not in pending:
+            return
+        item = pending.get(key)
+        expected_lifecycle = (
+            getattr(self, "_conversation_lifecycle", None)
+            if lifecycle is _CONVERSATION_LIFECYCLE_UNSET
+            else lifecycle
+        )
+        if (
+            isinstance(item, tuple)
+            and len(item) >= 5
+            and item[4] is not expected_lifecycle
+        ):
             return
         generations = getattr(self, "_conversation_save_generations", None)
         if generations is None:
@@ -1731,11 +1759,33 @@ class OpenInterpreter:
         """Stable key for a pending autosave deferred behind an export."""
         return os.path.normcase(canonical_filesystem_path(path))
 
+    @staticmethod
+    def _completed_deferred_snapshot_from_other_lifecycle(entry, lifecycle):
+        """Return whether a queued entry holds another conversation's turn."""
+        if not isinstance(entry, tuple) or len(entry) < 4 or not entry[3]:
+            return False
+        return len(entry) <= 4 or entry[4] is not lifecycle
+
+    def _deferred_conversation_save_conflicts(self, path, lifecycle):
+        """Check for a completed deferred snapshot owned by another lifecycle."""
+        pending = getattr(self, "_deferred_conversation_saves", None)
+        if not pending:
+            return False
+        item = pending.get(self._deferred_conversation_save_key(path))
+        if self._completed_deferred_snapshot_from_other_lifecycle(item, lifecycle):
+            return True
+        checkpoint = item[7] if isinstance(item, tuple) and len(item) > 7 else None
+        return self._completed_deferred_snapshot_from_other_lifecycle(
+            checkpoint, lifecycle
+        )
+
     def _queue_deferred_conversation_save(
         self, path, filename, messages, *, completed, lifecycle
     ):
         """Remember a deferred snapshot, retaining a completed turn behind a partial."""
         pending = getattr(self, "_deferred_conversation_saves", None)
+        if self._deferred_conversation_save_conflicts(path, lifecycle):
+            return False
         if pending is None:
             pending = {}
             self._deferred_conversation_saves = pending
@@ -1766,6 +1816,7 @@ class OpenInterpreter:
             checkpoint,
             self._conversation_file_version_at(path),
         )
+        return True
 
     def _migrate_deferred_conversation_save(
         self, old_path, new_path, new_filename
@@ -3017,6 +3068,11 @@ class OpenInterpreter:
                             path_reserved_elsewhere = False
                             defer_export_save = False
                             on_disk = self._conversation_file_identity_at(final_path)
+                            deferred_conflict = (
+                                self._deferred_conversation_save_conflicts(
+                                    final_path, self._conversation_lifecycle
+                                )
+                            )
                             if reservation_path is None:
                                 try:
                                     reservation_path = self._reserve_conversation_path(
@@ -3035,6 +3091,7 @@ class OpenInterpreter:
                                             and self._export_reservation_is_local(
                                                 final_path
                                             )
+                                            and not deferred_conflict
                                         ):
                                             # A standard export replaces this
                                             # same file and updates our identity
@@ -3044,14 +3101,17 @@ class OpenInterpreter:
                                             # export; keep the original path and
                                             # replay this turn after the export
                                             # releases the reservation.
-                                            defer_export_save = True
-                                            self._queue_deferred_conversation_save(
-                                                final_path,
-                                                selected_filename,
-                                                saved_messages,
-                                                completed=completed,
-                                                lifecycle=self._conversation_lifecycle,
+                                            defer_export_save = (
+                                                self._queue_deferred_conversation_save(
+                                                    final_path,
+                                                    selected_filename,
+                                                    saved_messages,
+                                                    completed=completed,
+                                                    lifecycle=self._conversation_lifecycle,
+                                                )
                                             )
+                                            if not defer_export_save:
+                                                path_reserved_elsewhere = True
                                         else:
                                             path_reserved_elsewhere = True
                                     else:
@@ -3067,6 +3127,8 @@ class OpenInterpreter:
                                                 reservation_path
                                             )
                                         )
+                            if reservation_path is not None and deferred_conflict:
+                                path_reserved_elsewhere = True
                             if not defer_export_save:
                                 # Re-read the destination while holding its
                                 # reservation: another protocol-aware writer may
@@ -3166,6 +3228,12 @@ class OpenInterpreter:
                                     replacement = self._reserve_replacement_conversation(
                                         final_path
                                     )
+                                    if replacement is None and deferred_conflict:
+                                        raise OSError(
+                                            "Conversation destination holds another "
+                                            "conversation's deferred turn; not "
+                                            "overwriting it."
+                                        )
                                     if replacement is not None:
                                         (
                                             reserved_destination,

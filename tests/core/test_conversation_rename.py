@@ -5581,6 +5581,143 @@ def test_deferred_autosave_replays_when_export_replaces_file(tmp_path):
     assert not any("changed on disk" in notice for notice in notices)
 
 
+@pytest.mark.parametrize("completed", [True, False], ids=["completed", "partial"])
+def test_other_lifecycle_cannot_overwrite_pending_completed_snapshot(
+    tmp_path, completed
+):
+    """A successor conversation cannot replace another lifecycle's deferred turn."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    name = "chat__January_01_2025_12-00-00.json"
+    path = tmp_path / name
+    old_lifecycle = oi._conversation_lifecycle
+    accepted = [{"role": "user", "type": "message", "content": "accepted"}]
+    key = oi._deferred_conversation_save_key(str(path))
+    assert oi._queue_deferred_conversation_save(
+        str(path), name, accepted, completed=True, lifecycle=old_lifecycle
+    )
+    oi._conversation_lifecycle = object()
+    successor = [{"role": "user", "type": "message", "content": "successor"}]
+    assert not oi._queue_deferred_conversation_save(
+        str(path),
+        name,
+        successor,
+        completed=completed,
+        lifecycle=oi._conversation_lifecycle,
+    )
+    retained = oi._deferred_conversation_saves[key]
+    assert retained[2] == accepted
+    assert retained[4] is old_lifecycle
+
+
+def test_successor_generation_does_not_supersede_other_lifecycle_snapshot(tmp_path):
+    """A newer turn in another lifecycle must leave the deferred generation alone."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    name = "chat__January_01_2025_12-00-00.json"
+    path = tmp_path / name
+    accepted = [{"role": "user", "type": "message", "content": "accepted"}]
+    key = oi._deferred_conversation_save_key(str(path))
+    old_lifecycle = oi._conversation_lifecycle
+    assert oi._queue_deferred_conversation_save(
+        str(path), name, accepted, completed=True, lifecycle=old_lifecycle
+    )
+    oi._conversation_lifecycle = object()
+    oi._advance_conversation_save_generation(str(path))
+    assert oi._conversation_save_generation(key) == 0
+    oi._flush_deferred_conversation_save(key)
+    assert json.loads(path.read_text(encoding="utf-8")) == accepted
+
+
+def test_successor_export_identity_does_not_rebind_older_snapshot(tmp_path):
+    """A successor export cannot advance another lifecycle's deferred identity."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    name = "chat__January_01_2025_12-00-00.json"
+    path = tmp_path / name
+    old_identity = (11, 22)
+    new_identity = (33, 44)
+    oi._conversation_file_identity = old_identity
+    old_lifecycle = oi._conversation_lifecycle
+    accepted = [{"role": "user", "type": "message", "content": "accepted"}]
+    key = oi._deferred_conversation_save_key(str(path))
+    assert oi._queue_deferred_conversation_save(
+        str(path), name, accepted, completed=True, lifecycle=old_lifecycle
+    )
+    oi._conversation_lifecycle = object()
+    oi._update_deferred_export_identity(
+        None,
+        str(path),
+        new_identity,
+        content_version=(5, 6, 7),
+        previous_identity=old_identity,
+        expected_lifecycle=oi._conversation_lifecycle,
+    )
+    retained = oi._deferred_conversation_saves[key]
+    assert retained[6] == old_identity
+    assert retained[8] is None
+
+
+def test_streaming_successor_retarget_saves_sibling_without_losing_deferred_turn(
+    tmp_path,
+):
+    """Retargeting a successor to an export-held path preserves the prior turn."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+    target_name = "target__January_01_2025_12-00-00.json"
+    target_path = tmp_path / target_name
+    export_reservation = oi._reserve_export_path(str(target_path))
+    assert export_reservation is not None
+    old_lifecycle = oi._conversation_lifecycle
+    accepted_messages = [
+        {"role": "user", "type": "message", "content": "first"},
+    ]
+    key = oi._deferred_conversation_save_key(str(target_path))
+    try:
+        oi.conversation_filename = "initial__January_01_2025_12-00-00.json"
+        oi._conversation_file_identity = None
+        oi._respond_and_store = lambda: iter(
+            [{"role": "assistant", "type": "message", "content": "from A"}]
+        )
+        stream_a = oi._streaming_chat(message="first", display=False)
+        next(stream_a)
+        oi.conversation_filename = target_name
+        list(stream_a)
+        retained = oi._deferred_conversation_saves[key]
+        assert retained[2] == accepted_messages
+        assert retained[4] is old_lifecycle
+
+        oi.reset()
+        oi._respond_and_store = lambda: iter(
+            [{"role": "assistant", "type": "message", "content": "from B"}]
+        )
+        stream_b = oi._streaming_chat(message="second", display=False)
+        next(stream_b)
+        oi.conversation_filename = target_name
+        list(stream_b)
+
+        assert oi._deferred_conversation_saves[key][4] is old_lifecycle
+        assert oi._deferred_conversation_saves[key][2] == accepted_messages
+        assert not target_path.exists()
+        assert oi.conversation_filename != target_name
+        saved_b = json.loads(
+            (tmp_path / oi.conversation_filename).read_text(encoding="utf-8")
+        )
+        assert saved_b[-1]["content"] == "second"
+    finally:
+        content = getattr(export_reservation, "content", None)
+        if content is not None:
+            oi._release_owned_conversation_reservation(
+                export_reservation, content
+            )
+        else:
+            oi._release_conversation_reservation(export_reservation)
+
+    assert json.loads(target_path.read_text(encoding="utf-8")) == accepted_messages
+    assert key not in oi._deferred_conversation_saves
+
+
 def test_deferred_partial_overwrite_keeps_completed_checkpoint_after_reset(tmp_path):
     """A partial replacement must not discard the completed snapshot behind it."""
     oi = OpenInterpreter(conversation_history=True, offline=True)
