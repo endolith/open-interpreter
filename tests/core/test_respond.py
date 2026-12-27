@@ -1169,9 +1169,9 @@ def test_pre_execution_sync_consumption_does_not_block_reset():
 
     def sync_stream():
         try:
-            entered.set()
             assert terminal_lock.acquire(blocking=False)
             terminal_lock.release()
+            entered.set()
             assert release.wait(2)
             yield {"type": "console", "format": "output", "content": "{}"}
         finally:
@@ -1196,6 +1196,8 @@ def test_pre_execution_sync_consumption_does_not_block_reset():
     worker = threading.Thread(target=consume)
     worker.start()
     assert entered.wait(2)
+    assert worker.is_alive()
+    assert not closed.is_set()
     reset_done = threading.Event()
     reset_errors = []
 

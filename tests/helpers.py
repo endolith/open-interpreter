@@ -301,19 +301,30 @@ class ObservingRLock:
         self._depth = 0
         self._owner = None
 
-    def __enter__(self):
+    def acquire(self, blocking=True, timeout=-1):
         thread_id = threading.get_ident()
         if self._depth and self._owner != thread_id:
             self.attempted.set()
-        self._lock.acquire()
-        if self._depth == 0:
-            self._owner = thread_id
-        self._depth += 1
-        return self
+        if timeout == -1:
+            acquired = self._lock.acquire(blocking)
+        else:
+            acquired = self._lock.acquire(blocking, timeout)
+        if acquired:
+            if self._depth == 0:
+                self._owner = thread_id
+            self._depth += 1
+        return acquired
 
-    def __exit__(self, exc_type, exc, tb):
+    def release(self):
+        self._lock.release()
         self._depth -= 1
         if self._depth == 0:
             self._owner = None
-        self._lock.release()
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.release()
         return False
