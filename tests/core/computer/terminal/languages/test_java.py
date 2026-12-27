@@ -288,6 +288,67 @@ def test_effective_launcher_classpath_prefers_jdk_java_options(monkeypatch):
     assert _effective_launcher_classpath() == "/tmp/attached.jar"
 
 
+def test_effective_launcher_classpath_honors_jdk_classpath_property(monkeypatch):
+    """JDK_JAVA_OPTIONS -Djava.class.path overrides unset CLASSPATH in option order."""
+    monkeypatch.delenv("CLASSPATH", raising=False)
+    override = "runtime-deps" + os.pathsep + "."
+    monkeypatch.setenv("JDK_JAVA_OPTIONS", f"-Djava.class.path={override}")
+    assert _effective_launcher_classpath() == override
+
+    monkeypatch.setenv(
+        "JDK_JAVA_OPTIONS",
+        "-Djava.class.path=property.jar -cp option.jar",
+    )
+    assert _effective_launcher_classpath() == "option.jar"
+
+    monkeypatch.setenv(
+        "JDK_JAVA_OPTIONS",
+        "-cp option.jar -Djava.class.path=property.jar",
+    )
+    assert _effective_launcher_classpath() == "property.jar"
+
+
+def test_java_run_preserves_jdk_classpath_property_with_staging(tmp_path, monkeypatch):
+    """A JDK_JAVA_OPTIONS classpath property keeps its entries after staging."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("_JAVA_OPTIONS", raising=False)
+    monkeypatch.delenv("CLASSPATH", raising=False)
+    override = "runtime-deps" + os.pathsep + "."
+    monkeypatch.setenv("JDK_JAVA_OPTIONS", f"-Djava.class.path={override}")
+    java = Java()
+    seen = []
+
+    def popen_side_effect(cmd, **kwargs):
+        seen.append((cmd, kwargs.get("env")))
+        if cmd[0] == "javac":
+            with open(os.path.join(cmd[2], "Hello.class"), "wb") as file:
+                file.write(b"fake")
+            compile_proc = mock.Mock()
+            compile_proc.communicate.return_value = ("", "")
+            compile_proc.returncode = 0
+            return compile_proc
+        run_proc = mock.Mock()
+        run_proc.stdout = mock.Mock()
+        run_proc.stderr = mock.Mock()
+        run_proc.wait.return_value = None
+        return run_proc
+
+    with mock.patch(
+        "interpreter.core.computer.terminal.languages.java.subprocess.Popen",
+        side_effect=popen_side_effect,
+    ), mock.patch(
+        "interpreter.core.computer.terminal.languages.java.threading.Thread"
+    ) as thread_cls:
+        thread_cls.return_value.start = mock.Mock()
+        thread_cls.return_value.join = mock.Mock()
+        list(java.run(_VALID_CLASS))
+
+    run_cmd, run_env = seen[1]
+    staging = run_cmd[2].split(os.pathsep)[0]
+    assert run_cmd[2] == os.pathsep.join([staging, override])
+    assert run_env is None
+
+
 def test_effective_launcher_classpath_falls_back_to_classpath_and_cwd(monkeypatch):
     """Without JDK_JAVA_OPTIONS, CLASSPATH and then the working directory apply."""
     monkeypatch.delenv("JDK_JAVA_OPTIONS", raising=False)

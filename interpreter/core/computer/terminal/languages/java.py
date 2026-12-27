@@ -220,7 +220,11 @@ def _effective_launcher_classpath():
         index = 0
         while index < len(tokens):
             token = tokens[index]
-            if token in ("-cp", "-classpath", "--class-path"):
+            if token == "-Djava.class.path":
+                override = ""
+            elif token.startswith("-Djava.class.path="):
+                override = token.split("=", 1)[1]
+            elif token in ("-cp", "-classpath", "--class-path"):
                 if index + 1 < len(tokens):
                     override = tokens[index + 1]
                     index += 1
