@@ -325,7 +325,8 @@ def test_no_chunk_recovery_does_not_append_after_reset_wins_lock():
     class ResetOnLock:
         def __enter__(self):
             self.entries += 1
-            if self.entries == 2:
+            if self.entries == 3:
+                self.recovery_lock_entered = True
                 async_i._conversation_lifecycle = object()
             return self
 
@@ -333,13 +334,16 @@ def test_no_chunk_recovery_does_not_append_after_reset_wins_lock():
             return False
 
         entries = 0
+        recovery_lock_entered = False
 
-    async_i._conversation_lock = ResetOnLock()
+    lock = ResetOnLock()
+    async_i._conversation_lock = lock
     with mock.patch.object(
         async_i, "_respond_and_store", side_effect=empty_stream
     ), mock.patch("interpreter.core.async_core.time.sleep") as sleep:
         async_i.respond()
 
+    assert lock.recovery_lock_entered
     assert provider_calls == [1]
     assert async_i.messages == original
     sleep.assert_not_called()
@@ -608,6 +612,33 @@ def test_detached_output_channel_surfaces_reset_for_sender():
 
         replacement.sync_q.put("fresh")
         assert await async_i.output() == "fresh"
+        replacement.close()
+
+    asyncio.run(scenario())
+
+
+def test_output_channel_surfaces_reset_before_selecting_replacement():
+    """A reset after settlement returns its notification without waiting."""
+    import janus
+
+    from interpreter.core import async_core
+
+    async def scenario():
+        async_i = AsyncInterpreter(offline=True)
+        old_queue = janus.Queue()
+        replacement = janus.Queue()
+        async_i.output_queue = old_queue
+        settled_serial = getattr(async_i, "_conversation_reset_serial", 0)
+        async_i.output_queue = replacement
+        async_i._conversation_reset_serial = settled_serial + 1
+
+        output, source_queue = await asyncio.wait_for(
+            async_i._output_with_channel(settled_reset_serial=settled_serial),
+            timeout=1,
+        )
+        assert output is async_core._OUTPUT_QUEUE_RESET
+        assert source_queue is replacement
+        old_queue.close()
         replacement.close()
 
     asyncio.run(scenario())

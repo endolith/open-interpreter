@@ -518,7 +518,7 @@ def test_reset_during_output_retrieval_drops_stale_channel_frame(ws_pair):
     interp.output_queue = stale_queue
     calls = 0
 
-    async def output_with_channel():
+    async def output_with_channel(settled_reset_serial=None):
         nonlocal calls
         calls += 1
         if calls == 1:
@@ -694,6 +694,34 @@ def test_reset_during_ack_wait_settles_before_successor_output(ws_pair, monkeypa
             "complete",
         ]
         assert ws.receive_json()["content"] == "fresh successor"
+
+
+def test_reset_before_channel_selection_settles_without_successor(ws_pair):
+    """Reset between settlement and queue selection still ends the old turn."""
+    client, interp, _ = ws_pair
+    delattr(interp, "output")
+    delattr(interp, "input")
+    interp.computer.terminate = mock.Mock()
+    original = interp._output_with_channel
+    calls = 0
+
+    async def reset_before_select(settled_reset_serial=None):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            assert settled_reset_serial is not None
+            interp.reset()
+        return await original(settled_reset_serial=settled_reset_serial)
+
+    interp._output_with_channel = reset_before_select
+    with client.websocket_connect("/") as ws:
+        _handshake(ws)
+        first = ws.receive_json()
+        second = ws.receive_json()
+        assert [first, second] == [
+            {"role": "server", "type": "status", "content": "cancelled"},
+            {"role": "server", "type": "status", "content": "complete"},
+        ]
 
 
 def test_reset_terminal_frames_retry_before_successor_after_send_failure(ws_pair):

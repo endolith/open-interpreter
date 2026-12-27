@@ -462,11 +462,22 @@ class AsyncInterpreter(OpenInterpreter):
                 respond_thread.start()
                 self.respond_thread = respond_thread
 
-    async def _output_with_channel(self):
+    async def _output_with_channel(self, settled_reset_serial=None):
         while True:
-            queue = self.output_queue
-            if queue is None:
-                queue = self.output_queue = janus.Queue()
+            conversation_lock = getattr(self, "_conversation_lock", None)
+            with conversation_lock or contextlib.nullcontext():
+                if (
+                    settled_reset_serial is not None
+                    and getattr(self, "_conversation_reset_serial", 0)
+                    != settled_reset_serial
+                ):
+                    # A reset landed after the sender settled its previous
+                    # serial but before selecting the channel to wait on.
+                    # Surface it now instead of blocking on the replacement.
+                    return _OUTPUT_QUEUE_RESET, self.output_queue
+                queue = self.output_queue
+                if queue is None:
+                    queue = self.output_queue = janus.Queue()
             try:
                 output = await queue.async_q.get()
             except (RuntimeError, _JanusAsyncQueueShutDown):
@@ -1228,7 +1239,9 @@ def create_router(async_interpreter):
                                 )
                             ):
                                 output, source_queue = (
-                                    await async_interpreter._output_with_channel()
+                                    await async_interpreter._output_with_channel(
+                                        settled_reset_serial=settled_reset_serial
+                                    )
                                 )
                             else:
                                 output = await async_interpreter.output()
