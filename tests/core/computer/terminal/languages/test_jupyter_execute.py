@@ -772,6 +772,123 @@ def test_jupyter_ctrl_c_during_listener_start_interrupts_submitted_request():
     lang.km.interrupt_kernel.assert_called_once_with()
 
 
+def test_jupyter_ctrl_c_during_listener_construction_interrupts_accepted_request():
+    """Ctrl-C after kc.execute accepts but before Thread constructs still owns it."""
+    lang = _language()
+    lang.kc.execute.return_value = "exec-1"
+
+    class Admission:
+        def __init__(self):
+            self.active = False
+
+        def _is_current_locked(self):
+            return True
+
+        def is_current(self):
+            return True
+
+        def _activate_locked(self):
+            self.active = True
+
+        def dispatch(self, callback):
+            callback()
+            self._activate_locked()
+            return True
+
+        def run_if_active(self, callback):
+            if not self.active:
+                return False
+            callback()
+            return True
+
+    admission = Admission()
+
+    class InterruptingThread:
+        def __init__(self, target=None):
+            raise KeyboardInterrupt
+
+    with mock.patch(
+        "interpreter.core.computer.terminal.languages.jupyter_language.threading.Thread",
+        InterruptingThread,
+    ):
+        with pytest.raises(KeyboardInterrupt):
+            list(lang.begin_run("x = 1", admission))
+
+    assert lang.kc.execute.call_count == 1
+    assert admission.active is True
+    assert lang._request_submitted is True
+    assert lang._listener_started is False
+    assert lang._execution_id == "exec-1"
+    assert lang._submitting_request is None
+    lang.km.interrupt_kernel.assert_called_once_with()
+
+
+def test_jupyter_predecessor_listener_does_not_interrupt_successor_submission(
+    monkeypatch,
+):
+    """A stopped predecessor waits while a successor request is being submitted."""
+    lang = _language()
+    real_thread = threading.Thread
+    captured_targets = []
+
+    class CapturingThread:
+        def __init__(self, target=None):
+            captured_targets.append(target)
+
+        def start(self):
+            return None
+
+        def is_alive(self):
+            return True
+
+        def join(self, timeout=None):
+            return None
+
+    monkeypatch.setattr(
+        "interpreter.core.computer.terminal.languages.jupyter_language.threading.Thread",
+        CapturingThread,
+    )
+    lang.kc.execute.return_value = "exec-A"
+    lang._execute_code("print('A')", queue.Queue())
+    predecessor_target = captured_targets[0]
+
+    in_successor_execute = threading.Event()
+    release_successor = threading.Event()
+
+    def execute(code):
+        if "B" in code:
+            in_successor_execute.set()
+            assert release_successor.wait(2)
+            return "exec-B"
+        return "exec-A"
+
+    lang.kc.execute.side_effect = execute
+    errors = []
+
+    def submit_successor():
+        try:
+            lang._execute_code("print('B')", queue.Queue())
+        except BaseException as exc:  # pragma: no cover - asserted below
+            errors.append(exc)
+
+    successor = real_thread(target=submit_successor, daemon=True)
+    predecessor = real_thread(target=predecessor_target, daemon=True)
+    successor.start()
+    assert in_successor_execute.wait(2)
+    assert lang._submitting_request is not None
+    predecessor.start()
+    time.sleep(0.12)
+    assert lang.km.interrupt_kernel.call_count == 0
+    release_successor.set()
+    successor.join(2)
+    predecessor.join(2)
+    assert not successor.is_alive() and not predecessor.is_alive()
+    assert errors == []
+    assert lang._submitting_request is None
+    assert lang._listener_generation == 2
+    lang.km.interrupt_kernel.assert_not_called()
+
+
 def test_jupyter_ctrl_c_before_submission_preserves_predecessor():
     """Interrupt before kernel submission neither activates nor interrupts it."""
     lang = _language()
@@ -824,6 +941,7 @@ def test_jupyter_ctrl_c_before_submission_preserves_predecessor():
     assert lang._execution_id == "old-request"
     assert lang.listener_thread is old_listener
     assert lang.finish_flag is True
+    assert lang._submitting_request is None
 
 
 def test_jupyter_interrupted_successor_preserves_pending_predecessor_stop():

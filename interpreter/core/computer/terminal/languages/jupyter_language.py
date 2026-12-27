@@ -385,17 +385,27 @@ import matplotlib.pyplot as plt
             generation = request["generation"]
             max_retries = 100
             while True:
-                if generation != self._listener_generation:
-                    # A newer request started: stop consuming the channel so
-                    # the current listener gets this run's messages.
-                    return
-                # If this request was stopped or the active request set the shared
-                # finish flag, interrupt and finish it.
-                if request.get("stopped") or self.finish_flag == True:
-                    if DEBUG_MODE:
-                        print("interrupting kernel!!!!!")
-                    self.km.interrupt_kernel()
-                    return
+                wait_for_submission = False
+                with self._listener_state_guard():
+                    if generation != self._listener_generation:
+                        # A newer request started: stop consuming the channel so
+                        # the current listener gets this run's messages.
+                        return
+                    # If this request was stopped or the active request set the
+                    # shared finish flag, interrupt and finish it. A successor
+                    # may be submitting its request before publishing a new
+                    # generation; do not interrupt the kernel it is submitting.
+                    if request.get("stopped") or self.finish_flag == True:
+                        if getattr(self, "_submitting_request", None) is not None:
+                            wait_for_submission = True
+                        else:
+                            if DEBUG_MODE:
+                                print("interrupting kernel!!!!!")
+                            self.km.interrupt_kernel()
+                            return
+                if wait_for_submission:
+                    time.sleep(0.05)
+                    continue
                 # For async usage
                 if (
                     hasattr(self.computer.interpreter, "stop_event")
@@ -528,26 +538,39 @@ import matplotlib.pyplot as plt
             # listener and request bookkeeping untouched.
             generation = getattr(self, "_listener_generation", 0) + 1
             request["generation"] = generation
-            request["execution_id"] = self.kc.execute(code)
-            with self._control_state_lock():
-                self._listener_generation = generation
-                self._request_submitted = False
-                self._listener_started = False
+            # Fence a predecessor listener that wakes while kc.execute() is
+            # making this request visible to the kernel. Clear the marker only
+            # after a failed submission or after publishing the new generation.
+            with self._listener_state_guard():
+                self._submitting_request = request
+            try:
+                request["execution_id"] = self.kc.execute(code)
+            except BaseException:
                 with self._listener_state_guard():
+                    if getattr(self, "_submitting_request", None) is request:
+                        self._submitting_request = None
+                raise
+            with self._control_state_lock():
+                with self._listener_state_guard():
+                    self._listener_generation = generation
                     self._listener_request = request
+                    if getattr(self, "_submitting_request", None) is request:
+                        self._submitting_request = None
                 # A fresh flag belongs to this request. Its own preprocessing
                 # stop is preserved; a predecessor's shared flag is discarded.
                 self.finish_flag = bool(request.get("stopped", False))
+                self._execution_id = request["execution_id"]
+                # Once the kernel accepted the request it owns cancellation,
+                # even if Ctrl-C prevents constructing or starting its output
+                # listener next. Record that acceptance before fallible setup.
+                self._request_submitted = True
+                self._listener_started = False
+                activate_locked = getattr(admission, "_activate_locked", None)
+                if activate_locked is not None:
+                    activate_locked()
                 self.listener_thread = threading.Thread(
                     target=iopub_message_listener
                 )
-            self._request_submitted = True
-            self._execution_id = request["execution_id"]
-            # Once the kernel accepted the request it owns cancellation, even
-            # if Ctrl-C prevents starting its output listener next.
-            activate_locked = getattr(admission, "_activate_locked", None)
-            if activate_locked is not None:
-                activate_locked()
             # self.listener_thread.daemon = True
             self.listener_thread.start()
             self._listener_started = True
