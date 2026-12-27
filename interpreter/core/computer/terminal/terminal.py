@@ -324,6 +324,10 @@ def _uses_admission_starter(runtime):
     begin_run = getattr(runtime, "begin_run", None)
     if not callable(begin_run):
         return False
+    instance_attrs = getattr(runtime, "__dict__", None)
+    if isinstance(instance_attrs, dict) and callable(instance_attrs.get("run")):
+        # An instance-level run() replacement takes the custom hook path too.
+        return False
     mro = type(runtime).__mro__
 
     def owner(name):
@@ -369,6 +373,7 @@ def _admitted_generator_start(
     admission,
     lock,
     conversation_lifecycle=_RUN_LIFECYCLE_UNSET,
+    activate=True,
 ):
     """Start a lazy custom run hook before taking over cancellation ownership.
 
@@ -377,7 +382,9 @@ def _admitted_generator_start(
     Only once that step yields do we verify this launch is still authorized and
     promote it to active. Both startup and later steps inherit this admission
     as their nested-run guard, so a custom run that calls same-language
-    ``computer.run()`` for setup cannot revoke its own launch.
+    ``computer.run()`` for setup cannot revoke its own launch. ``activate=False``
+    keeps a shortcut pending when it must not take ownership of a persistent
+    runtime it never dispatches to.
     """
 
     def advance():
@@ -399,7 +406,8 @@ def _admitted_generator_start(
             revoked = True
         else:
             revoked = False
-            admission._activate_locked()
+            if activate:
+                admission._activate_locked()
     if revoked:
         close_generator = getattr(generator, "close", None)
         if callable(close_generator):
@@ -877,6 +885,7 @@ class Terminal:
                         admission,
                         self._run_lock,
                         conversation_lifecycle=conversation_lifecycle,
+                        activate=False,
                     )
                 elif _uses_admission_starter(runtime):
                     # begin_run dispatches backend work through the admission,

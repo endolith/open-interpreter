@@ -174,6 +174,25 @@ def test_streaming_apt_install_defers_blocking_work_outside_lock():
         assert results[0]["content"] == "Package cowsay installed successfully."
 
 
+def test_closing_apt_stream_after_first_result_preserves_shell_runtime():
+    """The package shortcut never takes cancellation ownership of the shell."""
+    terminal = Terminal(computer=_bare_computer())
+    runtime = SimpleNamespace(stop=mock.Mock(), terminate=mock.Mock())
+    predecessor_token = object()
+    terminal._active_languages["shell"] = runtime
+    terminal._active_run_tokens["shell"] = predecessor_token
+    terminal._live_run_tokens.add(predecessor_token)
+    with mock.patch.object(terminal, "sudo_install", return_value=True):
+        stream = terminal.run("shell", "apt install cowsay", stream=True)
+        first = next(stream)
+        stream.close()
+
+    assert "installed successfully" in first["content"]
+    assert terminal._active_languages["shell"] is runtime
+    assert terminal._active_run_tokens["shell"] is predecessor_token
+    runtime.stop.assert_not_called()
+
+
 def test_streaming_run_parses_recipient_markers():
     """_streaming_run() splits @@@RECIPIENT/CONTENT markers into chunk fields."""
     computer = SimpleNamespace(
@@ -837,6 +856,31 @@ def test_custom_language_run_override_is_not_bypassed_by_inherited_begin_run():
     chunks = list(terminal._streaming_run("custom", "x", display=False))
     assert chunks[0]["content"] == "custom"
     assert events == ["custom_run"]
+
+
+def test_instance_run_override_is_not_bypassed_by_inherited_begin_run():
+    """An instance-level run() replacement wins over an inherited begin_run hook."""
+    events = []
+
+    class Runtime:
+        def begin_run(self, code, admission):
+            events.append("begin_run")
+            yield {"type": "console", "format": "output", "content": "base"}
+
+    runtime = Runtime()
+
+    def instance_run(code):
+        events.append("instance_run")
+        yield {"type": "console", "format": "output", "content": "instance"}
+
+    runtime.run = instance_run
+    terminal = Terminal(computer=_bare_computer())
+    terminal._active_languages["custom"] = runtime
+
+    chunks = list(terminal._streaming_run("custom", "x", display=False))
+
+    assert chunks[0]["content"] == "instance"
+    assert events == ["instance_run"]
 
 
 def test_streaming_apt_install_revoked_before_iteration_does_not_start():
