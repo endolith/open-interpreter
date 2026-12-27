@@ -167,13 +167,15 @@ def terminal_interface(interpreter, message):
                 ## If we found an image, add it to the message
                 if image_path:
                     # Add the text interpreter's message history
-                    interpreter.messages.append(
-                        {
-                            "role": "user",
-                            "type": "message",
-                            "content": message,
-                        }
-                    )
+                    prelude = {
+                        "role": "user",
+                        "type": "message",
+                        "content": message,
+                    }
+                    interpreter.messages.append(prelude)
+                    # The image turn itself arrives as a separate dict, so this
+                    # prelude must not look like restored history to core.
+                    interpreter._conversation_terminal_prelude_message = prelude
 
                     # Pass in the image to interpreter in a moment
                     message = {
