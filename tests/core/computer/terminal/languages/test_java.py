@@ -7,6 +7,7 @@ from interpreter.core.computer.terminal.languages.java import (
     Java,
     _effective_launcher_classpath,
     _java_launch_environment,
+    _launcher_classpath_with_staging,
     _split_java_options,
     preprocess_java,
 )
@@ -362,6 +363,36 @@ def test_java_run_preserves_jdk_classpath_property_with_staging(tmp_path, monkey
     staging = run_cmd[2].split(os.pathsep)[0]
     assert run_cmd[2] == os.pathsep.join([staging, override])
     assert run_env is None
+
+
+def test_launcher_classpath_neutralizes_wildcards_from_property(monkeypatch):
+    """Property wildcard-looking entries stay literal when passed through -cp."""
+    monkeypatch.delenv("CLASSPATH", raising=False)
+    monkeypatch.delenv("JAVA_TOOL_OPTIONS", raising=False)
+    override = "runtime-deps/*" + os.pathsep + "."
+    monkeypatch.setenv("JDK_JAVA_OPTIONS", f"-Djava.class.path={override}")
+    assert _launcher_classpath_with_staging("/stage") == os.pathsep.join(
+        ["/stage", "runtime-deps/*" + os.sep + ".", "."]
+    )
+
+    monkeypatch.delenv("JDK_JAVA_OPTIONS", raising=False)
+    monkeypatch.setenv("JAVA_TOOL_OPTIONS", f"-Djava.class.path={override}")
+    assert _launcher_classpath_with_staging("/stage") == os.pathsep.join(
+        ["/stage", "runtime-deps/*" + os.sep + ".", "."]
+    )
+
+
+def test_launcher_classpath_preserves_wildcards_from_cp_and_classpath(monkeypatch):
+    """Explicit -cp and CLASSPATH wildcards keep launcher expansion semantics."""
+    monkeypatch.delenv("JAVA_TOOL_OPTIONS", raising=False)
+    monkeypatch.delenv("CLASSPATH", raising=False)
+    monkeypatch.setenv("JDK_JAVA_OPTIONS", f"-cp lib/*{os.pathsep}.")
+    expected = os.pathsep.join(["/stage", "lib/*", "."])
+    assert _launcher_classpath_with_staging("/stage") == expected
+
+    monkeypatch.delenv("JDK_JAVA_OPTIONS", raising=False)
+    monkeypatch.setenv("CLASSPATH", f"lib/*{os.pathsep}.")
+    assert _launcher_classpath_with_staging("/stage") == expected
 
 
 def test_effective_launcher_classpath_falls_back_to_classpath_and_cwd(monkeypatch):

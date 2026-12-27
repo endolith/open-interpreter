@@ -217,49 +217,80 @@ def _java_launch_environment(staging_directory):
     return environment
 
 
-def _java_options_classpath(options):
-    """Return the last classpath option in a Java environment option string."""
+def _java_options_classpath_spec(options):
+    """Return the last classpath value and whether it came from a property."""
     tokens = _expand_java_argument_files(_split_java_options(options))
     override = None
+    from_property = False
     index = 0
     while index < len(tokens):
         token = tokens[index]
         if token == "-Djava.class.path":
             override = ""
+            from_property = True
         elif token.startswith("-Djava.class.path="):
             override = token.split("=", 1)[1]
+            from_property = True
         elif token in ("-cp", "-classpath", "--class-path"):
             if index + 1 < len(tokens):
                 override = tokens[index + 1]
+                from_property = False
                 index += 1
         elif token.startswith(("-cp", "-classpath=", "--class-path=")):
             if token.startswith("-cp"):
                 override = token[3:]
             else:
                 override = token.split("=", 1)[1]
+            from_property = False
         index += 1
-    return override
+    return override, from_property
 
 
-def _effective_launcher_classpath():
-    """Return the classpath the Java launcher would use before our -cp flag."""
+def _java_options_classpath(options):
+    """Return the last classpath option in a Java environment option string."""
+    return _java_options_classpath_spec(options)[0]
+
+
+def _effective_launcher_classpath_spec():
+    """Return the launcher classpath and whether it came from a Java property."""
     # JDK_JAVA_OPTIONS takes precedence over both CLASSPATH and
     # JAVA_TOOL_OPTIONS; CLASSPATH in turn wins over the JAVA_TOOL_OPTIONS
     # property when the former is nonempty.
     options = os.environ.get("JDK_JAVA_OPTIONS")
     if options:
-        override = _java_options_classpath(options)
+        override, from_property = _java_options_classpath_spec(options)
         if override is not None:
-            return override
+            return override, from_property
     classpath = os.environ.get("CLASSPATH")
     if classpath:
-        return classpath
+        return classpath, False
     options = os.environ.get("JAVA_TOOL_OPTIONS")
     if options:
-        override = _java_options_classpath(options)
+        override, from_property = _java_options_classpath_spec(options)
         if override is not None:
-            return override
-    return os.curdir
+            return override, from_property
+    return os.curdir, False
+
+
+def _effective_launcher_classpath():
+    """Return the classpath the Java launcher would use before our -cp flag."""
+    return _effective_launcher_classpath_spec()[0]
+
+
+def _launcher_classpath_with_staging(staging_directory):
+    """Prepend staging while preserving property-sourced wildcard semantics."""
+    override, from_property = _effective_launcher_classpath_spec()
+    if from_property and override:
+        entries = []
+        for entry in override.split(os.pathsep):
+            if entry.endswith("*"):
+                # A -Djava.class.path entry is literal, while the same token in
+                # -cp is a launcher wildcard. Point wildcard-looking entries at
+                # the literal directory itself so -cp cannot expand them.
+                entry = entry + os.sep + "."
+            entries.append(entry)
+        override = os.pathsep.join(entries)
+    return os.pathsep.join([staging_directory, override])
 
 class Java(SubprocessLanguage):
     file_extension = "java"
@@ -372,9 +403,7 @@ class Java(SubprocessLanguage):
 
             # Run the compiled Java code. Only this launch activates the run
             # token; staging and compilation stay revocable until the JVM starts.
-            classpath = os.pathsep.join(
-                [workdir.name, _effective_launcher_classpath()]
-            )
+            classpath = _launcher_classpath_with_staging(workdir.name)
             run_process = start_process(
                 ["java", "-cp", classpath, class_name],
                 activate=True,
