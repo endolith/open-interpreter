@@ -3128,3 +3128,72 @@ def test_save_message_refuses_efs_encrypted_export_target(tmp_path, monkeypatch)
         "EFS-encrypted" in call.args[0]
         for call in interpreter.display_message.call_args_list
     )
+
+
+def test_save_message_preserves_new_export_creation_permissions(tmp_path):
+    """A new export stays private while written then receives the umask-derived mode."""
+    if os.name == "nt":
+        pytest.skip("POSIX mode bits are not meaningful on Windows")
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    path = tmp_path / "new-export.json"
+    seen = {}
+    real_dump = magic_commands.json.dump
+
+    def inspect_staged_mode(value, handle, *args, **kwargs):
+        seen["staged"] = stat.S_IMODE(os.fstat(handle.fileno()).st_mode)
+        return real_dump(value, handle, *args, **kwargs)
+
+    previous_umask = os.umask(0o027)
+    try:
+        with mock.patch.object(
+            magic_commands.json, "dump", side_effect=inspect_staged_mode
+        ):
+            magic_commands.handle_save_message(interpreter, str(path))
+    finally:
+        os.umask(previous_umask)
+
+    assert seen["staged"] == 0o600
+    assert stat.S_IMODE(path.stat().st_mode) == 0o640
+    assert json.loads(path.read_text(encoding="utf-8")) == interpreter.messages
+    assert list(tmp_path.glob(".oi-mode-*")) == []
+    assert list(tmp_path.glob(".tmp-*")) == []
+
+
+def test_reject_windows_encrypted_snapshot_rejects_encrypted_baseline():
+    """An encrypted snapshot cannot become the accepted policy baseline."""
+    magic_commands._reject_windows_encrypted_snapshot(
+        (("windows_efs", False),), "export.json"
+    )
+    with pytest.raises(OSError, match="EFS-encrypted"):
+        magic_commands._reject_windows_encrypted_snapshot(
+            (("windows_efs", True),), "export.json"
+        )
+
+
+def test_save_message_refuses_efs_enabled_after_initial_check(tmp_path, monkeypatch):
+    """An export whose baseline gains EFS after the first check is refused."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    path = tmp_path / "export.json"
+    path.write_text("old", encoding="utf-8")
+    monkeypatch.setattr(
+        magic_commands, "_windows_file_attributes", lambda _path: 0
+    )
+    monkeypatch.setattr(
+        magic_commands,
+        "_export_security_snapshot",
+        lambda _path: (("windows_efs", True),),
+    )
+
+    magic_commands.handle_save_message(interpreter, str(path))
+
+    assert path.read_text(encoding="utf-8") == "old"
+    assert list(tmp_path.glob(".tmp-*")) == []
+    assert list(tmp_path.glob("*.reserve")) == []
+    assert any(
+        "EFS-encrypted" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )

@@ -4,6 +4,7 @@ import copy
 import errno
 import json
 import os
+import secrets
 import stat
 import subprocess
 import sys
@@ -479,6 +480,16 @@ def _windows_file_attributes(path):
     return int(attributes)
 
 
+def _windows_efs_replacement_error(path):
+    """Return the error raised when a staged plaintext file cannot replace EFS."""
+    return OSError(
+        errno.EPERM,
+        "Refusing to replace an EFS-encrypted file; the staged replacement "
+        "would not remain encrypted",
+        str(path),
+    )
+
+
 def _reject_windows_encrypted_replacement(path):
     """Refuse replacing an EFS-encrypted file with an unencrypted staged inode.
 
@@ -488,12 +499,25 @@ def _reject_windows_encrypted_replacement(path):
     """
     attributes = _windows_file_attributes(path)
     if attributes is not None and attributes & _WINDOWS_FILE_ATTRIBUTE_ENCRYPTED:
-        raise OSError(
-            errno.EPERM,
-            "Refusing to replace an EFS-encrypted file; the staged replacement "
-            "would not remain encrypted",
-            str(path),
-        )
+        raise _windows_efs_replacement_error(path)
+
+
+def _reject_windows_encrypted_snapshot(snapshot, path):
+    """Reject a captured baseline that already includes Windows EFS encryption.
+
+    An attributes check can run before an operator enables EFS on the same
+    file; the snapshot read afterwards would then record encryption as the
+    accepted baseline. Rejecting that snapshot keeps a plaintext staged inode
+    from replacing the encrypted file under the earlier check.
+    """
+    for entry in snapshot:
+        if (
+            isinstance(entry, tuple)
+            and len(entry) == 2
+            and entry[0] == "windows_efs"
+            and entry[1]
+        ):
+            raise _windows_efs_replacement_error(path)
 
 
 def _export_security_snapshot(path):
@@ -535,6 +559,34 @@ def _export_security_snapshot(path):
             )
         )
     return tuple(snapshot)
+
+
+def _new_export_creation_mode(directory):
+    """Return the mode open(..., "w") would use for a new file in directory.
+
+    The staging file stays private with mkstemp's 0600 mode while it is
+    written. A short-lived probe observes the process umask through the kernel
+    instead of temporarily changing the process-global umask (which would race
+    with other threads creating files).
+    """
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    for _attempt in range(100):
+        probe = os.path.join(directory, f".oi-mode-{secrets.token_hex(8)}")
+        try:
+            fd = os.open(probe, flags, 0o666)
+        except FileExistsError:
+            continue
+        try:
+            return stat.S_IMODE(os.fstat(fd).st_mode)
+        finally:
+            os.close(fd)
+            try:
+                os.unlink(probe)
+            except OSError:
+                pass
+    raise OSError(errno.EEXIST, "Could not create a permission probe", directory)
 
 
 def _resolve_export_path(path):
@@ -983,14 +1035,23 @@ def handle_save_message(self, json_path):
                             "> Export target is read-only; not overwriting it."
                         )
                         return
+                if existing_stat is not None:
+                    try:
+                        existing_security_snapshot = _export_security_snapshot(
+                            export_path
+                        )
+                        _reject_windows_encrypted_snapshot(
+                            existing_security_snapshot, export_path
+                        )
+                    except OSError as exc:
+                        self.display_message(
+                            f"> Export target cannot be safely replaced: {exc}"
+                        )
+                        return
                 # Keep the staged file private while writing transcript bytes.
                 # Reader grants are copied only after publication policy
                 # passes, so a refused replacement cannot expose them.
                 try:
-                    if existing_stat is not None:
-                        existing_security_snapshot = _export_security_snapshot(
-                            export_path
-                        )
                     _remove_export_acl(temp_path)
                     _clear_macos_staged_acl(temp_path)
                     if existing_stat is not None:
@@ -1096,6 +1157,18 @@ def handle_save_message(self, json_path):
                         self.display_message(
                             "> Export target permissions or ACL could not be "
                             f"preserved; not overwriting it: {exc}"
+                        )
+                        return
+                else:
+                    try:
+                        os.chmod(
+                            temp_path,
+                            _new_export_creation_mode(export_directory),
+                        )
+                    except OSError as exc:
+                        self.display_message(
+                            "> Export target permissions could not be set; "
+                            f"not overwriting it: {exc}"
                         )
                         return
                 version_at = getattr(self, "_conversation_file_version_at", None)
