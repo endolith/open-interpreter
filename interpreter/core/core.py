@@ -147,6 +147,7 @@ _CONVERSATION_TITLE_TRANSCRIPT_OMITTED_MARKER = (
 # Marks a call to _set_conversation_filename that did not supply the identity
 # the caller observed; distinct from passing None ("no file on disk").
 _CONVERSATION_IDENTITY_UNSET = object()
+_CONVERSATION_LIFECYCLE_UNSET = object()
 _RESPOND_LIFECYCLE_UNSET = object()
 _RESPOND_STREAM_OWNER_UNSET = object()
 
@@ -887,12 +888,19 @@ class OpenInterpreter:
         previous_identity,
         new_identity,
         content_version=_CONVERSATION_IDENTITY_UNSET,
+        expected_lifecycle=_CONVERSATION_LIFECYCLE_UNSET,
     ):
         """Record an export over the active conversation under the same lock."""
         with self._conversation_lock:
             active_path = self._active_conversation_path()
+            lifecycle_matches = (
+                expected_lifecycle is _CONVERSATION_LIFECYCLE_UNSET
+                or getattr(self, "_conversation_lifecycle", None)
+                is expected_lifecycle
+            )
             if (
-                active_path is not None
+                lifecycle_matches
+                and active_path is not None
                 and self._conversation_file_identity == previous_identity
                 and self._conversation_file_identity_at(active_path)
                 == new_identity
@@ -1641,6 +1649,34 @@ class OpenInterpreter:
             )
         return True
 
+    def _release_owned_conversation_reservation_retrying(
+        self, reservation_path, content
+    ):
+        """Release an owned sentinel, retrying a Ctrl-C before propagating it.
+
+        A Ctrl-C can land after ownership is confirmed and before unlink. Retry
+        once with the same ownership bytes so the sentinel does not outlive the
+        save, while still leaving a successor writer's sentinel alone. Propagate
+        the interrupt after cleanup rather than silently swallowing it.
+        """
+        interrupted = None
+        released = False
+        for _attempt in range(2):
+            try:
+                released = self._release_owned_conversation_reservation(
+                    reservation_path, content
+                )
+            except KeyboardInterrupt as exc:
+                interrupted = interrupted or exc
+                continue
+            if released:
+                break
+            if self._reservation_file_content(reservation_path) != content:
+                break
+        if interrupted is not None:
+            raise interrupted
+        return released
+
     def _release_rename_reservation(self, reservation_path):
         """Release a rename sentinel with ownership, retrying an interrupted unlink.
 
@@ -2114,7 +2150,7 @@ class OpenInterpreter:
                         pass
         finally:
             if reservation_content is not None:
-                self._release_owned_conversation_reservation(
+                self._release_owned_conversation_reservation_retrying(
                     reservation_path, reservation_content
                 )
             else:
@@ -2758,7 +2794,7 @@ class OpenInterpreter:
                     message.pop("role", None)
                 try:
                     if reservation_path is not None:
-                        self._release_owned_conversation_reservation(
+                        self._release_owned_conversation_reservation_retrying(
                             reservation_path, reservation_content
                         )
                 finally:
@@ -3297,7 +3333,7 @@ class OpenInterpreter:
                     # cleanup must still run if that release is interrupted.
                     try:
                         if reservation_content is not None:
-                            self._release_owned_conversation_reservation(
+                            self._release_owned_conversation_reservation_retrying(
                                 reservation_path, reservation_content
                             )
                         else:
@@ -3311,13 +3347,19 @@ class OpenInterpreter:
                                 )
                     finally:
                         try:
+                            retired_interrupt = None
                             for (
                                 retired_path,
                                 retired_content,
                             ) in retired_reservations:
-                                self._release_owned_conversation_reservation(
-                                    retired_path, retired_content
-                                )
+                                try:
+                                    self._release_owned_conversation_reservation_retrying(
+                                        retired_path, retired_content
+                                    )
+                                except KeyboardInterrupt as exc:
+                                    retired_interrupt = retired_interrupt or exc
+                            if retired_interrupt is not None:
+                                raise retired_interrupt
                         finally:
                             released_stream_owner = False
                             with self._conversation_lock:
@@ -3725,14 +3767,20 @@ class OpenInterpreter:
         return None
 
     def reset(self):
-        # Coordinate the ownership revocation with terminal launch so a stream
-        # cannot pass its ownership check and claim a run token while reset is
-        # replacing the conversation.
-        terminal_lock = getattr(
-            getattr(self.computer, "terminal", None), "_run_lock", None
-        )
+        # Coordinate the ownership revocation and runtime detachment with
+        # terminal launch so a stream cannot pass its ownership check and claim
+        # a run token while reset is replacing the conversation. Teardown hooks
+        # run only after the launch lock is released, or a cleanup worker that
+        # calls terminal.run() would deadlock against reset.
+        computer = self.computer
+        terminal = getattr(computer, "terminal", None)
+        terminal_lock = getattr(terminal, "_run_lock", None)
         if not hasattr(type(terminal_lock), "__enter__"):
             terminal_lock = None
+        claim_runtimes = getattr(terminal, "_claim_runtimes_for_terminate_locked", None)
+        terminate_claimed = getattr(terminal, "_terminate_claimed_runtimes", None)
+        terminate_claims = []
+        claims_taken = False
         with terminal_lock or contextlib.nullcontext():
             with self._conversation_lock:
                 previous_lifecycle = getattr(self, "_conversation_lifecycle", None)
@@ -3747,10 +3795,28 @@ class OpenInterpreter:
                 self._conversation_lifecycle = object()
                 self.responding = False
                 reset_result = self._conversation_reset_locked(previous_lifecycle)
-            self.computer.terminate()  # Terminates all languages
-            self.computer._has_imported_computer_api = False  # Flag reset
-            # Skills were imported into the terminated Python kernel too.
-            self.computer._has_imported_skills = False
+                if (
+                    terminal_lock is not None
+                    and callable(claim_runtimes)
+                    and callable(terminate_claimed)
+                ):
+                    terminate_claims = claim_runtimes()
+                    claims_taken = True
+                # Reset setup flags while ownership is revoked so a replacement
+                # Python runtime started by an unlocked teardown hook keeps the
+                # flags its own initialization just established.
+                computer._has_imported_computer_api = False
+                computer._has_imported_skills = False
+        if claims_taken:
+            terminate_claimed(terminate_claims)
+            default_terminate = (
+                type(computer).terminate is Computer.terminate
+                and "terminate" not in vars(computer)
+            )
+            if not default_terminate:
+                computer.terminate()
+        else:
+            computer.terminate()
         return reset_result
 
     def display_message(self, markdown):

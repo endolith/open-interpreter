@@ -1,5 +1,6 @@
 import contextlib
 import contextvars
+import copy
 import errno
 import json
 import os
@@ -1003,9 +1004,15 @@ def handle_save_message(self, json_path):
                         f"preserved; not overwriting it: {exc}"
                     )
                     return
+                conversation_lock = getattr(self, "_conversation_lock", None)
+                with conversation_lock or contextlib.nullcontext():
+                    export_lifecycle = getattr(
+                        self, "_conversation_lifecycle", None
+                    )
+                    export_messages = copy.deepcopy(self.messages)
                 with os.fdopen(fd_owned, "w", encoding="utf-8") as f:
                     fd_owned = None
-                    json.dump(self.messages, f, indent=2)
+                    json.dump(export_messages, f, indent=2)
                     temp_stat = os.fstat(f.fileno())
                 file_identity = (temp_stat.st_dev, temp_stat.st_ino)
                 staged_identity = file_identity
@@ -1106,9 +1113,15 @@ def handle_save_message(self, json_path):
                             existing_identity,
                             identity,
                             staged_version,
+                            expected_lifecycle=export_lifecycle,
                         )
                     else:
-                        adopt(export_path, existing_identity, identity)
+                        adopt(
+                            export_path,
+                            existing_identity,
+                            identity,
+                            expected_lifecycle=export_lifecycle,
+                        )
 
                 try:
                     os.replace(temp_path, export_path)

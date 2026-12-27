@@ -319,6 +319,187 @@ def test_reset_resets_last_messages_count():
     assert interpreter.last_messages_count == 0
 
 
+def test_reset_runs_terminal_teardown_outside_launch_lock():
+    """Teardown hooks and cleanup workers can run without deadlocking reset."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    terminal = interpreter.computer.terminal
+    worker_done = threading.Event()
+    cleaned = []
+
+    class CleanupRuntime:
+        name = "Other"
+
+        def __init__(self):
+            pass
+
+        def run(self, code):
+            yield {"type": "console", "format": "output", "content": "cleaned"}
+
+        def stop(self):
+            pass
+
+        def terminate(self):
+            self.stop()
+
+    class Runtime:
+        name = "Custom"
+
+        def __init__(self):
+            pass
+
+        def run(self, code):
+            yield {"type": "console", "format": "output", "content": "x"}
+
+        def stop(self):
+            pass
+
+        def terminate(self):
+            def cleanup():
+                cleaned.extend(
+                    list(terminal.run("other", "cleanup", stream=False))
+                )
+                worker_done.set()
+
+            worker = threading.Thread(target=cleanup, daemon=True)
+            worker.start()
+            worker.join(1)
+            assert worker_done.is_set(), "reset() held the launch lock"
+
+    terminal.get_language = (
+        lambda language: CleanupRuntime if language == "other" else Runtime
+    )
+    terminal._active_languages["custom"] = Runtime()
+    with mock.patch.object(terminal, "terminate") as terminal_terminate:
+        interpreter.reset()
+
+    assert worker_done.is_set()
+    assert cleaned == [
+        {"type": "console", "format": "output", "content": "cleaned"}
+    ]
+    terminal_terminate.assert_not_called()
+    terminal.terminate()
+
+
+def test_reset_preserves_successor_runtime_installed_during_teardown():
+    """A replacement conversation's runtime survives reset's unlocked teardown."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    terminal = interpreter.computer.terminal
+    terminate_started = threading.Event()
+    allow_terminate = threading.Event()
+    outcome = {}
+
+    class Runtime:
+        name = "Custom"
+
+        def __init__(self):
+            self.label = "new"
+
+        def run(self, code):
+            yield {"type": "console", "format": "output", "content": self.label}
+
+        def stop(self):
+            pass
+
+        def terminate(self):
+            if self.label == "old":
+                terminate_started.set()
+                assert allow_terminate.wait(2)
+
+    terminal.get_language = lambda language: Runtime
+    old_runtime = Runtime()
+    old_runtime.label = "old"
+    terminal._active_languages["custom"] = old_runtime
+
+    def reset():
+        try:
+            interpreter.reset()
+        except BaseException as exc:  # pragma: no cover - asserted below
+            outcome["error"] = exc
+
+    resetter = threading.Thread(target=reset, daemon=True)
+    resetter.start()
+    try:
+        assert terminate_started.wait(2)
+        successor = terminal._streaming_run("custom", "new", display=False)
+        assert next(successor)["content"] == "new"
+        successor_runtime = terminal._active_languages["custom"]
+        assert successor_runtime is not old_runtime
+    finally:
+        allow_terminate.set()
+        resetter.join(2)
+    assert not resetter.is_alive()
+    assert "error" not in outcome
+    assert terminal._active_languages["custom"] is successor_runtime
+    successor.close()
+    terminal.terminate()
+
+
+def test_reset_preserves_successor_python_flags_after_teardown_hook():
+    """Setup imported by a successor runtime during teardown is not cleared again."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    computer = interpreter.computer
+    terminal = computer.terminal
+    computer.import_skills = True
+    imported = []
+    computer.skills.import_skills = lambda: imported.append(True)
+    terminate_started = threading.Event()
+    allow_terminate = threading.Event()
+    outcome = {}
+
+    class Runtime:
+        name = "Python"
+
+        def __init__(self):
+            self.label = "new"
+
+        def run(self, code):
+            yield {"type": "console", "format": "output", "content": self.label}
+
+        def stop(self):
+            pass
+
+        def terminate(self):
+            pass
+
+    terminal.get_language = lambda language: Runtime
+    old_runtime = Runtime()
+    old_runtime.label = "old"
+    terminal._active_languages["python"] = old_runtime
+    computer._has_imported_computer_api = True
+    computer._has_imported_skills = True
+
+    def terminate_hook():
+        terminate_started.set()
+        assert allow_terminate.wait(2)
+
+    computer.terminate = terminate_hook
+
+    def reset():
+        try:
+            interpreter.reset()
+        except BaseException as exc:  # pragma: no cover - asserted below
+            outcome["error"] = exc
+
+    resetter = threading.Thread(target=reset, daemon=True)
+    resetter.start()
+    try:
+        assert terminate_started.wait(2)
+        successor = terminal._streaming_run("python", "cleanup", display=False)
+        assert next(successor)["content"] == "new"
+        successor_runtime = terminal._active_languages["python"]
+        assert successor_runtime is not old_runtime
+        assert imported == [True]
+    finally:
+        allow_terminate.set()
+        resetter.join(2)
+    assert not resetter.is_alive()
+    assert "error" not in outcome
+    assert terminal._active_languages["python"] is successor_runtime
+    assert computer._has_imported_skills is True
+    successor.close()
+    terminal.terminate()
+
+
 def test_reset_clears_imported_skills_flag_for_next_kernel():
     """reset() allows the successor Python kernel to import skills again."""
     interpreter = OpenInterpreter()

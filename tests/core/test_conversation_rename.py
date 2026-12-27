@@ -5988,6 +5988,63 @@ def test_deferred_export_identity_uses_captured_content_version(tmp_path):
     assert item[7][7] == captured_version
 
 
+def test_export_adoption_requires_captured_conversation_lifecycle(tmp_path):
+    """An export snapshot cannot adopt identity after reset replaces the conversation."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    name = "chat__January_01_2025_12-00-00.json"
+    path = tmp_path / name
+    path.write_text(json.dumps([]), encoding="utf-8")
+    oi.conversation_filename = name
+    old_identity = oi._conversation_file_identity_at(str(path))
+    oi._conversation_file_identity = old_identity
+    lifecycle = oi._conversation_lifecycle
+    staged = tmp_path / ".staged-export.tmp"
+    staged.write_text(
+        json.dumps([{"role": "assistant", "type": "message", "content": "exported"}]),
+        encoding="utf-8",
+    )
+    staged_stat = staged.stat()
+    new_identity = (staged_stat.st_dev, staged_stat.st_ino)
+    os.replace(staged, path)
+    oi._conversation_lifecycle = object()
+
+    oi._adopt_exported_conversation_identity(
+        str(path), old_identity, new_identity, expected_lifecycle=lifecycle
+    )
+
+    assert oi._conversation_file_identity == old_identity
+
+
+def test_export_adoption_updates_identity_for_captured_lifecycle(tmp_path):
+    """A matching lifecycle still advances the active conversation file identity."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    name = "chat__January_01_2025_12-00-00.json"
+    path = tmp_path / name
+    path.write_text(json.dumps([]), encoding="utf-8")
+    oi.conversation_filename = name
+    old_identity = oi._conversation_file_identity_at(str(path))
+    oi._conversation_file_identity = old_identity
+    staged = tmp_path / ".staged-export.tmp"
+    staged.write_text(
+        json.dumps([{"role": "assistant", "type": "message", "content": "exported"}]),
+        encoding="utf-8",
+    )
+    staged_stat = staged.stat()
+    new_identity = (staged_stat.st_dev, staged_stat.st_ino)
+    os.replace(staged, path)
+
+    oi._adopt_exported_conversation_identity(
+        str(path),
+        old_identity,
+        new_identity,
+        expected_lifecycle=oi._conversation_lifecycle,
+    )
+
+    assert oi._conversation_file_identity == new_identity
+
+
 def test_conversation_file_version_tolerates_unreadable_contents(
     tmp_path, monkeypatch
 ):
@@ -6398,6 +6455,62 @@ def test_release_reservation_helpers_handle_missing_ownership_and_deferred_flush
         assert oi._release_owned_conversation_reservation(str(sentinel), b"owner") is True
     assert flushed == [{"reservation_released": True, "released_path": None}]
     oi._deferred_conversation_saves = None
+
+
+def test_owned_reservation_release_retries_after_keyboard_interrupt(tmp_path):
+    """An interrupted owned release retries then propagates the interrupt."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    sentinel = tmp_path / "conversation.reserve"
+    sentinel.write_bytes(b"owner")
+    real_release = oi._release_conversation_reservation
+    calls = []
+
+    def release_then_interrupt(path):
+        calls.append(path)
+        if len(calls) == 1:
+            raise KeyboardInterrupt
+        return real_release(path)
+
+    with mock.patch.object(
+        oi,
+        "_release_conversation_reservation",
+        side_effect=release_then_interrupt,
+    ):
+        with pytest.raises(KeyboardInterrupt):
+            oi._release_owned_conversation_reservation_retrying(
+                str(sentinel), b"owner"
+            )
+
+    assert calls == [str(sentinel), str(sentinel)]
+    assert not sentinel.exists()
+
+
+def test_owned_reservation_release_preserves_successor_after_interrupt(tmp_path):
+    """A retry after an interrupted unlink never removes a successor's sentinel."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    sentinel = tmp_path / "conversation.reserve"
+    sentinel.write_bytes(b"owner")
+    real_release = oi._release_conversation_reservation
+    calls = []
+
+    def replace_then_interrupt(path):
+        calls.append(path)
+        real_release(path)
+        sentinel.write_bytes(b"successor")
+        raise KeyboardInterrupt
+
+    with mock.patch.object(
+        oi,
+        "_release_conversation_reservation",
+        side_effect=replace_then_interrupt,
+    ):
+        with pytest.raises(KeyboardInterrupt):
+            oi._release_owned_conversation_reservation_retrying(
+                str(sentinel), b"owner"
+            )
+
+    assert calls == [str(sentinel)]
+    assert sentinel.read_bytes() == b"successor"
 
 
 def test_release_rename_reservation_handles_legacy_errors_and_double_interrupt(tmp_path):

@@ -3009,15 +3009,32 @@ def test_save_message_adopts_staged_version_before_destination_read(tmp_path):
         )
     }
     captured = {}
+    initial_lifecycle = interpreter._conversation_lifecycle
     real_adopt = interpreter._adopt_exported_conversation_identity
 
-    def spy(export_path, previous_identity, new_identity, content_version=None):
+    def spy(
+        export_path,
+        previous_identity,
+        new_identity,
+        content_version=None,
+        expected_lifecycle=None,
+    ):
         captured["version"] = content_version
+        captured["lifecycle"] = expected_lifecycle
         if content_version is None:
-            result = real_adopt(export_path, previous_identity, new_identity)
+            result = real_adopt(
+                export_path,
+                previous_identity,
+                new_identity,
+                expected_lifecycle=expected_lifecycle,
+            )
         else:
             result = real_adopt(
-                export_path, previous_identity, new_identity, content_version
+                export_path,
+                previous_identity,
+                new_identity,
+                content_version,
+                expected_lifecycle=expected_lifecycle,
             )
         captured["deferred_version"] = interpreter._deferred_conversation_saves[key][8]
         return result
@@ -3047,6 +3064,7 @@ def test_save_message_adopts_staged_version_before_destination_read(tmp_path):
         magic_commands.handle_save_message(interpreter, str(path))
 
     destination_version = interpreter._conversation_file_version_at(str(path))
+    assert captured["lifecycle"] is initial_lifecycle
     assert captured["version"] is not None
     assert captured["version"] != destination_version
     assert captured["deferred_version"] == captured["version"]
