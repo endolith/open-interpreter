@@ -276,19 +276,48 @@ def _uses_admission_starter(runtime):
         return False
     return True
 
-def _admitted_generator_start(generator, admission, lock):
+_NESTED_RUN_GUARD = contextvars.ContextVar(
+    "open_interpreter_nested_run_guard", default=None
+)
+_RUN_LIFECYCLE_UNSET = object()
+_NESTED_RUN_LIFECYCLE = contextvars.ContextVar(
+    "open_interpreter_nested_run_lifecycle", default=_RUN_LIFECYCLE_UNSET
+)
+
+
+def _admitted_generator_start(
+    generator,
+    admission,
+    lock,
+    conversation_lifecycle=_RUN_LIFECYCLE_UNSET,
+):
     """Start a lazy custom run hook before taking over cancellation ownership.
 
     The first iterator step performs the backend startup, so it runs while the
     launch is still pending and the predecessor keeps cancellation ownership.
     Only once that step yields do we verify this launch is still authorized and
-    promote it to active.
+    promote it to active. Both startup and later steps inherit this admission
+    as their nested-run guard, so a custom run that calls same-language
+    ``computer.run()`` for setup cannot revoke its own launch.
     """
+
+    def advance():
+        guard_token = _NESTED_RUN_GUARD.set(admission)
+        lifecycle_token = None
+        if conversation_lifecycle is not _RUN_LIFECYCLE_UNSET:
+            lifecycle_token = _NESTED_RUN_LIFECYCLE.set(conversation_lifecycle)
+        try:
+            return next(generator)
+        finally:
+            if lifecycle_token is not None:
+                _NESTED_RUN_LIFECYCLE.reset(lifecycle_token)
+            _NESTED_RUN_GUARD.reset(guard_token)
+
     with lock:
         if not admission._is_current_locked():
             return
     try:
-        first = next(generator)
+        first = advance()
     except StopIteration:
         return
     with lock:
@@ -299,8 +328,21 @@ def _admitted_generator_start(generator, admission, lock):
                 pass
             return
         admission._activate_locked()
-    yield first
-    yield from generator
+    try:
+        yield first
+        while True:
+            try:
+                chunk = advance()
+            except StopIteration:
+                return
+            yield chunk
+    finally:
+        close_generator = getattr(generator, "close", None)
+        if callable(close_generator):
+            try:
+                close_generator()
+            except Exception:
+                pass
 
 
 def _guard_chain_tokens(guard):
@@ -311,14 +353,6 @@ def _guard_chain_tokens(guard):
         guard = guard._parent_guard
     return tokens
 
-
-_NESTED_RUN_GUARD = contextvars.ContextVar(
-    "open_interpreter_nested_run_guard", default=None
-)
-_RUN_LIFECYCLE_UNSET = object()
-_NESTED_RUN_LIFECYCLE = contextvars.ContextVar(
-    "open_interpreter_nested_run_lifecycle", default=_RUN_LIFECYCLE_UNSET
-)
 
 class Terminal:
     def __init__(self, computer):
@@ -386,6 +420,13 @@ class Terminal:
 
         return True
 
+    def _streaming_sudo_install(self, package):
+        """Defer the blocking installer until a streaming caller iterates."""
+        if self.sudo_install(package):
+            yield {"type": "console", "format": "output", "content": f"Package {package} installed successfully."}
+        else:
+            yield {"type": "console", "format": "output", "content": f"Failed to install package {package}."}
+
     def get_language(self, language):
         for lang in self.languages:
             if language.lower() == lang.name.lower() or (
@@ -428,6 +469,8 @@ class Terminal:
         )
         if language == "shell" and apt_install:
             package = apt_install.group(1)
+            if stream:
+                return self._streaming_sudo_install(package)
             if self.sudo_install(package):
                 return [{"type": "console", "format": "output", "content": f"Package {package} installed successfully."}]
             else:
@@ -703,7 +746,10 @@ class Terminal:
                     runtime_iterator = iter(runtime_stream)
                     if deferred_activation:
                         runtime_iterator = _admitted_generator_start(
-                            runtime_iterator, admission, self._run_lock
+                            runtime_iterator,
+                            admission,
+                            self._run_lock,
+                            conversation_lifecycle=conversation_lifecycle,
                         )
 
                 for chunk in runtime_iterator:

@@ -110,6 +110,47 @@ def test_apt_install_delegates_to_sudo_install():
     assert "installed successfully" in output[0]["content"]
 
 
+def test_streaming_apt_install_defers_blocking_work_outside_lock():
+    """A streaming apt shortcut defers the blocking installer until iteration."""
+    terminal = Terminal(computer=_bare_computer())
+    entered = threading.Event()
+    release = threading.Event()
+    results = []
+
+    def sudo_install(package):
+        assert package == "cowsay"
+        entered.set()
+        assert release.wait(2)
+        return True
+
+    with mock.patch.object(
+        terminal, "sudo_install", side_effect=sudo_install
+    ) as installer:
+        stream = terminal.run("shell", "apt install cowsay", stream=True)
+        installer.assert_not_called()
+        worker = threading.Thread(target=lambda: results.extend(stream))
+        worker.start()
+        assert entered.wait(2)
+        lock_acquired = threading.Event()
+
+        def acquire_lock():
+            with terminal._run_lock:
+                lock_acquired.set()
+
+        acquire_thread = threading.Thread(target=acquire_lock)
+        acquire_thread.start()
+        try:
+            assert lock_acquired.wait(2)
+        finally:
+            release.set()
+            worker.join(2)
+            acquire_thread.join(2)
+
+        assert not worker.is_alive()
+        installer.assert_called_once_with("cowsay")
+        assert results[0]["content"] == "Package cowsay installed successfully."
+
+
 def test_streaming_run_parses_recipient_markers():
     """_streaming_run() splits @@@RECIPIENT/CONTENT markers into chunk fields."""
     computer = SimpleNamespace(
@@ -777,6 +818,41 @@ def test_custom_language_run_override_is_not_bypassed_by_inherited_begin_run():
     chunks = list(terminal._streaming_run("custom", "x", display=False))
     assert chunks[0]["content"] == "custom"
     assert events == ["custom_run"]
+
+
+def test_custom_language_nested_setup_preserves_outer_launch():
+    """Nested same-language setup from a custom run does not revoke its outer stream."""
+    computer = _bare_computer()
+    terminal = Terminal(computer=computer)
+    computer.terminal = terminal
+    computer.run = terminal.run
+    events = []
+
+    class Runtime:
+        def __init__(self):
+            self.stop = mock.Mock()
+
+        def run(self, code):
+            if code == "outer":
+                setup = list(computer.run("custom", "setup", stream=False))
+                events.append(("setup", setup[0]["content"]))
+                yield {
+                    "type": "console",
+                    "format": "output",
+                    "content": "outer output",
+                }
+            else:
+                events.append(("setup_run", code))
+                yield {
+                    "type": "console",
+                    "format": "output",
+                    "content": "setup output",
+                }
+
+    terminal._active_languages["custom"] = Runtime()
+    chunks = list(terminal.run("custom", "outer", stream=True))
+    assert events == [("setup_run", "setup"), ("setup", "setup output")]
+    assert [chunk["content"] for chunk in chunks] == ["outer output"]
 
 
 def test_unsubmitted_successor_keeps_predecessor_active_token():
