@@ -140,6 +140,7 @@ class AsyncInterpreter(OpenInterpreter):
 
     def _conversation_reset_locked(self, previous_lifecycle):
         """Revoke old-lifecycle approvals and channels at the lifecycle swap."""
+        super()._conversation_reset_locked(previous_lifecycle)
         current_lifecycle = getattr(self, "_conversation_lifecycle", None)
         if self._approval_lifecycle is not current_lifecycle:
             self._approval_granted = False
@@ -1092,14 +1093,47 @@ def create_router(async_interpreter):
                     async_interpreter.unsent_messages.append(payload)
                     return True
 
+                settled_reset_serial = getattr(
+                    async_interpreter, "_conversation_reset_serial", 0
+                )
+
+                async def settle_reset():
+                    """Settle a reset that happened while delivery was in flight.
+
+                    The detached queue's sentinel wakes an idle reader, but a
+                    sender awaiting delivery returns to the replacement queue
+                    instead. Compare the reset token it was sending under with
+                    the current one so reset is still observable.
+                    """
+                    nonlocal settled_reset_serial
+                    saw_reset = False
+                    while True:
+                        current_serial = getattr(
+                            async_interpreter, "_conversation_reset_serial", 0
+                        )
+                        if current_serial == settled_reset_serial:
+                            return saw_reset
+                        settled_reset_serial = current_serial
+                        saw_reset = True
+                        if websocket.client_state != WebSocketState.CONNECTED:
+                            return True
+                        # Copies keep the shared terminal payloads free of
+                        # per-socket acknowledgement ids.
+                        await send_message(dict(cancelled_message))
+                        if websocket.client_state == WebSocketState.CONNECTED:
+                            await send_message(dict(complete_message))
+
                 while True:
                     if websocket.client_state != WebSocketState.CONNECTED:
                         return
                     try:
+                        if await settle_reset():
+                            continue
                         # First, try to send any unsent messages
                         conversation_lock = getattr(
                             async_interpreter, "_conversation_lock", None
                         )
+                        reset_settled = False
                         while True:
                             # send_message returns False without awaiting when the
                             # socket is gone, so a disconnected client with a
@@ -1126,6 +1160,9 @@ def create_router(async_interpreter):
                             success = await send_message(
                                 output, source_lifecycle=sent_lifecycle
                             )
+                            if await settle_reset():
+                                reset_settled = True
+                                break
                             if success:
                                 # A reset can clear the parked queue (or enqueue a
                                 # replacement turn) while the acknowledgement is in
@@ -1146,6 +1183,8 @@ def create_router(async_interpreter):
                                     ):
                                         async_interpreter.unsent_messages.popleft()
 
+                        if reset_settled:
+                            continue
                         # If we've sent all unsent messages, get a new output
                         with conversation_lock or contextlib.nullcontext():
                             has_unsent = bool(async_interpreter.unsent_messages)
@@ -1171,12 +1210,22 @@ def create_router(async_interpreter):
                                 # Settle it for this client before consuming
                                 # anything from the successor channel, and do
                                 # not park a terminal frame for a later turn.
+                                settled_reset_serial = getattr(
+                                    async_interpreter,
+                                    "_conversation_reset_serial",
+                                    0,
+                                )
                                 if websocket.client_state == WebSocketState.CONNECTED:
                                     # Copies keep the shared terminal payloads
                                     # free of per-socket acknowledgement ids.
                                     await send_message(dict(cancelled_message))
                                     if websocket.client_state == WebSocketState.CONNECTED:
                                         await send_message(dict(complete_message))
+                                continue
+                            if await settle_reset() and (
+                                source_queue is not None
+                                and async_interpreter.output_queue is not source_queue
+                            ):
                                 continue
                             try:
                                 success = await send_message(output, source_queue)
@@ -1187,6 +1236,8 @@ def create_router(async_interpreter):
                                 # reset has already dropped the old lifecycle.
                                 park_output(output, source_queue)
                                 raise
+                            if await settle_reset():
+                                continue
                             if not success:
                                 park_output(output, source_queue)
                                 if async_interpreter.debug:

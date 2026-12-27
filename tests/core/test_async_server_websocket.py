@@ -636,3 +636,61 @@ def test_reset_notifies_client_and_drops_blocked_provider_output(ws_pair):
             }
             interp.output_queue.sync_q.put(fresh)
             assert ws.receive_json() == fresh
+
+
+def test_reset_during_ack_wait_settles_before_successor_output(ws_pair, monkeypatch):
+    """Reset observed after an acknowledgement wait still settles the old turn."""
+    import asyncio as asyncio_mod
+
+    client, interp, _ = ws_pair
+    interp.require_acknowledge = True
+    interp.acknowledged_outputs.clear()
+    interp.unsent_messages.clear()
+    interp.computer.terminate = mock.Mock()
+    delattr(interp, "output")
+    delattr(interp, "input")
+    ack_wait_started = threading.Event()
+    release_ack_wait = threading.Event()
+    real_sleep = asyncio_mod.sleep
+
+    async def gated_sleep(delay):
+        if delay == 0.0001:
+            ack_wait_started.set()
+            while not release_ack_wait.is_set():
+                await real_sleep(0.001)
+            await real_sleep(0)
+        else:
+            await real_sleep(delay)
+
+    monkeypatch.setattr(asyncio_mod, "sleep", gated_sleep)
+    with client.websocket_connect("/") as ws:
+        _handshake(ws)
+        for _ in range(500):
+            if interp.output_queue is not None:
+                break
+            time.sleep(0.01)
+        assert interp.output_queue is not None
+        stale = {
+            "role": "assistant",
+            "type": "message",
+            "content": "stale old turn",
+        }
+        interp.output_queue.sync_q.put(stale)
+        assert ws.receive_json()["content"] == "stale old turn"
+        assert ack_wait_started.wait(5)
+
+        interp.reset()
+        fresh = {
+            "role": "assistant",
+            "type": "message",
+            "content": "fresh successor",
+        }
+        interp.output_queue.sync_q.put(fresh)
+        release_ack_wait.set()
+
+        settled = [ws.receive_json(), ws.receive_json()]
+        assert [message["content"] for message in settled] == [
+            "cancelled",
+            "complete",
+        ]
+        assert ws.receive_json()["content"] == "fresh successor"

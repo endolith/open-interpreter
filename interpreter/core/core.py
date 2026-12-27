@@ -393,6 +393,10 @@ class OpenInterpreter:
         # transcript (including an ownerless AsyncInterpreter response) cannot
         # append its chunks to the replacement conversation.
         self._conversation_lifecycle = object()
+        # Monotonic reset token for senders awaiting delivery. The lifecycle
+        # identity also changes in tests that simulate stale turns without a
+        # reset, which must not emit terminal frames to the client.
+        self._conversation_reset_serial = 0
         self._conversation_lock = threading.RLock()
         self._pending_chat_thread = None
         self._pending_chat_record = None
@@ -3448,6 +3452,9 @@ class OpenInterpreter:
 
     def _conversation_reset_locked(self, previous_lifecycle):
         """Hook for subclasses to revoke lifecycle-owned state under the lock."""
+        self._conversation_reset_serial = (
+            getattr(self, "_conversation_reset_serial", 0) + 1
+        )
         return None
 
     def reset(self):
