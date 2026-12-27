@@ -422,6 +422,47 @@ def test_conversation_navigator_refreshes_when_opened_file_changed(tmp_path):
     )
 
 
+def test_conversation_navigator_waits_out_reserved_selection(tmp_path):
+    """A selection reserved by an in-progress export is not adopted mid-publication."""
+    conv_dir = tmp_path / "conversations"
+    conv_dir.mkdir()
+    path = conv_dir / "chat__2024.json"
+    messages = [{"role": "user", "type": "message", "content": "hi"}]
+    path.write_text(json.dumps(messages))
+    sentinel = str(path) + ".reserve"
+    interpreter = _navigator_interpreter()
+    interpreter._conversation_reservation_path = lambda candidate: candidate + ".reserve"
+    prompts = iter([{"name": "chat... (2024)"}, {"name": "chat... (2024)"}])
+    calls = {"n": 0}
+
+    def prompt(_questions):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            open(sentinel, "w", encoding="utf-8").close()
+        else:
+            os.unlink(sentinel)
+        return next(prompts)
+
+    with mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.get_storage_path",
+        return_value=str(conv_dir),
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.inquirer.prompt",
+        side_effect=prompt,
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.render_past_conversation"
+    ):
+        conversation_navigator(interpreter)
+
+    assert calls["n"] == 2
+    assert interpreter.messages == messages
+    assert any(
+        "being written" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
+    interpreter.chat.assert_called_once()
+
+
 def test_conversation_navigator_omits_symlink_entry(tmp_path):
     """A symlinked conversation is not offered as a selectable menu entry."""
     conv_dir = tmp_path / "conversations"

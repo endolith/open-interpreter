@@ -20,6 +20,29 @@ from .render_past_conversation import render_past_conversation
 from .utils.local_storage_path import get_storage_path
 
 
+def _conversation_is_reserved(interpreter, path):
+    """Return whether a live writer reservation covers ``path``."""
+    reservation_path_at = getattr(
+        interpreter, "_conversation_reservation_path", None
+    )
+    if not callable(reservation_path_at):
+        return False
+    try:
+        sentinel = os.fspath(reservation_path_at(path))
+    except (OSError, TypeError, ValueError):
+        return False
+    if not sentinel or not os.path.lexists(sentinel):
+        return False
+    clear_stale = getattr(interpreter, "_clear_stale_reservation", None)
+    if callable(clear_stale):
+        try:
+            if clear_stale(sentinel):
+                return False
+        except OSError:
+            pass
+    return os.path.lexists(sentinel)
+
+
 def conversation_navigator(interpreter):
     import time
 
@@ -262,6 +285,10 @@ def conversation_navigator(interpreter):
                             != opened_identity
                         ):
                             stale_reason = "changed"
+                        elif _conversation_is_reserved(
+                            interpreter, selected_path
+                        ):
+                            stale_reason = "reserved"
                         else:
                             if callable(invalidate):
                                 invalidate()
@@ -297,6 +324,11 @@ def conversation_navigator(interpreter):
             if stale_reason is not None:
                 if stale_reason == "symlink":
                     reject_symlink()
+                elif stale_reason == "reserved":
+                    interpreter.display_message(
+                        "> That conversation is being written by another process. "
+                        "Refreshing the list..."
+                    )
                 else:
                     action = "moved or renamed" if stale_reason == "moved" else "changed"
                     interpreter.display_message(
