@@ -453,6 +453,48 @@ def _windows_export_dacl_snapshot(path):
         kernel32.LocalFree(descriptor)
 
 
+_WINDOWS_FILE_ATTRIBUTE_ENCRYPTED = 0x4000
+
+
+def _windows_file_attributes(path):
+    """Return Windows file attributes, or None when the path is absent/not Windows."""
+    if os.name != "nt":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    win_dll = getattr(ctypes, "WinDLL", None)
+    if win_dll is None:
+        return None
+    kernel32 = win_dll("kernel32", use_last_error=True)
+    kernel32.GetFileAttributesW.argtypes = [wintypes.LPCWSTR]
+    kernel32.GetFileAttributesW.restype = wintypes.DWORD
+    attributes = kernel32.GetFileAttributesW(str(path))
+    if attributes == 0xFFFFFFFF:
+        error = ctypes.get_last_error()
+        if error in (2, 3):  # ERROR_FILE_NOT_FOUND / ERROR_PATH_NOT_FOUND
+            return None
+        raise ctypes.WinError(error)
+    return int(attributes)
+
+
+def _reject_windows_encrypted_replacement(path):
+    """Refuse replacing an EFS-encrypted file with an unencrypted staged inode.
+
+    A replacement is written to a fresh temporary file. When the destination is
+    individually EFS-encrypted but its directory is not, that staged file is
+    plaintext and replacing the destination would silently remove encryption.
+    """
+    attributes = _windows_file_attributes(path)
+    if attributes is not None and attributes & _WINDOWS_FILE_ATTRIBUTE_ENCRYPTED:
+        raise OSError(
+            errno.EPERM,
+            "Refusing to replace an EFS-encrypted file; the staged replacement "
+            "would not remain encrypted",
+            str(path),
+        )
+
+
 def _export_security_snapshot(path):
     """Capture the ACL policy that must still match before publication.
 
@@ -481,6 +523,16 @@ def _export_security_snapshot(path):
         snapshot.append(("macos", _macos_export_acl_snapshot(path)))
     if os.name == "nt":
         snapshot.append(("windows", _windows_export_dacl_snapshot(path)))
+        attributes = _windows_file_attributes(path)
+        snapshot.append(
+            (
+                "windows_efs",
+                bool(
+                    attributes is not None
+                    and attributes & _WINDOWS_FILE_ATTRIBUTE_ENCRYPTED
+                ),
+            )
+        )
     return tuple(snapshot)
 
 
@@ -910,6 +962,13 @@ def handle_save_message(self, json_path):
                     if not stat.S_ISREG(existing_stat.st_mode):
                         self.display_message(
                             "> Export target is not a regular file; not overwriting it."
+                        )
+                        return
+                    try:
+                        _reject_windows_encrypted_replacement(export_path)
+                    except OSError as exc:
+                        self.display_message(
+                            f"> Export target cannot be safely replaced: {exc}"
                         )
                         return
                     existing_identity = (existing_stat.st_dev, existing_stat.st_ino)

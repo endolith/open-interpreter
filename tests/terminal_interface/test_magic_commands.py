@@ -3057,3 +3057,55 @@ def test_save_message_adopts_staged_version_before_destination_read(tmp_path):
             "content": "foreign edit",
         }
     ]
+
+
+def test_reject_windows_encrypted_replacement_only_rejects_efs_flag(monkeypatch):
+    """Only the Windows EFS attribute blocks replacing an existing destination."""
+    monkeypatch.setattr(magic_commands, "_windows_file_attributes", lambda _path: 0x80)
+    magic_commands._reject_windows_encrypted_replacement("export.json")
+
+    monkeypatch.setattr(
+        magic_commands, "_windows_file_attributes", lambda _path: 0x4000
+    )
+    with pytest.raises(OSError, match="EFS-encrypted"):
+        magic_commands._reject_windows_encrypted_replacement("export.json")
+
+
+def test_export_security_snapshot_records_windows_efs_state(monkeypatch):
+    """A destination gaining EFS encryption during export changes its snapshot."""
+    monkeypatch.setattr(
+        magic_commands,
+        "os",
+        SimpleNamespace(name="nt", getxattr=None, listxattr=None),
+    )
+    monkeypatch.setattr(
+        magic_commands, "_windows_export_dacl_snapshot", lambda _path: ("dacl",)
+    )
+    monkeypatch.setattr(
+        magic_commands, "_windows_file_attributes", lambda _path: 0x4000
+    )
+    assert magic_commands._export_security_snapshot("export.json") == (
+        ("windows", ("dacl",)),
+        ("windows_efs", True),
+    )
+
+
+def test_save_message_refuses_efs_encrypted_export_target(tmp_path, monkeypatch):
+    """%save_message leaves an individually encrypted destination unchanged."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    path = tmp_path / "export.json"
+    path.write_text("old", encoding="utf-8")
+    monkeypatch.setattr(
+        magic_commands, "_windows_file_attributes", lambda _path: 0x4000
+    )
+
+    magic_commands.handle_save_message(interpreter, str(path))
+
+    assert path.read_text(encoding="utf-8") == "old"
+    assert list(tmp_path.glob(".tmp-*")) == []
+    assert any(
+        "EFS-encrypted" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )

@@ -31,6 +31,7 @@ from ..terminal_interface.magic_commands import (
     _export_acl_names,
     _export_security_snapshot,
     _preserve_staged_ownership,
+    _reject_windows_encrypted_replacement,
     _remove_export_acl,
 )
 from ..terminal_interface.local_setup import local_setup
@@ -2004,6 +2005,7 @@ class OpenInterpreter:
             existing_security_snapshot = None
             if on_disk is not None and os.path.lexists(final_path):
                 try:
+                    _reject_windows_encrypted_replacement(final_path)
                     permission_fd = os.open(final_path, os.O_WRONLY)
                     try:
                         existing_stat = os.fstat(permission_fd)
@@ -3142,6 +3144,9 @@ class OpenInterpreter:
                                             existing_stat = None
                                             existing_security_snapshot = None
                                             if os.path.lexists(final_path):
+                                                _reject_windows_encrypted_replacement(
+                                                    final_path
+                                                )
                                                 # Match the plain open(..., "w")
                                                 # contract: replacing a directory
                                                 # entry must not bypass write access

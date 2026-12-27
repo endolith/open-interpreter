@@ -7485,3 +7485,64 @@ def test_deferred_replay_closes_staged_fd_when_acl_preparation_fails(tmp_path, m
     assert key in oi._deferred_conversation_saves
     assert any("restrict failed" in notice for notice in notices)
     assert json.loads(path.read_text(encoding="utf-8")) == old_messages
+
+
+def test_streaming_save_refuses_efs_encrypted_conversation_target(
+    tmp_path, monkeypatch
+):
+    """A primary autosave must not replace an EFS-encrypted transcript."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    name = "untitled__January_01_2025_12-00-00.json"
+    path = tmp_path / name
+    old_messages = [{"role": "user", "type": "message", "content": "old"}]
+    path.write_text(json.dumps(old_messages), encoding="utf-8")
+    oi.conversation_filename = name
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(path))
+    oi.messages = list(old_messages)
+    oi.display_message = lambda _message: None
+
+    def fake_respond(_interpreter, stream_owner=None):
+        yield {"role": "assistant", "type": "message", "content": "new"}
+
+    monkeypatch.setattr(
+        "interpreter.terminal_interface.magic_commands._windows_file_attributes",
+        lambda _path: 0x4000,
+    )
+    with mock.patch("interpreter.core.core.respond", fake_respond):
+        with pytest.raises(OSError, match="EFS-encrypted"):
+            list(oi._streaming_chat(message="hi", display=False))
+
+    assert json.loads(path.read_text(encoding="utf-8")) == old_messages
+    assert list(tmp_path.glob("*.tmp")) == []
+    assert list(tmp_path.glob("*.reserve")) == []
+
+
+def test_deferred_replay_refuses_efs_encrypted_conversation_target(
+    tmp_path, monkeypatch
+):
+    """Deferred autosave discards a snapshot that would overwrite an encrypted file."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = mock.Mock()
+    path = tmp_path / "chat__2025.json"
+    old_messages = [{"role": "user", "type": "message", "content": "old"}]
+    path.write_text(json.dumps(old_messages), encoding="utf-8")
+    oi.conversation_filename = path.name
+    oi.messages = [{"role": "user", "type": "message", "content": "new"}]
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(path))
+    key = _queue_deferred_save(oi, path)
+    monkeypatch.setattr(
+        "interpreter.terminal_interface.magic_commands._windows_file_attributes",
+        lambda _path: 0x4000,
+    )
+
+    oi._flush_deferred_conversation_save(key)
+
+    assert key not in oi._deferred_conversation_saves
+    assert json.loads(path.read_text(encoding="utf-8")) == old_messages
+    assert list(tmp_path.glob("*.tmp")) == []
+    assert any(
+        "EFS-encrypted" in call.args[0]
+        for call in oi.display_message.call_args_list
+    )
