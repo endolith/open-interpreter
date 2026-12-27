@@ -13,6 +13,9 @@ import traceback
 from ..base_language import BaseLanguage
 
 
+_WRITER_CLEANUP_TIMEOUT = 0.5
+
+
 class SubprocessLanguage(BaseLanguage):
     def __init__(self):
         self.start_cmd = []
@@ -28,6 +31,11 @@ class SubprocessLanguage(BaseLanguage):
         self.stream_threads = []
         # Serialize writers sharing one stdin pipe and its blocking mode.
         self._stdin_write_lock = threading.Lock()
+        # Writers that could not be joined after cancellation still own a
+        # descriptor to the old pipe. Keep later submissions off that pipe
+        # until the writer exits instead of letting them interleave.
+        self._unfinished_stdin_writers = []
+        self._unfinished_stdin_writers_lock = threading.Lock()
         # Echoed-input line counts for accepted blocks, oldest first. The
         # reader consumes these in order so a rejected submission cannot
         # replace a running block's filter.
@@ -38,6 +46,32 @@ class SubprocessLanguage(BaseLanguage):
         # submission's echo count while its pipe drains.
         self._process_generation = 0
         self._reader_local = threading.local()
+
+    def _unfinished_writer_state(self):
+        entries = getattr(self, "_unfinished_stdin_writers", None)
+        lock = getattr(self, "_unfinished_stdin_writers_lock", None)
+        if entries is None or lock is None:
+            entries = []
+            lock = threading.Lock()
+            self._unfinished_stdin_writers = entries
+            self._unfinished_stdin_writers_lock = lock
+        return entries, lock
+
+    def _register_unfinished_stdin_writer(self, thread, finished, stdin):
+        entries, lock = self._unfinished_writer_state()
+        with lock:
+            entries.append((thread, finished, stdin))
+
+    def _has_unfinished_stdin_writer(self):
+        entries, lock = self._unfinished_writer_state()
+        with lock:
+            live = [
+                entry
+                for entry in entries
+                if not entry[1].is_set() and entry[0].is_alive()
+            ]
+            entries[:] = live
+            return bool(live)
 
     def detect_active_line(self, line):
         return None
@@ -373,39 +407,45 @@ class SubprocessLanguage(BaseLanguage):
                 except BaseException:
                     pass
 
-        def discard_inflight_writer():
-            if state["discarded"]:
-                return
-            state["discarded"] = True
-            try:
-                self._discard_partially_written_submission(
-                    admission, in_flight=True
-                )
-            except BaseException:
-                pass
-
-        def wait_for_writer_to_stop():
-            # Never release _stdin_write_lock while the daemon writer is still
-            # blocked: a later write could otherwise interleave or be sent
-            # after the cancelled submission returned.
-            while not finished.is_set():
-                try:
-                    finished.wait(0.05)
-                except BaseException:
-                    continue
-
         def cancel_and_cleanup():
             nonlocal filter_installed
+            cleanup_error = None
             with state_lock:
                 cancel_requested.set()
                 write_started = state["write_started"]
-            if write_started:
-                discard_inflight_writer()
-            wait_for_writer_to_stop()
+                discarded = state["discarded"]
+                if write_started:
+                    state["discarded"] = True
+            if write_started and not discarded:
+                # The process accepted bytes, so discard it even if the
+                # admission was revoked. Cleanup failures must reach the
+                # caller instead of silently releasing the pipe lock.
+                try:
+                    self._discard_partially_written_submission(
+                        admission, in_flight=True
+                    )
+                except BaseException as exc:
+                    cleanup_error = exc
+            # Never release _stdin_write_lock while the daemon writer is still
+            # blocked: a later write could otherwise interleave or be sent
+            # after the cancelled submission returned. Bound the join and
+            # quarantine a writer that outlives it so later submissions fail
+            # fast instead of reusing the old pipe.
+            if not finished.is_set() and cleanup_error is None:
+                try:
+                    finished.wait(_WRITER_CLEANUP_TIMEOUT)
+                except BaseException as exc:
+                    cleanup_error = cleanup_error or exc
+            if not finished.is_set():
+                self._register_unfinished_stdin_writer(
+                    writer_thread, finished, stdin
+                )
             abort_filter_locked()
             filter_installed = False
             if clear_done and previous_done and not outcome.get("wrote"):
                 self.done.set()
+            if cleanup_error is not None:
+                raise cleanup_error
 
         writer_thread = threading.Thread(target=writer, daemon=True)
         try:
@@ -428,7 +468,10 @@ class SubprocessLanguage(BaseLanguage):
                     revoked = True
                     break
         except BaseException:
-            cancel_and_cleanup()
+            try:
+                cancel_and_cleanup()
+            except BaseException:
+                pass
             raise
 
         if revoked:
@@ -450,7 +493,10 @@ class SubprocessLanguage(BaseLanguage):
         try:
             admitted, _ = self._admitted_locked(admission, activate_write)
         except BaseException:
-            cancel_and_cleanup()
+            try:
+                cancel_and_cleanup()
+            except BaseException:
+                pass
             raise
         if admitted is False:
             cancel_and_cleanup()
@@ -468,6 +514,8 @@ class SubprocessLanguage(BaseLanguage):
     ):
         """Write a block without holding the launch lock on a full stdin pipe."""
         data = code + "\n"
+        if self._has_unfinished_stdin_writer():
+            return False
         if admission is None:
             if clear_done:
                 self.done.clear()
@@ -479,10 +527,14 @@ class SubprocessLanguage(BaseLanguage):
             write_lock = threading.Lock()
             self._stdin_write_lock = write_lock
         while not write_lock.acquire(timeout=0.05):
+            if self._has_unfinished_stdin_writer():
+                return False
             admitted, _ = self._admitted_locked(admission, lambda: True)
             if admitted is False:
                 return False
         try:
+            if self._has_unfinished_stdin_writer():
+                return False
             holder = {}
             owned_fd = None
             was_blocking = None

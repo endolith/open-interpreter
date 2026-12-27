@@ -1195,6 +1195,100 @@ def test_real_windows_python_without_set_blocking_submits_command():
         interpreter.computer.terminal.terminate()
 
 
+
+@pytest.mark.windows_ci
+@pytest.mark.timeout(30)
+@pytest.mark.skipif(
+    not (sys.platform == "win32" and not hasattr(os, "set_blocking")),
+    reason="requires Windows Python without os.set_blocking (Python 3.11)",
+)
+def test_real_windows_blocking_cancel_quarantines_full_pipe_with_inherited_reader(
+    tmp_path,
+):
+    """Cancelling a full Windows pipe retained by a child exits and quarantines."""
+    import subprocess
+
+    from interpreter.core.computer.terminal.languages.shell import Shell
+
+    pid_path = tmp_path / "child.pid"
+    command = (
+        'start "" /b python -c "'
+        "import os,time;"
+        f"open(r'{pid_path}','w').write(str(os.getpid()));"
+        'time.sleep(30)"\r\n'
+    )
+    proc = subprocess.Popen(
+        ["cmd.exe"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    lang = Shell()
+    child_pid = None
+    try:
+        proc.stdin.write(command)
+        proc.stdin.flush()
+        deadline = time.monotonic() + 10
+        while not pid_path.exists() or not pid_path.read_text().strip():
+            assert time.monotonic() < deadline, "background child did not start"
+            time.sleep(0.05)
+        child_pid = int(pid_path.read_text().strip())
+        proc.kill()
+        proc.wait(timeout=5)
+
+        revoked = threading.Event()
+
+        class Admission:
+            def _is_current_locked(self):
+                return not revoked.is_set()
+
+            def is_current(self):
+                return not revoked.is_set()
+
+            def run_if_inflight_submission(self, callback):
+                return False
+
+        def revoke_when_writer_is_full():
+            time.sleep(0.5)
+            revoked.set()
+
+        revoker = threading.Thread(target=revoke_when_writer_is_full, daemon=True)
+        revoker.start()
+        started = time.monotonic()
+        assert (
+            lang._write_blocking_submission(
+                "x" * 2_000_000 + "\n",
+                Admission(),
+                proc.stdin,
+                clear_done=True,
+            )
+            is False
+        )
+        assert time.monotonic() - started < 5
+        assert lang._has_unfinished_stdin_writer()
+    finally:
+        if child_pid is not None:
+            subprocess.run(
+                ["taskkill", "/F", "/PID", str(child_pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+            )
+        try:
+            proc.stdin.close()
+        except Exception:
+            pass
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+    deadline = time.monotonic() + 5
+    while lang._has_unfinished_stdin_writer() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not lang._has_unfinished_stdin_writer()
+
+
 def test_windows_python_311_blocking_fallback_writes_admitted_submission(
     monkeypatch,
 ):
@@ -1607,3 +1701,205 @@ def test_terminate_clears_residual_echo_counts_for_partial_submission():
 
     assert list(lang._echoed_input_counts) == []
     process.terminate.assert_called_once_with()
+
+
+def test_windows_blocking_fallback_quarantines_stuck_writer_after_bounded_wait(
+    monkeypatch,
+):
+    """A writer that outlives cancellation blocks later submissions until it exits."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    _module, proxy = _use_os_proxy(monkeypatch, name="nt")
+    monkeypatch.delattr(proxy, "set_blocking")
+    monkeypatch.setattr(subprocess_language, "_WRITER_CLEANUP_TIMEOUT", 0.05)
+    lang = _language()
+    started = threading.Event()
+    release = threading.Event()
+    writer_done = threading.Event()
+
+    class BlockingStdin:
+        encoding = "utf-8"
+        errors = "replace"
+
+        def write(self, data):
+            started.set()
+            try:
+                assert release.wait(5)
+            finally:
+                writer_done.set()
+
+        def flush(self):
+            pass
+
+        def fileno(self):
+            return 7
+
+    lang.process = SimpleNamespace(stdin=BlockingStdin())
+    state = {"current": True}
+
+    class Admission:
+        def _is_current_locked(self):
+            return state["current"]
+
+        def run_if_inflight_submission(self, callback):
+            return False
+
+    outcome = []
+
+    def run():
+        outcome.append(lang._write_submission("echo blocked", Admission()))
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    try:
+        assert started.wait(2)
+        state["current"] = False
+        worker.join(2)
+        assert not worker.is_alive()
+        assert outcome == [False]
+        assert lang._has_unfinished_stdin_writer()
+
+        next_stdin = _Stdin()
+        lang.process = SimpleNamespace(stdin=next_stdin)
+        started_at = time.monotonic()
+        assert lang._write_submission("echo next", Admission()) is False
+        assert time.monotonic() - started_at < 0.2
+        assert next_stdin.writes == []
+        assert next_stdin.flush_count == 0
+    finally:
+        release.set()
+        writer_done.wait(2)
+    deadline = time.monotonic() + 2
+    while lang._has_unfinished_stdin_writer() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert not lang._has_unfinished_stdin_writer()
+
+
+@pytest.mark.parametrize(
+    "cleanup_error",
+    [OSError("restart failed"), KeyboardInterrupt()],
+    ids=["oserror", "keyboard-interrupt"],
+)
+def test_windows_blocking_cancel_propagates_cleanup_error_and_quarantines(
+    monkeypatch, cleanup_error
+):
+    """A failed cleanup reaches the caller while its stuck writer stays fenced."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    _module, proxy = _use_os_proxy(monkeypatch, name="nt")
+    monkeypatch.delattr(proxy, "set_blocking")
+    monkeypatch.setattr(subprocess_language, "_WRITER_CLEANUP_TIMEOUT", 0.05)
+    lang = _language()
+    started = threading.Event()
+    release = threading.Event()
+    writer_done = threading.Event()
+
+    class BlockingStdin:
+        encoding = "utf-8"
+        errors = "replace"
+
+        def write(self, data):
+            started.set()
+            try:
+                assert release.wait(5)
+            finally:
+                writer_done.set()
+
+        def flush(self):
+            pass
+
+        def fileno(self):
+            return 7
+
+    lang.process = SimpleNamespace(stdin=BlockingStdin())
+    state = {"current": True}
+
+    class Admission:
+        def _is_current_locked(self):
+            return state["current"]
+
+        def run_if_inflight_submission(self, callback):
+            raise cleanup_error
+
+    outcome = []
+    errors = []
+
+    def run():
+        try:
+            outcome.append(lang._write_submission("echo blocked", Admission()))
+        except BaseException as exc:
+            errors.append(exc)
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    try:
+        assert started.wait(2)
+        state["current"] = False
+        worker.join(2)
+        assert not worker.is_alive()
+        assert outcome == []
+        assert errors == [cleanup_error]
+        assert lang._has_unfinished_stdin_writer()
+    finally:
+        release.set()
+        writer_done.wait(2)
+    deadline = time.monotonic() + 2
+    while lang._has_unfinished_stdin_writer() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert not lang._has_unfinished_stdin_writer()
+
+
+def test_windows_blocking_writer_cleanup_failure_keeps_original_interrupt(
+    monkeypatch,
+):
+    """Ctrl-C during polling is not replaced by an error from cancelled cleanup."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    _module, proxy = _use_os_proxy(monkeypatch, name="nt")
+    monkeypatch.delattr(proxy, "set_blocking")
+    monkeypatch.setattr(subprocess_language, "_WRITER_CLEANUP_TIMEOUT", 0.05)
+    lang = _language()
+    started = threading.Event()
+    release = threading.Event()
+    writer_done = threading.Event()
+    main_thread = threading.current_thread()
+
+    class BlockingStdin:
+        encoding = "utf-8"
+        errors = "replace"
+
+        def write(self, data):
+            started.set()
+            try:
+                assert release.wait(5)
+            finally:
+                writer_done.set()
+
+        def flush(self):
+            pass
+
+        def fileno(self):
+            return 7
+
+    lang.process = SimpleNamespace(stdin=BlockingStdin())
+
+    class Admission:
+        def _is_current_locked(self):
+            if threading.current_thread() is main_thread and started.is_set():
+                raise KeyboardInterrupt
+            return True
+
+        def run_if_inflight_submission(self, callback):
+            raise OSError("restart failed")
+
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            lang._write_submission("echo blocked", Admission())
+        assert lang._has_unfinished_stdin_writer()
+    finally:
+        release.set()
+        writer_done.wait(2)
+    deadline = time.monotonic() + 2
+    while lang._has_unfinished_stdin_writer() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert not lang._has_unfinished_stdin_writer()
