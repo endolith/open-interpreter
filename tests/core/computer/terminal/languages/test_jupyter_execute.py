@@ -876,8 +876,20 @@ def test_jupyter_predecessor_listener_does_not_interrupt_successor_submission(
     successor.start()
     assert in_successor_execute.wait(2)
     assert lang._submitting_request is not None
+    wait_for_submission = threading.Event()
+    real_sleep = time.sleep
+
+    def observe_wait_sleep(seconds):
+        if seconds == 0.05:
+            wait_for_submission.set()
+        real_sleep(seconds)
+
+    monkeypatch.setattr(
+        "interpreter.core.computer.terminal.languages.jupyter_language.time.sleep",
+        observe_wait_sleep,
+    )
     predecessor.start()
-    time.sleep(0.12)
+    assert wait_for_submission.wait(2)
     assert lang.km.interrupt_kernel.call_count == 0
     release_successor.set()
     successor.join(2)
