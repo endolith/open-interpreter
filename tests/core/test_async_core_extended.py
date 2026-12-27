@@ -582,6 +582,37 @@ def test_reset_failure_still_closes_detached_output_queue():
     asyncio.run(scenario())
 
 
+def test_detached_output_channel_surfaces_reset_for_sender():
+    """A frame dropped from a detached queue returns the reset sentinel."""
+    import janus
+
+    from interpreter.core import async_core
+
+    async def scenario():
+        async_i = AsyncInterpreter(offline=True)
+        replacement = janus.Queue()
+
+        class DetachedAsyncQueue:
+            async def get(self):
+                async_i.output_queue = replacement
+                return "old detached frame"
+
+        class DetachedQueue:
+            async_q = DetachedAsyncQueue()
+
+        detached = DetachedQueue()
+        async_i.output_queue = detached
+        output, source_queue = await async_i._output_with_channel()
+        assert output is async_core._OUTPUT_QUEUE_RESET
+        assert source_queue is detached
+
+        replacement.sync_q.put("fresh")
+        assert await async_i.output() == "fresh"
+        replacement.close()
+
+    asyncio.run(scenario())
+
+
 def test_stale_output_channel_is_not_parked_after_reset():
     """A failed/superseded delivery cannot repark an old channel's frame."""
     import janus
