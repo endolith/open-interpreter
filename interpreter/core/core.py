@@ -1086,6 +1086,8 @@ class OpenInterpreter:
             return False
         try:
             metadata = json.loads(raw.decode("utf-8"))
+            if not isinstance(metadata, dict):
+                return False
             pid = int(metadata["pid"])
             created = float(metadata["created"])
         except (KeyError, TypeError, ValueError, UnicodeDecodeError, json.JSONDecodeError):
@@ -1284,6 +1286,8 @@ class OpenInterpreter:
         try:
             metadata = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError, AttributeError):
+            return False
+        if not isinstance(metadata, dict):
             return False
         return (
             metadata.get("purpose") == "export"

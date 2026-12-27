@@ -2750,6 +2750,10 @@ def test_reservation_owner_metadata_handles_missing_unreadable_and_invalid(tmp_p
     invalid = tmp_path / "invalid.reserve"
     invalid.write_text("not json", encoding="utf-8")
     assert oi._reservation_owner_is_dead(str(invalid)) is False
+    non_object = tmp_path / "non-object.reserve"
+    for content in ("[]", "null"):
+        non_object.write_text(content, encoding="utf-8")
+        assert oi._reservation_owner_is_dead(str(non_object)) is False
     foreign = tmp_path / "foreign.reserve"
     foreign.write_text(
         json.dumps(
@@ -5613,6 +5617,14 @@ def test_reservation_purpose_and_local_export_helpers_validate_metadata(tmp_path
     assert oi._export_reservation_is_local(str(path)) is False
 
     oi._reservation_file_content = lambda _path: b"{broken"
+    assert oi._reservation_purpose_at(str(path)) is None
+    assert oi._export_reservation_is_local(str(path)) is False
+
+    oi._reservation_file_content = lambda _path: b"[]"
+    assert oi._reservation_purpose_at(str(path)) is None
+    assert oi._export_reservation_is_local(str(path)) is False
+
+    oi._reservation_file_content = lambda _path: b"null"
     assert oi._reservation_purpose_at(str(path)) is None
     assert oi._export_reservation_is_local(str(path)) is False
 
