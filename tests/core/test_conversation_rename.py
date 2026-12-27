@@ -5681,6 +5681,51 @@ def test_deferred_flush_treats_missing_established_file_as_conflict(tmp_path):
     )
 
 
+def test_deferred_flush_rejects_foreign_file_when_expected_absent(tmp_path):
+    """A queued snapshot for an absent path does not overwrite a foreign publication."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = mock.Mock()
+    path = tmp_path / "chat__2025.json"
+    oi.conversation_filename = path.name
+    oi._conversation_file_identity = None
+    key = _queue_deferred_save(oi, path)
+    foreign = [{"role": "assistant", "type": "message", "content": "foreign"}]
+    path.write_text(json.dumps(foreign), encoding="utf-8")
+
+    oi._flush_deferred_conversation_save(key)
+
+    assert not oi._deferred_conversation_saves
+    assert json.loads(path.read_text(encoding="utf-8")) == foreign
+    assert any(
+        "changed on disk" in call.args[0]
+        for call in oi.display_message.call_args_list
+    )
+
+
+def test_unrelated_export_does_not_bind_active_path_deferred_snapshot(tmp_path):
+    """Exporting another path updates its own deferred saves, not the active path's."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.messages = [{"role": "user", "type": "message", "content": "turn"}]
+    active_path = tmp_path / "active.json"
+    export_path = tmp_path / "export.json"
+    oi.conversation_filename = active_path.name
+    oi._conversation_file_identity = None
+
+    active_key = _queue_deferred_save(oi, active_path)
+    export_key = _queue_deferred_save(oi, export_path)
+    export_path.write_text(json.dumps([]), encoding="utf-8")
+    export_identity = oi._conversation_file_identity_at(str(export_path))
+
+    oi._adopt_exported_conversation_identity(
+        str(export_path), None, export_identity
+    )
+
+    assert oi._deferred_conversation_saves[export_key][6] == export_identity
+    assert oi._deferred_conversation_saves[active_key][6] is None
+
+
 def test_conversation_generation_helpers_handle_absent_maps_and_discard():
     """Generation helpers tolerate missing maps and discard clears both maps."""
     oi = OpenInterpreter(conversation_history=True, offline=True)

@@ -906,7 +906,10 @@ class OpenInterpreter:
         if not pending:
             return
         keys = {self._deferred_conversation_save_key(export_path)}
-        if active_path is not None:
+        if (
+            active_path is not None
+            and self._conversation_file_identity_at(active_path) == new_identity
+        ):
             keys.add(self._deferred_conversation_save_key(active_path))
 
         def adopt(value):
@@ -1885,10 +1888,12 @@ class OpenInterpreter:
             if maybe_path:
                 final_path = maybe_path
             on_disk = self._conversation_file_identity_at(final_path)
-            if expected_identity is not None and on_disk != expected_identity:
-                # A recorded conversation whose path vanished was renamed
-                # or removed externally; recreating it would strand the
-                # live conversation under a second name.
+            if on_disk != expected_identity:
+                # A recorded conversation whose path vanished, or a foreign
+                # file where an absent target was expected, means another
+                # writer changed this path. Recreating or overwriting it would
+                # strand the live conversation or destroy the other writer's
+                # transcript.
                 self._discard_deferred_conversation_save(key)
                 self.display_message(
                     "> Could not save the latest conversation turn: the "
