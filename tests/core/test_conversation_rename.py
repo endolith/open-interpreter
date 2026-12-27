@@ -7192,3 +7192,165 @@ def test_replacement_fallback_releases_reservation_on_interrupted_check(tmp_path
             oi._reserve_replacement_conversation(str(final_path))
 
     assert not list(tmp_path.glob("*.reserve"))
+
+
+def test_conversation_policy_match_rejects_bad_metadata(monkeypatch):
+    """Policy revalidation rejects unreadable, nonregular, and changed files."""
+    from interpreter.core import core as core_module
+
+    base = SimpleNamespace(
+        st_mode=stat.S_IFREG | 0o600,
+        st_dev=1,
+        st_ino=2,
+        st_uid=3,
+        st_gid=4,
+    )
+    identity = (1, 2)
+    snapshot = ("security",)
+    matches = core_module._conversation_policy_matches
+    fake_os = SimpleNamespace(stat=lambda _path: base)
+    monkeypatch.setattr(core_module, "os", fake_os)
+    monkeypatch.setattr(core_module, "_export_security_snapshot", lambda _path: snapshot)
+    assert matches("chat.json", identity, base, snapshot)
+
+    fake_os.stat = mock.Mock(side_effect=OSError("gone"))
+    assert not matches("chat.json", identity, base, snapshot)
+
+    nonregular = SimpleNamespace(**{**vars(base), "st_mode": stat.S_IFDIR | 0o600})
+    fake_os.stat = lambda _path: nonregular
+    assert not matches("chat.json", identity, base, snapshot)
+
+    fake_os.stat = lambda _path: base
+    for changed in (
+        SimpleNamespace(**{**vars(base), "st_mode": stat.S_IFREG | 0o640}),
+        SimpleNamespace(**{**vars(base), "st_uid": 9}),
+        SimpleNamespace(**{**vars(base), "st_gid": 9}),
+    ):
+        assert not matches("chat.json", identity, changed, snapshot)
+
+    assert not matches("chat.json", (1, 99), base, snapshot)
+    monkeypatch.setattr(
+        core_module, "_export_security_snapshot", lambda _path: ("different",)
+    )
+    assert not matches("chat.json", identity, base, snapshot)
+
+
+def test_conversation_regular_file_identity_rejects_missing_and_nonregular(tmp_path):
+    """Regular-file identity only accepts an existing non-symlink file."""
+    missing = tmp_path / "missing.json"
+    directory = tmp_path / "directory"
+    directory.mkdir()
+    regular = tmp_path / "chat.json"
+    regular.write_text("{}", encoding="utf-8")
+
+    assert OpenInterpreter._conversation_regular_file_identity_at(str(missing)) is None
+    assert (
+        OpenInterpreter._conversation_regular_file_identity_at(str(directory)) is None
+    )
+    assert OpenInterpreter._conversation_regular_file_identity_at(
+        str(regular)
+    ) == (os.stat(regular).st_dev, os.stat(regular).st_ino)
+
+
+def test_abandon_conversation_reservation_retries_and_ignores_release_errors():
+    """Interrupted or failing best-effort cleanup never masks the original save."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi._abandon_conversation_reservation(None)
+    reservation = SimpleNamespace(content=b"owned")
+    calls = []
+
+    def release_owned(path, content):
+        calls.append((path, content))
+        if len(calls) == 1:
+            raise KeyboardInterrupt
+
+    with mock.patch.object(
+        oi, "_release_owned_conversation_reservation", side_effect=release_owned
+    ):
+        oi._abandon_conversation_reservation(reservation)
+    assert calls == [(reservation, b"owned"), (reservation, b"owned")]
+
+    with mock.patch.object(
+        oi, "_release_owned_conversation_reservation", side_effect=OSError("busy")
+    ):
+        oi._abandon_conversation_reservation(reservation, b"owned")
+
+    legacy = SimpleNamespace()
+    with mock.patch.object(
+        oi, "_release_conversation_reservation", side_effect=OSError("busy")
+    ) as release:
+        oi._abandon_conversation_reservation(legacy)
+    release.assert_called_once_with(legacy)
+
+
+def test_deferred_migration_and_flush_ignore_missing_pending_entries(tmp_path):
+    """Missing queued entries are no-ops rather than migration or replay failures."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi._flush_deferred_conversation_save_locked("missing")
+    old_path = tmp_path / "old.json"
+    new_path = tmp_path / "new.json"
+    old_key = oi._deferred_conversation_save_key(str(old_path))
+    oi._deferred_conversation_saves = {old_key: None}
+
+    oi._migrate_deferred_conversation_save(
+        str(old_path), str(new_path), new_path.name
+    )
+
+    assert oi._deferred_conversation_saves == {old_key: None}
+
+
+def test_deferred_replay_discards_partial_without_completed_checkpoint(tmp_path):
+    """A partial snapshot with no completed checkpoint is dropped before I/O."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    name = "chat.json"
+    path = tmp_path / name
+    oi.conversation_filename = name
+    oi._conversation_lifecycle = object()
+    key = oi._deferred_conversation_save_key(str(path))
+    detached = object()
+
+    oi._deferred_conversation_saves = {
+        key: (str(path), name, [], False, detached, 0, None, None, None)
+    }
+    oi._flush_deferred_conversation_save_locked(key)
+    assert key not in oi._deferred_conversation_saves
+
+    partial_checkpoint = (str(path), name, [], False, detached, 0, None, None)
+    oi._deferred_conversation_saves = {
+        key: (str(path), name, [], False, detached, 0, None, partial_checkpoint, None)
+    }
+    oi._flush_deferred_conversation_save_locked(key)
+    assert key not in oi._deferred_conversation_saves
+
+
+def test_deferred_replay_closes_staged_fd_when_acl_preparation_fails(tmp_path, monkeypatch):
+    """A staging failure closes its temporary descriptor and keeps the snapshot."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    notices = []
+    oi.display_message = notices.append
+    name = "chat__January_01_2025_12-00-00.json"
+    path = tmp_path / name
+    old_messages = [{"role": "user", "type": "message", "content": "old"}]
+    path.write_text(json.dumps(old_messages), encoding="utf-8")
+    oi.conversation_filename = name
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(path))
+    key = oi._deferred_conversation_save_key(str(path))
+    oi._queue_deferred_conversation_save(
+        str(path),
+        name,
+        [{"role": "assistant", "type": "message", "content": "queued"}],
+        completed=True,
+        lifecycle=oi._conversation_lifecycle,
+    )
+    monkeypatch.setattr(
+        "interpreter.core.core._remove_export_acl",
+        mock.Mock(side_effect=OSError("restrict failed")),
+    )
+
+    oi._flush_deferred_conversation_save_locked(key)
+
+    assert key in oi._deferred_conversation_saves
+    assert any("restrict failed" in notice for notice in notices)
+    assert json.loads(path.read_text(encoding="utf-8")) == old_messages
