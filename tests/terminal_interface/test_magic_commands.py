@@ -3130,6 +3130,99 @@ def test_save_message_refuses_efs_encrypted_export_target(tmp_path, monkeypatch)
     )
 
 
+def test_save_message_transfers_new_export_creation_acl_after_serialization(
+    tmp_path,
+):
+    """A new export keeps staged bytes private, then adopts the probe ACL and mode."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    path = tmp_path / "new-export.json"
+    events = []
+    real_dump = magic_commands.json.dump
+
+    def record_dump(value, file, *args, **kwargs):
+        events.append("dump")
+        return real_dump(value, file, *args, **kwargs)
+
+    def acl_names(source):
+        if not os.path.basename(source).startswith(".oi-mode-"):
+            return []
+        assert os.path.exists(source)
+        events.append("acl_names")
+        return ["system.posix_acl_access"]
+
+    def copy_acl(source, temp):
+        assert os.path.exists(source)
+        events.append(("copy_acl", source, temp))
+
+    def copy_macos(source, temp):
+        assert os.path.exists(source)
+        events.append(("copy_macos", source, temp))
+
+    def copy_windows(source, temp):
+        assert os.path.exists(source)
+        events.append(("copy_windows", source, temp))
+
+    with mock.patch.object(
+        magic_commands.json, "dump", side_effect=record_dump
+    ), mock.patch.object(
+        magic_commands, "_export_acl_names", side_effect=acl_names
+    ), mock.patch.object(
+        magic_commands, "_copy_export_acl", side_effect=copy_acl
+    ), mock.patch.object(
+        magic_commands, "_copy_macos_export_acl", side_effect=copy_macos
+    ), mock.patch.object(
+        magic_commands, "_copy_windows_export_dacl", side_effect=copy_windows
+    ):
+        magic_commands.handle_save_message(interpreter, str(path))
+
+    assert events[0] == "dump"
+    assert events[1] == "acl_names"
+    transferred = [event for event in events[2:] if isinstance(event, tuple)]
+    assert [event[0] for event in transferred] == [
+        "copy_acl",
+        "copy_macos",
+        "copy_windows",
+    ]
+    for _kind, source, temp in transferred:
+        assert os.path.basename(source).startswith(".oi-mode-")
+        assert os.path.basename(temp).startswith(".tmp-")
+    assert json.loads(path.read_text(encoding="utf-8")) == interpreter.messages
+    assert list(tmp_path.glob(".oi-mode-*")) == []
+    assert list(tmp_path.glob(".tmp-*")) == []
+
+
+def test_save_message_cleans_new_export_probe_when_acl_copy_fails(tmp_path):
+    """A failed new-destination ACL transfer removes its probe and refuses export."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    path = tmp_path / "new-export.json"
+    with mock.patch.object(
+        magic_commands,
+        "_export_acl_names",
+        lambda source: (
+            ["system.posix_acl_access"]
+            if os.path.basename(source).startswith(".oi-mode-")
+            else []
+        ),
+    ), mock.patch.object(
+        magic_commands,
+        "_copy_export_acl",
+        side_effect=PermissionError("acl denied"),
+    ):
+        magic_commands.handle_save_message(interpreter, str(path))
+    assert not path.exists()
+    assert list(tmp_path.glob(".oi-mode-*")) == []
+    assert list(tmp_path.glob(".tmp-*")) == []
+    assert any(
+        "permissions or ACL could not be set" in call.args[0]
+        and "not overwriting" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
+
+
 def test_save_message_preserves_new_export_creation_permissions(tmp_path):
     """A new export stays private while written then receives the umask-derived mode."""
     if os.name == "nt":

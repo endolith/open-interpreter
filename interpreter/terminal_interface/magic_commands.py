@@ -561,13 +561,13 @@ def _export_security_snapshot(path):
     return tuple(snapshot)
 
 
-def _new_export_creation_mode(directory):
-    """Return the mode open(..., "w") would use for a new file in directory.
+def _new_export_creation_probe(directory):
+    """Create a probe and return its path and umask-derived mode.
 
-    The staging file stays private with mkstemp's 0600 mode while it is
-    written. A short-lived probe observes the process umask through the kernel
-    instead of temporarily changing the process-global umask (which would race
-    with other threads creating files).
+    The probe also carries the directory's effective creation ACL, which the
+    caller copies to the staged file after serialization and before removing
+    the probe. A short-lived empty probe observes the kernel's umask and ACL
+    inheritance rules without changing the process-global umask.
     """
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     if hasattr(os, "O_BINARY"):
@@ -579,14 +579,29 @@ def _new_export_creation_mode(directory):
         except FileExistsError:
             continue
         try:
-            return stat.S_IMODE(os.fstat(fd).st_mode)
-        finally:
-            os.close(fd)
+            try:
+                return probe, stat.S_IMODE(os.fstat(fd).st_mode)
+            finally:
+                os.close(fd)
+        except BaseException:
             try:
                 os.unlink(probe)
             except OSError:
                 pass
+            raise
     raise OSError(errno.EEXIST, "Could not create a permission probe", directory)
+
+
+def _new_export_creation_mode(directory):
+    """Return the mode open(..., "w") would use for a new file in directory."""
+    probe, mode = _new_export_creation_probe(directory)
+    try:
+        return mode
+    finally:
+        try:
+            os.unlink(probe)
+        except OSError:
+            pass
 
 
 def _resolve_export_path(path):
@@ -976,6 +991,7 @@ def handle_save_message(self, json_path):
     reservation_path = None
     reservation_content = None
     temp_path = None
+    creation_probe = None
     staged_identity = None
     existing_identity = None
     existing_security_snapshot = None
@@ -1161,14 +1177,19 @@ def handle_save_message(self, json_path):
                         return
                 else:
                     try:
-                        os.chmod(
-                            temp_path,
-                            _new_export_creation_mode(export_directory),
+                        creation_probe, creation_mode = (
+                            _new_export_creation_probe(export_directory)
                         )
+                        creation_acl_names = _export_acl_names(creation_probe)
+                        if creation_acl_names:
+                            _copy_export_acl(creation_probe, temp_path)
+                        _copy_macos_export_acl(creation_probe, temp_path)
+                        os.chmod(temp_path, creation_mode)
+                        _copy_windows_export_dacl(creation_probe, temp_path)
                     except OSError as exc:
                         self.display_message(
-                            "> Export target permissions could not be set; "
-                            f"not overwriting it: {exc}"
+                            "> Export target permissions or ACL could not be "
+                            f"set; not overwriting it: {exc}"
                         )
                         return
                 version_at = getattr(self, "_conversation_file_version_at", None)
@@ -1238,6 +1259,16 @@ def handle_save_message(self, json_path):
                         f"{cleanup_error}"
                     )
     finally:
+        if creation_probe is not None:
+            try:
+                os.unlink(creation_probe)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                self.display_message(
+                    f"> Could not remove temporary permission probe "
+                    f"{creation_probe}: {exc}"
+                )
         try:
             if reservation_path is not None:
                 if reservation_content is not None:
