@@ -285,6 +285,22 @@ _NESTED_RUN_LIFECYCLE = contextvars.ContextVar(
 )
 
 
+def _enter_nested_run_context(guard, conversation_lifecycle):
+    """Mark a call as setup owned by the outer launch without losing lifecycle."""
+    guard_token = _NESTED_RUN_GUARD.set(guard)
+    lifecycle_token = None
+    if conversation_lifecycle is not _RUN_LIFECYCLE_UNSET:
+        lifecycle_token = _NESTED_RUN_LIFECYCLE.set(conversation_lifecycle)
+    return guard_token, lifecycle_token
+
+
+def _reset_nested_run_context(tokens):
+    guard_token, lifecycle_token = tokens
+    if lifecycle_token is not None:
+        _NESTED_RUN_LIFECYCLE.reset(lifecycle_token)
+    _NESTED_RUN_GUARD.reset(guard_token)
+
+
 def _admitted_generator_start(
     generator,
     admission,
@@ -302,16 +318,11 @@ def _admitted_generator_start(
     """
 
     def advance():
-        guard_token = _NESTED_RUN_GUARD.set(admission)
-        lifecycle_token = None
-        if conversation_lifecycle is not _RUN_LIFECYCLE_UNSET:
-            lifecycle_token = _NESTED_RUN_LIFECYCLE.set(conversation_lifecycle)
+        context = _enter_nested_run_context(admission, conversation_lifecycle)
         try:
             return next(generator)
         finally:
-            if lifecycle_token is not None:
-                _NESTED_RUN_LIFECYCLE.reset(lifecycle_token)
-            _NESTED_RUN_GUARD.reset(guard_token)
+            _reset_nested_run_context(context)
 
     with lock:
         if not admission._is_current_locked():
@@ -469,12 +480,11 @@ class Terminal:
         )
         if language == "shell" and apt_install:
             package = apt_install.group(1)
-            if stream:
-                return self._streaming_sudo_install(package)
-            if self.sudo_install(package):
-                return [{"type": "console", "format": "output", "content": f"Package {package} installed successfully."}]
-            else:
-                return [{"type": "console", "format": "output", "content": f"Failed to install package {package}."}]
+            if not stream:
+                if self.sudo_install(package):
+                    return [{"type": "console", "format": "output", "content": f"Package {package} installed successfully."}]
+                else:
+                    return [{"type": "console", "format": "output", "content": f"Failed to install package {package}."}]
 
         initializations = self._python_initializations(language, code)
         parent_guard = _NESTED_RUN_GUARD.get()
@@ -487,6 +497,15 @@ class Terminal:
             conversation_lifecycle = _NESTED_RUN_LIFECYCLE.get()
         if conversation_lifecycle is not _RUN_LIFECYCLE_UNSET:
             extra["conversation_lifecycle"] = conversation_lifecycle
+
+        if language == "shell" and apt_install and stream:
+            return self._streaming_run(
+                language,
+                code,
+                display=display,
+                package_install=package,
+                **extra,
+            )
 
         if stream == False:
             # Pull from the same prepared launch the streaming path uses, so
@@ -562,6 +581,7 @@ class Terminal:
         initializations=None,
         parent_guard=None,
         conversation_lifecycle=_RUN_LIFECYCLE_UNSET,
+        package_install=None,
     ):
         if conversation_lifecycle is _RUN_LIFECYCLE_UNSET:
             conversation_lifecycle = _NESTED_RUN_LIFECYCLE.get()
@@ -684,18 +704,13 @@ class Terminal:
                     for flag_name, initialize in selected:
                         if not launch_is_prepared():
                             return
-                        context_token = _NESTED_RUN_GUARD.set(launch_guard)
-                        lifecycle_token = None
-                        if conversation_lifecycle is not _RUN_LIFECYCLE_UNSET:
-                            lifecycle_token = _NESTED_RUN_LIFECYCLE.set(
-                                conversation_lifecycle
-                            )
+                        context = _enter_nested_run_context(
+                            launch_guard, conversation_lifecycle
+                        )
                         try:
                             performed = initialize()
                         finally:
-                            if lifecycle_token is not None:
-                                _NESTED_RUN_LIFECYCLE.reset(lifecycle_token)
-                            _NESTED_RUN_GUARD.reset(context_token)
+                            _reset_nested_run_context(context)
                         with self._run_lock:
                             if not launch_is_prepared_locked():
                                 return
@@ -713,7 +728,18 @@ class Terminal:
                     self, language, runtime, run_token, parent_guard
                 )
                 deferred_activation = False
-                if _uses_admission_starter(runtime):
+                if package_install is not None:
+                    # Defer the blocking installer until iteration while keeping
+                    # it revocable as a prepared launch for terminate/reset.
+                    runtime_stream = self._streaming_sudo_install(package_install)
+                    runtime_iterator = iter(runtime_stream)
+                    runtime_iterator = _admitted_generator_start(
+                        runtime_iterator,
+                        admission,
+                        self._run_lock,
+                        conversation_lifecycle=conversation_lifecycle,
+                    )
+                elif _uses_admission_starter(runtime):
                     # begin_run dispatches backend work through the admission,
                     # which checks ownership under _run_lock. Calling it outside
                     # the lock keeps reset responsive during kernel waits.
@@ -729,7 +755,17 @@ class Terminal:
                     with self._run_lock:
                         if not admission._is_current_locked():
                             return
-                    runtime_stream = runtime.run(code)
+                    # Eager custom hooks can perform same-language setup before
+                    # returning their iterator. Keep those nested launches
+                    # owned by this pending admission instead of letting them
+                    # supersede it, while still leaving the call unlocked.
+                    context = _enter_nested_run_context(
+                        admission, conversation_lifecycle
+                    )
+                    try:
+                        runtime_stream = runtime.run(code)
+                    finally:
+                        _reset_nested_run_context(context)
                     if inspect.isgenerator(runtime_stream):
                         deferred_activation = True
                     else:

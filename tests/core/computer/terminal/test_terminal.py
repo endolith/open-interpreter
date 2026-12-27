@@ -820,6 +820,43 @@ def test_custom_language_run_override_is_not_bypassed_by_inherited_begin_run():
     assert events == ["custom_run"]
 
 
+def test_streaming_apt_install_revoked_before_iteration_does_not_start():
+    """Resetting pending launches prevents a prepared apt shortcut from installing."""
+    terminal = Terminal(computer=_bare_computer())
+    with mock.patch.object(terminal, "sudo_install") as installer:
+        stream = terminal.run("shell", "apt install cowsay", stream=True)
+        terminal.invalidate_pending_runs()
+        installer.assert_not_called()
+        assert list(stream) == []
+    installer.assert_not_called()
+
+
+def test_streaming_apt_install_conversation_reset_revokes_it():
+    """Conversation invalidation revokes a prepared apt shortcut owned by that reset."""
+    terminal = Terminal(computer=_bare_computer())
+    lifecycle = object()
+    with mock.patch.object(terminal, "sudo_install") as installer:
+        stream = terminal.run(
+            "shell",
+            "apt install cowsay",
+            stream=True,
+            conversation_lifecycle=lifecycle,
+        )
+        terminal.invalidate_conversation_runs()
+        assert list(stream) == []
+    installer.assert_not_called()
+
+
+def test_streaming_apt_install_terminate_revokes_it():
+    """Terminating the terminal prevents a prepared apt shortcut from installing."""
+    terminal = Terminal(computer=_bare_computer())
+    with mock.patch.object(terminal, "sudo_install") as installer:
+        stream = terminal.run("shell", "apt install cowsay", stream=True)
+        terminal.terminate()
+        assert list(stream) == []
+    installer.assert_not_called()
+
+
 def test_custom_language_nested_setup_preserves_outer_launch():
     """Nested same-language setup from a custom run does not revoke its outer stream."""
     computer = _bare_computer()
@@ -848,6 +885,48 @@ def test_custom_language_nested_setup_preserves_outer_launch():
                     "format": "output",
                     "content": "setup output",
                 }
+
+    terminal._active_languages["custom"] = Runtime()
+    chunks = list(terminal.run("custom", "outer", stream=True))
+    assert events == [("setup_run", "setup"), ("setup", "setup output")]
+    assert [chunk["content"] for chunk in chunks] == ["outer output"]
+
+
+def test_eager_custom_language_nested_setup_preserves_outer_launch():
+    """A custom run returning setup after nested calls does not revoke its outer launch."""
+    computer = _bare_computer()
+    terminal = Terminal(computer=computer)
+    computer.terminal = terminal
+    computer.run = terminal.run
+    events = []
+
+    class Runtime:
+        def __init__(self):
+            self.stop = mock.Mock()
+
+        def run(self, code):
+            if code == "outer":
+                setup = list(computer.run("custom", "setup", stream=False))
+                events.append(("setup", setup[0]["content"]))
+                return iter(
+                    [
+                        {
+                            "type": "console",
+                            "format": "output",
+                            "content": "outer output",
+                        }
+                    ]
+                )
+            events.append(("setup_run", code))
+            return iter(
+                [
+                    {
+                        "type": "console",
+                        "format": "output",
+                        "content": "setup output",
+                    }
+                ]
+            )
 
     terminal._active_languages["custom"] = Runtime()
     chunks = list(terminal.run("custom", "outer", stream=True))
