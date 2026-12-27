@@ -473,6 +473,63 @@ def test_listener_finalizer_exits_while_sync_call_holds_terminal_lock():
         assert lang._listener_request is None
 
 
+def test_concurrent_admission_free_submissions_serialize_generations(monkeypatch):
+    """Custom run hooks cannot allocate the same listener generation concurrently."""
+    lang = _language()
+    lang._listener_generation = 7
+    entered = threading.Event()
+    release = threading.Event()
+    executed = []
+
+    class InlineListenerThread:
+        def __init__(self, target):
+            self.target = target
+
+        def start(self):
+            return None
+
+        def is_alive(self):
+            return False
+
+        def join(self, timeout=None):
+            return None
+
+    def execute(code):
+        number = len(executed) + 1
+        executed.append((number, code))
+        if number == 1:
+            entered.set()
+            assert release.wait(5)
+        return f"exec-{number}"
+
+    lang.kc.execute.side_effect = execute
+    monkeypatch.setattr(
+        "interpreter.core.computer.terminal.languages.jupyter_language.threading",
+        SimpleNamespace(Thread=InlineListenerThread, RLock=threading.RLock),
+    )
+    worker_class = threading.Thread
+    results = {}
+
+    def submit(label, code):
+        results[label] = lang._execute_code(code, queue.Queue())
+
+    first = worker_class(target=lambda: submit("first", "A"))
+    second = worker_class(target=lambda: submit("second", "B"))
+    first.start()
+    assert entered.wait(2)
+    second.start()
+    time.sleep(0.05)
+    assert len(executed) == 1
+    release.set()
+    first.join(5)
+    second.join(5)
+    assert not first.is_alive() and not second.is_alive()
+    assert [code for _number, code in executed] == ["A", "B"]
+    assert results["first"]["generation"] == 8
+    assert results["second"]["generation"] == 9
+    assert lang._listener_generation == 9
+
+
 def test_rejected_jupyter_request_leaves_current_listener_state_intact():
     """A superseded launch must not stop or invalidate the active listener."""
     lang = _language()
