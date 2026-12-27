@@ -1947,6 +1947,109 @@ def test_detached_runtime_is_terminated_after_successor_replaces_mapping():
     successor.close()
 
 
+def test_terminate_during_stream_close_does_not_restore_claimed_runtime():
+    """A closing stream must not restore a runtime that terminate already claimed."""
+    terminal = Terminal(computer=_bare_computer())
+    stop_started = threading.Event()
+    allow_stop = threading.Event()
+    terminate_started = threading.Event()
+    allow_terminate = threading.Event()
+    created = []
+
+    class Runtime:
+        name = "Custom"
+
+        def __init__(self):
+            self.labels = []
+            created.append(self)
+
+        def run(self, code):
+            yield {"type": "console", "format": "output", "content": code}
+
+        def stop(self):
+            stop_started.set()
+            assert allow_stop.wait(2)
+
+        def terminate(self):
+            terminate_started.set()
+            assert allow_terminate.wait(2)
+
+    terminal.get_language = lambda language: Runtime
+    old_runtime = Runtime()
+    terminal._active_languages["custom"] = old_runtime
+    old_stream = terminal._streaming_run("custom", "old", display=False)
+    assert next(old_stream)["content"] == "old"
+
+    closer, closer_outcome = _start_captured_thread(old_stream.close)
+    assert stop_started.wait(2)
+    resetter, resetter_outcome = _start_captured_thread(terminal.terminate)
+    assert terminate_started.wait(2)
+
+    allow_stop.set()
+    assert _join_captured_thread(closer, closer_outcome) is None
+    allow_terminate.set()
+    assert _join_captured_thread(resetter, resetter_outcome) is None
+
+    assert "custom" not in terminal._active_languages
+    assert terminal._active_run_tokens.get("custom") is None
+    successor = terminal._streaming_run("custom", "new", display=False)
+    assert next(successor)["content"] == "new"
+    assert terminal._active_languages["custom"] is not old_runtime
+    assert len(created) == 2
+    successor.close()
+
+
+def test_prepared_launch_detached_for_teardown_reports_clear_error():
+    """A launch consumed while its runtime is detached announces rejection instead of [].
+
+    Block B is prepared while block A owns the runtime. A's close detaches the
+    runtime for stop(), and consuming B during that teardown window must emit
+    an explicit console error without waiting for the custom stop hook.
+    """
+    terminal = Terminal(computer=_bare_computer())
+    stop_started = threading.Event()
+    allow_stop = threading.Event()
+    ran = []
+
+    class Runtime:
+        name = "Custom"
+
+        def __init__(self):
+            pass
+
+        def run(self, code):
+            ran.append(code)
+            yield {"type": "console", "format": "output", "content": code}
+
+        def stop(self):
+            stop_started.set()
+            assert allow_stop.wait(2)
+
+    terminal.get_language = lambda language: Runtime
+    block_a = terminal._streaming_run("custom", "A", display=False)
+    assert next(block_a)["content"] == "A"
+    block_b = terminal._streaming_run("custom", "B", display=False)
+
+    closer, closer_outcome = _start_captured_thread(block_a.close)
+    assert stop_started.wait(2)
+
+    result = list(block_b)
+    allow_stop.set()
+    assert _join_captured_thread(closer, closer_outcome) is None
+
+    assert result == [
+        {
+            "type": "console",
+            "format": "output",
+            "content": (
+                "Could not submit code: the runtime was detached for teardown "
+                "before this launch could start."
+            ),
+        }
+    ]
+    assert ran == ["A"]
+
+
 def test_terminate_retains_pending_runtime_when_successor_occupies_slot():
     """A teardown failure keeps a displaced runtime reachable for later cleanup."""
     terminal = Terminal(computer=_bare_computer())

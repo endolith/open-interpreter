@@ -113,6 +113,7 @@ class _RunAdmission:
         self._conversation_lifecycle = conversation_lifecycle
         self._activated = False
         self._previous_run_token = None
+        self._rejected_for_teardown = False
 
     def _is_current_locked(self):
         if (
@@ -122,6 +123,18 @@ class _RunAdmission:
             return False
         terminal = self._terminal
         if terminal._active_languages.get(self._language) is not self._runtime:
+            pending = getattr(terminal, "_pending_run_tokens", {}).get(
+                self._language
+            )
+            if (
+                pending is not None
+                and pending.get(self._run_token) is self._runtime
+                and any(
+                    item[1] is self._runtime
+                    for item in getattr(terminal, "_detached_languages", ())
+                )
+            ):
+                self._rejected_for_teardown = True
             return False
         active_token = terminal._active_run_tokens.get(self._language)
         if active_token is self._run_token:
@@ -131,12 +144,16 @@ class _RunAdmission:
             if active_guard is self:
                 return True
             active_guard = getattr(active_guard, "_parent_guard", None)
-        pending = terminal._pending_run_tokens.get(self._language)
+        pending = getattr(terminal, "_pending_run_tokens", {}).get(self._language)
         return pending is not None and pending.get(self._run_token) is self._runtime
 
     def is_current(self):
         with self._terminal._run_lock:
             return self._is_current_locked()
+
+    def rejected_for_teardown(self):
+        with self._terminal._run_lock:
+            return self._rejected_for_teardown
 
     @contextlib.contextmanager
     def nested_run_context(self):
@@ -701,6 +718,26 @@ class Terminal:
             with self._run_lock:
                 return launch_is_prepared_locked()
 
+        def detached_for_teardown_locked():
+            pending = self._pending_run_tokens.get(language)
+            return (
+                pending is not None
+                and pending.get(run_token) is runtime
+                and any(
+                    item[1] is runtime for item in self._detached_languages
+                )
+            )
+
+        def teardown_rejected_chunk():
+            return {
+                "type": "console",
+                "format": "output",
+                "content": (
+                    "Could not submit code: the runtime was detached for "
+                    "teardown before this launch could start."
+                ),
+            }
+
         def consume():
             admission = None
             in_progress_flags = []
@@ -711,63 +748,74 @@ class Terminal:
                 selected = []
                 if initializations or language == "python":
                     while True:
+                        teardown_rejected = False
                         with self._run_lock:
                             if not launch_is_prepared_locked():
-                                return
-                            candidates = [
-                                (flag_name, initialize)
-                                for flag_name, initialize in (initializations or [])
-                                if not getattr(
-                                    initialize, "_oi_builtin_setup", False
-                                )
-                            ]
-                            if language == "python":
-                                # Re-select built-in setup from the current
-                                # settings; earlier built-in selections may be
-                                # obsolete. Explicit callbacks stay separate.
-                                candidates.extend(
-                                    self._python_initializations(language, code)
-                                )
-                            deduplicated = {}
-                            for flag_name, initialize in candidates:
-                                deduplicated.setdefault(flag_name, initialize)
+                                teardown_rejected = detached_for_teardown_locked()
+                            else:
+                                candidates = [
+                                    (flag_name, initialize)
+                                    for flag_name, initialize in (initializations or [])
+                                    if not getattr(
+                                        initialize, "_oi_builtin_setup", False
+                                    )
+                                ]
+                                if language == "python":
+                                    # Re-select built-in setup from the current
+                                    # settings; earlier built-in selections may be
+                                    # obsolete. Explicit callbacks stay separate.
+                                    candidates.extend(
+                                        self._python_initializations(language, code)
+                                    )
+                                deduplicated = {}
+                                for flag_name, initialize in candidates:
+                                    deduplicated.setdefault(flag_name, initialize)
 
-                            authorized_chain = _guard_chain_tokens(parent_guard)
-                            waiting = False
-                            proposed = []
-                            for flag_name, initialize in deduplicated.items():
-                                if getattr(self.computer, flag_name, False):
+                                authorized_chain = _guard_chain_tokens(parent_guard)
+                                waiting = False
+                                proposed = []
+                                for flag_name, initialize in deduplicated.items():
+                                    if getattr(self.computer, flag_name, False):
+                                        continue
+                                    claim = self._initializing_flags.get(flag_name)
+                                    if claim is not None:
+                                        claim_runtime, claim_token = claim
+                                        if claim_runtime is runtime:
+                                            if claim_token in authorized_chain:
+                                                # Re-entrant import from the same
+                                                # initializer launch chain.
+                                                continue
+                                            # An unrelated block on the same kernel
+                                            # must wait rather than run before setup.
+                                            waiting = True
+                                            break
+                                    proposed.append((flag_name, initialize))
+                                if waiting:
+                                    self._initialization_condition.wait(timeout=0.05)
                                     continue
-                                claim = self._initializing_flags.get(flag_name)
-                                if claim is not None:
-                                    claim_runtime, claim_token = claim
-                                    if claim_runtime is runtime:
-                                        if claim_token in authorized_chain:
-                                            # Re-entrant import from the same
-                                            # initializer launch chain.
-                                            continue
-                                        # An unrelated block on the same kernel
-                                        # must wait rather than run before setup.
-                                        waiting = True
-                                        break
-                                proposed.append((flag_name, initialize))
-                            if waiting:
-                                self._initialization_condition.wait(timeout=0.05)
-                                continue
-                            for flag_name, _initialize in proposed:
-                                # Mark in progress before running the callback;
-                                # the completed flag is only set after it returns.
-                                self._initializing_flags[flag_name] = (
-                                    runtime,
-                                    run_token,
-                                )
-                                in_progress_flags.append(flag_name)
-                            if proposed:
-                                self._initialization_condition.notify_all()
-                            selected = proposed
-                            break
+                                for flag_name, _initialize in proposed:
+                                    # Mark in progress before running the callback;
+                                    # the completed flag is only set after it returns.
+                                    self._initializing_flags[flag_name] = (
+                                        runtime,
+                                        run_token,
+                                    )
+                                    in_progress_flags.append(flag_name)
+                                if proposed:
+                                    self._initialization_condition.notify_all()
+                                selected = proposed
+                                break
+                        if teardown_rejected:
+                            yield teardown_rejected_chunk()
+                            return
+                        if not launch_is_prepared():
+                            return
                     for flag_name, initialize in selected:
                         if not launch_is_prepared():
+                            with self._run_lock:
+                                teardown_rejected = detached_for_teardown_locked()
+                            if teardown_rejected:
+                                yield teardown_rejected_chunk()
                             return
                         context = _enter_nested_run_context(
                             launch_guard, conversation_lifecycle
@@ -776,18 +824,36 @@ class Terminal:
                             performed = initialize()
                         finally:
                             _reset_nested_run_context(context)
+                        teardown_rejected = False
                         with self._run_lock:
                             if not launch_is_prepared_locked():
-                                return
-                            if performed is not False:
-                                setattr(self.computer, flag_name, True)
-                            if self._initializing_flags.get(flag_name) == (
-                                runtime,
-                                run_token,
-                            ):
-                                self._initializing_flags.pop(flag_name, None)
-                                self._initialization_condition.notify_all()
-                            in_progress_flags.remove(flag_name)
+                                teardown_rejected = detached_for_teardown_locked()
+                            else:
+                                if performed is not False:
+                                    setattr(self.computer, flag_name, True)
+                                if self._initializing_flags.get(flag_name) == (
+                                    runtime,
+                                    run_token,
+                                ):
+                                    self._initializing_flags.pop(flag_name, None)
+                                    self._initialization_condition.notify_all()
+                                in_progress_flags.remove(flag_name)
+                        if teardown_rejected:
+                            yield teardown_rejected_chunk()
+                            return
+                        if not launch_is_prepared():
+                            return
+
+                teardown_rejected = False
+                with self._run_lock:
+                    launch_prepared = launch_is_prepared_locked()
+                    if not launch_prepared:
+                        teardown_rejected = detached_for_teardown_locked()
+                if teardown_rejected:
+                    yield teardown_rejected_chunk()
+                    return
+                if not launch_prepared:
+                    return
 
                 admission = _RunAdmission(
                     self,
@@ -800,6 +866,7 @@ class Terminal:
                 with self._run_lock:
                     self._run_admissions[run_token] = admission
                 deferred_activation = False
+                yielded_output = False
                 if package_install is not None:
                     # Defer the blocking installer until iteration while keeping
                     # it revocable as a prepared launch for terminate/reset.
@@ -825,8 +892,12 @@ class Terminal:
                     # and after the call. A generator body does not start on
                     # call, so keep its token revocable until iteration begins.
                     with self._run_lock:
-                        if not admission._is_current_locked():
-                            return
+                        current = admission._is_current_locked()
+                        teardown_rejected = admission._rejected_for_teardown
+                    if not current:
+                        if teardown_rejected:
+                            yield teardown_rejected_chunk()
+                        return
                     # Eager custom hooks can perform same-language setup before
                     # returning their iterator. Keep those nested launches
                     # owned by this pending admission instead of letting them
@@ -844,8 +915,10 @@ class Terminal:
                         with self._run_lock:
                             if not admission._is_current_locked():
                                 revoked = True
+                                teardown_rejected = admission._rejected_for_teardown
                             else:
                                 revoked = False
+                                teardown_rejected = False
                                 admission._activate_locked()
                         if revoked:
                             close_stream = getattr(runtime_stream, "close", None)
@@ -854,6 +927,8 @@ class Terminal:
                                     close_stream()
                                 except Exception:
                                     pass
+                            if teardown_rejected:
+                                yield teardown_rejected_chunk()
                             return
                     runtime_iterator = iter(runtime_stream)
                     if deferred_activation:
@@ -865,6 +940,7 @@ class Terminal:
                         )
 
                 for chunk in runtime_iterator:
+                    yielded_output = True
                     # self.format_to_recipient can format some messages as having a certain recipient.
                     # Here we add that to the LMC messages:
                     if chunk["type"] == "console" and chunk.get("format") == "output":
@@ -890,6 +966,12 @@ class Terminal:
                         and chunk.get("content")
                     ):
                         print(chunk["content"], end="")
+                if (
+                    admission is not None
+                    and not yielded_output
+                    and admission.rejected_for_teardown()
+                ):
+                    yield teardown_rejected_chunk()
 
             except GeneratorExit:
                 # Claim and remove the runtime this dispatched run owns before
@@ -924,6 +1006,10 @@ class Terminal:
                         if (
                             claimed_runtime is not None
                             and language not in self._active_languages
+                            and any(
+                                item[1] is claimed_runtime
+                                for item in self._detached_languages
+                            )
                         ):
                             # No successor replaced the mapping during stop();
                             # restore the stopped runtime so a still-live
