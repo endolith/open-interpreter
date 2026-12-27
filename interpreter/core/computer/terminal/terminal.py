@@ -676,6 +676,7 @@ class Terminal:
         def consume():
             admission = None
             in_progress_flags = []
+            claimed_runtime = None
             with self._run_lock:
                 self._live_run_tokens.add(run_token)
             try:
@@ -863,14 +864,18 @@ class Terminal:
                         print(chunk["content"], end="")
 
             except GeneratorExit:
-                # Only stop the runtime this dispatched run owns. A stale
-                # response stream closing after a replacement started must not
-                # interrupt it, and a reset may already have removed the runtime.
+                # Claim and remove the runtime this dispatched run owns before
+                # invoking stop(). A stale stream closing after a replacement
+                # started must not interrupt it, and a reset may already have
+                # removed the runtime. Removing the mapping gives a successor
+                # a fresh runtime while this one runs user teardown; calling
+                # stop() under _run_lock would deadlock a custom hook whose
+                # cleanup worker launches another block.
                 with self._run_lock:
                     if self._active_run_tokens.get(language) is run_token:
-                        current_runtime = self._active_languages.get(language)
-                        if current_runtime is not None:
-                            current_runtime.stop()
+                        claimed_runtime = self._active_languages.pop(language, None)
+                if claimed_runtime is not None:
+                    claimed_runtime.stop()
             finally:
                 with self._run_lock:
                     pending = self._pending_run_tokens.get(language)
@@ -884,19 +889,32 @@ class Terminal:
                     self._pending_run_order.pop(run_token, None)
                     self._pending_run_conversations.pop(run_token, None)
                     if self._active_run_tokens.get(language) is run_token:
-                        previous = (
-                            admission._previous_run_token
-                            if admission is not None
-                            else self._run_predecessors.get(run_token)
-                        )
-                        while (
-                            previous is not None
-                            and previous not in self._live_run_tokens
+                        if (
+                            claimed_runtime is not None
+                            and language not in self._active_languages
                         ):
-                            previous = self._run_predecessors.get(previous)
-                        if previous is not None:
-                            self._active_run_tokens[language] = previous
+                            # No successor replaced the mapping during stop();
+                            # restore the stopped runtime so a still-live
+                            # predecessor stream can stop it again when it closes.
+                            self._active_languages[language] = claimed_runtime
+                        if self._active_languages.get(language) is runtime:
+                            previous = (
+                                admission._previous_run_token
+                                if admission is not None
+                                else self._run_predecessors.get(run_token)
+                            )
+                            while (
+                                previous is not None
+                                and previous not in self._live_run_tokens
+                            ):
+                                previous = self._run_predecessors.get(previous)
+                            if previous is not None:
+                                self._active_run_tokens[language] = previous
+                            else:
+                                self._active_run_tokens.pop(language, None)
                         else:
+                            # A successor runtime replaced the mapping while
+                            # teardown ran; do not leave our token active.
                             self._active_run_tokens.pop(language, None)
                     if admission is not None:
                         self._run_admissions.pop(run_token, None)
@@ -960,16 +978,33 @@ class Terminal:
             self._pending_run_tokens.clear()
             self._pending_run_order.clear()
             self._pending_run_conversations.clear()
+            # Claim active runtimes out of the mapping before invoking hooks.
+            # A new run therefore constructs a fresh runtime instead of racing
+            # a runtime whose teardown is still in progress.
+            claims = []
             for language_name in list(self._active_languages.keys()):
-                language = self._active_languages[language_name]
+                language = self._active_languages.pop(language_name)
+                run_token = self._active_run_tokens.pop(language_name, None)
                 if language is not None:
-                    # Keep the run token until shutdown succeeds so an
-                    # interrupted terminate leaves the stream able to stop the
-                    # still-registered runtime.
-                    language.terminate()
-                del self._active_languages[language_name]
-                self._active_run_tokens.pop(language_name, None)
-            self._pending_run_tokens.clear()
-            self._pending_run_order.clear()
-            self._pending_run_conversations.clear()
+                    claims.append((language_name, language, run_token))
             self._initialization_condition.notify_all()
+        pending = list(claims)
+        try:
+            while pending:
+                language_name, language, run_token = pending[0]
+                # Invoke teardown outside the lock: a custom hook may wait for
+                # a cleanup worker that calls computer.run() and needs this
+                # terminal's launch lock.
+                language.terminate()
+                pending.pop(0)
+        except BaseException:
+            # Keep an interrupted terminate's runtime stoppable by its stream,
+            # unless a successor runtime already replaced the mapping.
+            with self._run_lock:
+                for language_name, language, run_token in pending:
+                    if language_name not in self._active_languages:
+                        self._active_languages[language_name] = language
+                        if run_token is not None:
+                            self._active_run_tokens[language_name] = run_token
+                self._initialization_condition.notify_all()
+            raise

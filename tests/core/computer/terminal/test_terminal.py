@@ -1782,3 +1782,167 @@ def test_revoked_custom_stream_close_runs_outside_launch_lock():
 
     assert list(terminal._streaming_run("custom", "x", display=False)) == []
     assert close_depths == [0]
+
+
+def test_stream_close_runs_runtime_stop_outside_launch_lock():
+    """A cleanup worker launched by stop() can acquire the terminal lock."""
+    terminal = Terminal(computer=_bare_computer())
+    shell_runtime = SimpleNamespace(
+        run=lambda code: iter(
+            [{"type": "console", "format": "output", "content": "cleaned"}]
+        )
+    )
+    terminal._active_languages["shell"] = shell_runtime
+    worker_done = threading.Event()
+    cleanup_output = []
+
+    class Runtime:
+        def run(self, code):
+            yield {"type": "console", "format": "output", "content": "x"}
+
+        def stop(self):
+            def cleanup():
+                cleanup_output.extend(
+                    list(terminal.run("shell", "cleanup", stream=False))
+                )
+                worker_done.set()
+
+            worker = threading.Thread(target=cleanup, daemon=True)
+            worker.start()
+            worker.join(1)
+            assert worker_done.is_set(), "stop() held the launch lock"
+
+    terminal._active_languages["custom"] = Runtime()
+    stream = terminal._streaming_run("custom", "x", display=False)
+    assert next(stream)["content"] == "x"
+
+    stream.close()
+    assert worker_done.is_set()
+    assert cleanup_output == [
+        {"type": "console", "format": "output", "content": "cleaned"}
+    ]
+
+
+def test_stream_close_gives_successor_a_fresh_runtime_while_stopping():
+    """Closing a stream claims its runtime so a successor is never stopped."""
+    terminal = Terminal(computer=_bare_computer())
+    stop_started = threading.Event()
+    allow_stop = threading.Event()
+    stopped = []
+
+    class Runtime:
+        def __init__(self):
+            pass
+
+        def run(self, code):
+            yield {"type": "console", "format": "output", "content": code}
+
+        def stop(self):
+            stopped.append(self)
+            stop_started.set()
+            assert allow_stop.wait(2)
+
+    terminal.get_language = lambda language: Runtime
+    stream = terminal._streaming_run("custom", "old", display=False)
+    assert next(stream)["content"] == "old"
+    closer, closer_outcome = _start_captured_thread(stream.close)
+    assert stop_started.wait(2)
+    old_runtime = stopped[0]
+
+    successor = terminal._streaming_run("custom", "new", display=False)
+    assert next(successor)["content"] == "new"
+    successor_runtime = terminal._active_languages["custom"]
+    assert successor_runtime is not old_runtime
+
+    allow_stop.set()
+    assert _join_captured_thread(closer, closer_outcome) is None
+    successor.close()
+    assert old_runtime in stopped
+    assert successor_runtime in stopped
+    assert stopped.count(old_runtime) == 1
+
+
+def test_terminate_runs_hooks_outside_launch_lock():
+    """A runtime terminate hook can wait on a cleanup run without deadlocking."""
+    terminal = Terminal(computer=_bare_computer())
+
+    class CleanupRuntime:
+        name = "other"
+
+        def __init__(self):
+            pass
+
+        def run(self, code):
+            yield {"type": "console", "format": "output", "content": "cleaned"}
+
+        def stop(self):
+            pass
+
+    worker_done = threading.Event()
+    cleanup_output = []
+
+    class Runtime:
+        def run(self, code):
+            yield {"type": "console", "format": "output", "content": "x"}
+
+        def terminate(self):
+            def cleanup():
+                cleanup_output.extend(
+                    list(terminal.run("other", "cleanup", stream=False))
+                )
+                worker_done.set()
+
+            worker = threading.Thread(target=cleanup, daemon=True)
+            worker.start()
+            worker.join(1)
+            assert worker_done.is_set(), "terminate() held the launch lock"
+
+    terminal.get_language = lambda language: CleanupRuntime
+    terminal._active_languages["custom"] = Runtime()
+    terminal.terminate()
+    assert worker_done.is_set()
+    assert cleanup_output == [
+        {"type": "console", "format": "output", "content": "cleaned"}
+    ]
+
+
+def test_terminate_does_not_remove_successor_runtime_started_during_hook():
+    """A runtime installed during teardown keeps its mapping and active token."""
+    terminal = Terminal(computer=_bare_computer())
+    terminate_started = threading.Event()
+    allow_terminate = threading.Event()
+    created = []
+
+    class SuccessorRuntime:
+        def __init__(self):
+            created.append(self)
+
+        def run(self, code):
+            yield {"type": "console", "format": "output", "content": code}
+
+        def stop(self):
+            pass
+
+    class OldRuntime:
+        def run(self, code):
+            yield {"type": "console", "format": "output", "content": code}
+
+        def terminate(self):
+            terminate_started.set()
+            assert allow_terminate.wait(2)
+
+    terminal.get_language = lambda language: SuccessorRuntime
+    terminal._active_languages["custom"] = OldRuntime()
+    resetter, resetter_outcome = _start_captured_thread(terminal.terminate)
+    assert terminate_started.wait(2)
+
+    successor = terminal._streaming_run("custom", "new", display=False)
+    assert next(successor)["content"] == "new"
+    successor_runtime = created[-1]
+    successor_token = terminal._active_run_tokens["custom"]
+
+    allow_terminate.set()
+    assert _join_captured_thread(resetter, resetter_outcome) is None
+    assert terminal._active_languages["custom"] is successor_runtime
+    assert terminal._active_run_tokens["custom"] is successor_token
+    successor.close()
