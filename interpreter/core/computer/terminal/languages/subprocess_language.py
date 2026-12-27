@@ -228,6 +228,27 @@ class SubprocessLanguage(BaseLanguage):
             return run_if_current(callback)
         return admission.dispatch(callback)
 
+    def _discard_partially_written_submission(self, admission):
+        """Restart the runtime when a partial stdin submission is revoked.
+
+        The process already accepted bytes, so cancellation must discard it
+        even if conversation replacement cleared the parent's pending token.
+        The child's own active-token ownership still authorizes the restart.
+        """
+        if admission is None:
+            self.start_process()
+            return True
+        run_if_active = getattr(admission, "run_if_active", None)
+        if run_if_active is not None:
+            return run_if_active(self.start_process)
+        run_if_current = getattr(admission, "run_if_current", None)
+        if run_if_current is not None:
+            return run_if_current(self.start_process)
+        dispatch = getattr(admission, "dispatch", None)
+        if dispatch is not None:
+            return dispatch(self.start_process)
+        return False
+
     def _admission_lock(self, admission):
         terminal = getattr(admission, "_terminal", None)
         lock = getattr(terminal, "_run_lock", None)
@@ -462,6 +483,15 @@ class SubprocessLanguage(BaseLanguage):
                         except InterruptedError:
                             continue
                         if not admitted:
+                            if offset > 0:
+                                try:
+                                    self._discard_partially_written_submission(
+                                        admission
+                                    )
+                                except BaseException:
+                                    # The revoked submission still must not
+                                    # leave a partially typed command on stdin.
+                                    pass
                             return False
                 except KeyboardInterrupt:
                     if offset > 0:
@@ -469,9 +499,7 @@ class SubprocessLanguage(BaseLanguage):
                         # partially typed on stdin. Discard that process so the
                         # next submission starts from a clean prompt.
                         try:
-                            self._dispatch_admitted(
-                                admission, self.start_process, activate=False
-                            )
+                            self._discard_partially_written_submission(admission)
                         except BaseException:
                             # Cleanup must not replace the original interrupt or
                             # let the outer retry loop resubmit cancelled code.

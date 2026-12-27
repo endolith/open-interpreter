@@ -25,6 +25,8 @@ from interpreter.core.computer.terminal.languages.subprocess_language import (
     SubprocessLanguage,
 )
 from interpreter.core.computer.terminal.terminal import (
+    Terminal,
+    _LaunchGuard,
     _NESTED_RUN_GUARD,
     _NESTED_RUN_LIFECYCLE,
     _RUN_LIFECYCLE_UNSET,
@@ -1046,18 +1048,24 @@ def test_write_submission_zero_write_and_interrupted_retry(monkeypatch):
 
 
 def test_write_submission_returns_false_when_admission_revokes_midwrite(monkeypatch):
-    """A launch revoked after a partial write reports cancellation without acting."""
+    """A revoked partial write discards the process through active-token ownership."""
     from interpreter.core.computer.terminal.languages import subprocess_language
 
-    state = {"current": True}
+    state = {"current": True, "discarded": False}
 
     class Admission:
         def _is_current_locked(self):
             return state["current"]
 
+        def run_if_active(self, callback):
+            state["discarded"] = True
+            callback()
+            return True
+
     stdin = _Stdin()
     lang = _language()
     lang.process = SimpleNamespace(stdin=stdin)
+    lang.start_process = mock.Mock()
     monkeypatch.setattr(subprocess_language.os, "dup", lambda fd: fd)
     monkeypatch.setattr(subprocess_language.os, "get_blocking", lambda fd: True, raising=False)
     monkeypatch.setattr(subprocess_language.os, "set_blocking", lambda fd, flag: None, raising=False)
@@ -1069,6 +1077,47 @@ def test_write_submission_returns_false_when_admission_revokes_midwrite(monkeypa
 
     monkeypatch.setattr(subprocess_language.os, "write", partial_write)
     assert lang._write_submission("abc", Admission()) is False
+    assert state["discarded"] is True
+    lang.start_process.assert_called_once_with()
+
+
+def test_write_submission_discards_partial_run_after_parent_revocation(monkeypatch):
+    """An active child still discards stdin after its parent launch is revoked."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    terminal = Terminal(computer=SimpleNamespace())
+    runtime = object()
+    parent_token = object()
+    child_token = object()
+    terminal._active_languages["custom"] = runtime
+    terminal._pending_run_tokens["custom"] = {
+        parent_token: runtime,
+        child_token: runtime,
+    }
+    parent = _LaunchGuard(terminal, "custom", runtime, parent_token)
+    child = _RunAdmission(
+        terminal,
+        "custom",
+        runtime,
+        child_token,
+        parent_guard=parent,
+    )
+    stdin = _Stdin()
+    lang = _language()
+    lang.process = SimpleNamespace(stdin=stdin)
+    lang.start_process = mock.Mock()
+    monkeypatch.setattr(subprocess_language.os, "dup", lambda fd: fd)
+    monkeypatch.setattr(subprocess_language.os, "get_blocking", lambda fd: True, raising=False)
+    monkeypatch.setattr(subprocess_language.os, "set_blocking", lambda fd, flag: None, raising=False)
+    monkeypatch.setattr(subprocess_language.os, "close", lambda fd: None)
+
+    def partial_write(fd, data):
+        terminal._pending_run_tokens["custom"].pop(parent_token, None)
+        return 1
+
+    monkeypatch.setattr(subprocess_language.os, "write", partial_write)
+    assert lang._write_submission("abc", child) is False
+    lang.start_process.assert_called_once_with()
 
 
 @pytest.mark.windows_ci
