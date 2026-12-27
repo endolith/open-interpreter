@@ -113,10 +113,6 @@ class JupyterLanguage(BaseLanguage):
         # synchronous request can hold that lock while waiting for a previous
         # listener to exit. This lock only orders listener bookkeeping.
         self._listener_state_lock = threading.RLock()
-        # A custom run() override can reach the admission-free submission path
-        # from two threads at once. Serialize that submission so each request
-        # publishes a distinct listener generation instead of sharing one.
-        self._listener_submission_lock = threading.RLock()
         # True only while __init__ runs the matplotlib/display warm-up.
         # The listener must not start an input-patience model call then.
         self._startup_warmup = False
@@ -556,11 +552,12 @@ import matplotlib.pyplot as plt
             self.listener_thread.start()
             self._listener_started = True
 
-        # Serialize listener-generation allocation and publication across the
-        # admission-free path and GitHub-style custom run() overrides. Acquire
-        # before admission.dispatch() so the lock order is always submission
-        # lock before the terminal launch lock.
-        with self._listener_submission_guard():
+        # Serialize listener-generation allocation and publication with the
+        # same terminal launch lock admission.dispatch() uses. A single
+        # reentrant lock keeps a synchronization caller already holding
+        # _run_lock from waiting for another lock that may itself need
+        # _run_lock.
+        with self._control_state_lock():
             if admission is None:
                 submit_request()
             elif not admission.dispatch(submit_request):
@@ -604,17 +601,6 @@ import matplotlib.pyplot as plt
         if lock is None:
             lock = threading.RLock()
             self._listener_state_lock = lock
-        return lock
-
-    def _listener_submission_guard(self):
-        """Serialize admissions that share one listener generation counter."""
-        lock = getattr(self, "_listener_submission_lock", None)
-        if lock is None:
-            with self._listener_state_guard():
-                lock = getattr(self, "_listener_submission_lock", None)
-                if lock is None:
-                    lock = threading.RLock()
-                    self._listener_submission_lock = lock
         return lock
 
     def _capture_output(self, message_queue):

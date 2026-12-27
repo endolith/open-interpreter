@@ -14,6 +14,7 @@ from unittest import mock
 import pytest
 
 from interpreter.core.computer.terminal.languages.jupyter_language import JupyterLanguage
+from tests.helpers import ObservingRLock
 
 
 def _language(**attrs):
@@ -477,6 +478,8 @@ def test_concurrent_admission_free_submissions_serialize_generations(monkeypatch
     """Custom run hooks cannot allocate the same listener generation concurrently."""
     lang = _language()
     lang._listener_generation = 7
+    terminal_lock = ObservingRLock()
+    lang.computer.terminal = SimpleNamespace(_run_lock=terminal_lock)
     entered = threading.Event()
     release = threading.Event()
     executed = []
@@ -518,7 +521,7 @@ def test_concurrent_admission_free_submissions_serialize_generations(monkeypatch
     first.start()
     assert entered.wait(2)
     second.start()
-    time.sleep(0.05)
+    assert terminal_lock.attempted.wait(2)
     assert len(executed) == 1
     release.set()
     first.join(5)
@@ -528,6 +531,104 @@ def test_concurrent_admission_free_submissions_serialize_generations(monkeypatch
     assert results["first"]["generation"] == 8
     assert results["second"]["generation"] == 9
     assert lang._listener_generation == 9
+
+
+def test_sync_terminal_lock_and_admission_submission_do_not_deadlock(monkeypatch):
+    """A sync caller can reenter the terminal lock while an admission waits on it."""
+    lang = _language()
+    terminal_lock = ObservingRLock()
+    lang.computer.terminal = SimpleNamespace(_run_lock=terminal_lock)
+    executed = []
+    results = {}
+    errors = []
+    admission_outer = threading.Event()
+    resume_admission = threading.Event()
+    admission_thread = None
+    admission_calls = {"count": 0}
+    real_control_state_lock = lang._control_state_lock
+
+    def observed_control_state_lock():
+        if (
+            admission_thread is not None
+            and threading.current_thread() is admission_thread
+        ):
+            admission_calls["count"] += 1
+            if admission_calls["count"] == 2:
+                admission_outer.set()
+                assert resume_admission.wait(5)
+        return real_control_state_lock()
+
+    monkeypatch.setattr(lang, "_control_state_lock", observed_control_state_lock)
+
+    class InlineListenerThread:
+        def __init__(self, target):
+            self.target = target
+
+        def start(self):
+            return None
+
+        def is_alive(self):
+            return False
+
+        def join(self, timeout=None):
+            return None
+
+    class WaitingAdmission:
+        def is_current(self):
+            return True
+
+        def dispatch(self, callback):
+            with terminal_lock:
+                callback()
+            return True
+
+    def execute(code):
+        executed.append(code)
+        return f"exec-{len(executed)}"
+
+    lang.kc.execute.side_effect = execute
+    monkeypatch.setattr(
+        "interpreter.core.computer.terminal.languages.jupyter_language.threading",
+        SimpleNamespace(Thread=InlineListenerThread, RLock=threading.RLock),
+    )
+    holding = threading.Event()
+    sync_done = threading.Event()
+
+    def sync_caller():
+        try:
+            with terminal_lock:
+                holding.set()
+                resume_admission.set()
+                assert terminal_lock.attempted.wait(2)
+                results["sync"] = lang._execute_code(
+                    "A", queue.Queue(), admission=None
+                )
+        except BaseException as error:
+            errors.append(error)
+        finally:
+            sync_done.set()
+
+    def admission_caller():
+        try:
+            results["admission"] = lang._execute_code(
+                "B", queue.Queue(), admission=WaitingAdmission()
+            )
+        except BaseException as error:
+            errors.append(error)
+
+    admission_thread = threading.Thread(target=admission_caller, daemon=True)
+    admission_thread.start()
+    assert admission_outer.wait(2)
+    sync_thread = threading.Thread(target=sync_caller, daemon=True)
+    sync_thread.start()
+    assert holding.wait(2)
+    assert sync_done.wait(5), "sync caller waited for the admission's lock"
+    sync_thread.join(2)
+    admission_thread.join(2)
+    assert not errors
+    assert executed == ["A", "B"]
+    assert results["sync"]["generation"] == 1
+    assert results["admission"]["generation"] == 2
 
 
 def test_rejected_jupyter_request_leaves_current_listener_state_intact():
