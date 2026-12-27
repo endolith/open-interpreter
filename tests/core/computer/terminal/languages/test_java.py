@@ -388,15 +388,25 @@ def test_java_staging_directory_skips_bad_candidates_and_cleans_entries(monkeypa
 
     import interpreter.core.computer.terminal.languages.java as java_module
 
-    monkeypatch.setattr(java_module.os, "pathsep", "|")
-    monkeypatch.setattr(java_module.os, "name", "posix")
+    real_os = os
+    monkeypatch.setattr(
+        java_module,
+        "os",
+        NS(
+            name="posix",
+            pathsep="|",
+            environ=real_os.environ,
+            path=real_os.path,
+            getcwd=lambda: "safe-root",
+            abspath=real_os.path.abspath,
+        ),
+    )
     monkeypatch.setenv("TMPDIR", "bad|entry")
     monkeypatch.delenv("TEMP", raising=False)
     monkeypatch.delenv("TMP", raising=False)
     monkeypatch.setattr(
         tempfile, "gettempdir", mock.Mock(side_effect=RuntimeError("no temp"))
     )
-    monkeypatch.setattr(java_module.os, "getcwd", lambda: "safe-root")
     cleaned = []
     good = NS(name="good-dir", cleanup=mock.Mock())
     responses = [
