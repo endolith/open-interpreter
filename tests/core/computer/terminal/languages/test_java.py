@@ -120,7 +120,7 @@ def test_java_run_success_cleans_up_after_execution(tmp_path):
 
     with mock.patch.dict(
         os.environ,
-        {"CLASSPATH": "existing.jar", "JDK_JAVA_OPTIONS": ""},
+        {"CLASSPATH": "existing.jar", "JDK_JAVA_OPTIONS": "", "JAVA_TOOL_OPTIONS": ""},
     ):
         with mock.patch(
             "interpreter.core.computer.terminal.languages.java.subprocess.Popen",
@@ -308,6 +308,21 @@ def test_effective_launcher_classpath_honors_jdk_classpath_property(monkeypatch)
     assert _effective_launcher_classpath() == "property.jar"
 
 
+def test_effective_launcher_classpath_honors_java_tool_options_property(monkeypatch):
+    """JAVA_TOOL_OPTIONS classpath property applies only when JDK options are silent."""
+    monkeypatch.delenv("JDK_JAVA_OPTIONS", raising=False)
+    monkeypatch.delenv("CLASSPATH", raising=False)
+    override = "tool-deps" + os.pathsep + "."
+    monkeypatch.setenv("JAVA_TOOL_OPTIONS", f"-Djava.class.path={override}")
+    assert _effective_launcher_classpath() == override
+
+    monkeypatch.setenv("JAVA_TOOL_OPTIONS", "-cp tool.jar -Djava.class.path=last.jar")
+    assert _effective_launcher_classpath() == "last.jar"
+
+    monkeypatch.setenv("JDK_JAVA_OPTIONS", "-Djava.class.path=jdk.jar")
+    assert _effective_launcher_classpath() == "jdk.jar"
+
+
 def test_java_run_preserves_jdk_classpath_property_with_staging(tmp_path, monkeypatch):
     """A JDK_JAVA_OPTIONS classpath property keeps its entries after staging."""
     monkeypatch.chdir(tmp_path)
@@ -350,8 +365,9 @@ def test_java_run_preserves_jdk_classpath_property_with_staging(tmp_path, monkey
 
 
 def test_effective_launcher_classpath_falls_back_to_classpath_and_cwd(monkeypatch):
-    """Without JDK_JAVA_OPTIONS, CLASSPATH and then the working directory apply."""
+    """Without launcher options, CLASSPATH and then the working directory apply."""
     monkeypatch.delenv("JDK_JAVA_OPTIONS", raising=False)
+    monkeypatch.delenv("JAVA_TOOL_OPTIONS", raising=False)
     monkeypatch.setenv("CLASSPATH", "fallback.jar")
     assert _effective_launcher_classpath() == "fallback.jar"
 
@@ -596,6 +612,7 @@ def test_java_run_passes_java_options_classpath_to_jvm_only(tmp_path, monkeypatc
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("_JAVA_OPTIONS", "-Djava.class.path=.")
     monkeypatch.delenv("JDK_JAVA_OPTIONS", raising=False)
+    monkeypatch.delenv("JAVA_TOOL_OPTIONS", raising=False)
     monkeypatch.delenv("CLASSPATH", raising=False)
     java = Java()
     seen = []

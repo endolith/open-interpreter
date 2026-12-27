@@ -211,31 +211,40 @@ def _java_launch_environment(staging_directory):
     return environment
 
 
+def _java_options_classpath(options):
+    """Return the last classpath option in a Java environment option string."""
+    tokens = _expand_java_argument_files(_split_java_options(options))
+    override = None
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token == "-Djava.class.path":
+            override = ""
+        elif token.startswith("-Djava.class.path="):
+            override = token.split("=", 1)[1]
+        elif token in ("-cp", "-classpath", "--class-path"):
+            if index + 1 < len(tokens):
+                override = tokens[index + 1]
+                index += 1
+        elif token.startswith(("-cp", "-classpath=", "--class-path=")):
+            if token.startswith("-cp"):
+                override = token[3:]
+            else:
+                override = token.split("=", 1)[1]
+        index += 1
+    return override
+
+
 def _effective_launcher_classpath():
     """Return the classpath the Java launcher would use before our -cp flag."""
-    options = os.environ.get("JDK_JAVA_OPTIONS")
-    if options:
-        tokens = _expand_java_argument_files(_split_java_options(options))
-        override = None
-        index = 0
-        while index < len(tokens):
-            token = tokens[index]
-            if token == "-Djava.class.path":
-                override = ""
-            elif token.startswith("-Djava.class.path="):
-                override = token.split("=", 1)[1]
-            elif token in ("-cp", "-classpath", "--class-path"):
-                if index + 1 < len(tokens):
-                    override = tokens[index + 1]
-                    index += 1
-            elif token.startswith(("-cp", "-classpath=", "--class-path=")):
-                if token.startswith("-cp"):
-                    override = token[3:]
-                else:
-                    override = token.split("=", 1)[1]
-            index += 1
-        if override is not None:
-            return override
+    # JDK_JAVA_OPTIONS takes precedence over JAVA_TOOL_OPTIONS; only fall
+    # through to the latter when the former did not choose a classpath.
+    for environment_name in ("JDK_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS"):
+        options = os.environ.get(environment_name)
+        if options:
+            override = _java_options_classpath(options)
+            if override is not None:
+                return override
     return os.environ.get("CLASSPATH") or os.curdir
 
 class Java(SubprocessLanguage):
