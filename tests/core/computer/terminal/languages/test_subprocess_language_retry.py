@@ -364,7 +364,8 @@ def test_write_submission_fails_revocable_launch_without_a_usable_fileno(monkeyp
     assert lang.process.stdin.writes == ["code\n"]
 
     lang.process.stdin = _Stdin(fileno_error=ValueError("closed"))
-    assert lang._write_submission("code", SimpleNamespace(is_current=lambda: True)) is False
+    with pytest.raises(OSError, match="stdin is closed"):
+        lang._write_submission("code", SimpleNamespace(is_current=lambda: True))
     assert lang.process.stdin.writes == []
 
     # Missing set_blocking on Windows uses the admitted blocking fallback;
@@ -874,7 +875,7 @@ def test_buffered_submission_rechecks_owner_before_clearing_done(monkeypatch):
 
     lang = _language()
     lang.done.set()
-    stdin = _Stdin(fileno_error=ValueError("no fileno"))
+    stdin = _Stdin(fileno_error=OSError("no fileno"))
     lang.process = SimpleNamespace(stdin=stdin)
 
     class RevokedBeforeBuffered:
@@ -904,7 +905,7 @@ def test_buffered_submission_never_writes_for_revocable_launch(monkeypatch):
     subprocess_language, _proxy = _use_os_proxy(monkeypatch, name="posix")
     lang = _language()
     lang.done.set()
-    stdin = _Stdin(fileno_error=ValueError("no fileno"))
+    stdin = _Stdin(fileno_error=OSError("no fileno"))
     lang.process = SimpleNamespace(stdin=stdin)
 
     class RevokedAtActivation:

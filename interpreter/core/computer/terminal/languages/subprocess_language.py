@@ -496,7 +496,10 @@ class SubprocessLanguage(BaseLanguage):
                     return
                 try:
                     fd = stdin.fileno()
-                except (AttributeError, OSError, ValueError):
+                except ValueError as exc:
+                    # A closed pipe needs a new process. Let the caller retry.
+                    raise OSError("stdin is closed") from exc
+                except (AttributeError, OSError):
                     return
                 if not isinstance(fd, int):
                     return
