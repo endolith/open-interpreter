@@ -1173,8 +1173,8 @@ def test_write_submission_discards_partial_run_after_parent_revocation(monkeypat
     not (sys.platform == "win32" and not hasattr(os, "set_blocking")),
     reason="requires Windows Python without os.set_blocking (Python 3.11)",
 )
-def test_real_windows_python_without_set_blocking_reports_diagnostic():
-    """A normal terminal submission with a real pipe reports unsupported pipes."""
+def test_real_windows_python_without_set_blocking_submits_command():
+    """A normal terminal submission works on Windows Python 3.11 pipes."""
     from interpreter import OpenInterpreter
     from tests.helpers import console_output_text
 
@@ -1182,21 +1182,139 @@ def test_real_windows_python_without_set_blocking_reports_diagnostic():
     try:
         chunks = list(interpreter.computer.run("shell", "echo windows311_probe"))
         output = console_output_text(chunks)
-        assert "Could not submit code" in output
-        assert "Python 3.12" in output
-        assert "windows311_probe" not in output
+        assert "windows311_probe" in output
+        assert "Could not submit code" not in output
     finally:
         interpreter.computer.terminal.terminate()
 
 
-def test_stream_processed_code_reports_unavailable_windows_nonblocking_pipes(
+def test_windows_python_311_blocking_fallback_writes_admitted_submission(
     monkeypatch,
 ):
-    """Windows Python 3.11 reports unsupported nonblocking pipes instead of a silent no-op."""
+    """Missing os.set_blocking still submits through the admitted blocking path."""
     from interpreter.core.computer.terminal.languages import subprocess_language
 
     subprocess_language, proxy = _use_os_proxy(monkeypatch, name="nt")
     monkeypatch.delattr(proxy, "set_blocking")
+    lang = _language()
+    stdin = _Stdin()
+    lang.process = SimpleNamespace(stdin=stdin)
+    activated = []
+    discarded = []
+
+    class Admission:
+        def _is_current_locked(self):
+            return True
+
+        def is_current(self):
+            return True
+
+        def _activate_locked(self):
+            activated.append(True)
+
+        def run_if_active(self, callback):
+            discarded.append(True)
+            return False
+
+    assert lang._write_submission("echo hi", Admission(), clear_done=True) is True
+    assert stdin.writes == ["echo hi\n"]
+    assert stdin.flush_count == 1
+    assert activated == [True]
+    assert discarded == []
+
+
+def test_windows_python_311_blocking_fallback_rolls_back_hook_failure(monkeypatch):
+    """A failure while arming the echo filter restores done before any write."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    _module, proxy = _use_os_proxy(monkeypatch, name="nt")
+    monkeypatch.delattr(proxy, "set_blocking")
+    lang = _language()
+    lang.done.set()
+    stdin = _Stdin()
+    lang.process = SimpleNamespace(stdin=stdin)
+
+    class Admission:
+        def _is_current_locked(self):
+            return True
+
+    def fail_hook():
+        raise OSError("filter setup failed")
+
+    with pytest.raises(OSError, match="filter setup failed"):
+        lang._write_submission(
+            "echo hi",
+            Admission(),
+            clear_done=True,
+            on_write_started=fail_hook,
+        )
+
+    assert lang.done.is_set()
+    assert stdin.writes == []
+
+
+def test_windows_python_311_blocking_fallback_revokes_blocked_write(monkeypatch):
+    """Revoking a blocked Windows 3.11 write discards the process and returns."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    _module, proxy = _use_os_proxy(monkeypatch, name="nt")
+    monkeypatch.delattr(proxy, "set_blocking")
+    lang = _language()
+    started = threading.Event()
+    release = threading.Event()
+    state = {"current": True, "discarded": False}
+
+    class BlockingStdin:
+        encoding = "utf-8"
+        errors = "replace"
+
+        def write(self, data):
+            started.set()
+            assert release.wait(2)
+
+        def flush(self):
+            pass
+
+        def fileno(self):
+            return 7
+
+    class Admission:
+        def _is_current_locked(self):
+            return state["current"]
+
+        def is_current(self):
+            return state["current"]
+
+        def run_if_active(self, callback):
+            state["discarded"] = True
+            callback()
+            return True
+
+    lang.process = SimpleNamespace(stdin=BlockingStdin())
+
+    def discard():
+        release.set()
+
+    lang.start_process = mock.Mock(side_effect=discard)
+    revoker = threading.Thread(target=lambda: (started.wait(2), state.update(current=False)))
+    revoker.start()
+    try:
+        assert lang._write_submission("echo hi", Admission()) is False
+        assert state["discarded"] is True
+        lang.start_process.assert_called_once_with()
+    finally:
+        release.set()
+        revoker.join(2)
+
+
+def test_stream_processed_code_reports_unavailable_windows_descriptor_setup(
+    monkeypatch,
+):
+    """Windows reports unsupported descriptor setup instead of silently dropping code."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    subprocess_language, proxy = _use_os_proxy(monkeypatch, name="nt")
+    proxy.dup = mock.Mock(side_effect=OSError("no fds"))
     lang = _language()
     stdin = _Stdin()
     lang.process = SimpleNamespace(stdin=stdin)
@@ -1211,7 +1329,7 @@ def test_stream_processed_code_reports_unavailable_windows_nonblocking_pipes(
     chunks = list(lang._stream_processed_code("echo hi", Admission()))
     assert len(chunks) == 1
     assert chunks[0]["type"] == "console"
-    assert "Python 3.12" in chunks[0]["content"]
+    assert "Could not submit code" in chunks[0]["content"]
     assert stdin.writes == []
 
 

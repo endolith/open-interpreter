@@ -286,6 +286,127 @@ class SubprocessLanguage(BaseLanguage):
         else:
             select.select([], [fd], [], timeout)
 
+    def _write_blocking_submission(
+        self,
+        data,
+        admission,
+        stdin,
+        *,
+        clear_done=False,
+        on_write_started=None,
+        on_write_aborted=None,
+    ):
+        """Write through a blocking stdin pipe while keeping admission checks.
+
+        Windows Python 3.11 has no ``os.set_blocking`` for anonymous pipes. A
+        helper thread keeps a full pipe from holding the lifecycle lock so a
+        reset can still terminate the runtime and unblock the writer.
+        """
+        outcome = {}
+        finished = threading.Event()
+        previous_done = None
+        filter_installed = False
+
+        def writer():
+            try:
+                stdin.write(data)
+                outcome["wrote"] = True
+                stdin.flush()
+            except BaseException as exc:
+                outcome["error"] = exc
+            finally:
+                finished.set()
+
+        def begin_write():
+            nonlocal previous_done, filter_installed
+            if clear_done:
+                previous_done = self.done.is_set()
+                self.done.clear()
+            try:
+                if on_write_started is not None:
+                    on_write_started()
+                    filter_installed = True
+            except BaseException:
+                if clear_done and previous_done:
+                    self.done.set()
+                raise
+
+        def runtime_restart_cleanup():
+            nonlocal filter_installed
+            if filter_installed and on_write_aborted is not None:
+                filter_installed = False
+                try:
+                    on_write_aborted()
+                except BaseException:
+                    pass
+            try:
+                self._discard_partially_written_submission(admission)
+            except BaseException:
+                pass
+            if clear_done and previous_done and not outcome.get("wrote"):
+                self.done.set()
+            try:
+                finished.wait(0.5)
+            except BaseException:
+                pass
+
+        admitted, _ = self._admitted_locked(admission, begin_write)
+        if admitted is False:
+            return False
+        writer_thread = threading.Thread(target=writer, daemon=True)
+        try:
+            writer_thread.start()
+        except BaseException:
+            if filter_installed and on_write_aborted is not None:
+                try:
+                    on_write_aborted()
+                except BaseException:
+                    pass
+            if clear_done and previous_done:
+                self.done.set()
+            raise
+
+        revoked = False
+        try:
+            while not finished.wait(0.02):
+                admitted, _ = self._admitted_locked(admission, lambda: True)
+                if admitted is False:
+                    revoked = True
+                    break
+        except BaseException:
+            runtime_restart_cleanup()
+            raise
+
+        if revoked:
+            runtime_restart_cleanup()
+            return False
+
+        error = outcome.get("error")
+        if error is not None:
+            if filter_installed and on_write_aborted is not None:
+                try:
+                    on_write_aborted()
+                except BaseException:
+                    pass
+            if clear_done and previous_done and not outcome.get("wrote"):
+                self.done.set()
+            raise error
+
+        def activate_write():
+            activate_locked = getattr(admission, "_activate_locked", None)
+            if activate_locked is not None:
+                activate_locked()
+
+        try:
+            admitted, _ = self._admitted_locked(admission, activate_write)
+        except BaseException:
+            runtime_restart_cleanup()
+            raise
+        if admitted is False:
+            runtime_restart_cleanup()
+            return False
+        return True
+
     def _write_submission(
         self,
         code,
@@ -378,6 +499,18 @@ class SubprocessLanguage(BaseLanguage):
 
                 owned_fd = holder.get("fd")
                 if owned_fd is None:
+                    if os.name == "nt" and not hasattr(os, "set_blocking"):
+                        # Windows Python 3.11 lacks nonblocking anonymous
+                        # pipes; keep writes admission-checked and cancellable
+                        # through a worker thread instead of refusing them.
+                        return self._write_blocking_submission(
+                            data,
+                            admission,
+                            stdin,
+                            clear_done=clear_done,
+                            on_write_started=on_write_started,
+                            on_write_aborted=on_write_aborted,
+                        )
                     # Admission was checked under the lifecycle lock, but the
                     # buffered fallback would run after releasing it. Fail the
                     # launch instead of writing bytes a revocation cannot undo.
@@ -570,23 +703,13 @@ class SubprocessLanguage(BaseLanguage):
                     ):
                         is_current = getattr(admission, "is_current", None)
                         if callable(is_current) and is_current():
-                            if os.name == "nt" and not hasattr(
-                                os, "set_blocking"
-                            ):
-                                detail = (
-                                    "Windows Python 3.11 does not support "
-                                    "non-blocking pipe writes; use Python 3.12 "
-                                    "or newer for cancellable stdin submission."
-                                )
-                            else:
-                                detail = (
-                                    "stdin could not be prepared for a "
-                                    "cancellable write."
-                                )
                             yield {
                                 "type": "console",
                                 "format": "output",
-                                "content": f"Could not submit code: {detail}",
+                                "content": (
+                                    "Could not submit code: stdin could not be "
+                                    "prepared for a cancellable write."
+                                ),
                             }
                         return
                 break
