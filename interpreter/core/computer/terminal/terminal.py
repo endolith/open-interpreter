@@ -333,12 +333,18 @@ def _admitted_generator_start(
         return
     with lock:
         if not admission._is_current_locked():
+            revoked = True
+        else:
+            revoked = False
+            admission._activate_locked()
+    if revoked:
+        close_generator = getattr(generator, "close", None)
+        if callable(close_generator):
             try:
-                generator.close()
+                close_generator()
             except Exception:
                 pass
-            return
-        admission._activate_locked()
+        return
     try:
         yield first
         while True:
@@ -771,14 +777,18 @@ class Terminal:
                     else:
                         with self._run_lock:
                             if not admission._is_current_locked():
-                                close_stream = getattr(runtime_stream, "close", None)
-                                if callable(close_stream):
-                                    try:
-                                        close_stream()
-                                    except Exception:
-                                        pass
-                                return
-                            admission._activate_locked()
+                                revoked = True
+                            else:
+                                revoked = False
+                                admission._activate_locked()
+                        if revoked:
+                            close_stream = getattr(runtime_stream, "close", None)
+                            if callable(close_stream):
+                                try:
+                                    close_stream()
+                                except Exception:
+                                    pass
+                            return
                     runtime_iterator = iter(runtime_stream)
                     if deferred_activation:
                         runtime_iterator = _admitted_generator_start(

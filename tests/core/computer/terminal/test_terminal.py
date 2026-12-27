@@ -1627,3 +1627,92 @@ def test_admitted_generator_stops_empty_and_closes_revoked_generator():
     iterator = RevokingIterator(admission)
     assert list(_admitted_generator_start(iterator, admission, terminal._run_lock)) == []
     assert iterator.closed is True
+
+
+def test_revoked_generator_close_runs_outside_launch_lock():
+    """Revoked generator cleanup does not re-enter the launch lock under the lock."""
+    from interpreter.core.computer.terminal.terminal import _admitted_generator_start
+
+    class TrackingLock:
+        def __init__(self):
+            self._lock = threading.RLock()
+            self.depth = 0
+
+        def __enter__(self):
+            self._lock.acquire()
+            self.depth += 1
+            return self
+
+        def __exit__(self, *exc_info):
+            self.depth -= 1
+            self._lock.release()
+            return False
+
+    class Admission:
+        current = True
+
+        def _is_current_locked(self):
+            return self.current
+
+        def _activate_locked(self):
+            pass
+
+    lock = TrackingLock()
+    admission = Admission()
+    close_depths = []
+
+    class RevokingIterator:
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            admission.current = False
+            return "value"
+
+        def close(self):
+            close_depths.append(lock.depth)
+
+    result = list(_admitted_generator_start(RevokingIterator(), admission, lock))
+    assert result == []
+    assert close_depths == [0]
+
+
+def test_revoked_custom_stream_close_runs_outside_launch_lock():
+    """Closing a revoked non-generator custom stream happens after unlocking."""
+    terminal = Terminal(computer=_bare_computer())
+
+    class TrackingLock:
+        def __init__(self):
+            self._lock = threading.RLock()
+            self.depth = 0
+
+        def __enter__(self):
+            self._lock.acquire()
+            self.depth += 1
+            return self
+
+        def __exit__(self, *exc_info):
+            self.depth -= 1
+            self._lock.release()
+            return False
+
+    lock = TrackingLock()
+    terminal._run_lock = lock
+    close_depths = []
+
+    class Stream:
+        def __iter__(self):
+            return iter(())
+
+        def close(self):
+            close_depths.append(lock.depth)
+
+    class Runtime:
+        def run(self, code):
+            terminal._pending_run_tokens.pop("custom", None)
+            return Stream()
+
+    terminal._active_languages["custom"] = Runtime()
+
+    assert list(terminal._streaming_run("custom", "x", display=False)) == []
+    assert close_depths == [0]
