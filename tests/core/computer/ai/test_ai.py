@@ -13,6 +13,21 @@ from interpreter.core.computer.ai import ai as ai_mod
 from interpreter.core.computer.ai.ai import Ai, fast_llm
 
 
+def _query_computer():
+    """Build a minimal computer whose interpreter can render message templates."""
+    computer = SimpleNamespace(
+        save_skills=True,
+        run=mock.Mock(return_value=[{"format": "output", "content": "rendered"}]),
+    )
+    interpreter = SimpleNamespace(
+        llm=SimpleNamespace(model="gpt-4"),
+        computer=computer,
+        verbose=False,
+    )
+    computer.interpreter = interpreter
+    return computer
+
+
 def test_fast_llm_uses_an_independent_transcript_without_swapping_state():
     """fast_llm() sends a local transcript to llm.run() and leaves chat state alone."""
     seen = {}
@@ -277,9 +292,8 @@ def test_query_splits_then_maps_then_reduces():
     no chunks, the map never runs; if reduce is skipped, the raw per-chunk
     answers are returned as if they were a single answer.
     """
-    computer = SimpleNamespace(
-        interpreter=SimpleNamespace(llm=SimpleNamespace(model="gpt-4"))
-    )
+    computer = _query_computer()
+
     ai = Ai(computer)
 
     with mock.patch(
@@ -307,9 +321,7 @@ def test_query_defaults_the_reduce_prompt_to_the_map_prompt():
     Reducing with a different question than was asked silently changes the
     answer, so the default is a real contract rather than a convenience.
     """
-    computer = SimpleNamespace(
-        interpreter=SimpleNamespace(llm=SimpleNamespace(model="gpt-4"))
-    )
+    computer = _query_computer()
     ai = Ai(computer)
 
     with mock.patch(
@@ -334,9 +346,7 @@ def test_summarize_uses_a_different_prompt_for_reducing_than_for_mapping():
     already-summarised texts. Passing the first to reduce would ask the model to
     re-summarise a summary.
     """
-    computer = SimpleNamespace(
-        interpreter=SimpleNamespace(llm=SimpleNamespace(model="gpt-4"))
-    )
+    computer = _query_computer()
     ai = Ai(computer)
 
     with mock.patch(
@@ -503,6 +513,46 @@ def test_query_reduce_chunks_stops_when_a_pass_makes_no_progress():
     # First-pass order is not fixed (worker threads); the merge runs last.
     assert sorted(calls[:-1]) == ["big1", "big2"]
     assert calls[-1] == "same-size-summary\n\nsame-size-summary"
+
+
+def test_query_renders_dynamic_prompts_once_before_parallel_workers():
+    """Template expressions render once in query(), not in each parallel worker."""
+    computer = _query_computer()
+    ai = Ai(computer)
+
+    with mock.patch(
+        "interpreter.core.computer.ai.ai.split_into_chunks", return_value=["c1", "c2"]
+    ):
+        with mock.patch(
+            "interpreter.core.computer.ai.ai.query_map_chunks", return_value=["r1", "r2"]
+        ) as mapper:
+            with mock.patch(
+                "interpreter.core.computer.ai.ai.query_reduce_chunks", return_value="final"
+            ) as reducer:
+                result = ai.query(
+                    "body", "Summarize in {{'Spanish'}}", "Merge in {{'French'}}"
+                )
+
+    assert result == "final"
+    assert computer.run.call_count == 2
+    assert mapper.call_args.args[2] == "Summarize in rendered"
+    assert reducer.call_args.args[3] == "Merge in rendered"
+
+    computer.run.reset_mock()
+    with mock.patch(
+        "interpreter.core.computer.ai.ai.split_into_chunks", return_value=["c"]
+    ):
+        with mock.patch(
+            "interpreter.core.computer.ai.ai.query_map_chunks", return_value=["r"]
+        ) as mapper:
+            with mock.patch(
+                "interpreter.core.computer.ai.ai.query_reduce_chunks", return_value="same"
+            ) as reducer:
+                ai.query("body", "{{'shared'}}")
+
+    assert computer.run.call_count == 1
+    assert mapper.call_args.args[2] == "rendered"
+    assert reducer.call_args.args[3] == "rendered"
 
 
 def test_ai_warm_up_ollama_reports_dispatch_status_without_content():

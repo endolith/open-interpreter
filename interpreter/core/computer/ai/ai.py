@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import tiktoken
 
 from ...llm.llm import _plain_text_request_context
+from ...render_message import render_message
 
 
 def split_into_chunks(text, tokens, llm, overlap):
@@ -269,8 +270,15 @@ class Ai:
             return response[-1].get("content")
 
     def query(self, text, query, custom_reduce_query=None):
-        if custom_reduce_query == None:
-            custom_reduce_query = query
+        interpreter = self.computer.interpreter
+        rendered_query = render_message(interpreter, query)
+        if custom_reduce_query is None or custom_reduce_query == query:
+            custom_reduce_query = rendered_query
+        else:
+            custom_reduce_query = render_message(
+                interpreter, custom_reduce_query
+            )
+        query = rendered_query
 
         chunk_size = 2000
         overlap = 50
