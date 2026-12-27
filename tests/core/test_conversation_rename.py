@@ -3971,7 +3971,7 @@ def test_streaming_chat_ignores_chmod_failure_when_saving(tmp_path):
 
 
 def test_streaming_save_transfers_acl_before_mode_and_windows_dacl(tmp_path):
-    """Replacing a transcript carries POSIX and macOS ACLs before mode and DACL."""
+    """Replacing a transcript restricts the DACL early and preserves ACLs late."""
     oi = OpenInterpreter(conversation_history=True, offline=True)
     oi.conversation_history_path = str(tmp_path)
     name = "untitled__January_01_2025_12-00-00.json"
@@ -3985,10 +3985,15 @@ def test_streaming_save_transfers_acl_before_mode_and_windows_dacl(tmp_path):
         yield {"role": "assistant", "type": "message", "content": "new"}
 
     real_chmod = os.chmod
+    real_dump = json.dump
 
     def record_chmod(target, mode):
         events.append(("chmod", os.fspath(target), mode))
         return real_chmod(target, mode)
+
+    def record_dump(value, file, *args, **kwargs):
+        events.append(("dump", None, None))
+        return real_dump(value, file, *args, **kwargs)
 
     with mock.patch(
         "interpreter.core.core._export_acl_names",
@@ -4009,14 +4014,55 @@ def test_streaming_save_transfers_acl_before_mode_and_windows_dacl(tmp_path):
             ("windows_dacl", existing, temp)
         ),
     ), mock.patch(
+        "interpreter.core.core.json.dump", side_effect=record_dump
+    ), mock.patch(
         "interpreter.core.core.os.chmod", side_effect=record_chmod
     ), mock.patch("interpreter.core.core.respond", fake_respond):
         list(oi._streaming_chat(message="hi", display=False))
 
     names = [event[0] for event in events]
-    assert names == ["posix_acl", "macos_acl", "chmod", "windows_dacl"]
+    assert names == [
+        "windows_dacl",
+        "dump",
+        "posix_acl",
+        "macos_acl",
+        "chmod",
+        "windows_dacl",
+    ]
     assert events[0][1] == str(path)
-    assert events[2][1] == events[0][2]
+    assert events[0][2] == events[2][2]
+    assert events[4][1] == events[0][2]
+
+
+def test_deferred_replay_restricts_windows_dacl_before_serializing(tmp_path):
+    """Deferred staging applies the destination DACL before writing bytes."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = mock.Mock()
+    path = tmp_path / "chat__2025.json"
+    path.write_text(json.dumps([]), encoding="utf-8")
+    oi.conversation_filename = path.name
+    oi.messages = [{"role": "user", "type": "message", "content": "new"}]
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(path))
+    key = _queue_deferred_save(oi, path)
+    events = []
+    real_dump = json.dump
+
+    def record_dump(value, file, *args, **kwargs):
+        events.append("dump")
+        return real_dump(value, file, *args, **kwargs)
+
+    with mock.patch(
+        "interpreter.core.core._copy_windows_export_dacl",
+        side_effect=lambda existing, temp: events.append("windows_dacl"),
+    ), mock.patch(
+        "interpreter.core.core.json.dump", side_effect=record_dump
+    ):
+        oi._flush_deferred_conversation_save(key)
+
+    assert events[:2] == ["windows_dacl", "dump"]
+    assert key not in oi._deferred_conversation_saves
+    assert json.loads(path.read_text(encoding="utf-8")) == oi.messages
 
 
 def test_streaming_save_clears_inherited_acl_when_target_has_none(tmp_path):
@@ -5565,6 +5611,74 @@ def _queue_deferred_save(oi, path, *, completed=True):
         lifecycle=getattr(oi, "_conversation_lifecycle", None),
     )
     return key
+
+
+def test_deferred_replay_rejects_in_place_update_after_local_export(tmp_path):
+    """Replay cannot overwrite a same-inode update made after a local export."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    notices = []
+    name = "chat__January_01_2025_12-00-00.json"
+    path = tmp_path / name
+    oi.conversation_filename = name
+    oi._conversation_file_identity = None
+    reservation = oi._reserve_export_path(str(path))
+    assert reservation is not None
+    try:
+        key = oi._deferred_conversation_save_key(str(path))
+        oi._queue_deferred_conversation_save(
+            str(path),
+            name,
+            [{"role": "user", "type": "message", "content": "queued turn"}],
+            completed=True,
+            lifecycle=oi._conversation_lifecycle,
+        )
+        exported = [{"role": "assistant", "type": "message", "content": "export"}]
+        staged = tmp_path / ".staged-local-export.tmp"
+        staged.write_text(json.dumps(exported), encoding="utf-8")
+        staged_stat = staged.stat()
+        local_identity = (staged_stat.st_dev, staged_stat.st_ino)
+        os.replace(staged, path)
+        oi._adopt_exported_conversation_identity(str(path), None, local_identity)
+
+        newer = [{"role": "assistant", "type": "message", "content": "newer"}]
+        with open(path, "w", encoding="utf-8") as file:
+            json.dump(newer, file)
+        assert oi._conversation_file_identity_at(str(path)) == local_identity
+
+        oi.display_message = notices.append
+        oi._release_owned_conversation_reservation(reservation, reservation.content)
+    finally:
+        if path.exists() and reservation is not None:
+            oi._release_conversation_reservation(reservation)
+
+    assert key not in oi._deferred_conversation_saves
+    assert json.loads(path.read_text(encoding="utf-8")) == newer
+    assert any("changed on disk" in notice for notice in notices)
+
+
+def test_deferred_replay_rejects_in_place_update_on_existing_transcript(tmp_path):
+    """Replay rejects an existing transcript whose contents changed in place."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    notices = []
+    oi.display_message = notices.append
+    path = tmp_path / "chat__2025.json"
+    older = [{"role": "user", "type": "message", "content": "older"}]
+    path.write_text(json.dumps(older), encoding="utf-8")
+    oi.conversation_filename = path.name
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(path))
+    key = _queue_deferred_save(oi, path)
+    assert key in oi._deferred_conversation_saves
+
+    newer = [{"role": "assistant", "type": "message", "content": "newer in place"}]
+    with open(path, "w", encoding="utf-8") as file:
+        json.dump(newer, file)
+    oi._flush_deferred_conversation_save(key)
+
+    assert key not in oi._deferred_conversation_saves
+    assert json.loads(path.read_text(encoding="utf-8")) == newer
+    assert any("changed on disk" in notice for notice in notices)
 
 
 def test_deferred_flush_reconciles_interrupt_after_replace(tmp_path):

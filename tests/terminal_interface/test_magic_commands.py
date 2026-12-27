@@ -1659,7 +1659,7 @@ def test_save_message_reports_unresolved_reservation_cleanup(tmp_path):
 
 
 def test_save_message_preserves_destination_security_descriptor(tmp_path):
-    """Replacing an export consults the destination's OS security descriptor."""
+    """Replacing an export restricts and then transfers its security descriptor."""
     interpreter = OpenInterpreter(conversation_history=False, offline=True)
     interpreter.display_message = mock.Mock()
     interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
@@ -1671,10 +1671,39 @@ def test_save_message_preserves_destination_security_descriptor(tmp_path):
     ) as copy_descriptor:
         magic_commands.handle_save_message(interpreter, str(path))
 
-    assert copy_descriptor.call_count == 1
-    source, temp = copy_descriptor.call_args.args
-    assert source == str(path)
-    assert os.path.basename(temp).startswith(".tmp-")
+    assert copy_descriptor.call_count == 2
+    first_source, first_temp = copy_descriptor.call_args_list[0].args
+    final_source, final_temp = copy_descriptor.call_args_list[-1].args
+    assert first_source == final_source == str(path)
+    assert first_temp == final_temp
+    assert os.path.basename(first_temp).startswith(".tmp-")
+    assert json.loads(path.read_text(encoding="utf-8")) == interpreter.messages
+
+
+def test_save_message_restricts_windows_dacl_before_serializing(tmp_path):
+    """The destination DACL is applied before transcript bytes reach the temp file."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    path = tmp_path / "export.json"
+    path.write_text("old", encoding="utf-8")
+    events = []
+    real_dump = json.dump
+
+    def record_dump(value, file, *args, **kwargs):
+        events.append("dump")
+        return real_dump(value, file, *args, **kwargs)
+
+    with mock.patch.object(
+        magic_commands,
+        "_copy_windows_export_dacl",
+        side_effect=lambda existing, temp: events.append("windows_dacl"),
+    ), mock.patch.object(
+        magic_commands.json, "dump", side_effect=record_dump
+    ):
+        magic_commands.handle_save_message(interpreter, str(path))
+
+    assert events[:2] == ["windows_dacl", "dump"]
     assert json.loads(path.read_text(encoding="utf-8")) == interpreter.messages
 
 
@@ -2745,7 +2774,48 @@ def test_save_message_writes_private_staged_bytes_before_copying_permissions(tmp
 
 
 def test_copy_macos_export_acl_verifies_ignored_delete_left_no_acl(monkeypatch):
-    """Ignored ACL deletion is confirmed by reading the staged inode back."""
+    """An empty extended ACL clears a grant when native deletion is unsupported."""
+    import ctypes
+
+    state = {"errno": 0, "cleared": False}
+    libc = mock.MagicMock()
+
+    def get_acl(path, kind):
+        if path == b"existing.json":
+            state["errno"] = errno.ENOENT
+            return None
+        if state["cleared"]:
+            state["errno"] = errno.ENOENT
+            return None
+        state["errno"] = 0
+        return 123
+
+    def set_acl(path, kind, acl):
+        state["cleared"] = True
+        return 0
+
+    libc.acl_get_file.side_effect = get_acl
+    libc.acl_delete_file_np.side_effect = lambda path, kind: (
+        state.__setitem__("errno", errno.ENOTSUP) or -1
+    )
+    libc.acl_init.return_value = 456
+    libc.acl_set_file.side_effect = set_acl
+    libc.acl_free.return_value = 0
+    monkeypatch.setattr(magic_commands.sys, "platform", "darwin")
+    monkeypatch.setattr(ctypes, "CDLL", lambda *args, **kwargs: libc)
+    monkeypatch.setattr(
+        ctypes, "set_errno", lambda value: state.__setitem__("errno", value)
+    )
+    monkeypatch.setattr(ctypes, "get_errno", lambda: state["errno"])
+    magic_commands._copy_macos_export_acl("existing.json", "staged.json")
+    libc.acl_init.assert_called_once_with(0)
+    libc.acl_set_file.assert_called_once_with(b"staged.json", 0x100, 456)
+    libc.acl_free.assert_any_call(123)
+    libc.acl_free.assert_any_call(456)
+
+
+def test_copy_macos_export_acl_reports_empty_acl_fallback_failure(monkeypatch):
+    """A failed empty-ACL fallback still blocks publication and frees handles."""
     import ctypes
 
     state = {"errno": 0}
@@ -2755,10 +2825,16 @@ def test_copy_macos_export_acl_verifies_ignored_delete_left_no_acl(monkeypatch):
         state["errno"] = errno.ENOENT if path == b"existing.json" else 0
         return None if path == b"existing.json" else 123
 
+    def set_acl(path, kind, acl):
+        state["errno"] = errno.EACCES
+        return -1
+
     libc.acl_get_file.side_effect = get_acl
     libc.acl_delete_file_np.side_effect = lambda path, kind: (
         state.__setitem__("errno", errno.ENOTSUP) or -1
     )
+    libc.acl_init.return_value = 456
+    libc.acl_set_file.side_effect = set_acl
     libc.acl_free.return_value = 0
     monkeypatch.setattr(magic_commands.sys, "platform", "darwin")
     monkeypatch.setattr(ctypes, "CDLL", lambda *args, **kwargs: libc)
@@ -2766,9 +2842,10 @@ def test_copy_macos_export_acl_verifies_ignored_delete_left_no_acl(monkeypatch):
         ctypes, "set_errno", lambda value: state.__setitem__("errno", value)
     )
     monkeypatch.setattr(ctypes, "get_errno", lambda: state["errno"])
-    with pytest.raises(OSError, match="Inherited macOS export ACL remains"):
+    with pytest.raises(OSError, match="Cannot clear inherited macOS export ACL"):
         magic_commands._copy_macos_export_acl("existing.json", "staged.json")
-    libc.acl_free.assert_called_once_with(123)
+    libc.acl_free.assert_any_call(123)
+    libc.acl_free.assert_any_call(456)
 
 
 def test_save_message_uses_refreshed_owner_stat_for_replacement_mode(tmp_path):

@@ -173,6 +173,10 @@ def _macos_acl_api():
     acl_set_file = libc.acl_set_file
     acl_set_file.argtypes = [ctypes.c_char_p, ctypes.c_uint, ctypes.c_void_p]
     acl_set_file.restype = ctypes.c_int
+    acl_init = getattr(libc, "acl_init", None)
+    if acl_init is not None:
+        acl_init.argtypes = [ctypes.c_int]
+        acl_init.restype = ctypes.c_void_p
     acl_free = libc.acl_free
     acl_free.argtypes = [ctypes.c_void_p]
     acl_free.restype = ctypes.c_int
@@ -183,6 +187,14 @@ def _clear_macos_staged_acl_loaded(
     ctypes, libc, acl_get_file, acl_free, acl_type, temp_path
 ):
     """Remove and verify an inherited macOS extended ACL on a staged inode."""
+    encoded_path = os.fsencode(temp_path)
+
+    def read_staged_acl():
+        ctypes.set_errno(0)
+        acl = acl_get_file(encoded_path, acl_type)
+        error = ctypes.get_errno()
+        return acl, error
+
     delete_acl = getattr(
         libc,
         "acl_delete_file_np",
@@ -192,7 +204,7 @@ def _clear_macos_staged_acl_loaded(
         delete_acl.argtypes = [ctypes.c_char_p, ctypes.c_uint]
         delete_acl.restype = ctypes.c_int
         ctypes.set_errno(0)
-        if delete_acl(os.fsencode(temp_path), acl_type) != 0:
+        if delete_acl(encoded_path, acl_type) != 0:
             remove_error = ctypes.get_errno()
             if remove_error not in (
                 0,
@@ -211,16 +223,48 @@ def _clear_macos_staged_acl_loaded(
                 )
     # Ignored delete errors (or a missing delete primitive) are not proof that
     # staging is ACL-free: confirm by reading it back.
-    ctypes.set_errno(0)
-    staged_acl = acl_get_file(os.fsencode(temp_path), acl_type)
+    staged_acl, staged_error = read_staged_acl()
     if staged_acl:
         acl_free(staged_acl)
-        raise OSError(
-            errno.EPERM,
-            "Inherited macOS export ACL remains on staged file",
-            temp_path,
-        )
-    staged_error = ctypes.get_errno()
+        # Some filesystems reject ACL deletion even though setting an empty
+        # extended ACL clears inherited grants. Use that supported native path
+        # before concluding the inherited ACL cannot be removed.
+        acl_init = getattr(libc, "acl_init", None)
+        acl_set_file = getattr(libc, "acl_set_file", None)
+        if acl_init is None or acl_set_file is None:
+            raise OSError(
+                errno.EPERM,
+                "Inherited macOS export ACL remains on staged file",
+                temp_path,
+            )
+        ctypes.set_errno(0)
+        empty_acl = acl_init(0)
+        if not empty_acl:
+            clear_error = ctypes.get_errno()
+            raise OSError(
+                clear_error or errno.EPERM,
+                "Cannot clear inherited macOS export ACL",
+                temp_path,
+            )
+        try:
+            ctypes.set_errno(0)
+            if acl_set_file(encoded_path, acl_type, empty_acl) != 0:
+                clear_error = ctypes.get_errno()
+                raise OSError(
+                    clear_error or errno.EPERM,
+                    "Cannot clear inherited macOS export ACL",
+                    temp_path,
+                )
+        finally:
+            acl_free(empty_acl)
+        staged_acl, staged_error = read_staged_acl()
+        if staged_acl:
+            acl_free(staged_acl)
+            raise OSError(
+                errno.EPERM,
+                "Inherited macOS export ACL remains on staged file",
+                temp_path,
+            )
     if staged_error not in (
         0,
         errno.ENOENT,
@@ -889,6 +933,11 @@ def handle_save_message(self, json_path):
                         )
                     _remove_export_acl(temp_path)
                     _clear_macos_staged_acl(temp_path)
+                    if existing_stat is not None:
+                        # Windows inherits the directory DACL when mkstemp
+                        # creates the file. Restrict it before json.dump writes
+                        # any transcript bytes, not only before publication.
+                        _copy_windows_export_dacl(export_path, temp_path)
                 except OSError as exc:
                     self.display_message(
                         "> Export target permissions or ACL could not be "

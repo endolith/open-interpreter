@@ -900,11 +900,13 @@ class OpenInterpreter:
         Entries that already recorded an identity deliberately treat any
         replacement, including an export, as an external change. Entries for
         an absent file had no identity to compare against, so adopt only the
-        inode this interpreter published; a foreign replacement still differs.
+        inode this interpreter published, together with the content version
+        captured while the export reservation prevented another protocol writer.
         """
         pending = getattr(self, "_deferred_conversation_saves", None)
         if not pending:
             return
+        new_version = self._conversation_file_version_at(export_path)
         keys = {self._deferred_conversation_save_key(export_path)}
         if (
             active_path is not None
@@ -912,22 +914,23 @@ class OpenInterpreter:
         ):
             keys.add(self._deferred_conversation_save_key(active_path))
 
-        def adopt(value):
-            return new_identity if value is None else value
-
         def adopt_item(item):
             if not isinstance(item, tuple) or len(item) < 7:
                 return item
-            item = item[:6] + (adopt(item[6]),) + item[7:]
-            checkpoint = item[7] if len(item) > 7 else None
-            if isinstance(checkpoint, tuple) and len(checkpoint) >= 7:
-                checkpoint = (
-                    checkpoint[:6]
-                    + (adopt(checkpoint[6]),)
-                    + checkpoint[7:]
-                )
-                item = item[:7] + (checkpoint,) + item[8:]
-            return item
+            fields = list(item)
+            if len(fields) > 7 and isinstance(fields[7], tuple):
+                checkpoint = fields[7]
+                cp_fields = list(checkpoint)
+                if len(cp_fields) > 6 and cp_fields[6] is None:
+                    cp_fields[6] = new_identity
+                    if len(cp_fields) > 7:
+                        cp_fields[7] = new_version
+                fields[7] = tuple(cp_fields)
+            if fields[6] is None:
+                fields[6] = new_identity
+                if len(fields) > 8:
+                    fields[8] = new_version
+            return tuple(fields)
 
         for key in keys:
             item = pending.get(key)
@@ -942,6 +945,31 @@ class OpenInterpreter:
         except OSError:
             return None
         return (st.st_dev, st.st_ino)
+
+    @staticmethod
+    def _conversation_file_version_at(path):
+        """Return content metadata for an existing file, or None if absent.
+
+        An inode identity alone cannot detect an authorized writer updating the
+        same file in place. Hashing the bytes catches that even when size and
+        mtime are deliberately preserved; the stat fields keep unreadable files
+        distinguishable from an absent target.
+        """
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        digest = None
+        try:
+            hasher = hashlib.sha256()
+            with open(path, "rb") as file:
+                for block in iter(lambda: file.read(1024 * 1024), b""):
+                    hasher.update(block)
+        except OSError:
+            pass
+        else:
+            digest = hasher.hexdigest()
+        return (st.st_size, getattr(st, "st_mtime_ns", None), digest)
 
     @staticmethod
     def _conversation_regular_file_identity_at(path):
@@ -1653,11 +1681,15 @@ class OpenInterpreter:
         if not completed and isinstance(existing, tuple) and len(existing) >= 4:
             if existing[3]:
                 candidate = existing[:7]
+                if len(existing) > 8:
+                    candidate = candidate + (existing[8],)
             else:
                 candidate = existing[7] if len(existing) > 7 else None
             if isinstance(candidate, tuple) and len(candidate) >= 4:
                 if len(candidate) <= 5 or candidate[5] == generation:
                     checkpoint = candidate[:7]
+                    if len(candidate) > 7:
+                        checkpoint = checkpoint + (candidate[7],)
         pending[key] = (
             path,
             filename,
@@ -1667,6 +1699,7 @@ class OpenInterpreter:
             generation,
             getattr(self, "_conversation_file_identity", None),
             checkpoint,
+            self._conversation_file_version_at(path),
         )
 
     def _migrate_deferred_conversation_save(
@@ -1687,6 +1720,7 @@ class OpenInterpreter:
             return
         path, filename, messages, completed, lifecycle, generation = item[:6]
         expected_identity = item[6] if len(item) > 6 else None
+        expected_version = item[8] if len(item) > 8 else None
         old_generation = self._conversation_save_generation(old_key)
         if old_generation != generation:
             # A newer committed save already superseded this snapshot.  Re-keying
@@ -1709,6 +1743,9 @@ class OpenInterpreter:
             cp_expected_identity = (
                 item[7][6] if len(item[7]) > 6 else expected_identity
             )
+            cp_expected_version = (
+                item[7][7] if len(item[7]) > 7 else expected_version
+            )
             if cp_completed and cp_generation == old_generation:
                 checkpoint = (
                     new_path,
@@ -1718,6 +1755,7 @@ class OpenInterpreter:
                     cp_lifecycle,
                     new_generation,
                     cp_expected_identity,
+                    cp_expected_version,
                 )
         pending[new_key] = (
             new_path,
@@ -1728,6 +1766,7 @@ class OpenInterpreter:
             new_generation,
             expected_identity,
             checkpoint,
+            expected_version,
         )
         # Install the destination copy before removing the old key: an
         # interrupt between these dict operations must leave a retryable
@@ -1812,6 +1851,7 @@ class OpenInterpreter:
             if len(item) > 6
             else getattr(self, "_conversation_file_identity", None)
         )
+        expected_version = item[8] if len(item) > 8 else None
         if self._conversation_owner is not None:
             return
         if self._conversation_save_generation(key) != generation:
@@ -1846,6 +1886,7 @@ class OpenInterpreter:
                 if len(item) > 6
                 else getattr(self, "_conversation_file_identity", None)
             )
+            expected_version = item[7] if len(item) > 7 else None
             if (
                 not completed
                 or self._conversation_save_generation(key) != generation
@@ -1900,6 +1941,16 @@ class OpenInterpreter:
                     "conversation file changed on disk."
                 )
                 return
+            if self._conversation_file_version_at(final_path) != expected_version:
+                # The inode can stay the same while another authorized writer
+                # updates its contents in place. Replaying a snapshot queued
+                # before that newer write would silently replace it.
+                self._discard_deferred_conversation_save(key)
+                self.display_message(
+                    "> Could not save the latest conversation turn: the "
+                    "conversation file changed on disk."
+                )
+                return
             existing_stat = None
             existing_identity = None
             existing_security_snapshot = None
@@ -1934,6 +1985,11 @@ class OpenInterpreter:
                     # revalidated so a refused replacement cannot expose them.
                     _remove_export_acl(tmp_path)
                     _clear_macos_staged_acl(tmp_path)
+                    if existing_stat is not None:
+                        # Windows inherits the parent DACL at creation, before
+                        # json.dump writes transcript bytes. Restrict it first
+                        # instead of waiting until after serialization.
+                        _copy_windows_export_dacl(final_path, tmp_path)
                 except BaseException:
                     os.close(fd)
                     raise
@@ -3012,6 +3068,15 @@ class OpenInterpreter:
                                             # revalidated before publication.
                                             _remove_export_acl(tmp_path)
                                             _clear_macos_staged_acl(tmp_path)
+                                            if existing_stat is not None:
+                                                # Windows inherits the
+                                                # directory DACL when mkstemp
+                                                # creates the file. Restrict
+                                                # it before json.dump writes
+                                                # any transcript bytes.
+                                                _copy_windows_export_dacl(
+                                                    final_path, tmp_path
+                                                )
                                         except BaseException:
                                             os.close(fd)
                                             raise
