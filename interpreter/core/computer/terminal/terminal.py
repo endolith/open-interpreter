@@ -1046,6 +1046,13 @@ class Terminal:
                         self._active_languages[language_name] = language
                         if run_token is not None:
                             self._active_run_tokens[language_name] = run_token
+                    else:
+                        # A successor occupied the slot while the hook ran.
+                        # Keep that mapping, but retain the displaced runtime so
+                        # later stop()/terminate() calls can still reach it.
+                        self._retain_detached_language_locked(
+                            language_name, language
+                        )
                 self._initialization_condition.notify_all()
             raise
 

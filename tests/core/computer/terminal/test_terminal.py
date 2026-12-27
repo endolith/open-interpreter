@@ -1947,6 +1947,62 @@ def test_detached_runtime_is_terminated_after_successor_replaces_mapping():
     successor.close()
 
 
+def test_terminate_retains_pending_runtime_when_successor_occupies_slot():
+    """A teardown failure keeps a displaced runtime reachable for later cleanup."""
+    terminal = Terminal(computer=_bare_computer())
+    terminate_started = threading.Event()
+    allow_terminate = threading.Event()
+    terminated = []
+    created = []
+
+    class SuccessorRuntime:
+        def __init__(self):
+            created.append(self)
+
+        def run(self, code):
+            yield {"type": "console", "format": "output", "content": code}
+
+        def terminate(self):
+            terminated.append("successor")
+
+    class OldRuntime:
+        failed = False
+
+        def run(self, code):
+            yield {"type": "console", "format": "output", "content": code}
+
+        def terminate(self):
+            terminate_started.set()
+            assert allow_terminate.wait(2)
+            if not OldRuntime.failed:
+                OldRuntime.failed = True
+                raise RuntimeError("teardown interrupted")
+            terminated.append("old")
+
+    old_runtime = OldRuntime()
+    terminal.get_language = lambda language: SuccessorRuntime
+    terminal._active_languages["custom"] = old_runtime
+    resetter, resetter_outcome = _start_captured_thread(terminal.terminate)
+    assert terminate_started.wait(2)
+
+    successor = terminal._streaming_run("custom", "new", display=False)
+    assert next(successor)["content"] == "new"
+    successor_runtime = created[-1]
+    successor_token = terminal._active_run_tokens["custom"]
+
+    allow_terminate.set()
+    with pytest.raises(RuntimeError, match="teardown interrupted"):
+        _join_captured_thread(resetter, resetter_outcome)
+    assert terminal._active_languages["custom"] is successor_runtime
+    assert terminal._active_run_tokens["custom"] is successor_token
+    assert any(runtime is old_runtime for _, runtime in terminal._detached_languages)
+
+    terminal.terminate()
+    assert sorted(terminated) == ["old", "successor"]
+    assert terminal._detached_languages == []
+    successor.close()
+
+
 def test_terminate_runs_hooks_outside_launch_lock():
     """A runtime terminate hook can wait on a cleanup run without deadlocking."""
     terminal = Terminal(computer=_bare_computer())
