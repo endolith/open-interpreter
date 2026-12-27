@@ -2991,7 +2991,7 @@ def test_rename_rejects_directory_change_while_generating_title(
     assert old_path.is_file()
     assert oi.conversation_filename == old_path.name
     assert list(other_directory.iterdir()) == []
-    assert list(Path(oi.conversation_history_path).glob("*.reserve")) == []
+    assert list(old_path.parent.glob("*.reserve")) == []
 
 
 def test_rename_reconciles_interrupt_after_file_move(
@@ -5537,8 +5537,8 @@ def test_deferred_save_tracks_local_export_identity_after_reset_clears_active_pa
         oi._release_conversation_reservation(reservation)
 
 
-def test_deferred_autosave_reports_incomplete_when_export_replaces_file(tmp_path):
-    """A published export makes the paused turn report an incomplete deferred save."""
+def test_deferred_autosave_replays_when_export_replaces_file(tmp_path):
+    """A completed paused turn survives this interpreter's own replacing export."""
     oi = OpenInterpreter(conversation_history=True, offline=True)
     oi.conversation_history_path = str(tmp_path)
     oi.display_message = lambda _message: None
@@ -5576,9 +5576,9 @@ def test_deferred_autosave_reports_incomplete_when_export_replaces_file(tmp_path
         reservation, reservation.content
     ) is True
 
-    assert json.loads(path.read_text(encoding="utf-8")) == exported
+    assert json.loads(path.read_text(encoding="utf-8")) == oi.messages
     assert key not in oi._deferred_conversation_saves
-    assert any("changed on disk" in notice for notice in notices)
+    assert not any("changed on disk" in notice for notice in notices)
 
 
 def test_deferred_partial_overwrite_keeps_completed_checkpoint_after_reset(tmp_path):
@@ -6611,9 +6611,14 @@ def test_stale_reservation_lock_failure_closes_fd_and_cleanup_error_is_tolerated
         pytest.skip("fcntl is unavailable on Windows")
     oi = OpenInterpreter(conversation_history=True, offline=True)
     lock_path = str(tmp_path / "lock")
-    with mock.patch("fcntl.flock", side_effect=OSError("locking unavailable")):
+    with mock.patch(
+        "fcntl.flock", side_effect=OSError("locking unavailable")
+    ) as flock:
         with pytest.raises(OSError, match="locking unavailable"):
             oi._acquire_stale_reservation_lock(lock_path)
+    assert flock.call_args is not None
+    with pytest.raises(OSError):
+        os.fstat(flock.call_args.args[0])
 
     sentinel = tmp_path / "chat.reserve"
     sentinel.write_text("{}", encoding="utf-8")
@@ -7690,4 +7695,277 @@ def test_streaming_save_recovery_refuses_efs_encrypted_source(
             list(oi._streaming_chat(message="hi", display=False))
 
     assert json.loads(path.read_text(encoding="utf-8")) == old_messages
+    assert [entry.name for entry in tmp_path.iterdir()] == [name]
+
+
+@pytest.mark.parametrize(
+    ("original_name", "expected_name"),
+    [("log", "log_2.json"), ("chat.txt", "chat.txt_2.json")],
+)
+def test_replacement_recovery_preserves_non_json_basenames(
+    tmp_path, original_name, expected_name
+):
+    """Recovery names stay siblings when the original filename lacks a .json suffix."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    final_path = tmp_path / original_name
+    replacement = oi._reserve_replacement_conversation(str(final_path))
+    assert replacement is not None
+    destination, reservation = replacement
+    try:
+        assert os.path.basename(destination) == expected_name
+        assert os.path.dirname(destination) == str(tmp_path)
+    finally:
+        oi._release_conversation_reservation(reservation)
+    assert not list(tmp_path.glob("*.reserve"))
+
+
+def test_rename_preserves_configured_history_root_for_nested_selector(tmp_path):
+    """Renaming a nested transcript keeps the configured root and relative selector."""
+    history = tmp_path / "history"
+    nested = history / "proj"
+    nested.mkdir(parents=True)
+    old_name = "chat__January_01_2025_12-00-00.json"
+    old_path = nested / old_name
+    old_path.write_text(json.dumps([]), encoding="utf-8")
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(history)
+    oi.conversation_filename = os.path.join("proj", old_name)
+    oi.display_message = lambda _message: None
+
+    assert oi.rename_conversation_file_from_llm_title(manual_title="New title")
+
+    new_name = "New_title__January_01_2025_12-00-00.json"
+    assert oi.conversation_history_path == str(history)
+    assert oi.conversation_filename == os.path.join("proj", new_name)
+    assert not old_path.exists()
+    assert (nested / new_name).is_file()
+    oi.reset()
+    assert oi.conversation_history_path == str(history)
+
+
+def test_rename_interrupt_preserves_configured_history_root_for_nested_selector(
+    tmp_path,
+):
+    """Interrupt reconciliation also keeps the configured root for nested selectors."""
+    history = tmp_path / "history"
+    nested = history / "proj"
+    nested.mkdir(parents=True)
+    old_name = "chat__January_01_2025_12-00-00.json"
+    old_path = nested / old_name
+    old_path.write_text(json.dumps([]), encoding="utf-8")
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(history)
+    oi.conversation_filename = os.path.join("proj", old_name)
+    oi.display_message = lambda _message: None
+    real_replace = os.replace
+
+    def replace_then_interrupt(source, destination):
+        real_replace(source, destination)
+        raise KeyboardInterrupt
+
+    with mock.patch(
+        "interpreter.core.core.os.replace", side_effect=replace_then_interrupt
+    ):
+        with pytest.raises(KeyboardInterrupt):
+            oi.rename_conversation_file_from_llm_title(manual_title="New title")
+
+    new_name = "New_title__January_01_2025_12-00-00.json"
+    assert oi.conversation_history_path == str(history)
+    assert oi.conversation_filename == os.path.join("proj", new_name)
+    assert not old_path.exists()
+    assert (nested / new_name).is_file()
+
+
+def test_rename_rejected_cleanup_failure_does_not_claim_success(
+    interpreter_with_conversation_file,
+):
+    """A failed rename with a failed sentinel cleanup still reports it was not renamed."""
+    oi = interpreter_with_conversation_file
+    old_path = Path(oi.conversation_history_path) / oi.conversation_filename
+    raced_name = "Same_title__January_01_2025_12-00-00.json"
+    raced_path = old_path.parent / raced_name
+    real_reserve = oi._reserve_conversation_path
+    real_unlink = os.unlink
+    shown = []
+    oi.display_message = shown.append
+
+    def racing_reserve(path):
+        sentinel = real_reserve(path)
+        if sentinel is not None and os.path.abspath(str(path)) == os.path.abspath(
+            str(raced_path)
+        ):
+            raced_path.write_text("raced", encoding="utf-8")
+        return sentinel
+
+    def failing_sentinel_unlink(path, *args, **kwargs):
+        if str(path).endswith(".reserve"):
+            raise PermissionError("read-only directory")
+        return real_unlink(path, *args, **kwargs)
+
+    try:
+        with mock.patch.object(
+            oi, "_reserve_conversation_path", side_effect=racing_reserve
+        ), mock.patch(
+            "interpreter.core.core.os.unlink", side_effect=failing_sentinel_unlink
+        ):
+            assert not oi.rename_conversation_file_from_llm_title(
+                manual_title="Same title"
+            )
+    finally:
+        for sentinel in old_path.parent.glob("*.reserve"):
+            sentinel.unlink()
+
+    assert oi.conversation_filename == old_path.name
+    assert old_path.is_file()
+    assert raced_path.read_text(encoding="utf-8") == "raced"
+    assert any(
+        "Did not rename the conversation" in message
+        and "reservation could not be removed" in message
+        for message in shown
+    )
+    assert not any(message.startswith("> Renamed the conversation") for message in shown)
+
+
+def test_sibling_recovery_allows_unwritable_foreign_replacement(tmp_path):
+    """A read-only foreign replacement gets a sibling save without being opened for writes."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    name = "chat__January_01_2025_12-00-00.json"
+    path = tmp_path / name
+    path.write_text(json.dumps([]), encoding="utf-8")
+    oi.conversation_filename = name
+    oi.display_message = lambda _message: None
+    occupant = [{"role": "user", "type": "message", "content": "foreign"}]
+    real_reserve = oi._reserve_conversation_path
+    real_open = os.open
+    raced = {"done": False}
+    denied = []
+
+    def race_before_reservation(target):
+        if not raced["done"] and os.path.abspath(target) == os.path.abspath(str(path)):
+            raced["done"] = True
+            replacement = tmp_path / "replacement.json"
+            replacement.write_text(json.dumps(occupant), encoding="utf-8")
+            os.replace(replacement, path)
+        return real_reserve(target)
+
+    def deny_foreign_write(target, flags, *args, **kwargs):
+        if (
+            os.path.abspath(str(target)) == os.path.abspath(str(path))
+            and flags == os.O_WRONLY
+        ):
+            denied.append(str(target))
+            raise PermissionError(errno.EACCES, "read-only foreign file")
+        return real_open(target, flags, *args, **kwargs)
+
+    def fake_respond(_interpreter, stream_owner=None):
+        yield {"role": "assistant", "type": "message", "content": "reply"}
+
+    with mock.patch("interpreter.core.core.respond", fake_respond), mock.patch.object(
+        oi, "_reserve_conversation_path", side_effect=race_before_reservation
+    ), mock.patch(
+        "interpreter.core.core.os.open", side_effect=deny_foreign_write
+    ):
+        list(oi._streaming_chat(message="hi", display=False))
+
+    assert denied == []
+    assert json.loads(path.read_text(encoding="utf-8")) == occupant
+    sibling = tmp_path / oi.conversation_filename
+    assert sibling.is_file()
+    assert any(
+        m.get("content") == "reply"
+        for m in json.loads(sibling.read_text(encoding="utf-8"))
+    )
+
+
+def test_streaming_save_refuses_efs_enabled_after_initial_check(tmp_path, monkeypatch):
+    """A baseline that gains EFS after the first check cannot authorize plaintext replacement."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    name = "chat__January_01_2025_12-00-00.json"
+    path = tmp_path / name
+    old = [{"role": "user", "type": "message", "content": "old"}]
+    path.write_text(json.dumps(old), encoding="utf-8")
+    oi.conversation_filename = name
+    oi.display_message = lambda _message: None
+
+    def fake_respond(_interpreter, stream_owner=None):
+        yield {"role": "assistant", "type": "message", "content": "new"}
+
+    monkeypatch.setattr(
+        "interpreter.terminal_interface.magic_commands._windows_file_attributes",
+        lambda _path: 0,
+    )
+    monkeypatch.setattr(
+        "interpreter.core.core._export_security_snapshot",
+        lambda _path: (("windows_efs", True),),
+    )
+    with mock.patch("interpreter.core.core.respond", fake_respond):
+        with pytest.raises(OSError, match="EFS-encrypted"):
+            list(oi._streaming_chat(message="hi", display=False))
+
+    assert json.loads(path.read_text(encoding="utf-8")) == old
+    assert list(tmp_path.glob("*.tmp")) == []
+    assert list(tmp_path.glob("*.reserve")) == []
+
+
+def test_deferred_replay_refuses_efs_enabled_after_initial_check(tmp_path, monkeypatch):
+    """Deferred replay rejects an exported baseline that gained EFS after its first check."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    path = tmp_path / "chat__2025.json"
+    old = [{"role": "user", "type": "message", "content": "old"}]
+    path.write_text(json.dumps(old), encoding="utf-8")
+    oi.conversation_filename = path.name
+    oi.messages = [{"role": "user", "type": "message", "content": "new"}]
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(path))
+    key = _queue_deferred_save(oi, path)
+    notices = []
+    oi.display_message = notices.append
+    monkeypatch.setattr(
+        "interpreter.terminal_interface.magic_commands._windows_file_attributes",
+        lambda _path: 0,
+    )
+    monkeypatch.setattr(
+        "interpreter.core.core._export_security_snapshot",
+        lambda _path: (("windows_efs", True),),
+    )
+
+    oi._flush_deferred_conversation_save(key)
+
+    assert key not in oi._deferred_conversation_saves
+    assert json.loads(path.read_text(encoding="utf-8")) == old
+    assert any("EFS-encrypted" in notice for notice in notices)
+
+
+def test_sibling_recovery_refuses_efs_enabled_after_initial_check(tmp_path, monkeypatch):
+    """Sibling recovery rejects an inherited policy snapshot that gained EFS mid-race."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    name = "chat__January_01_2025_12-00-00.json"
+    path = tmp_path / name
+    old = [{"role": "user", "type": "message", "content": "old"}]
+    path.write_text(json.dumps(old), encoding="utf-8")
+    oi.conversation_filename = name
+    oi.display_message = lambda _message: None
+
+    def fake_respond(_interpreter, stream_owner=None):
+        yield {"role": "assistant", "type": "message", "content": "new"}
+
+    monkeypatch.setattr(oi, "_reserve_conversation_path", lambda _path: None)
+    monkeypatch.setattr(oi, "_export_reservation_is_local", lambda _path: False)
+    monkeypatch.setattr(
+        "interpreter.terminal_interface.magic_commands._windows_file_attributes",
+        lambda _path: 0,
+    )
+    monkeypatch.setattr(
+        "interpreter.core.core._export_security_snapshot",
+        lambda _path: (("windows_efs", True),),
+    )
+    with mock.patch("interpreter.core.core.respond", fake_respond):
+        with pytest.raises(OSError, match="EFS-encrypted"):
+            list(oi._streaming_chat(message="hi", display=False))
+
+    assert json.loads(path.read_text(encoding="utf-8")) == old
     assert [entry.name for entry in tmp_path.iterdir()] == [name]

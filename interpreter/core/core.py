@@ -32,6 +32,7 @@ from ..terminal_interface.magic_commands import (
     _export_security_snapshot,
     _preserve_staged_ownership,
     _reject_windows_encrypted_replacement,
+    _reject_windows_encrypted_snapshot,
     _remove_export_acl,
 )
 from ..terminal_interface.local_setup import local_setup
@@ -915,6 +916,7 @@ class OpenInterpreter:
                 export_path,
                 new_identity,
                 content_version=content_version,
+                previous_identity=previous_identity,
             )
 
     def _update_deferred_export_identity(
@@ -923,14 +925,16 @@ class OpenInterpreter:
         export_path,
         new_identity,
         content_version=_CONVERSATION_IDENTITY_UNSET,
+        previous_identity=None,
     ):
-        """Give queued no-baseline saves this interpreter's export inode.
+        """Advance queued saves whose baseline was the export's previous inode.
 
-        Entries that already recorded an identity deliberately treat any
-        replacement, including an export, as an external change. Entries for
-        an absent file had no identity to compare against, so adopt only the
-        inode this interpreter published, together with the content version
-        captured while the export reservation prevented another protocol writer.
+        Entries that already recorded a different identity treat the
+        replacement as external and keep rejecting it. Entries for the
+        exported file (including an absent path, whose baseline is None) adopt
+        the inode this interpreter published, together with the content
+        version captured while the export reservation prevented another
+        protocol writer.
         """
         pending = getattr(self, "_deferred_conversation_saves", None)
         if not pending:
@@ -954,12 +958,12 @@ class OpenInterpreter:
             if len(fields) > 7 and isinstance(fields[7], tuple):
                 checkpoint = fields[7]
                 cp_fields = list(checkpoint)
-                if len(cp_fields) > 6 and cp_fields[6] is None:
+                if len(cp_fields) > 6 and cp_fields[6] == previous_identity:
                     cp_fields[6] = new_identity
                     if len(cp_fields) > 7:
                         cp_fields[7] = new_version
                 fields[7] = tuple(cp_fields)
-            if fields[6] is None:
+            if fields[6] == previous_identity:
                 fields[6] = new_identity
                 if len(fields) > 8:
                     fields[8] = new_version
@@ -1466,7 +1470,7 @@ class OpenInterpreter:
         instead of the one it had, leaving the conversation that took over the
         old file intact.
         """
-        stem = final_path[: -len(".json")]
+        stem = final_path.removesuffix(".json")
         reservation_directory = os.path.dirname(final_path)
         date_segment = self._conversation_filename_date_segment(
             os.path.basename(final_path)
@@ -2052,6 +2056,9 @@ class OpenInterpreter:
                         existing_stat.st_ino,
                     )
                     existing_security_snapshot = _export_security_snapshot(final_path)
+                    _reject_windows_encrypted_snapshot(
+                        existing_security_snapshot, final_path
+                    )
                 except OSError as exc:
                     self._discard_deferred_conversation_save(key)
                     self.display_message(
@@ -2308,6 +2315,9 @@ class OpenInterpreter:
             return False
 
         new_path = os.path.join(source_directory, new_filename)
+        renamed_selector = os.path.join(
+            os.path.dirname(source_filename), new_filename
+        )
         try:
             reservation_path = self._reserve_conversation_path(new_path)
         except OSError as e:
@@ -2399,13 +2409,19 @@ class OpenInterpreter:
                                 f"> Could not rename conversation file: {e}"
                             )
                             return False
+                        (
+                            committed_filename,
+                            committed_directory,
+                        ) = self._conversation_commit_selectors(
+                            renamed_selector, new_path
+                        )
                         self._set_conversation_filename(
-                            new_filename,
+                            committed_filename,
                             current_identity,
-                            directory=source_directory,
+                            directory=committed_directory,
                         )
                         self._migrate_deferred_conversation_save(
-                            old_path, new_path, new_filename
+                            old_path, new_path, committed_filename
                         )
                         committed = True
                         if rename_state is not None:
@@ -2421,13 +2437,19 @@ class OpenInterpreter:
                                 new_path
                             )
                             if moved_identity == source_identity:
+                                (
+                                    committed_filename,
+                                    committed_directory,
+                                ) = self._conversation_commit_selectors(
+                                    renamed_selector, new_path
+                                )
                                 self._set_conversation_filename(
-                                    new_filename,
+                                    committed_filename,
                                     moved_identity,
-                                    directory=source_directory,
+                                    directory=committed_directory,
                                 )
                                 self._migrate_deferred_conversation_save(
-                                    old_path, new_path, new_filename
+                                    old_path, new_path, committed_filename
                                 )
                                 committed = True
                         if committed:
@@ -2453,8 +2475,13 @@ class OpenInterpreter:
             if destination_interrupt is not None:
                 cleanup_interrupt = cleanup_interrupt or destination_interrupt
             if cleanup_errors:
+                outcome = (
+                    "Renamed the conversation"
+                    if committed
+                    else "Did not rename the conversation"
+                )
                 self.display_message(
-                    "> Renamed the conversation, but its reservation could not be "
+                    f"> {outcome}, but its reservation could not be "
                     f"removed: {cleanup_errors[0]}"
                 )
             if cleanup_interrupt is not None and sys.exc_info()[0] is None:
@@ -3073,42 +3100,69 @@ class OpenInterpreter:
                                         # that transcript's policy on the staged
                                         # replacement so a restrictive DACL is not
                                         # replaced by the directory's default.
-                                        # Only inherit it while the path still names
-                                        # this conversation's recorded file; a
-                                        # replacement file's permissions must not
-                                        # be copied onto our recovery snapshot.
-                                        permission_fd = os.open(
-                                            final_path, os.O_WRONLY
-                                        )
+                                        # Identify the current file without opening
+                                        # a foreign replacement for writing; only
+                                        # this conversation's own file can donate
+                                        # permissions, and a vanished path has no
+                                        # policy to inherit.
                                         try:
-                                            inherited_stat = os.fstat(permission_fd)
-                                        finally:
-                                            os.close(permission_fd)
-                                        captured_identity = (
-                                            inherited_stat.st_dev,
-                                            inherited_stat.st_ino,
-                                        )
+                                            candidate_stat = os.stat(final_path)
+                                        except FileNotFoundError:
+                                            candidate_stat = None
                                         if (
-                                            captured_identity
+                                            candidate_stat is not None
+                                            and (
+                                                candidate_stat.st_dev,
+                                                candidate_stat.st_ino,
+                                            )
                                             == self._conversation_file_identity
                                         ):
-                                            # A recovery sibling is a new file,
-                                            # so it would be plaintext even when
-                                            # the established transcript is
-                                            # EFS-encrypted. Refuse before
-                                            # creating the staged snapshot or
-                                            # reserving the sibling.
-                                            _reject_windows_encrypted_replacement(
-                                                final_path
-                                            )
-                                            inherited_policy = (
-                                                final_path,
-                                                captured_identity,
-                                                inherited_stat,
-                                                _export_security_snapshot(
-                                                    final_path
-                                                ),
-                                            )
+                                            try:
+                                                permission_fd = os.open(
+                                                    final_path, os.O_WRONLY
+                                                )
+                                            except FileNotFoundError:
+                                                permission_fd = None
+                                            if permission_fd is not None:
+                                                try:
+                                                    inherited_stat = os.fstat(
+                                                        permission_fd
+                                                    )
+                                                finally:
+                                                    os.close(permission_fd)
+                                                captured_identity = (
+                                                    inherited_stat.st_dev,
+                                                    inherited_stat.st_ino,
+                                                )
+                                                if (
+                                                    captured_identity
+                                                    == self._conversation_file_identity
+                                                ):
+                                                    # A recovery sibling is a
+                                                    # new file, so it would be
+                                                    # plaintext even when the
+                                                    # established transcript is
+                                                    # EFS-encrypted. Refuse before
+                                                    # creating the staged snapshot
+                                                    # or reserving the sibling.
+                                                    _reject_windows_encrypted_replacement(
+                                                        final_path
+                                                    )
+                                                    inherited_snapshot = (
+                                                        _export_security_snapshot(
+                                                            final_path
+                                                        )
+                                                    )
+                                                    _reject_windows_encrypted_snapshot(
+                                                        inherited_snapshot,
+                                                        final_path,
+                                                    )
+                                                    inherited_policy = (
+                                                        final_path,
+                                                        captured_identity,
+                                                        inherited_stat,
+                                                        inherited_snapshot,
+                                                    )
                                     replacement = self._reserve_replacement_conversation(
                                         final_path
                                     )
@@ -3213,6 +3267,10 @@ class OpenInterpreter:
                                                     _export_security_snapshot(
                                                         final_path
                                                     )
+                                                )
+                                                _reject_windows_encrypted_snapshot(
+                                                    existing_security_snapshot,
+                                                    final_path,
                                                 )
                                             elif inherited_policy is not None:
                                                 (
