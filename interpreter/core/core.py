@@ -1596,20 +1596,32 @@ class OpenInterpreter:
     def _queue_deferred_conversation_save(
         self, path, filename, messages, *, completed, lifecycle
     ):
-        """Remember a completed turn to replay once an export releases its path."""
+        """Remember a deferred snapshot, retaining a completed turn behind a partial."""
         pending = getattr(self, "_deferred_conversation_saves", None)
         if pending is None:
             pending = {}
             self._deferred_conversation_saves = pending
         key = self._deferred_conversation_save_key(path)
+        generation = self._conversation_save_generation(key)
+        checkpoint = None
+        existing = pending.get(key)
+        if not completed and isinstance(existing, tuple) and len(existing) >= 4:
+            if existing[3]:
+                candidate = existing[:7]
+            else:
+                candidate = existing[7] if len(existing) > 7 else None
+            if isinstance(candidate, tuple) and len(candidate) >= 4:
+                if len(candidate) <= 5 or candidate[5] == generation:
+                    checkpoint = candidate[:7]
         pending[key] = (
             path,
             filename,
             messages,
             completed,
             lifecycle,
-            self._conversation_save_generation(key),
+            generation,
             getattr(self, "_conversation_file_identity", None),
+            checkpoint,
         )
 
     def _migrate_deferred_conversation_save(
@@ -1630,21 +1642,47 @@ class OpenInterpreter:
             return
         path, filename, messages, completed, lifecycle, generation = item[:6]
         expected_identity = item[6] if len(item) > 6 else None
-        if self._conversation_save_generation(old_key) != generation:
+        old_generation = self._conversation_save_generation(old_key)
+        if old_generation != generation:
             # A newer committed save already superseded this snapshot.  Re-keying
             # it with the destination generation would make the stale turn look
             # current again and let replay overwrite that newer transcript.
             self._discard_deferred_conversation_save(old_key)
             return
         new_key = self._deferred_conversation_save_key(new_path)
+        new_generation = self._conversation_save_generation(new_key)
+        checkpoint = None
+        if len(item) > 7 and isinstance(item[7], tuple) and len(item[7]) >= 6:
+            (
+                _cp_path,
+                _cp_filename,
+                cp_messages,
+                cp_completed,
+                cp_lifecycle,
+                cp_generation,
+            ) = item[7][:6]
+            cp_expected_identity = (
+                item[7][6] if len(item[7]) > 6 else expected_identity
+            )
+            if cp_completed and cp_generation == old_generation:
+                checkpoint = (
+                    new_path,
+                    new_filename,
+                    cp_messages,
+                    cp_completed,
+                    cp_lifecycle,
+                    new_generation,
+                    cp_expected_identity,
+                )
         pending[new_key] = (
             new_path,
             new_filename,
             messages,
             completed,
             lifecycle,
-            self._conversation_save_generation(new_key),
+            new_generation,
             expected_identity,
+            checkpoint,
         )
         # Install the destination copy before removing the old key: an
         # interrupt between these dict operations must leave a retryable
@@ -1747,9 +1785,28 @@ class OpenInterpreter:
         if not completed and not attached:
             # An unfinished turn belongs to a live conversation. Reset or load
             # dropped that conversation, so replaying its partial output would
-            # resurrect work the replacement conversation never accepted.
-            self._discard_deferred_conversation_save(key)
-            return
+            # resurrect work the replacement conversation never accepted. If an
+            # earlier completed snapshot was retained behind it, replay that
+            # checkpoint instead of letting the unfinished replacement discard
+            # the only accepted turn.
+            checkpoint = item[7] if len(item) > 7 else None
+            if not isinstance(checkpoint, tuple) or len(checkpoint) < 6:
+                self._discard_deferred_conversation_save(key)
+                return
+            pending[key] = checkpoint
+            item = checkpoint
+            path, filename, messages, completed, lifecycle, generation = item[:6]
+            expected_identity = (
+                item[6]
+                if len(item) > 6
+                else getattr(self, "_conversation_file_identity", None)
+            )
+            if (
+                not completed
+                or self._conversation_save_generation(key) != generation
+            ):
+                self._discard_deferred_conversation_save(key)
+                return
         try:
             parent = os.path.dirname(filesystem_absolute_path(path))
             require_traversable_directory(parent)

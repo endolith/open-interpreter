@@ -5331,6 +5331,78 @@ def test_deferred_autosave_reports_incomplete_when_export_replaces_file(tmp_path
     assert any("changed on disk" in notice for notice in notices)
 
 
+def test_deferred_partial_overwrite_keeps_completed_checkpoint_after_reset(tmp_path):
+    """A partial replacement must not discard the completed snapshot behind it."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+    name = "chat__January_01_2025_12-00-00.json"
+    path = tmp_path / name
+    completed_messages = [
+        {"role": "user", "type": "message", "content": "accepted question"},
+        {"role": "assistant", "type": "message", "content": "accepted answer"},
+    ]
+    partial_messages = completed_messages + [
+        {"role": "user", "type": "message", "content": "next question"},
+        {"role": "assistant", "type": "message", "content": "partial reply"},
+    ]
+    path.write_text(json.dumps(completed_messages), encoding="utf-8")
+    oi.conversation_filename = name
+    oi.messages = list(completed_messages)
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(path))
+    lifecycle = oi._conversation_lifecycle
+    key = oi._deferred_conversation_save_key(str(path))
+    oi._queue_deferred_conversation_save(
+        str(path), name, completed_messages, completed=True, lifecycle=lifecycle
+    )
+    oi._queue_deferred_conversation_save(
+        str(path), name, partial_messages, completed=False, lifecycle=lifecycle
+    )
+    oi._conversation_lifecycle = object()
+
+    oi._flush_deferred_conversation_save(key)
+
+    assert json.loads(path.read_text(encoding="utf-8")) == completed_messages
+    assert key not in oi._deferred_conversation_saves
+
+
+def test_deferred_partial_overwrite_reports_changed_completed_checkpoint(tmp_path):
+    """A replaced file rejects the retained checkpoint with an explicit notice."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    notices = []
+    oi.display_message = notices.append
+    name = "chat__January_01_2025_12-00-00.json"
+    path = tmp_path / name
+    completed_messages = [
+        {"role": "user", "type": "message", "content": "accepted"},
+    ]
+    path.write_text(json.dumps(completed_messages), encoding="utf-8")
+    oi.conversation_filename = name
+    oi.messages = list(completed_messages)
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(path))
+    lifecycle = oi._conversation_lifecycle
+    key = oi._deferred_conversation_save_key(str(path))
+    oi._queue_deferred_conversation_save(
+        str(path), name, completed_messages, completed=True, lifecycle=lifecycle
+    )
+    oi._queue_deferred_conversation_save(
+        str(path), name, completed_messages + [{"role": "user", "content": "partial"}],
+        completed=False, lifecycle=lifecycle
+    )
+    newer_export = [{"role": "user", "type": "message", "content": "exported"}]
+    staged = tmp_path / ".staged-export.tmp"
+    staged.write_text(json.dumps(newer_export), encoding="utf-8")
+    os.replace(staged, path)
+    oi._conversation_lifecycle = object()
+
+    oi._flush_deferred_conversation_save(key)
+
+    assert json.loads(path.read_text(encoding="utf-8")) == newer_export
+    assert key not in oi._deferred_conversation_saves
+    assert any("changed on disk" in notice for notice in notices)
+
+
 def test_nested_relative_history_path_survives_chdir_after_save(tmp_path, monkeypatch):
     """A nested save under a relative history base pins its committed directory."""
     first = tmp_path / "first"
