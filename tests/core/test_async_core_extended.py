@@ -307,7 +307,7 @@ def test_end_frame_worker_keeps_captured_lifecycle_after_reset():
 
 
 def test_no_chunk_recovery_does_not_append_after_reset_wins_lock():
-    """The recovery nudge is checked and appended under the conversation lock."""
+    """A reset at the recovery lock discards the pending nudge without appending."""
     async_i = AsyncInterpreter()
     async_i.output_queue = mock.MagicMock(sync_q=mock.MagicMock())
     async_i.auto_run = True
@@ -322,10 +322,19 @@ def test_no_chunk_recovery_does_not_append_after_reset_wins_lock():
         provider_calls.append(1)
         return iter(())
 
+    cleanup = {"done": False}
+    real_reset = async_i._reset_respond_iterator
+
+    def reset_then_mark(*args, **kwargs):
+        try:
+            return real_reset(*args, **kwargs)
+        finally:
+            cleanup["done"] = True
+
     class ResetOnLock:
         def __enter__(self):
             self.entries += 1
-            if self.entries == 3:
+            if cleanup["done"] and not self.recovery_lock_entered:
                 self.recovery_lock_entered = True
                 async_i._conversation_lifecycle = object()
             return self
@@ -339,6 +348,8 @@ def test_no_chunk_recovery_does_not_append_after_reset_wins_lock():
     lock = ResetOnLock()
     async_i._conversation_lock = lock
     with mock.patch.object(
+        async_i, "_reset_respond_iterator", side_effect=reset_then_mark
+    ), mock.patch.object(
         async_i, "_respond_and_store", side_effect=empty_stream
     ), mock.patch("interpreter.core.async_core.time.sleep") as sleep:
         async_i.respond()
