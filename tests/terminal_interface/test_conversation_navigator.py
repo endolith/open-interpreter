@@ -463,6 +463,51 @@ def test_conversation_navigator_waits_out_reserved_selection(tmp_path):
     interpreter.chat.assert_called_once()
 
 
+def test_conversation_navigator_rechecks_sentinel_after_stale_cleanup(tmp_path):
+    """Stale cleanup that returns True cannot hide a successor's new sentinel."""
+    conv_dir = tmp_path / "conversations"
+    conv_dir.mkdir()
+    path = conv_dir / "chat__2024.json"
+    path.write_text(
+        json.dumps([{"role": "user", "type": "message", "content": "hi"}])
+    )
+    sentinel = str(path) + ".reserve"
+    open(sentinel, "w", encoding="utf-8").close()
+    interpreter = _navigator_interpreter()
+    interpreter._conversation_reservation_path = (
+        lambda candidate: candidate + ".reserve"
+    )
+
+    def replace_stale_with_live_reservation(candidate):
+        os.unlink(candidate)
+        open(candidate, "w", encoding="utf-8").close()
+        return True
+
+    interpreter._clear_stale_reservation = mock.Mock(
+        side_effect=replace_stale_with_live_reservation
+    )
+    prompts = iter([{"name": "chat... (2024)"}, None])
+
+    with mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.get_storage_path",
+        return_value=str(conv_dir),
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.inquirer.prompt",
+        side_effect=lambda _questions: next(prompts),
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.render_past_conversation"
+    ):
+        conversation_navigator(interpreter)
+
+    interpreter._clear_stale_reservation.assert_called_once_with(sentinel)
+    assert interpreter.messages == []
+    assert any(
+        "being written" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
+    interpreter.chat.assert_not_called()
+
+
 def test_conversation_navigator_omits_symlink_entry(tmp_path):
     """A symlinked conversation is not offered as a selectable menu entry."""
     conv_dir = tmp_path / "conversations"

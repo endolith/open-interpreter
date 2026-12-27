@@ -36,10 +36,11 @@ def _conversation_is_reserved(interpreter, path):
     clear_stale = getattr(interpreter, "_clear_stale_reservation", None)
     if callable(clear_stale):
         try:
-            if clear_stale(sentinel):
-                return False
+            clear_stale(sentinel)
         except OSError:
             pass
+    # Another writer can reclaim the sentinel while stale cleanup returns, so
+    # decide from the final existence check rather than cleanup's result.
     return os.path.lexists(sentinel)
 
 
