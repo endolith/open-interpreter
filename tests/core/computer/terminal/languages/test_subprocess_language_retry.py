@@ -366,7 +366,10 @@ def test_write_submission_fails_revocable_launch_without_a_usable_fileno(monkeyp
     assert lang._write_submission("code", SimpleNamespace(is_current=lambda: True)) is False
     assert lang.process.stdin.writes == []
 
-    monkeypatch.delattr(subprocess_language.os, "set_blocking", raising=False)
+    # Missing set_blocking on Windows uses the admitted blocking fallback;
+    # on other platforms a revocable launch still cannot safely buffer.
+    subprocess_language, proxy = _use_os_proxy(monkeypatch, name="posix")
+    monkeypatch.delattr(proxy, "set_blocking")
     lang.process.stdin = _Stdin()
     assert lang._write_submission("code", SimpleNamespace(is_current=lambda: True)) is False
     assert lang.process.stdin.writes == []

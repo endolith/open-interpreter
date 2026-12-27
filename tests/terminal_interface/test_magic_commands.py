@@ -3096,6 +3096,7 @@ def test_export_security_snapshot_records_windows_efs_state(monkeypatch):
         "os",
         SimpleNamespace(name="nt", getxattr=None, listxattr=None),
     )
+    monkeypatch.setattr(magic_commands, "sys", SimpleNamespace(platform="win32"))
     monkeypatch.setattr(
         magic_commands, "_windows_export_dacl_snapshot", lambda _path: ("dacl",)
     )
