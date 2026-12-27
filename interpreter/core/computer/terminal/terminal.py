@@ -175,6 +175,25 @@ class _RunAdmission:
             callback()
             return True
 
+    def run_if_inflight_submission(self, callback):
+        """Run cancellation for a write that has not activated its admission yet.
+
+        A blocking stdin write keeps the launch pending until bytes reach the
+        pipe. Revocation can clear that pending token while the writer still
+        owns its runtime, so cancellation is authorized by runtime ownership
+        rather than by an active token. Reset claims the mapping before
+        terminating the runtime, which makes this check reject a runtime that
+        reset has already taken over.
+        """
+        with self._terminal._run_lock:
+            if (
+                self._terminal._active_languages.get(self._language)
+                is not self._runtime
+            ):
+                return False
+            callback()
+            return True
+
     def _activate_locked(self):
         terminal = self._terminal
         already_active = (

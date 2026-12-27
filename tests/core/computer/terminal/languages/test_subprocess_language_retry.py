@@ -341,6 +341,7 @@ def test_write_submission_fails_revocable_launch_without_a_usable_fileno(monkeyp
     """Only legacy launches use buffered writes when no pinned descriptor exists."""
     from interpreter.core.computer.terminal.languages import subprocess_language
 
+    subprocess_language, proxy = _use_os_proxy(monkeypatch, name="posix")
     lang = _language()
     lang.process = SimpleNamespace(stdin=_Stdin())
     assert lang._write_submission("code", None) is True
@@ -368,7 +369,6 @@ def test_write_submission_fails_revocable_launch_without_a_usable_fileno(monkeyp
 
     # Missing set_blocking on Windows uses the admitted blocking fallback;
     # on other platforms a revocable launch still cannot safely buffer.
-    subprocess_language, proxy = _use_os_proxy(monkeypatch, name="posix")
     monkeypatch.delattr(proxy, "set_blocking")
     lang.process.stdin = _Stdin()
     assert lang._write_submission("code", SimpleNamespace(is_current=lambda: True)) is False
@@ -901,6 +901,7 @@ def test_buffered_submission_never_writes_for_revocable_launch(monkeypatch):
     """Without a pinned descriptor a revocable launch writes no buffered bytes."""
     from interpreter.core.computer.terminal.languages import subprocess_language
 
+    subprocess_language, _proxy = _use_os_proxy(monkeypatch, name="posix")
     lang = _language()
     lang.done.set()
     stdin = _Stdin(fileno_error=ValueError("no fileno"))
@@ -969,9 +970,11 @@ def test_write_submission_interrupt_after_partial_write_discards_process(monkeyp
     lang.start_process.assert_called_once_with()
 
 
-def test_write_submission_rejects_revocable_launch_without_valid_fileno():
+def test_write_submission_rejects_revocable_launch_without_valid_fileno(monkeypatch):
     """Missing or non-integer filenodes fail safely instead of buffering."""
     from interpreter.core.computer.terminal.languages import subprocess_language
+
+    subprocess_language, _proxy = _use_os_proxy(monkeypatch, name="posix")
 
     class Admission:
         def _is_current_locked(self):
@@ -1257,15 +1260,24 @@ def test_windows_python_311_blocking_fallback_rolls_back_hook_failure(monkeypatc
 
 
 def test_windows_python_311_blocking_fallback_revokes_blocked_write(monkeypatch):
-    """Revoking a blocked Windows 3.11 write discards the process and returns."""
+    """Revoking a pending real admission cancels its blocked writer before return."""
     from interpreter.core.computer.terminal.languages import subprocess_language
 
     _module, proxy = _use_os_proxy(monkeypatch, name="nt")
     monkeypatch.delattr(proxy, "set_blocking")
     lang = _language()
+    terminal = Terminal(computer=SimpleNamespace())
+    token = object()
+    predecessor_token = object()
+    terminal._active_languages["shell"] = lang
+    terminal._active_run_tokens["shell"] = predecessor_token
+    terminal._pending_run_tokens["shell"] = {token: lang}
+    terminal._pending_run_conversations[token] = object()
+    terminal._pending_run_order[token] = 1
+    admission = _RunAdmission(terminal, "shell", lang, token)
     started = threading.Event()
     release = threading.Event()
-    state = {"current": True, "discarded": False}
+    writer_stopped = threading.Event()
 
     class BlockingStdin:
         encoding = "utf-8"
@@ -1273,7 +1285,10 @@ def test_windows_python_311_blocking_fallback_revokes_blocked_write(monkeypatch)
 
         def write(self, data):
             started.set()
-            assert release.wait(2)
+            try:
+                assert release.wait(2)
+            finally:
+                writer_stopped.set()
 
         def flush(self):
             pass
@@ -1281,33 +1296,78 @@ def test_windows_python_311_blocking_fallback_revokes_blocked_write(monkeypatch)
         def fileno(self):
             return 7
 
-    class Admission:
-        def _is_current_locked(self):
-            return state["current"]
-
-        def is_current(self):
-            return state["current"]
-
-        def run_if_active(self, callback):
-            state["discarded"] = True
-            callback()
-            return True
-
     lang.process = SimpleNamespace(stdin=BlockingStdin())
 
     def discard():
         release.set()
 
     lang.start_process = mock.Mock(side_effect=discard)
-    revoker = threading.Thread(target=lambda: (started.wait(2), state.update(current=False)))
+    revoker = threading.Thread(
+        target=lambda: (started.wait(2), terminal.invalidate_conversation_runs())
+    )
     revoker.start()
     try:
-        assert lang._write_submission("echo hi", Admission()) is False
-        assert state["discarded"] is True
+        assert lang._write_submission("echo hi", admission) is False
+        assert started.is_set()
+        assert writer_stopped.is_set()
         lang.start_process.assert_called_once_with()
+        assert terminal._active_run_tokens["shell"] is predecessor_token
+        assert not lang._stdin_write_lock.locked()
     finally:
         release.set()
         revoker.join(2)
+
+
+def test_windows_python_311_blocking_fallback_rechecks_admission_before_write(
+    monkeypatch,
+):
+    """A revocation before the worker starts prevents any stdin bytes from being sent."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    _module, proxy = _use_os_proxy(monkeypatch, name="nt")
+    monkeypatch.delattr(proxy, "set_blocking")
+    lang = _language()
+    stdin = _Stdin()
+    lang.process = SimpleNamespace(stdin=stdin)
+    state = {"current": True}
+
+    class Admission:
+        def _is_current_locked(self):
+            return state["current"]
+
+    start_delayed = threading.Event()
+    allow_start = threading.Event()
+    real_thread = threading.Thread
+
+    class DelayedThread(real_thread):
+        def start(self):
+            start_delayed.set()
+            assert allow_start.wait(2)
+            super().start()
+
+    proxy_threading = SimpleNamespace(
+        Thread=DelayedThread, Event=threading.Event, Lock=threading.Lock
+    )
+    monkeypatch.setattr(subprocess_language, "threading", proxy_threading)
+    outcome = []
+
+    def run():
+        outcome.append(lang._write_submission("echo hi", Admission()))
+
+    worker = real_thread(target=run)
+    worker.start()
+    try:
+        assert start_delayed.wait(2)
+        state["current"] = False
+        allow_start.set()
+        worker.join(2)
+    finally:
+        allow_start.set()
+        worker.join(2)
+
+    assert outcome == [False]
+    assert stdin.writes == []
+    assert stdin.flush_count == 0
 
 
 def test_stream_processed_code_reports_unavailable_windows_descriptor_setup(
@@ -1352,6 +1412,8 @@ def test_write_submission_without_admission_and_dup_failure(monkeypatch):
     """Unmanaged writes work directly; failed dup fails a revocable launch."""
     from interpreter.core.computer.terminal.languages import subprocess_language
 
+    subprocess_language, _proxy = _use_os_proxy(monkeypatch, name="posix")
+
     class Admission:
         def _is_current_locked(self):
             return True
@@ -1374,6 +1436,8 @@ def test_write_submission_without_admission_and_dup_failure(monkeypatch):
 def test_write_submission_fails_when_descriptor_mode_setup_fails(monkeypatch):
     """A revocable launch refuses buffered output if nonblocking setup fails."""
     from interpreter.core.computer.terminal.languages import subprocess_language
+
+    subprocess_language, _proxy = _use_os_proxy(monkeypatch, name="posix")
 
     class Admission:
         def _is_current_locked(self):

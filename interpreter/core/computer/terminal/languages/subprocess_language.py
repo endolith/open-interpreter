@@ -228,16 +228,26 @@ class SubprocessLanguage(BaseLanguage):
             return run_if_current(callback)
         return admission.dispatch(callback)
 
-    def _discard_partially_written_submission(self, admission):
+    def _discard_partially_written_submission(
+        self, admission, *, in_flight=False
+    ):
         """Restart the runtime when a partial stdin submission is revoked.
 
         The process already accepted bytes, so cancellation must discard it
         even if conversation replacement cleared the parent's pending token.
         The child's own active-token ownership still authorizes the restart.
+        An in-flight blocking writer has not activated its admission yet, so
+        it uses runtime ownership directly instead of requiring an active token.
         """
         if admission is None:
             self.start_process()
             return True
+        if in_flight:
+            run_if_inflight = getattr(
+                admission, "run_if_inflight_submission", None
+            )
+            if callable(run_if_inflight):
+                return run_if_inflight(self.start_process)
         run_if_active = getattr(admission, "run_if_active", None)
         if run_if_active is not None:
             return run_if_active(self.start_process)
@@ -300,25 +310,23 @@ class SubprocessLanguage(BaseLanguage):
 
         Windows Python 3.11 has no ``os.set_blocking`` for anonymous pipes. A
         helper thread keeps a full pipe from holding the lifecycle lock so a
-        reset can still terminate the runtime and unblock the writer.
+        reset can still terminate the runtime and unblock the writer. The
+        worker checks admission and commits the write under a local handoff,
+        so revocation before that point prevents any bytes from reaching the
+        pipe while revocation after it can still cancel the blocked writer.
         """
         outcome = {}
         finished = threading.Event()
+        state_lock = threading.Lock()
+        cancel_requested = threading.Event()
+        state = {"write_started": False, "discarded": False}
         previous_done = None
         filter_installed = False
 
-        def writer():
-            try:
-                stdin.write(data)
-                outcome["wrote"] = True
-                stdin.flush()
-            except BaseException as exc:
-                outcome["error"] = exc
-            finally:
-                finished.set()
-
-        def begin_write():
+        def prepare_write_locked():
             nonlocal previous_done, filter_installed
+            if cancel_requested.is_set():
+                return False
             if clear_done:
                 previous_done = self.done.is_set()
                 self.done.clear()
@@ -329,9 +337,34 @@ class SubprocessLanguage(BaseLanguage):
             except BaseException:
                 if clear_done and previous_done:
                     self.done.set()
+                previous_done = None
                 raise
+            # Commit the submission while still holding the launch lock. A
+            # cancellation observes write_started under the same handoff lock,
+            # so it either prevents this write or knows to discard the runtime.
+            with state_lock:
+                if cancel_requested.is_set():
+                    return False
+                state["write_started"] = True
+            return True
 
-        def runtime_restart_cleanup():
+        def writer():
+            try:
+                admitted, prepared = self._admitted_locked(
+                    admission, prepare_write_locked
+                )
+                if admitted is False or not prepared:
+                    outcome["revoked"] = True
+                    return
+                stdin.write(data)
+                outcome["wrote"] = True
+                stdin.flush()
+            except BaseException as exc:
+                outcome["error"] = exc
+            finally:
+                finished.set()
+
+        def abort_filter_locked():
             nonlocal filter_installed
             if filter_installed and on_write_aborted is not None:
                 filter_installed = False
@@ -339,20 +372,41 @@ class SubprocessLanguage(BaseLanguage):
                     on_write_aborted()
                 except BaseException:
                     pass
+
+        def discard_inflight_writer():
+            if state["discarded"]:
+                return
+            state["discarded"] = True
             try:
-                self._discard_partially_written_submission(admission)
-            except BaseException:
-                pass
-            if clear_done and previous_done and not outcome.get("wrote"):
-                self.done.set()
-            try:
-                finished.wait(0.5)
+                self._discard_partially_written_submission(
+                    admission, in_flight=True
+                )
             except BaseException:
                 pass
 
-        admitted, _ = self._admitted_locked(admission, begin_write)
-        if admitted is False:
-            return False
+        def wait_for_writer_to_stop():
+            # Never release _stdin_write_lock while the daemon writer is still
+            # blocked: a later write could otherwise interleave or be sent
+            # after the cancelled submission returned.
+            while not finished.is_set():
+                try:
+                    finished.wait(0.05)
+                except BaseException:
+                    continue
+
+        def cancel_and_cleanup():
+            nonlocal filter_installed
+            with state_lock:
+                cancel_requested.set()
+                write_started = state["write_started"]
+            if write_started:
+                discard_inflight_writer()
+            wait_for_writer_to_stop()
+            abort_filter_locked()
+            filter_installed = False
+            if clear_done and previous_done and not outcome.get("wrote"):
+                self.done.set()
+
         writer_thread = threading.Thread(target=writer, daemon=True)
         try:
             writer_thread.start()
@@ -374,20 +428,16 @@ class SubprocessLanguage(BaseLanguage):
                     revoked = True
                     break
         except BaseException:
-            runtime_restart_cleanup()
+            cancel_and_cleanup()
             raise
 
         if revoked:
-            runtime_restart_cleanup()
+            cancel_and_cleanup()
             return False
 
         error = outcome.get("error")
         if error is not None:
-            if filter_installed and on_write_aborted is not None:
-                try:
-                    on_write_aborted()
-                except BaseException:
-                    pass
+            abort_filter_locked()
             if clear_done and previous_done and not outcome.get("wrote"):
                 self.done.set()
             raise error
@@ -400,10 +450,10 @@ class SubprocessLanguage(BaseLanguage):
         try:
             admitted, _ = self._admitted_locked(admission, activate_write)
         except BaseException:
-            runtime_restart_cleanup()
+            cancel_and_cleanup()
             raise
         if admitted is False:
-            runtime_restart_cleanup()
+            cancel_and_cleanup()
             return False
         return True
 
