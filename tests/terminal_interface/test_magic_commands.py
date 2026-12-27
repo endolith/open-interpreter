@@ -1207,9 +1207,12 @@ def test_save_message_aborts_when_acl_changes_after_copy(tmp_path):
         magic_commands,
         "_export_security_snapshot",
         side_effect=lambda _path: next(snapshots),
-    ), mock.patch.object(magic_commands.os, "replace") as replace:
+    ), mock.patch.object(
+        magic_commands, "_preserve_staged_ownership"
+    ) as preserve, mock.patch.object(magic_commands.os, "replace") as replace:
         magic_commands.handle_save_message(interpreter, str(path))
 
+    preserve.assert_not_called()
     assert path.read_text(encoding="utf-8") == "old"
     replace.assert_not_called()
     assert any(
@@ -2716,8 +2719,8 @@ def test_save_message_refuses_replacing_another_owners_acl_free_file(tmp_path):
     assert list(tmp_path.glob(".tmp-*")) == []
 
 
-def test_save_message_prepares_staged_permissions_before_writing(tmp_path):
-    """An export permission check sees the staged temp file before transcript bytes."""
+def test_save_message_writes_private_staged_bytes_before_copying_permissions(tmp_path):
+    """Reader grants are copied only after transcript bytes are written privately."""
     interpreter = OpenInterpreter(conversation_history=False, offline=True)
     interpreter.display_message = mock.Mock()
     interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
@@ -2728,13 +2731,16 @@ def test_save_message_prepares_staged_permissions_before_writing(tmp_path):
 
     def observe(existing_stat, temp_path, *args, **kwargs):
         observed.append(open(temp_path, "rb").read())
+        if os.name != "nt":
+            assert stat.S_IMODE(os.stat(temp_path).st_mode) & 0o077 == 0
         return original(existing_stat, temp_path, *args, **kwargs)
 
     with mock.patch.object(
         magic_commands, "_preserve_staged_ownership", side_effect=observe
     ):
         magic_commands.handle_save_message(interpreter, str(path))
-    assert observed == [b""]
+    assert len(observed) == 1
+    assert json.loads(observed[0]) == interpreter.messages
     assert json.loads(path.read_text(encoding="utf-8")) == interpreter.messages
 
 

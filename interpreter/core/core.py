@@ -23,6 +23,7 @@ from datetime import datetime
 import psutil
 
 from ..terminal_interface.magic_commands import (
+    _clear_macos_staged_acl,
     _conversation_rename_state,
     _copy_export_acl,
     _copy_macos_export_acl,
@@ -103,19 +104,16 @@ def _preserve_conversation_permissions(
 
     ``os.replace`` publishes a fresh inode, so copying mode bits alone drops
     named POSIX ACLs and native macOS or Windows ACLs. Reuse the export rules
-    (including ownership checks and clearing inherited temp ACLs) before the
-    mode copy, because an ACL mask can represent group permissions that a
-    later chmod would overwrite. ACL failures propagate before replacement;
-    mode-only chmod failures remain tolerated on filesystems without POSIX
-    permission bits.
+    (including ownership checks) before the mode copy, because an ACL mask can
+    represent group permissions that a later chmod would overwrite. ACL
+    failures propagate before replacement; mode-only chmod failures remain
+    tolerated on filesystems without POSIX permission bits.
     """
     replacement_stat = _preserve_staged_ownership(
         existing_stat, temp_path, existing_path
     )
     if _export_acl_names(existing_path):
         _copy_export_acl(existing_path, temp_path)
-    else:
-        _remove_export_acl(temp_path)
     _copy_macos_export_acl(existing_path, temp_path)
     try:
         os.chmod(
@@ -879,23 +877,19 @@ class OpenInterpreter:
         self, export_path, previous_identity, new_identity
     ):
         """Record an export over the active conversation under the same lock."""
-        active_path = self._active_conversation_path()
-        if active_path is None:
-            return
         with self._conversation_lock:
             active_path = self._active_conversation_path()
             if (
-                active_path is None
-                or self._conversation_file_identity != previous_identity
+                active_path is not None
+                and self._conversation_file_identity == previous_identity
+                and self._conversation_file_identity_at(active_path)
+                == new_identity
             ):
-                return
-            if self._conversation_file_identity_at(active_path) != new_identity:
-                # An export through another spelling can replace the same
-                # directory entry (including case-sensitive Windows dirs).
-                # The active path must resolve to the staged inode; a hard link
-                # to the old inode must not be mistaken for the replaced entry.
-                return
-            self._conversation_file_identity = new_identity
+                self._conversation_file_identity = new_identity
+            # A reset can clear the live filename while an export is still
+            # pending. Queued no-baseline saves must still recognize the inode
+            # this interpreter publishes, or replay would overwrite a later
+            # foreign replacement without an identity check.
             self._update_deferred_export_identity(
                 active_path, export_path, new_identity
             )
@@ -911,10 +905,9 @@ class OpenInterpreter:
         pending = getattr(self, "_deferred_conversation_saves", None)
         if not pending:
             return
-        keys = {
-            self._deferred_conversation_save_key(active_path),
-            self._deferred_conversation_save_key(export_path),
-        }
+        keys = {self._deferred_conversation_save_key(export_path)}
+        if active_path is not None:
+            keys.add(self._deferred_conversation_save_key(active_path))
 
         def adopt(value):
             return new_identity if value is None else value
@@ -1931,16 +1924,11 @@ class OpenInterpreter:
             try:
                 try:
                     file_stat = os.fstat(fd)
-                    if existing_stat is not None:
-                        _preserve_conversation_permissions(
-                            final_path,
-                            tmp_path,
-                            existing_stat,
-                            file_stat,
-                        )
-                    else:
-                        _remove_export_acl(tmp_path)
-                        _copy_macos_export_acl(final_path, tmp_path)
+                    # Keep staged bytes private while serializing; reader
+                    # grants are copied only after the destination policy is
+                    # revalidated so a refused replacement cannot expose them.
+                    _remove_export_acl(tmp_path)
+                    _clear_macos_staged_acl(tmp_path)
                 except BaseException:
                     os.close(fd)
                     raise
@@ -1957,6 +1945,13 @@ class OpenInterpreter:
                     raise OSError(
                         "Conversation file permissions changed during save; "
                         "not overwriting it."
+                    )
+                if existing_stat is not None:
+                    _preserve_conversation_permissions(
+                        final_path,
+                        tmp_path,
+                        existing_stat,
+                        file_stat,
                     )
                 try:
                     os.replace(tmp_path, final_path)
@@ -2988,9 +2983,7 @@ class OpenInterpreter:
                                                 # Match the plain open(..., "w")
                                                 # contract: replacing a directory
                                                 # entry must not bypass write access
-                                                # to the existing conversation file,
-                                                # and preserve its mode on the new
-                                                # inode before writing any bytes.
+                                                # to the existing conversation file.
                                                 permission_fd = os.open(
                                                     final_path, os.O_WRONLY
                                                 )
@@ -3009,17 +3002,11 @@ class OpenInterpreter:
                                                         final_path
                                                     )
                                                 )
-                                                _preserve_conversation_permissions(
-                                                    final_path,
-                                                    tmp_path,
-                                                    existing_stat,
-                                                    file_stat,
-                                                )
-                                            else:
-                                                _remove_export_acl(tmp_path)
-                                                _copy_macos_export_acl(
-                                                    final_path, tmp_path
-                                                )
+                                            # Keep the staged transcript private
+                                            # until the destination policy is
+                                            # revalidated before publication.
+                                            _remove_export_acl(tmp_path)
+                                            _clear_macos_staged_acl(tmp_path)
                                         except BaseException:
                                             os.close(fd)
                                             raise
@@ -3043,6 +3030,13 @@ class OpenInterpreter:
                                             raise OSError(
                                                 "Conversation file permissions changed "
                                                 "during save; not overwriting it."
+                                            )
+                                        if existing_stat is not None:
+                                            _preserve_conversation_permissions(
+                                                final_path,
+                                                tmp_path,
+                                                existing_stat,
+                                                file_stat,
                                             )
                                         try:
                                             os.replace(tmp_path, final_path)

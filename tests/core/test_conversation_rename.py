@@ -4095,10 +4095,13 @@ def test_streaming_save_aborts_when_acl_policy_changes_during_save(tmp_path):
     with mock.patch(
         "interpreter.core.core._export_security_snapshot",
         side_effect=lambda _path: next(snapshots),
-    ), mock.patch("interpreter.core.core.respond", fake_respond):
+    ), mock.patch(
+        "interpreter.core.core._preserve_conversation_permissions"
+    ) as preserve, mock.patch("interpreter.core.core.respond", fake_respond):
         with pytest.raises(OSError, match="permissions changed during save"):
             list(oi._streaming_chat(message="hi", display=False))
 
+    preserve.assert_not_called()
     assert json.loads(path.read_text(encoding="utf-8")) == old_messages
     assert list(tmp_path.glob("*.tmp")) == []
     assert list(tmp_path.glob("*.reserve")) == []
@@ -5342,6 +5345,65 @@ def test_deferred_save_tracks_local_export_identity_for_absent_path(tmp_path):
         oi._release_conversation_reservation(reservation)
 
 
+def test_deferred_save_tracks_local_export_identity_after_reset_clears_active_path(
+    tmp_path,
+):
+    """A queued absent-path snapshot adopts its local export inode even after reset."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    notices = []
+    oi.display_message = notices.append
+    name = "chat__January_01_2025_12-00-00.json"
+    path = tmp_path / name
+    oi.conversation_filename = name
+    oi._conversation_file_identity = None
+    reservation = oi._reserve_export_path(str(path))
+    assert reservation is not None
+    try:
+        key = oi._deferred_conversation_save_key(str(path))
+        oi._queue_deferred_conversation_save(
+            str(path),
+            name,
+            [{"role": "user", "type": "message", "content": "turn"}],
+            completed=True,
+            lifecycle=oi._conversation_lifecycle,
+        )
+        assert oi._deferred_conversation_saves[key][6] is None
+
+        # A reset clears the live filename and identity while the export is
+        # still publishing; queued snapshots must still adopt that export.
+        oi.conversation_filename = None
+        oi._conversation_file_identity = None
+        assert oi._active_conversation_path() is None
+
+        staged = tmp_path / ".staged-local-export.tmp"
+        staged.write_text(
+            json.dumps(
+                [{"role": "assistant", "type": "message", "content": "local export"}]
+            ),
+            encoding="utf-8",
+        )
+        staged_stat = staged.stat()
+        local_identity = (staged_stat.st_dev, staged_stat.st_ino)
+        os.replace(staged, path)
+        oi._adopt_exported_conversation_identity(str(path), None, local_identity)
+        assert oi._deferred_conversation_saves[key][6] == local_identity
+
+        oi._release_conversation_reservation(reservation)
+        foreign = [{"role": "assistant", "type": "message", "content": "foreign"}]
+        staged_foreign = tmp_path / ".staged-foreign-export.tmp"
+        staged_foreign.write_text(json.dumps(foreign), encoding="utf-8")
+        os.replace(staged_foreign, path)
+
+        oi._flush_deferred_conversation_save(key)
+
+        assert key not in oi._deferred_conversation_saves
+        assert json.loads(path.read_text(encoding="utf-8")) == foreign
+        assert any("changed on disk" in notice for notice in notices)
+    finally:
+        oi._release_conversation_reservation(reservation)
+
+
 def test_deferred_autosave_reports_incomplete_when_export_replaces_file(tmp_path):
     """A published export makes the paused turn report an incomplete deferred save."""
     oi = OpenInterpreter(conversation_history=True, offline=True)
@@ -6291,9 +6353,12 @@ def test_deferred_replay_keeps_snapshot_when_acl_policy_changes(tmp_path):
     with mock.patch(
         "interpreter.core.core._export_security_snapshot",
         side_effect=lambda _path: next(snapshots),
-    ):
+    ), mock.patch(
+        "interpreter.core.core._preserve_conversation_permissions"
+    ) as preserve:
         oi._flush_deferred_conversation_save(key)
 
+    preserve.assert_not_called()
     assert key in oi._deferred_conversation_saves
     assert json.loads(path.read_text(encoding="utf-8")) == old_messages
     assert any(
@@ -6466,10 +6531,10 @@ def test_deferred_flush_guard_serializes_with_conversation_lock(tmp_path):
     assert calls == [key, key]
 
 
-def test_autosave_applies_permissions_before_writing_staged_bytes(
+def test_autosave_writes_private_staged_bytes_before_copying_permissions(
     interpreter_with_conversation_file,
 ):
-    """Existing transcript policy is applied to the empty temp file before JSON."""
+    """Existing transcript grants are applied only after the JSON is staged privately."""
     from interpreter.core import core as core_module
 
     oi = interpreter_with_conversation_file
@@ -6479,6 +6544,8 @@ def test_autosave_applies_permissions_before_writing_staged_bytes(
 
     def observe(existing, temp, existing_stat, replacement_stat):
         observed.append(Path(temp).read_bytes())
+        if os.name != "nt":
+            assert stat.S_IMODE(os.stat(temp).st_mode) & 0o077 == 0
         return original(existing, temp, existing_stat, replacement_stat)
 
     oi._respond_and_store = lambda: iter(
@@ -6488,15 +6555,16 @@ def test_autosave_applies_permissions_before_writing_staged_bytes(
         core_module, "_preserve_conversation_permissions", side_effect=observe
     ):
         list(oi._streaming_chat(message="hello", display=False))
-    assert observed == [b""]
+    assert len(observed) == 1
     saved = json.loads(path.read_text(encoding="utf-8"))
     assert any(message.get("content") == "hello" for message in saved)
+    assert json.loads(observed[0]) == saved
 
 
-def test_deferred_replay_applies_permissions_before_writing_staged_bytes(
+def test_deferred_replay_writes_private_staged_bytes_before_copying_permissions(
     interpreter_with_conversation_file,
 ):
-    """Deferred replay also prepares the empty temp inode before transcript bytes."""
+    """Deferred replay serializes privately before applying existing permissions."""
     from interpreter.core import core as core_module
 
     oi = interpreter_with_conversation_file
@@ -6507,6 +6575,8 @@ def test_deferred_replay_applies_permissions_before_writing_staged_bytes(
 
     def observe(existing, temp, existing_stat, replacement_stat):
         observed.append(Path(temp).read_bytes())
+        if os.name != "nt":
+            assert stat.S_IMODE(os.stat(temp).st_mode) & 0o077 == 0
         return original(existing, temp, existing_stat, replacement_stat)
 
     key = oi._deferred_conversation_save_key(str(path))
@@ -6521,7 +6591,7 @@ def test_deferred_replay_applies_permissions_before_writing_staged_bytes(
         core_module, "_preserve_conversation_permissions", side_effect=observe
     ):
         oi._flush_deferred_conversation_save(key)
-    assert observed == [b""]
+    assert observed and json.loads(observed[0]) == messages
     assert json.loads(path.read_text(encoding="utf-8")) == messages
 
 

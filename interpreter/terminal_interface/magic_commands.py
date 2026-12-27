@@ -160,10 +160,10 @@ def _copy_export_acl(existing_path, temp_path):
             raise
 
 
-def _copy_macos_export_acl(existing_path, temp_path):
-    """Transfer a macOS native extended ACL onto the staged export file."""
+def _macos_acl_api():
+    """Load the native macOS ACL entry points used by export staging."""
     if sys.platform != "darwin":
-        return
+        return None
     import ctypes
 
     libc = ctypes.CDLL(None, use_errno=True)
@@ -176,64 +176,95 @@ def _copy_macos_export_acl(existing_path, temp_path):
     acl_free = libc.acl_free
     acl_free.argtypes = [ctypes.c_void_p]
     acl_free.restype = ctypes.c_int
-    ACL_TYPE_EXTENDED = 0x00000100
-    ctypes.set_errno(0)
-    acl = acl_get_file(os.fsencode(existing_path), ACL_TYPE_EXTENDED)
-    if not acl:
-        error = ctypes.get_errno()
-        if error in (0, errno.ENOENT, errno.ENODATA, errno.ENOTSUP, errno.EINVAL):
-            delete_acl = getattr(
-                libc,
-                "acl_delete_file_np",
-                getattr(libc, "acl_delete_file", None),
-            )
-            if delete_acl is not None:
-                delete_acl.argtypes = [ctypes.c_char_p, ctypes.c_uint]
-                delete_acl.restype = ctypes.c_int
-                ctypes.set_errno(0)
-                if delete_acl(os.fsencode(temp_path), ACL_TYPE_EXTENDED) != 0:
-                    remove_error = ctypes.get_errno()
-                    if remove_error not in (
-                        0,
-                        errno.ENOENT,
-                        errno.ENODATA,
-                        errno.ENOTSUP,
-                        errno.EINVAL,
-                    ):
-                        # Ignored codes mean there is no removable native ACL.
-                        # Any real failure aborts before publication/rename, so
-                        # the staged inode cannot expose an inherited grant.
-                        raise OSError(
-                            remove_error,
-                            "Cannot clear inherited macOS export ACL",
-                            temp_path,
-                        )
-            # Ignored delete errors (or a missing delete primitive) are not
-            # proof that staging is ACL-free: confirm by reading it back.
-            ctypes.set_errno(0)
-            staged_acl = acl_get_file(
-                os.fsencode(temp_path), ACL_TYPE_EXTENDED
-            )
-            if staged_acl:
-                acl_free(staged_acl)
-                raise OSError(
-                    errno.EPERM,
-                    "Inherited macOS export ACL remains on staged file",
-                    temp_path,
-                )
-            staged_error = ctypes.get_errno()
-            if staged_error not in (
+    return ctypes, libc, acl_get_file, acl_set_file, acl_free, 0x00000100
+
+
+def _clear_macos_staged_acl_loaded(
+    ctypes, libc, acl_get_file, acl_free, acl_type, temp_path
+):
+    """Remove and verify an inherited macOS extended ACL on a staged inode."""
+    delete_acl = getattr(
+        libc,
+        "acl_delete_file_np",
+        getattr(libc, "acl_delete_file", None),
+    )
+    if delete_acl is not None:
+        delete_acl.argtypes = [ctypes.c_char_p, ctypes.c_uint]
+        delete_acl.restype = ctypes.c_int
+        ctypes.set_errno(0)
+        if delete_acl(os.fsencode(temp_path), acl_type) != 0:
+            remove_error = ctypes.get_errno()
+            if remove_error not in (
                 0,
                 errno.ENOENT,
                 errno.ENODATA,
                 errno.ENOTSUP,
                 errno.EINVAL,
             ):
+                # Ignored codes mean there is no removable native ACL. Any real
+                # failure aborts before publication, so the staged inode cannot
+                # expose an inherited grant.
                 raise OSError(
-                    staged_error,
-                    "Cannot verify inherited macOS export ACL removal",
+                    remove_error,
+                    "Cannot clear inherited macOS export ACL",
                     temp_path,
                 )
+    # Ignored delete errors (or a missing delete primitive) are not proof that
+    # staging is ACL-free: confirm by reading it back.
+    ctypes.set_errno(0)
+    staged_acl = acl_get_file(os.fsencode(temp_path), acl_type)
+    if staged_acl:
+        acl_free(staged_acl)
+        raise OSError(
+            errno.EPERM,
+            "Inherited macOS export ACL remains on staged file",
+            temp_path,
+        )
+    staged_error = ctypes.get_errno()
+    if staged_error not in (
+        0,
+        errno.ENOENT,
+        errno.ENODATA,
+        errno.ENOTSUP,
+        errno.EINVAL,
+    ):
+        raise OSError(
+            staged_error,
+            "Cannot verify inherited macOS export ACL removal",
+            temp_path,
+        )
+
+
+def _clear_macos_staged_acl(temp_path):
+    """Clear inherited native ACLs before serializing private staged bytes."""
+    api = _macos_acl_api()
+    if api is None:
+        return
+    ctypes, libc, acl_get_file, _acl_set_file, acl_free, acl_type = api
+    _clear_macos_staged_acl_loaded(
+        ctypes, libc, acl_get_file, acl_free, acl_type, temp_path
+    )
+
+
+def _copy_macos_export_acl(existing_path, temp_path):
+    """Transfer a macOS native extended ACL onto the staged export file."""
+    api = _macos_acl_api()
+    if api is None:
+        return
+    ctypes, libc, acl_get_file, acl_set_file, acl_free, ACL_TYPE_EXTENDED = api
+    ctypes.set_errno(0)
+    acl = acl_get_file(os.fsencode(existing_path), ACL_TYPE_EXTENDED)
+    if not acl:
+        error = ctypes.get_errno()
+        if error in (0, errno.ENOENT, errno.ENODATA, errno.ENOTSUP, errno.EINVAL):
+            _clear_macos_staged_acl_loaded(
+                ctypes,
+                libc,
+                acl_get_file,
+                acl_free,
+                ACL_TYPE_EXTENDED,
+                temp_path,
+            )
             return
         raise OSError(error, "Cannot read macOS export ACL", existing_path)
     try:
@@ -848,36 +879,22 @@ def handle_save_message(self, json_path):
                             "> Export target is read-only; not overwriting it."
                         )
                         return
-                    # Protect the staged bytes before writing any transcript,
-                    # and copy ACLs before mode so an ACL mask is not mistaken
-                    # for the owning group's mode grant on non-Windows hosts.
-                    try:
+                # Keep the staged file private while writing transcript bytes.
+                # Reader grants are copied only after publication policy
+                # passes, so a refused replacement cannot expose them.
+                try:
+                    if existing_stat is not None:
                         existing_security_snapshot = _export_security_snapshot(
                             export_path
                         )
-                        temp_stat = _preserve_staged_ownership(
-                            existing_stat, temp_path, export_path
-                        )
-                        existing_acl_names = _export_acl_names(export_path)
-                        if not existing_acl_names:
-                            _remove_export_acl(temp_path)
-                        else:
-                            _copy_export_acl(export_path, temp_path)
-                        _copy_macos_export_acl(export_path, temp_path)
-                        os.chmod(
-                            temp_path,
-                            replacement_file_mode(existing_stat, temp_stat),
-                        )
-                        _copy_windows_export_dacl(export_path, temp_path)
-                    except OSError as exc:
-                        self.display_message(
-                            "> Export target permissions or ACL could not be "
-                            f"preserved; not overwriting it: {exc}"
-                        )
-                        return
-                else:
                     _remove_export_acl(temp_path)
-                    _copy_macos_export_acl(export_path, temp_path)
+                    _clear_macos_staged_acl(temp_path)
+                except OSError as exc:
+                    self.display_message(
+                        "> Export target permissions or ACL could not be "
+                        f"preserved; not overwriting it: {exc}"
+                    )
+                    return
                 with os.fdopen(fd_owned, "w", encoding="utf-8") as f:
                     fd_owned = None
                     json.dump(self.messages, f, indent=2)
@@ -939,6 +956,31 @@ def handle_save_message(self, json_path):
                     ):
                         self.display_message(
                             "> Export target permissions changed during export; not overwriting it."
+                        )
+                        return
+                if existing_stat is not None:
+                    try:
+                        # Copy grants only after the destination policy has
+                        # passed; the staged bytes stayed private beforehand.
+                        temp_stat = _preserve_staged_ownership(
+                            existing_stat, temp_path, export_path
+                        )
+                        existing_acl_names = _export_acl_names(export_path)
+                        if existing_acl_names:
+                            _copy_export_acl(export_path, temp_path)
+                        # The temp inode was cleared before serialization;
+                        # there is no ACL to remove again when the target has
+                        # none either.
+                        _copy_macos_export_acl(export_path, temp_path)
+                        os.chmod(
+                            temp_path,
+                            replacement_file_mode(existing_stat, temp_stat),
+                        )
+                        _copy_windows_export_dacl(export_path, temp_path)
+                    except OSError as exc:
+                        self.display_message(
+                            "> Export target permissions or ACL could not be "
+                            f"preserved; not overwriting it: {exc}"
                         )
                         return
                 try:
