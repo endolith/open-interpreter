@@ -5350,9 +5350,10 @@ def test_deferred_partial_overwrite_keeps_completed_checkpoint_after_reset(tmp_p
         {"role": "user", "type": "message", "content": "next question"},
         {"role": "assistant", "type": "message", "content": "partial reply"},
     ]
-    path.write_text(json.dumps(completed_messages), encoding="utf-8")
+    older_messages = [{"role": "user", "type": "message", "content": "before"}]
+    path.write_text(json.dumps(older_messages), encoding="utf-8")
     oi.conversation_filename = name
-    oi.messages = list(completed_messages)
+    oi.messages = list(older_messages)
     oi._conversation_file_identity = oi._conversation_file_identity_at(str(path))
     lifecycle = oi._conversation_lifecycle
     key = oi._deferred_conversation_save_key(str(path))
