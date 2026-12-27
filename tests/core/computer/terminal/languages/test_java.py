@@ -6,6 +6,8 @@ from unittest import mock
 from interpreter.core.computer.terminal.languages.java import (
     Java,
     _effective_launcher_classpath,
+    _java_launch_environment,
+    _split_java_options,
     preprocess_java,
 )
 
@@ -492,6 +494,90 @@ def test_java_argument_files_decode_quoted_escapes_only(tmp_path, monkeypatch):
     monkeypatch.delenv("CLASSPATH", raising=False)
     monkeypatch.setenv("JDK_JAVA_OPTIONS", _argfile_option(argfile))
     assert _effective_launcher_classpath() == r"C:\Program Files\Lib"
+
+
+def test_java_launch_environment_prepends_staging_to_java_options_classpath(
+    monkeypatch,
+):
+    """A _JAVA_OPTIONS classpath keeps the staged directory and existing override."""
+    monkeypatch.setenv(
+        "_JAVA_OPTIONS",
+        '-Djava.class.path="old folder/a.jar" -Djava.class.path=override.jar '
+        "-Dfoo=bar",
+    )
+    staging = "/tmp/stage with spaces"
+
+    environment = _java_launch_environment(staging)
+
+    assert environment is not None
+    tokens = _split_java_options(environment["_JAVA_OPTIONS"])
+    assert "-Dfoo=bar" in tokens
+    classpath_properties = [
+        token for token in tokens if token.startswith("-Djava.class.path=")
+    ]
+    assert classpath_properties[-1] == (
+        "-Djava.class.path="
+        f"{staging}{os.pathsep}override.jar"
+    )
+
+
+def test_java_launch_environment_ignores_missing_or_partial_java_options(monkeypatch):
+    """No _JAVA_OPTIONS or no classpath property leaves the launch environment alone."""
+    monkeypatch.delenv("_JAVA_OPTIONS", raising=False)
+    assert _java_launch_environment("/tmp/stage") is None
+
+    monkeypatch.setenv("_JAVA_OPTIONS", "-Dfoo=bar")
+    assert _java_launch_environment("/tmp/stage") is None
+
+
+def test_java_run_passes_java_options_classpath_to_jvm_only(tmp_path, monkeypatch):
+    """The compiled JVM launch receives a rewritten classpath; javac does not."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("_JAVA_OPTIONS", "-Djava.class.path=.")
+    monkeypatch.delenv("JDK_JAVA_OPTIONS", raising=False)
+    monkeypatch.delenv("CLASSPATH", raising=False)
+    java = Java()
+    seen = []
+
+    def popen_side_effect(cmd, **kwargs):
+        seen.append((cmd, kwargs.get("env")))
+        if cmd[0] == "javac":
+            with open(os.path.join(cmd[2], "Hello.class"), "wb") as file:
+                file.write(b"fake")
+            compile_proc = mock.Mock()
+            compile_proc.communicate.return_value = ("", "")
+            compile_proc.returncode = 0
+            return compile_proc
+        run_proc = mock.Mock()
+        run_proc.stdout = mock.Mock()
+        run_proc.stderr = mock.Mock()
+        run_proc.wait.return_value = None
+        return run_proc
+
+    with mock.patch(
+        "interpreter.core.computer.terminal.languages.java.subprocess.Popen",
+        side_effect=popen_side_effect,
+    ), mock.patch(
+        "interpreter.core.computer.terminal.languages.java.threading.Thread"
+    ) as thread_cls:
+        thread_cls.return_value.start = mock.Mock()
+        thread_cls.return_value.join = mock.Mock()
+        list(java.run(_VALID_CLASS))
+
+    compile_cmd, compile_env = seen[0]
+    run_cmd, run_env = seen[1]
+    assert compile_cmd[0] == "javac"
+    assert compile_env is None
+    assert run_cmd[0] == "java"
+    assert run_env is not None
+    staging = run_cmd[2].split(os.pathsep)[0]
+    tokens = _split_java_options(run_env["_JAVA_OPTIONS"])
+    classpath_properties = [
+        token for token in tokens if token.startswith("-Djava.class.path=")
+    ]
+    assert classpath_properties[-1] == (
+        f"-Djava.class.path={staging}{os.pathsep}."
+    )
 
 
 def test_java_argument_files_fold_quoted_line_continuations():

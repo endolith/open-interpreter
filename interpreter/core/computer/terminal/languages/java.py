@@ -165,6 +165,52 @@ def _expand_java_argument_files(tokens, *, depth=0, seen=None):
     return expanded
 
 
+def _quote_java_env_value(value):
+    """Quote a value so Java's environment option parser keeps it one token."""
+    if not value or not any(char.isspace() or char in "'\"" for char in value):
+        return value
+    if '"' not in value:
+        return f'"{value}"'
+    if "'" not in value:
+        return f"'{value}'"
+    # Environment option parsing joins adjacent quoted pieces. Represent a
+    # literal double quote with single quotes and quote the other pieces with
+    # double quotes, which also preserves backslashes verbatim.
+    pieces = []
+    for index, part in enumerate(value.split('"')):
+        if index:
+            pieces.append("'\"'")
+        if part:
+            pieces.append(f'"{part}"')
+    return "".join(pieces)
+
+
+def _java_launch_environment(staging_directory):
+    """Return a launch environment preserving a _JAVA_OPTIONS classpath override."""
+    options = os.environ.get("_JAVA_OPTIONS")
+    if not options:
+        return None
+    tokens = _expand_java_argument_files(_split_java_options(options))
+    override = None
+    for token in tokens:
+        if token == "-Djava.class.path":
+            override = ""
+        elif token.startswith("-Djava.class.path="):
+            override = token.split("=", 1)[1]
+    if override is None:
+        return None
+    classpath = (
+        os.pathsep.join([staging_directory, override])
+        if override
+        else staging_directory
+    )
+    environment = os.environ.copy()
+    environment["_JAVA_OPTIONS"] = (
+        f"{options} -Djava.class.path={_quote_java_env_value(classpath)}"
+    )
+    return environment
+
+
 def _effective_launcher_classpath():
     """Return the classpath the Java launcher would use before our -cp flag."""
     options = os.environ.get("JDK_JAVA_OPTIONS")
@@ -220,13 +266,14 @@ class Java(SubprocessLanguage):
     def _run(self, code, admission):
         workdir = None
 
-        def start_process(cmd, *, activate=False):
+        def start_process(cmd, *, activate=False, env=None):
             if admission is None:
                 return subprocess.Popen(
                     cmd,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
-                    text=True
+                    text=True,
+                    env=env,
                 )
             started = {}
 
@@ -235,7 +282,8 @@ class Java(SubprocessLanguage):
                     cmd,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
-                    text=True
+                    text=True,
+                    env=env,
                 )
 
             admitted = (
@@ -301,7 +349,9 @@ class Java(SubprocessLanguage):
                 [workdir.name, _effective_launcher_classpath()]
             )
             run_process = start_process(
-                ["java", "-cp", classpath, class_name], activate=True
+                ["java", "-cp", classpath, class_name],
+                activate=True,
+                env=_java_launch_environment(workdir.name),
             )
             if run_process is None:
                 return
