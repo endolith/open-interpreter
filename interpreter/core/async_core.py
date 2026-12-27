@@ -387,6 +387,12 @@ class AsyncInterpreter(OpenInterpreter):
                 if self.messages and self.messages[-1].get("type") == "command":
                     command = self.messages[-1]["content"]
                     self.messages.pop()
+                elif conversation_output_queue is None:
+                    # Install the turn's queue before a consumer can create a
+                    # different one. The final identity check then rejects only
+                    # an actual reset/load rotation, not a normal first output.
+                    conversation_output_queue = janus.Queue()
+                    self.output_queue = conversation_output_queue
 
             if command is not None:
                 if command == "stop":

@@ -3019,6 +3019,38 @@ class TestAsyncInputCommandGaps(TestCase):
             ],
         )
 
+    def test_end_chunk_installs_missing_queue_before_output_consumer(self):
+        """An output consumer creating the queue after capture still gets the turn."""
+        import asyncio
+
+        interpreter = AsyncInterpreter()
+        interpreter.messages = [
+            {"role": "user", "type": "message", "content": "turn"}
+        ]
+        interpreter.respond_thread = None
+        interpreter.output_queue = None
+        created = []
+
+        def clear_stop_event():
+            if interpreter.output_queue is None:
+                queue = janus.Queue()
+                interpreter.output_queue = queue
+                created.append(queue)
+
+        interpreter.stop_event.clear = clear_stop_event
+        with mock.patch(
+            "interpreter.core.async_core.threading.Thread"
+        ) as thread_cls:
+            asyncio.run(
+                interpreter.input({"role": "user", "type": "message", "end": True})
+            )
+
+        queue = interpreter.output_queue
+        assert queue is not None
+        assert created == []
+        assert thread_cls.call_args.kwargs["args"][2] is queue
+        thread_cls.return_value.start.assert_called_once_with()
+
     def test_end_chunk_starts_a_respond_thread_with_run_code_none(self):
         """An end chunk spawns respond with run_code untouched plus captured state.
 
