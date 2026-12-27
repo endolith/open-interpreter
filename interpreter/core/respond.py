@@ -352,6 +352,42 @@ def respond(
                 return False
             return True
 
+    def consume_computer_stream(stream, transcript, pending=None):
+        """Consume a prepared sync request outside the terminal lock.
+
+        Match the blocking ``Terminal.run(stream=False)`` coalescing contract
+        while checking ownership between chunks, so reset can revoke the response
+        without waiting for a long synchronous sync request to finish.
+        """
+        output_messages = []
+        completed = False
+        try:
+            for chunk in stream:
+                if not launch_is_current(transcript, pending):
+                    return None
+                if chunk.get("format") == "active_line":
+                    continue
+                if (
+                    output_messages
+                    and output_messages[-1].get("type") == chunk["type"]
+                    and output_messages[-1].get("format") == chunk["format"]
+                ):
+                    output_messages[-1]["content"] += chunk["content"]
+                else:
+                    output_messages.append(chunk)
+            completed = True
+        finally:
+            if not completed:
+                close_stream = getattr(stream, "close", None)
+                if callable(close_stream):
+                    try:
+                        close_stream()
+                    except Exception:
+                        pass
+        if not launch_is_current(transcript, pending):
+            return None
+        return output_messages
+
     def discard_incomplete_response(
         previous_last_message=None,
         transcript=None,
@@ -912,9 +948,9 @@ def respond(
                 try:
                     if interpreter.sync_computer and language == "python":
                         # Keep reset from revoking ownership between the check
-                        # and the launch of the blocking sync request. Reset
-                        # takes this same terminal lock before clearing the
-                        # conversation owner.
+                        # and preparation of the sync request. Consume the
+                        # streamed sync outside the terminal lock so reset does
+                        # not wait behind synchronous kernel execution.
                         with terminal_lock or contextlib.nullcontext():
                             if not launch_is_current(active_messages, code_message):
                                 return
@@ -927,8 +963,15 @@ def respond(
                             if not launch_is_current(active_messages, code_message):
                                 return
                             sync_code = f"""import json\ncomputer.load_dict(json.loads('''{computer_json}'''))"""
-                            run_computer("python", sync_code)
-                        if not launch_is_current(active_messages, code_message):
+                            sync_stream = run_computer(
+                                "python", sync_code, stream=True
+                            )
+                        if (
+                            consume_computer_stream(
+                                sync_stream, active_messages, code_message
+                            )
+                            is None
+                        ):
                             return
                 except Exception as e:
                     if interpreter.debug:
@@ -962,15 +1005,15 @@ def respond(
                 # sync up your computer with the interpreter's computer
                 try:
                     if interpreter.sync_computer and language == "python":
-                        # Hold the terminal launch lock across the blocking
-                        # request, then the conversation lock across the final
-                        # ownership check and load_dict(). Reset takes those
-                        # locks in the same order, so it cannot clear ownership
-                        # between the check and applying the snapshot.
+                        # Prepare the sync request under the terminal launch
+                        # lock, then consume it unlocked. Only the final
+                        # ownership check and snapshot application reacquire
+                        # both locks, in reset's terminal-then-conversation
+                        # order, so reset never waits for kernel execution.
                         with terminal_lock or contextlib.nullcontext():
                             if not launch_is_current(active_messages):
                                 return
-                            result = run_computer(
+                            sync_stream = run_computer(
                                 "python",
                                 """
                                 import json
@@ -981,8 +1024,13 @@ def respond(
                                     computer_dict.pop("system_message")
                                 print(json.dumps(computer_dict))
                                 """,
+                                stream=True,
                             )
-                            result = result[-1]["content"]
+                        result = consume_computer_stream(sync_stream, active_messages)
+                        if result is None:
+                            return
+                        result = result[-1]["content"]
+                        with terminal_lock or contextlib.nullcontext():
                             with conversation_lock or contextlib.nullcontext():
                                 if (
                                     not still_current()

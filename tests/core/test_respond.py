@@ -885,8 +885,9 @@ def test_respond_stops_after_computer_iterator_ends_when_ownership_lost():
     calls = []
 
     def run(lang, code_to_run, **run_kwargs):
-        calls.append(bool(run_kwargs.get("stream")))
-        if run_kwargs.get("stream"):
+        kind = "sync" if "computer.load_dict" in code_to_run else "user"
+        calls.append((kind, bool(run_kwargs.get("stream"))))
+        if kind == "user":
             interpreter._conversation_owner = owner_b
         return iter(())
 
@@ -894,7 +895,7 @@ def test_respond_stops_after_computer_iterator_ends_when_ownership_lost():
     generator = respond(interpreter)
     assert next(generator)["type"] == "confirmation"
     assert list(generator) == []
-    assert calls == [False, True]
+    assert calls == [("sync", True), ("user", True)]
 
 
 def test_pre_execution_sync_rechecks_ownership_after_computer_dict_export():
@@ -957,9 +958,11 @@ def test_pre_execution_sync_does_not_hold_conversation_lock_during_computer_run(
         return {}
 
     def run(lang, code_to_run, **run_kwargs):
-        if not run_kwargs.get("stream"):
+        if "computer.load_dict" in code_to_run:
             lock_states.append(("sync_run", check_lock()))
-            return iter(())
+            return iter(
+                [{"type": "console", "format": "output", "content": "{}"}]
+            )
         return iter([{"type": "console", "format": "output", "content": "42"}])
 
     interpreter.computer.to_dict = to_dict
@@ -991,18 +994,22 @@ def test_post_execution_sync_rechecks_ownership_before_loading_snapshot():
     interpreter.computer.load_dict = lambda data: loaded.append(data)
 
     def run(lang, code_to_run, **run_kwargs):
-        if run_kwargs.get("stream"):
-            return iter([{"type": "console", "format": "output", "content": "42"}])
         if "computer.load_dict" in code_to_run:
-            return iter(())
-        interpreter._conversation_owner = owner_b
-        return [
-            {
-                "type": "console",
-                "format": "output",
-                "content": json.dumps({"loaded": True}),
-            }
-        ]
+            return iter(
+                [{"type": "console", "format": "output", "content": "{}"}]
+            )
+        if "computer_dict = computer.to_dict()" in code_to_run:
+            interpreter._conversation_owner = owner_b
+            return iter(
+                [
+                    {
+                        "type": "console",
+                        "format": "output",
+                        "content": json.dumps({"loaded": True}),
+                    }
+                ]
+            )
+        return iter([{"type": "console", "format": "output", "content": "42"}])
 
     interpreter.computer.run = run
     generator = respond(interpreter)
@@ -1083,10 +1090,8 @@ def test_pre_execution_sync_stops_when_ownership_lost_after_request():
 
     def run(lang, code_to_run, **run_kwargs):
         calls.append(code_to_run)
-        if "computer.load_dict" in code_to_run and not run_kwargs.get("stream"):
+        if "computer.load_dict" in code_to_run:
             interpreter._conversation_owner = owner_b
-            return iter(())
-        if run_kwargs.get("stream"):
             return iter(
                 [{"type": "console", "format": "output", "content": "42"}]
             )
@@ -1125,22 +1130,26 @@ def test_post_execution_sync_stops_when_ownership_lost_before_request():
     interpreter = TriggerInterpreter()
     interpreter.__dict__.update(original.__dict__)
     calls = []
-    interpreter.computer.run = lambda lang, code, **kw: (
-        iter([{"type": "console", "format": "output", "content": "42"}])
-        if kw.get("stream")
-        else calls.append((code, kw)) or iter(())
-    )
+
+    def run(lang, code, **kw):
+        if "computer.load_dict" in code or "computer_dict = computer.to_dict()" in code:
+            calls.append(code)
+            return iter(
+                [{"type": "console", "format": "output", "content": "{}"}]
+            )
+        return iter([{"type": "console", "format": "output", "content": "42"}])
+
+    interpreter.computer.run = run
     generator = respond(interpreter)
     assert next(generator)["type"] == "confirmation"
     list(generator)
 
     assert len(calls) == 1
-    assert "sync_code" not in calls[0][0]
-    assert "computer.load_dict" in calls[0][0]
+    assert "computer.load_dict" in calls[0]
 
 
-def test_pre_execution_sync_launch_blocks_reset_until_request_finishes():
-    """Reset cannot revoke ownership between the pre-sync check and its request."""
+def test_pre_execution_sync_consumption_does_not_block_reset():
+    """Reset can revoke a response while its synchronous sync stream is pending."""
     interpreter = _code_interpreter(code="1+1")
     interpreter.sync_computer = True
     terminal_lock = ObservingRLock()
@@ -1155,21 +1164,24 @@ def test_pre_execution_sync_launch_blocks_reset_until_request_finishes():
     interpreter.reset = lambda: OpenInterpreter.reset(interpreter)
     entered = threading.Event()
     release = threading.Event()
+    closed = threading.Event()
     errors = []
 
-    def run(lang, code_to_run, **run_kwargs):
-        if run_kwargs.get("stream"):
-            return iter(
-                [{"type": "console", "format": "output", "content": "42"}]
-            )
-        if "computer.load_dict" in code_to_run:
+    def sync_stream():
+        try:
             entered.set()
+            assert terminal_lock.acquire(blocking=False)
+            terminal_lock.release()
             assert release.wait(2)
-            assert interpreter._conversation_owner is owner
-            return iter(())
-        if "computer.to_dict()" in code_to_run:
-            return [{"type": "console", "format": "output", "content": "{}"}]
-        return iter(())
+            yield {"type": "console", "format": "output", "content": "{}"}
+        finally:
+            closed.set()
+
+    def run(lang, code_to_run, **run_kwargs):
+        if "computer.load_dict" in code_to_run:
+            assert terminal_lock._owner == threading.get_ident()
+            return sync_stream()
+        return iter([{"type": "console", "format": "output", "content": "42"}])
 
     interpreter.computer.run = run
     generator = respond(interpreter)
@@ -1197,15 +1209,16 @@ def test_pre_execution_sync_launch_blocks_reset_until_request_finishes():
 
     reset_thread = threading.Thread(target=reset)
     reset_thread.start()
-    assert terminal_lock.attempted.wait(2)
-    assert interpreter._conversation_owner is owner
+    assert reset_done.wait(2)
+    assert interpreter._conversation_owner is None
     release.set()
     worker.join(2)
     reset_thread.join(2)
 
     assert errors == []
     assert reset_errors == []
-    assert reset_done.is_set()
+    assert closed.wait(2)
+    assert closed.is_set()
     assert interpreter._conversation_owner is None
 
 
@@ -1239,19 +1252,21 @@ def test_post_execution_sync_applies_snapshot_atomically_against_reset():
     interpreter.computer.load_dict = load_dict
 
     def run(lang, code_to_run, **run_kwargs):
-        if run_kwargs.get("stream"):
+        if "computer.load_dict" in code_to_run:
             return iter(
-                [{"type": "console", "format": "output", "content": "42"}]
+                [{"type": "console", "format": "output", "content": "{}"}]
             )
         if "computer_dict = computer.to_dict()" in code_to_run:
-            return [
-                {
-                    "type": "console",
-                    "format": "output",
-                    "content": json.dumps({"loaded": True}),
-                }
-            ]
-        return iter(())
+            return iter(
+                [
+                    {
+                        "type": "console",
+                        "format": "output",
+                        "content": json.dumps({"loaded": True}),
+                    }
+                ]
+            )
+        return iter([{"type": "console", "format": "output", "content": "42"}])
 
     interpreter.computer.run = run
     generator = respond(interpreter)
@@ -1608,22 +1623,24 @@ def test_ownerless_post_execution_sync_does_not_load_snapshot_after_transcript_r
     loaded = []
 
     def run(lang, code_to_run, **run_kwargs):
-        if run_kwargs.get("stream"):
-            return iter(
-                [{"type": "console", "format": "output", "content": "42"}]
-            )
         if "computer.load_dict" in code_to_run:
-            return iter(())
-        interpreter.messages = [
-            {"role": "assistant", "type": "message", "content": "replacement"}
-        ]
-        return [
-            {
-                "type": "console",
-                "format": "output",
-                "content": json.dumps({"loaded": True}),
-            }
-        ]
+            return iter(
+                [{"type": "console", "format": "output", "content": "{}"}]
+            )
+        if "computer_dict = computer.to_dict()" in code_to_run:
+            interpreter.messages = [
+                {"role": "assistant", "type": "message", "content": "replacement"}
+            ]
+            return iter(
+                [
+                    {
+                        "type": "console",
+                        "format": "output",
+                        "content": json.dumps({"loaded": True}),
+                    }
+                ]
+            )
+        return iter([{"type": "console", "format": "output", "content": "42"}])
 
     interpreter.computer.run = run
     interpreter.computer.load_dict = loaded.append

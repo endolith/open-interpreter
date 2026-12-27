@@ -36,9 +36,8 @@ def _sync_interpreter(
 ):
     """An interpreter with sync_computer on and a recording `computer.run`.
 
-    `run` is told apart by its arguments: the two sync calls pass plain strings
-    and no `stream` kwarg, while user code is run with `stream=True`. That lets
-    one recorder cover all three.
+    All three runs stream now; the sync calls are identified by their code
+    markers so one recorder can cover the two sync requests and user code.
     """
     calls = []
     state = {"sync_out_attempted": False}
@@ -48,10 +47,14 @@ def _sync_interpreter(
         calls.append({"lang": lang, "code": code_to_run, **run_kwargs})
         if SYNC_OUT_MARKER in code_to_run:
             state["sync_out_attempted"] = True
-        if run_error is not None and run_kwargs.get("stream"):
-            raise run_error
+            if run_error is not None:
+                raise run_error
+        if SYNC_IN_MARKER in code_to_run:
+            return iter(
+                [{"type": "console", "format": "output", "content": "{}"}]
+            )
         if SYNC_OUT_MARKER in code_to_run:
-            return run_result if run_result is not None else []
+            return iter(run_result if run_result is not None else [])
         return iter([{"type": "console", "format": "output", "content": "42"}])
 
     loaded = []
@@ -160,8 +163,13 @@ def test_state_is_pushed_into_the_code_before_it_runs():
     interpreter = _sync_interpreter(to_dict_value={"os": "linux", "apps": {}})
     _drain(interpreter)
 
-    user_code = [c for c in interpreter.calls if c.get("stream")]
+    user_code = [
+        c
+        for c in interpreter.calls
+        if SYNC_IN_MARKER not in c["code"] and SYNC_OUT_MARKER not in c["code"]
+    ]
     assert len(user_code) == 1
+    assert user_code[0]["stream"] is True
     sync_calls = [c for c in interpreter.calls if SYNC_IN_MARKER in c["code"]]
     assert len(sync_calls) == 1, "state should be pushed exactly once"
     assert interpreter.calls.index(sync_calls[0]) < interpreter.calls.index(user_code[0])
@@ -292,10 +300,22 @@ def test_state_is_read_back_after_the_code_runs():
     Without this the interpreter's computer would be silently reset on the next
     turn, discarding anything the code just did to the desktop.
     """
-    interpreter = _sync_interpreter(run_result=[{"content": '{"os": "darwin"}'}])
+    interpreter = _sync_interpreter(
+        run_result=[
+            {
+                "type": "console",
+                "format": "output",
+                "content": '{"os": "darwin"}',
+            }
+        ]
+    )
     _drain(interpreter)
 
-    user_code = [c for c in interpreter.calls if c.get("stream")]
+    user_code = [
+        c
+        for c in interpreter.calls
+        if SYNC_IN_MARKER not in c["code"] and SYNC_OUT_MARKER not in c["code"]
+    ]
     sync_out = [c for c in interpreter.calls if SYNC_OUT_MARKER in c["code"]]
     assert len(sync_out) == 1
     assert interpreter.calls.index(sync_out[0]) > interpreter.calls.index(user_code[0])
