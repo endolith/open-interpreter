@@ -52,6 +52,28 @@ def _bare_computer():
     )
 
 
+def _start_captured_thread(target):
+    """Start target in a worker and retain its outcome for the test thread."""
+    outcome = Future()
+
+    def run():
+        try:
+            outcome.set_result(target())
+        except BaseException as exc:
+            outcome.set_exception(exc)
+
+    worker = threading.Thread(target=run)
+    worker.start()
+    return worker, outcome
+
+
+def _join_captured_thread(worker, outcome):
+    """Join a captured worker and fail the test with its real exception."""
+    worker.join(2)
+    assert not worker.is_alive()
+    return outcome.result(timeout=2)
+
+
 def test_canonical_language_resolves_aliases_and_passes_unknown_through():
     """canonical_language() maps aliases to the primary name, lowercased (issue #323)."""
     terminal = Terminal(computer=SimpleNamespace())
@@ -128,8 +150,9 @@ def test_streaming_apt_install_defers_blocking_work_outside_lock():
     ) as installer:
         stream = terminal.run("shell", "apt install cowsay", stream=True)
         installer.assert_not_called()
-        worker = threading.Thread(target=lambda: results.extend(stream))
-        worker.start()
+        worker, worker_outcome = _start_captured_thread(
+            lambda: results.extend(stream)
+        )
         assert entered.wait(2)
         lock_acquired = threading.Event()
 
@@ -137,8 +160,7 @@ def test_streaming_apt_install_defers_blocking_work_outside_lock():
             with terminal._run_lock:
                 lock_acquired.set()
 
-        acquire_thread = threading.Thread(target=acquire_lock)
-        acquire_thread.start()
+        acquire_thread, acquire_outcome = _start_captured_thread(acquire_lock)
         try:
             assert lock_acquired.wait(2)
         finally:
@@ -146,7 +168,8 @@ def test_streaming_apt_install_defers_blocking_work_outside_lock():
             worker.join(2)
             acquire_thread.join(2)
 
-        assert not worker.is_alive()
+        assert _join_captured_thread(worker, worker_outcome) is None
+        assert _join_captured_thread(acquire_thread, acquire_outcome) is None
         installer.assert_called_once_with("cowsay")
         assert results[0]["content"] == "Package cowsay installed successfully."
 
@@ -627,22 +650,20 @@ def test_begin_run_dispatch_is_acknowledged_before_reset_lock_released():
 
     terminal._active_languages["fake"] = SlowRuntime()
     stream = terminal._streaming_run("fake", "x", display=False)
-    worker = threading.Thread(target=lambda: list(stream))
-    worker.start()
+    worker, worker_outcome = _start_captured_thread(lambda: list(stream))
     assert dispatch_started.wait(2)
 
     def reset():
         terminal.terminate()
         reset_done.set()
 
-    reset_thread = threading.Thread(target=reset)
-    reset_thread.start()
+    reset_thread, reset_outcome = _start_captured_thread(reset)
     assert not reset_done.wait(0.1)
     assert "terminate" not in events
     allow_dispatch.set()
     assert reset_done.wait(2)
-    worker.join(2)
-    reset_thread.join(2)
+    assert _join_captured_thread(worker, worker_outcome) == []
+    assert _join_captured_thread(reset_thread, reset_outcome) is None
 
     assert events == ["start", "started", "terminate"]
 
@@ -682,10 +703,8 @@ def test_streaming_python_initialization_runs_outside_lock_and_reset_revokes_run
     worker.start()
     assert import_started.wait(2)
 
-    reset_thread = threading.Thread(target=terminal.terminate)
-    reset_thread.start()
-    reset_thread.join(2)
-    assert not reset_thread.is_alive()
+    reset_thread, reset_outcome = _start_captured_thread(terminal.terminate)
+    assert _join_captured_thread(reset_thread, reset_outcome) is None
     assert terminal._pending_run_tokens == {}
     allow_import.set()
     worker.join(2)
@@ -934,6 +953,63 @@ def test_eager_custom_language_nested_setup_preserves_outer_launch():
     assert [chunk["content"] for chunk in chunks] == ["outer output"]
 
 
+def test_active_outer_ancestor_authorizes_nested_grandchild_after_child_yields():
+    """A grandchild launched from an active child keeps its other active ancestor."""
+    computer = _bare_computer()
+    terminal = Terminal(computer=computer)
+    computer.run = terminal.run
+    events = []
+
+    class Runtime:
+        def __init__(self):
+            self.stop = mock.Mock()
+
+        def run(self, code):
+            if code == "outer":
+                child = computer.run("custom", "child", stream=True)
+                events.append(("child-first", next(child)["content"]))
+                events.append(("child-second", next(child)["content"]))
+                try:
+                    next(child)
+                except StopIteration:
+                    pass
+                else:
+                    raise AssertionError("child stream should finish")
+                yield {
+                    "type": "console",
+                    "format": "output",
+                    "content": "outer output",
+                }
+            elif code == "child":
+                yield {
+                    "type": "console",
+                    "format": "output",
+                    "content": "child one",
+                }
+                grand = computer.run("custom", "grand", stream=False)
+                events.append(("grand", [chunk["content"] for chunk in grand]))
+                yield {
+                    "type": "console",
+                    "format": "output",
+                    "content": "child two",
+                }
+            else:
+                yield {
+                    "type": "console",
+                    "format": "output",
+                    "content": "grand output",
+                }
+
+    terminal._active_languages["custom"] = Runtime()
+    chunks = list(terminal.run("custom", "outer", stream=True))
+    assert events == [
+        ("child-first", "child one"),
+        ("grand", ["grand output"]),
+        ("child-second", "child two"),
+    ]
+    assert [chunk["content"] for chunk in chunks] == ["outer output"]
+
+
 def test_unsubmitted_successor_keeps_predecessor_active_token():
     """A superseded unsubmitted stream cannot steal cancellation ownership."""
     terminal = Terminal(computer=_bare_computer())
@@ -966,13 +1042,11 @@ def test_unsubmitted_successor_keeps_predecessor_active_token():
     assert terminal._live_run_tokens == {active_token}
 
     stream_b = terminal._streaming_run("fake", "second", display=False)
-    worker = threading.Thread(target=lambda: list(stream_b))
-    worker.start()
+    worker, worker_outcome = _start_captured_thread(lambda: list(stream_b))
     assert entered_second.wait(2)
     terminal.invalidate_pending_runs()
     second_ready.set()
-    worker.join(2)
-    assert not worker.is_alive()
+    assert _join_captured_thread(worker, worker_outcome) == []
     assert events == ["first"]
     assert terminal._active_run_tokens["fake"] is active_token
     runtime.stop.assert_not_called()
@@ -1073,16 +1147,14 @@ def test_initializer_flag_marks_completion_only_after_callback_returns():
     runtime = SimpleNamespace(run=lambda code: iter(()), stop=mock.Mock())
     terminal._active_languages["python"] = runtime
     stream = terminal.run("python", "print(1)", stream=True)
-    worker = threading.Thread(target=lambda: list(stream))
-    worker.start()
+    worker, worker_outcome = _start_captured_thread(lambda: list(stream))
     assert started.wait(2)
     with terminal._run_lock:
         assert computer._has_imported_skills is False
         assert "_has_imported_skills" in terminal._initializing_flags
 
     allow.set()
-    worker.join(2)
-    assert not worker.is_alive()
+    assert _join_captured_thread(worker, worker_outcome) == []
     assert computer._has_imported_skills is True
     assert terminal._initializing_flags == {}
 
@@ -1105,13 +1177,11 @@ def test_revoked_initializer_clears_claim_and_successor_retries():
     old_runtime = SimpleNamespace(run=lambda code: iter(()), stop=mock.Mock(), terminate=mock.Mock())
     terminal._active_languages["python"] = old_runtime
     stream = terminal.run("python", "print(1)", stream=True)
-    worker = threading.Thread(target=lambda: list(stream))
-    worker.start()
+    worker, worker_outcome = _start_captured_thread(lambda: list(stream))
     assert started.wait(2)
     terminal.terminate()
     allow.set()
-    worker.join(2)
-    assert not worker.is_alive()
+    assert _join_captured_thread(worker, worker_outcome) == []
     assert computer._has_imported_skills is False
     assert terminal._initializing_flags == {}
 
@@ -1140,13 +1210,11 @@ def test_nested_initializer_request_does_not_recreate_terminated_runtime():
     old_runtime = SimpleNamespace(run=lambda code: iter(()), stop=mock.Mock(), terminate=mock.Mock())
     terminal._active_languages["python"] = old_runtime
     stream = terminal.run("python", "print('outer')", stream=True)
-    worker = threading.Thread(target=lambda: list(stream))
-    worker.start()
+    worker, worker_outcome = _start_captured_thread(lambda: list(stream))
     assert started.wait(2)
     terminal.terminate()
     allow.set()
-    worker.join(2)
-    assert not worker.is_alive()
+    assert _join_captured_thread(worker, worker_outcome) == []
     assert terminal._active_languages == {}
     assert computer._has_imported_skills is False
     old_runtime.terminate.assert_called_once_with()
@@ -1369,19 +1437,17 @@ def test_custom_run_generator_keeps_predecessor_until_first_chunk():
     active_token = terminal._active_run_tokens["custom"]
 
     results = []
-    worker = threading.Thread(
-        target=lambda: results.append(
+    worker, worker_outcome = _start_captured_thread(
+        lambda: results.append(
             list(terminal._streaming_run("custom", "second", display=False))
         )
     )
-    worker.start()
     assert second_entered.wait(2)
     assert terminal._active_run_tokens["custom"] is active_token
 
     terminal.invalidate_pending_runs()
     second_release.set()
-    worker.join(2)
-    assert not worker.is_alive()
+    assert _join_captured_thread(worker, worker_outcome) is None
     assert results == [[]]
     assert terminal._active_run_tokens["custom"] is active_token
     stop.assert_not_called()
@@ -1412,23 +1478,19 @@ def test_custom_run_blocks_outside_launch_lock_and_reset_revokes_it():
 
     terminal._active_languages["custom"] = Runtime()
     results = []
-    worker = threading.Thread(
-        target=lambda: results.append(
+    worker, worker_outcome = _start_captured_thread(
+        lambda: results.append(
             list(terminal._streaming_run("custom", "x", display=False))
         )
     )
-    worker.start()
     assert entered.wait(2)
 
-    reset_thread = threading.Thread(target=terminal.terminate)
-    reset_thread.start()
-    reset_thread.join(2)
-    assert not reset_thread.is_alive()
+    reset_thread, reset_outcome = _start_captured_thread(terminal.terminate)
+    assert _join_captured_thread(reset_thread, reset_outcome) is None
     terminate.assert_called_once_with()
 
     release.set()
-    worker.join(2)
-    assert not worker.is_alive()
+    assert _join_captured_thread(worker, worker_outcome) is None
     assert results == [[]]
     stop.assert_not_called()
 
@@ -1486,24 +1548,20 @@ def test_concurrent_python_run_waits_for_initializer_on_same_runtime():
         run=run, stop=mock.Mock(), terminate=mock.Mock()
     )
     terminal._active_languages["python"] = runtime
-    first = threading.Thread(
-        target=lambda: list(terminal.run("python", "a", stream=True))
+    first, first_outcome = _start_captured_thread(
+        lambda: list(terminal.run("python", "a", stream=True))
     )
-    first.start()
     assert initialized.wait(2)
 
-    second = threading.Thread(
-        target=lambda: list(terminal.run("python", "b", stream=True))
+    second, second_outcome = _start_captured_thread(
+        lambda: list(terminal.run("python", "b", stream=True))
     )
-    second.start()
     time.sleep(0.05)
     assert runs == []
 
     release_initializer.set()
-    first.join(2)
-    second.join(2)
-    assert not first.is_alive()
-    assert not second.is_alive()
+    assert _join_captured_thread(first, first_outcome)
+    assert _join_captured_thread(second, second_outcome)
     assert computer._has_imported_skills is True
     assert runs
     assert all(setup_done for _code, setup_done in runs)

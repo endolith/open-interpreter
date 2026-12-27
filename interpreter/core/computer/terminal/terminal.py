@@ -123,8 +123,14 @@ class _RunAdmission:
         terminal = self._terminal
         if terminal._active_languages.get(self._language) is not self._runtime:
             return False
-        if terminal._active_run_tokens.get(self._language) is self._run_token:
+        active_token = terminal._active_run_tokens.get(self._language)
+        if active_token is self._run_token:
             return True
+        active_guard = getattr(terminal, "_run_admissions", {}).get(active_token)
+        while active_guard is not None:
+            if active_guard is self:
+                return True
+            active_guard = getattr(active_guard, "_parent_guard", None)
         pending = terminal._pending_run_tokens.get(self._language)
         return pending is not None and pending.get(self._run_token) is self._runtime
 
@@ -428,6 +434,9 @@ class Terminal:
         # setup before the old callback exits without the old callback
         # clearing the new claim.
         self._initializing_flags = {}
+        # Active admissions by run token, so an ancestor that yields to a
+        # nested launch remains authorized while the descendant owns dispatch.
+        self._run_admissions = {}
         # Run tokens whose consuming streams are still open, so a completed
         # successor can restore a still-live predecessor's cancellation owner.
         self._live_run_tokens = set()
@@ -759,6 +768,8 @@ class Terminal:
                     parent_guard=parent_guard,
                     conversation_lifecycle=conversation_lifecycle,
                 )
+                with self._run_lock:
+                    self._run_admissions[run_token] = admission
                 deferred_activation = False
                 if package_install is not None:
                     # Defer the blocking installer until iteration while keeping
@@ -887,6 +898,8 @@ class Terminal:
                             self._active_run_tokens[language] = previous
                         else:
                             self._active_run_tokens.pop(language, None)
+                    if admission is not None:
+                        self._run_admissions.pop(run_token, None)
                     removed_claim = False
                     for flag_name in in_progress_flags:
                         if self._initializing_flags.get(flag_name) == (
