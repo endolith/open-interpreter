@@ -1096,7 +1096,9 @@ def handle_load_message(self, json_path):
             invalidate = getattr(terminal, "invalidate_pending_runs", None)
         if callable(invalidate):
             invalidate()
+        detached_queue = None
         with self._conversation_lock:
+            previous_lifecycle = getattr(self, "_conversation_lifecycle", None)
             self.messages = messages
             # The loaded messages are a different conversation from the one that was
             # open, and the autosave name belongs to that one. Drop it with the
@@ -1106,6 +1108,17 @@ def handle_load_message(self, json_path):
             self._conversation_owner = None
             self._conversation_lifecycle = object()
             self.responding = False
+            reset_lifecycle = getattr(self, "_conversation_reset_locked", None)
+            detached_queue = (
+                reset_lifecycle(previous_lifecycle)
+                if callable(reset_lifecycle)
+                else None
+            )
+            detached_queue = detached_queue or None
+        if detached_queue is not None:
+            close_queue = getattr(self, "_close_detached_output_queue", None)
+            if callable(close_queue):
+                close_queue(detached_queue)
 
     self.display_message(f"> messages json loaded from {os.path.abspath(json_path)}")
 

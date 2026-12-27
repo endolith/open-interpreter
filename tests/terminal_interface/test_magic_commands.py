@@ -211,6 +211,56 @@ def test_handle_load_message_waits_for_a_rename(tmp_path):
     assert interpreter.conversation_filename is None
 
 
+def test_handle_load_message_resets_async_lifecycle_and_closes_queue(tmp_path):
+    """%load_message revokes async approvals and settles the old output queue."""
+    import asyncio
+
+    import janus
+
+    from interpreter.core.async_core import AsyncInterpreter
+
+    async def scenario():
+        interpreter = AsyncInterpreter()
+        old_lifecycle = interpreter._conversation_lifecycle
+        old_queue = janus.Queue()
+        interpreter.output_queue = old_queue
+        interpreter._approval_lifecycle = old_lifecycle
+        interpreter._confirmation_lifecycle = old_lifecycle
+        interpreter._approval_owner = object()
+        interpreter._confirmation_owner = object()
+        interpreter._approval_granted = True
+        interpreter._approval_event.clear()
+        interpreter.pending_confirmation = "run code"
+        interpreter.pending_confirmation_digest = "digest"
+        closed = []
+        close_queue = interpreter._close_detached_output_queue
+
+        def observe_close(queue):
+            closed.append(queue)
+            close_queue(queue)
+
+        interpreter._close_detached_output_queue = observe_close
+        loaded = tmp_path / "loaded.json"
+        loaded.write_text(
+            json.dumps([{"role": "user", "type": "message", "content": "loaded"}]),
+            encoding="utf-8",
+        )
+
+        magic_commands.handle_load_message(interpreter, str(loaded))
+
+        assert interpreter._conversation_lifecycle is not old_lifecycle
+        assert interpreter._approval_granted is False
+        assert interpreter._approval_owner is None
+        assert interpreter._approval_event.is_set()
+        assert interpreter.pending_confirmation is None
+        assert interpreter.pending_confirmation_digest is None
+        assert interpreter.output_queue is not old_queue
+        assert closed == [old_queue]
+        await asyncio.sleep(0)
+
+    asyncio.run(scenario())
+
+
 def test_handle_verbose_toggles_flag():
     """%verbose true/false toggles interpreter.verbose."""
     interpreter = _interpreter(verbose=False)
