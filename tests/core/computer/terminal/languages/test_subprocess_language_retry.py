@@ -1081,6 +1081,53 @@ def test_write_submission_returns_false_when_admission_revokes_midwrite(monkeypa
     lang.start_process.assert_called_once_with()
 
 
+def test_discard_partially_written_submission_fallback_admissions():
+    """Fallback ownership hooks restart once and report unsupported admissions."""
+    lang = _language()
+    lang.start_process = mock.Mock()
+    current = SimpleNamespace(
+        run_if_current=lambda callback: (callback(), True)[1]
+    )
+    dispatch = SimpleNamespace(
+        dispatch=lambda callback: (callback(), True)[1]
+    )
+
+    assert lang._discard_partially_written_submission(None) is True
+    assert lang._discard_partially_written_submission(current) is True
+    assert lang._discard_partially_written_submission(dispatch) is True
+    assert lang._discard_partially_written_submission(SimpleNamespace()) is False
+    assert lang.start_process.call_count == 3
+
+
+def test_write_submission_ignores_failed_discard_after_revocation(monkeypatch):
+    """Cleanup failure during a revoked partial write still returns False."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    state = {"current": True}
+
+    class Admission:
+        def _is_current_locked(self):
+            return state["current"]
+
+        def run_if_active(self, callback):
+            raise RuntimeError("cleanup failed")
+
+    stdin = _Stdin()
+    lang = _language()
+    lang.process = SimpleNamespace(stdin=stdin)
+    monkeypatch.setattr(subprocess_language.os, "dup", lambda fd: fd)
+    monkeypatch.setattr(subprocess_language.os, "get_blocking", lambda fd: True, raising=False)
+    monkeypatch.setattr(subprocess_language.os, "set_blocking", lambda fd, flag: None, raising=False)
+    monkeypatch.setattr(subprocess_language.os, "close", lambda fd: None)
+
+    def partial_write(fd, data):
+        state["current"] = False
+        return 1
+
+    monkeypatch.setattr(subprocess_language.os, "write", partial_write)
+    assert lang._write_submission("abc", Admission()) is False
+
+
 def test_write_submission_discards_partial_run_after_parent_revocation(monkeypatch):
     """An active child still discards stdin after its parent launch is revoked."""
     from interpreter.core.computer.terminal.languages import subprocess_language

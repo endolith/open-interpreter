@@ -5681,6 +5681,99 @@ def test_deferred_replay_rejects_in_place_update_on_existing_transcript(tmp_path
     assert any("changed on disk" in notice for notice in notices)
 
 
+def test_deferred_export_identity_adopts_checkpoint_content_version(tmp_path):
+    """A completed checkpoint receives the exported inode and content version."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    export_path = tmp_path / "chat.json"
+    export_path.write_text(json.dumps([]), encoding="utf-8")
+    key = oi._deferred_conversation_save_key(str(export_path))
+    checkpoint = (
+        str(export_path),
+        export_path.name,
+        [{"role": "user", "type": "message", "content": "completed"}],
+        True,
+        None,
+        1,
+        None,
+        "old-version",
+    )
+    pending = {
+        key: (
+            str(export_path),
+            export_path.name,
+            [{"role": "assistant", "type": "message", "content": "partial"}],
+            True,
+            None,
+            1,
+            None,
+            checkpoint,
+            "queued-version",
+        )
+    }
+    oi._deferred_conversation_saves = pending
+
+    identity = oi._conversation_file_identity_at(str(export_path))
+    version = oi._conversation_file_version_at(str(export_path))
+    oi._update_deferred_export_identity(None, str(export_path), identity)
+
+    item = pending[key]
+    assert item[6] == identity
+    assert item[8] == version
+    assert item[7][6] == identity
+    assert item[7][7] == version
+
+
+def test_conversation_file_version_tolerates_unreadable_contents(
+    tmp_path, monkeypatch
+):
+    """An unreadable existing file still yields stat identity without a digest."""
+    path = tmp_path / "chat.json"
+    path.write_text("[]", encoding="utf-8")
+    expected_stat = path.stat()
+
+    def deny_open(*args, **kwargs):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr("builtins.open", deny_open)
+    version = OpenInterpreter._conversation_file_version_at(str(path))
+
+    assert version == (
+        expected_stat.st_size,
+        getattr(expected_stat, "st_mtime_ns", None),
+        None,
+    )
+
+
+def test_deferred_migration_preserves_checkpoint_content_version(tmp_path):
+    """Rename migration keeps the completed checkpoint's captured version."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    old_path = tmp_path / "old.json"
+    new_path = tmp_path / "new.json"
+    lifecycle = oi._conversation_lifecycle
+    completed = [{"role": "user", "type": "message", "content": "completed"}]
+    partial = completed + [{"role": "assistant", "type": "message", "content": "partial"}]
+    oi._queue_deferred_conversation_save(
+        str(old_path), old_path.name, completed, completed=True, lifecycle=lifecycle
+    )
+    oi._queue_deferred_conversation_save(
+        str(old_path), old_path.name, partial, completed=False, lifecycle=lifecycle
+    )
+    old_key = oi._deferred_conversation_save_key(str(old_path))
+
+    oi._migrate_deferred_conversation_save(
+        str(old_path), str(new_path), new_path.name
+    )
+
+    new_key = oi._deferred_conversation_save_key(str(new_path))
+    migrated = oi._deferred_conversation_saves[new_key]
+    old_checkpoint = oi._deferred_conversation_saves.get(old_key)
+    assert old_checkpoint is None
+    assert migrated[7] is not None
+    assert len(migrated[7]) == 8
+    assert migrated[7][6] is None
+    assert migrated[7][7] == migrated[8]
+
+
 def test_deferred_flush_reconciles_interrupt_after_replace(tmp_path):
     """Ctrl-C after os.replace adopts selectors and retires the queued snapshot."""
     oi = OpenInterpreter(conversation_history=True, offline=True)

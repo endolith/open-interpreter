@@ -2814,6 +2814,96 @@ def test_copy_macos_export_acl_verifies_ignored_delete_left_no_acl(monkeypatch):
     libc.acl_free.assert_any_call(456)
 
 
+def test_copy_macos_export_acl_rejects_missing_fallback_api(monkeypatch):
+    """Without an empty-ACL API an inherited grant still blocks staging."""
+    import ctypes
+
+    state = {"errno": 0}
+    libc = mock.MagicMock()
+
+    def get_acl(path, kind):
+        state["errno"] = errno.ENOENT if path == b"existing.json" else 0
+        return None if path == b"existing.json" else 123
+
+    libc.acl_get_file.side_effect = get_acl
+    libc.acl_delete_file_np.side_effect = lambda path, kind: (
+        state.__setitem__("errno", errno.ENOTSUP) or -1
+    )
+    libc.acl_init = None
+    libc.acl_free.return_value = 0
+    monkeypatch.setattr(magic_commands.sys, "platform", "darwin")
+    monkeypatch.setattr(ctypes, "CDLL", lambda *args, **kwargs: libc)
+    monkeypatch.setattr(
+        ctypes, "set_errno", lambda value: state.__setitem__("errno", value)
+    )
+    monkeypatch.setattr(ctypes, "get_errno", lambda: state["errno"])
+    with pytest.raises(OSError, match="Inherited macOS export ACL remains"):
+        magic_commands._copy_macos_export_acl("existing.json", "staged.json")
+    libc.acl_free.assert_called_once_with(123)
+
+
+def test_copy_macos_export_acl_reports_empty_acl_allocation_failure(monkeypatch):
+    """Failure to allocate the empty ACL aborts publication with its errno."""
+    import ctypes
+
+    state = {"errno": 0}
+    libc = mock.MagicMock()
+
+    def get_acl(path, kind):
+        state["errno"] = errno.ENOENT if path == b"existing.json" else 0
+        return None if path == b"existing.json" else 123
+
+    def fail_init(count):
+        state["errno"] = errno.ENOMEM
+        return 0
+
+    libc.acl_get_file.side_effect = get_acl
+    libc.acl_delete_file_np.side_effect = lambda path, kind: (
+        state.__setitem__("errno", errno.ENOTSUP) or -1
+    )
+    libc.acl_init.side_effect = fail_init
+    libc.acl_free.return_value = 0
+    monkeypatch.setattr(magic_commands.sys, "platform", "darwin")
+    monkeypatch.setattr(ctypes, "CDLL", lambda *args, **kwargs: libc)
+    monkeypatch.setattr(
+        ctypes, "set_errno", lambda value: state.__setitem__("errno", value)
+    )
+    monkeypatch.setattr(ctypes, "get_errno", lambda: state["errno"])
+    with pytest.raises(OSError, match="Cannot clear inherited macOS export ACL"):
+        magic_commands._copy_macos_export_acl("existing.json", "staged.json")
+    libc.acl_free.assert_called_once_with(123)
+
+
+def test_copy_macos_export_acl_rejects_grant_remaining_after_empty_set(monkeypatch):
+    """A read-back grant after empty-ACL clearing still blocks publication."""
+    import ctypes
+
+    state = {"errno": 0}
+    libc = mock.MagicMock()
+
+    def get_acl(path, kind):
+        state["errno"] = errno.ENOENT if path == b"existing.json" else 0
+        return None if path == b"existing.json" else 123
+
+    libc.acl_get_file.side_effect = get_acl
+    libc.acl_delete_file_np.side_effect = lambda path, kind: (
+        state.__setitem__("errno", errno.ENOTSUP) or -1
+    )
+    libc.acl_init.return_value = 456
+    libc.acl_set_file.return_value = 0
+    libc.acl_free.return_value = 0
+    monkeypatch.setattr(magic_commands.sys, "platform", "darwin")
+    monkeypatch.setattr(ctypes, "CDLL", lambda *args, **kwargs: libc)
+    monkeypatch.setattr(
+        ctypes, "set_errno", lambda value: state.__setitem__("errno", value)
+    )
+    monkeypatch.setattr(ctypes, "get_errno", lambda: state["errno"])
+    with pytest.raises(OSError, match="Inherited macOS export ACL remains"):
+        magic_commands._copy_macos_export_acl("existing.json", "staged.json")
+    assert libc.acl_free.call_count == 3
+    libc.acl_free.assert_any_call(456)
+
+
 def test_copy_macos_export_acl_reports_empty_acl_fallback_failure(monkeypatch):
     """A failed empty-ACL fallback still blocks publication and frees handles."""
     import ctypes
