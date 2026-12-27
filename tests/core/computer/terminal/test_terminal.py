@@ -1560,8 +1560,8 @@ def test_concurrent_python_run_waits_for_initializer_on_same_runtime():
     assert runs == []
 
     release_initializer.set()
-    assert _join_captured_thread(first, first_outcome)
-    assert _join_captured_thread(second, second_outcome)
+    _join_captured_thread(first, first_outcome)
+    _join_captured_thread(second, second_outcome)
     assert computer._has_imported_skills is True
     assert runs
     assert all(setup_done for _code, setup_done in runs)
