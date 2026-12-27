@@ -3247,6 +3247,54 @@ def test_streaming_chat_rereads_destination_identity_under_reservation(tmp_path)
     assert any(m.get("content") == "new" for m in saved)
 
 
+def test_sibling_recovery_does_not_inherit_replacement_permissions(tmp_path):
+    """A foreign replacement's permissions are not copied onto our sibling save."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    name = "private__January_01_2025_12-00-00.json"
+    path = tmp_path / name
+    path.write_text(json.dumps([]), encoding="utf-8")
+    if os.name != "nt":
+        os.chmod(path, 0o600)
+    oi.conversation_filename = name
+    oi.display_message = lambda _message: None
+    real_reserve = oi._reserve_conversation_path
+    raced = {"done": False}
+    occupant = [{"role": "user", "type": "message", "content": "foreign"}]
+
+    def race_before_reservation(target):
+        if not raced["done"] and os.path.abspath(target) == os.path.abspath(
+            str(path)
+        ):
+            raced["done"] = True
+            replacement = tmp_path / "replacement.json"
+            replacement.write_text(json.dumps(occupant), encoding="utf-8")
+            if os.name != "nt":
+                os.chmod(replacement, 0o644)
+            os.replace(replacement, path)
+        return real_reserve(target)
+
+    def fake_respond(_interpreter, stream_owner=None):
+        yield {"role": "assistant", "type": "message", "content": "private reply"}
+
+    dacl_sources = []
+    with mock.patch(
+        "interpreter.core.core._copy_windows_export_dacl",
+        side_effect=lambda source, _temp: dacl_sources.append(source),
+    ), mock.patch("interpreter.core.core.respond", fake_respond), mock.patch.object(
+        oi, "_reserve_conversation_path", side_effect=race_before_reservation
+    ):
+        list(oi._streaming_chat(message="hi", display=False))
+
+    assert json.loads(path.read_text(encoding="utf-8")) == occupant
+    sibling = tmp_path / oi.conversation_filename
+    assert sibling.is_file()
+    assert "private reply" in sibling.read_text(encoding="utf-8")
+    assert dacl_sources == []
+    if os.name != "nt":
+        assert stat.S_IMODE(sibling.stat().st_mode) == 0o600
+
+
 def test_streaming_chat_reconciles_interrupt_after_atomic_replace(tmp_path):
     """Ctrl-C after os.replace records the committed file identity before propagating."""
     oi = OpenInterpreter(conversation_history=True, offline=True)
@@ -3698,6 +3746,45 @@ def test_streaming_interrupted_turn_saves_partial_reply(tmp_path):
     assert path.is_file()
     saved = json.loads(path.read_text(encoding="utf-8"))
     assert [m["content"] for m in saved] == ["user text", "partial"]
+
+
+def test_early_close_save_excludes_other_response_provisional_output(tmp_path):
+    """An early-close save keeps its own partial reply but not another response's."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.conversation_filename = "shared__January_01_2025_12-00-00.json"
+    oi.display_message = lambda _message: None
+    oi.messages = [{"role": "user", "type": "message", "content": "prior"}]
+
+    def fake_respond(_interpreter, stream_owner=None, **_kwargs):
+        if stream_owner is None:
+            yield {"role": "assistant", "type": "message", "content": "async partial"}
+        else:
+            yield {"role": "assistant", "type": "message", "content": "chat partial"}
+
+    with mock.patch("interpreter.core.core.respond", fake_respond):
+        async_stream = oi._respond_and_store(stream_owner=None)
+        assert next(
+            chunk for chunk in async_stream if chunk.get("content")
+        )["content"] == "async partial"
+        assert any(m.get("content") == "async partial" for m in oi.messages)
+
+        stream = oi._streaming_chat(message="chat user", display=False)
+        assert next(
+            chunk for chunk in stream if chunk.get("content")
+        )["content"] == "chat partial"
+        stream.close()
+
+        assert any(m.get("content") == "async partial" for m in oi.messages)
+        async_stream.close()
+
+    path = tmp_path / oi.conversation_filename
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert [m["content"] for m in saved] == [
+        "prior",
+        "chat user",
+        "chat partial",
+    ]
 
 
 def test_early_close_closes_responder_before_saving(tmp_path):

@@ -158,57 +158,110 @@ class ResponseWriteTracker:
         # rather than deleting a coincidentally matching occurrence elsewhere.
         return current
 
-    def undo(self, transcript):
+    def _undo(self, transcript, copies=None, shift_spans=True):
         with _RESPONSE_WRITE_TRACKERS_LOCK:
             for operation in reversed(self._operations):
                 if operation[0] == "append":
                     _, message, key, start, delta = operation
-                    if not isinstance(message, dict):
+                    target = (
+                        copies.get(id(message)) if copies is not None else message
+                    )
+                    if not isinstance(target, dict):
                         continue
-                    current = message.get(key)
+                    current = target.get(key)
                     if isinstance(current, str):
                         updated = self._remove_appended_text(
                             current, start, delta
                         )
                         if updated != current:
-                            message[key] = updated
-                            self._shift_foreign_spans(
-                                message,
-                                key,
-                                start,
-                                len(delta),
-                                0,
-                                exclude_tracker=self,
-                            )
+                            target[key] = updated
+                            if shift_spans:
+                                self._shift_foreign_spans(
+                                    target,
+                                    key,
+                                    start,
+                                    len(delta),
+                                    0,
+                                    exclude_tracker=self,
+                                )
                 elif operation[0] == "replace":
                     _, message, key, old_value, new_value = operation
-                    if not isinstance(message, dict):
+                    target = (
+                        copies.get(id(message)) if copies is not None else message
+                    )
+                    if not isinstance(target, dict):
                         continue
-                    current = message.get(key)
+                    current = target.get(key)
                     if (
                         isinstance(current, str)
                         and isinstance(new_value, str)
                         and isinstance(old_value, str)
                     ):
                         if current.startswith(new_value):
-                            message[key] = old_value + current[len(new_value) :]
-                            self._shift_foreign_spans(
-                                message,
-                                key,
-                                0,
-                                len(new_value),
-                                len(old_value),
-                                exclude_tracker=self,
-                            )
+                            target[key] = old_value + current[len(new_value) :]
+                            if shift_spans:
+                                self._shift_foreign_spans(
+                                    target,
+                                    key,
+                                    0,
+                                    len(new_value),
+                                    len(old_value),
+                                    exclude_tracker=self,
+                                )
             for message, snapshot in self._originals:
-                if isinstance(message, dict) and isinstance(snapshot, dict):
-                    message.clear()
-                    message.update(snapshot)
+                target = (
+                    copies.get(id(message)) if copies is not None else message
+                )
+                if isinstance(target, dict) and isinstance(snapshot, dict):
+                    target.clear()
+                    target.update(snapshot)
+            if copies is None:
+                transcript[:] = [
+                    message
+                    for message in transcript
+                    if not self._created_by_this_request(message)
+                ]
+                return
+            created_copies = {
+                id(copies[id(message)])
+                for message in self.created.values()
+                if id(message) in copies
+            }
             transcript[:] = [
                 message
                 for message in transcript
-                if not self._created_by_this_request(message)
+                if id(message) not in created_copies
             ]
+
+    def undo(self, transcript):
+        self._undo(transcript)
+
+    def project_out(self, transcript, copies):
+        """Remove this request from copied transcript entries without shifting live spans."""
+        self._undo(transcript, copies=copies, shift_spans=False)
+
+
+def snapshot_without_uncommitted_writes(transcript, keep_tracker, trackers):
+    """Copy the transcript without writes owned by other active responses."""
+    with _RESPONSE_WRITE_TRACKERS_LOCK:
+        excluded = [
+            tracker
+            for tracker in trackers
+            if tracker is not keep_tracker
+            and (tracker.created or tracker._operations or tracker._originals)
+        ]
+        if not excluded:
+            return list(transcript)
+        copies = {
+            id(message): (
+                message.copy() if isinstance(message, dict) else message
+            )
+            for message in transcript
+        }
+        projected = [copies[id(message)] for message in transcript]
+        for tracker in excluded:
+            tracker.project_out(projected, copies)
+        return projected
 
 
 def respond(

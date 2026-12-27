@@ -42,6 +42,9 @@ from .computer.computer import Computer
 from .default_system_message import default_system_message
 from .llm.llm import Llm, _auxiliary_title_request_context
 from .respond import ResponseWriteTracker as _ResponseWriteTracker
+from .respond import (
+    snapshot_without_uncommitted_writes as _snapshot_without_uncommitted_writes,
+)
 from .respond import respond
 from .utils.filesystem_path import (
     canonical_filesystem_path,
@@ -186,6 +189,7 @@ class _StreamOwner:
         "response_failed",
         "response_incomplete",
         "result_messages",
+        "write_tracker",
     )
 
     def __init__(self):
@@ -193,6 +197,7 @@ class _StreamOwner:
         self.response_failed = False
         self.response_incomplete = False
         self.result_messages = []
+        self.write_tracker = None
 
 
 def _conversation_title_model_heading(content):
@@ -2741,6 +2746,16 @@ class OpenInterpreter:
                         self.responding = False
                 raise
 
+    def _conversation_save_snapshot(self, stream_owner):
+        """Copy the transcript without other active responses' provisional writes."""
+        active_trackers = getattr(self, "_active_response_write_trackers", None)
+        if not active_trackers:
+            return list(self.messages)
+        keep_tracker = getattr(stream_owner, "write_tracker", None)
+        return _snapshot_without_uncommitted_writes(
+            self.messages, keep_tracker, active_trackers
+        )
+
     def _streaming_chat(
         self, message=None, display=True, stream_owner=None, result_holder=None
     ):
@@ -2874,6 +2889,9 @@ class OpenInterpreter:
                                 os.path.realpath(selected_parent),
                                 os.path.basename(selected_path),
                             )
+                            saved_messages = self._conversation_save_snapshot(
+                                stream_owner
+                            )
                             if os.path.islink(final_path):
                                 raise OSError(
                                     "Refusing to overwrite a symlinked conversation "
@@ -2946,7 +2964,7 @@ class OpenInterpreter:
                                             self._queue_deferred_conversation_save(
                                                 final_path,
                                                 selected_filename,
-                                                list(self.messages),
+                                                saved_messages,
                                                 completed=completed,
                                                 lifecycle=self._conversation_lifecycle,
                                             )
@@ -2998,6 +3016,10 @@ class OpenInterpreter:
                                         # that transcript's policy on the staged
                                         # replacement so a restrictive DACL is not
                                         # replaced by the directory's default.
+                                        # Only inherit it while the path still names
+                                        # this conversation's recorded file; a
+                                        # replacement file's permissions must not
+                                        # be copied onto our recovery snapshot.
                                         permission_fd = os.open(
                                             final_path, os.O_WRONLY
                                         )
@@ -3005,15 +3027,22 @@ class OpenInterpreter:
                                             inherited_stat = os.fstat(permission_fd)
                                         finally:
                                             os.close(permission_fd)
-                                        inherited_policy = (
-                                            final_path,
-                                            (
-                                                inherited_stat.st_dev,
-                                                inherited_stat.st_ino,
-                                            ),
-                                            inherited_stat,
-                                            _export_security_snapshot(final_path),
+                                        captured_identity = (
+                                            inherited_stat.st_dev,
+                                            inherited_stat.st_ino,
                                         )
+                                        if (
+                                            captured_identity
+                                            == self._conversation_file_identity
+                                        ):
+                                            inherited_policy = (
+                                                final_path,
+                                                captured_identity,
+                                                inherited_stat,
+                                                _export_security_snapshot(
+                                                    final_path
+                                                ),
+                                            )
                                     replacement = self._reserve_replacement_conversation(
                                         final_path
                                     )
@@ -3143,7 +3172,7 @@ class OpenInterpreter:
                                         with os.fdopen(
                                             fd, "w", encoding="utf-8"
                                         ) as f:
-                                            json.dump(self.messages, f)
+                                            json.dump(saved_messages, f)
                                             file_stat = os.fstat(f.fileno())
                                         file_identity = (
                                             file_stat.st_dev,
@@ -3356,6 +3385,11 @@ class OpenInterpreter:
                     active_trackers = weakref.WeakSet()
                     self._active_response_write_trackers = active_trackers
                 active_trackers.add(write_tracker)
+            if stream_owner is not None:
+                try:
+                    stream_owner.write_tracker = write_tracker
+                except AttributeError:
+                    pass
             try:
                 respond_iter = respond(
                     self,

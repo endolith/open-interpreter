@@ -11,6 +11,7 @@ from interpreter.core.respond import (
     ResponseWriteTracker,
     _pending_code_message,
     respond,
+    snapshot_without_uncommitted_writes,
 )
 from tests.helpers import ObservingRLock
 
@@ -2192,6 +2193,45 @@ def test_response_write_tracker_undoes_appends_replaces_and_snapshots():
     assert appended["content"] == "prefix"
     assert replaced["content"] == "old tail"
     assert modified["content"] == "before"
+
+
+def test_snapshot_projects_uncommitted_tracker_writes_without_mutating_live_entries():
+    """Early-close snapshots omit foreign appends, replacements, snapshots, and creations."""
+    pending = ResponseWriteTracker()
+    keep = ResponseWriteTracker()
+    modified = {"role": "assistant", "type": "message", "content": "before"}
+    pending.message_modified(modified)
+    modified["content"] = "after"
+    appended = {"role": "assistant", "type": "message", "content": "baseX"}
+    pending.message_appended(appended, "content", 4, "X")
+    replaced = {"role": "assistant", "type": "message", "content": "new tail"}
+    pending.message_replaced(replaced, "content", "old", "new")
+    created = {"role": "assistant", "type": "message", "content": "partial"}
+    pending.message_created(created)
+    kept = {"role": "assistant", "type": "message", "content": "B1B2"}
+    keep.message_appended(kept, "content", 2, "B2")
+    opaque = object()
+    transcript = [modified, appended, replaced, created, kept, opaque]
+
+    projected = snapshot_without_uncommitted_writes(
+        transcript, keep, [pending, keep]
+    )
+
+    assert projected == [
+        {"role": "assistant", "type": "message", "content": "before"},
+        {"role": "assistant", "type": "message", "content": "base"},
+        {"role": "assistant", "type": "message", "content": "old tail"},
+        kept,
+        opaque,
+    ]
+    assert projected[0] is not modified
+    assert projected[1] is not appended
+    assert projected[2] is not replaced
+    assert projected[3] is not kept
+    assert modified["content"] == "after"
+    assert appended["content"] == "baseX"
+    assert replaced["content"] == "new tail"
+    assert transcript == [modified, appended, replaced, created, kept, opaque]
 
 
 def test_loop_compaction_skips_messages_with_uncommitted_provider_text():
