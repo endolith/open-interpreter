@@ -5567,6 +5567,140 @@ def test_deferred_partial_overwrite_reports_changed_completed_checkpoint(tmp_pat
     assert any("changed on disk" in notice for notice in notices)
 
 
+def test_promoted_checkpoint_keeps_version_after_failed_replay_and_retry(tmp_path):
+    """A promoted checkpoint remains retryable after reservation acquisition fails."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+    name = "chat__January_01_2025_12-00-00.json"
+    path = tmp_path / name
+    completed_messages = [
+        {"role": "user", "type": "message", "content": "accepted"},
+        {"role": "assistant", "type": "message", "content": "answer"},
+    ]
+    older_messages = [{"role": "user", "type": "message", "content": "before"}]
+    path.write_text(json.dumps(older_messages), encoding="utf-8")
+    expected_version = oi._conversation_file_version_at(str(path))
+    oi.conversation_filename = name
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(path))
+    lifecycle = oi._conversation_lifecycle
+    key = oi._deferred_conversation_save_key(str(path))
+    oi._queue_deferred_conversation_save(
+        str(path), name, completed_messages, completed=True, lifecycle=lifecycle
+    )
+    oi._queue_deferred_conversation_save(
+        str(path),
+        name,
+        completed_messages + [{"role": "user", "type": "message", "content": "partial"}],
+        completed=False,
+        lifecycle=lifecycle,
+    )
+    oi._conversation_lifecycle = object()
+
+    with mock.patch.object(oi, "_reserve_conversation_path", return_value=None):
+        oi._flush_deferred_conversation_save(key)
+
+    promoted = oi._deferred_conversation_saves[key]
+    assert len(promoted) == 9
+    assert promoted[7] is None
+    assert promoted[8] == expected_version
+    assert json.loads(path.read_text(encoding="utf-8")) == older_messages
+
+    oi._flush_deferred_conversation_save(key)
+
+    assert key not in oi._deferred_conversation_saves
+    assert json.loads(path.read_text(encoding="utf-8")) == completed_messages
+
+
+def test_deferred_replay_rechecks_content_version_before_replacement(
+    tmp_path, monkeypatch
+):
+    """A same-inode update during staging is not overwritten by deferred replay."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    notices = []
+    oi.display_message = notices.append
+    name = "chat__January_01_2025_12-00-00.json"
+    path = tmp_path / name
+    old_messages = [{"role": "user", "type": "message", "content": "old"}]
+    path.write_text(json.dumps(old_messages), encoding="utf-8")
+    oi.conversation_filename = name
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(path))
+    key = oi._deferred_conversation_save_key(str(path))
+    queued_messages = [{"role": "assistant", "type": "message", "content": "queued"}]
+    oi._queue_deferred_conversation_save(
+        str(path),
+        name,
+        queued_messages,
+        completed=True,
+        lifecycle=oi._conversation_lifecycle,
+    )
+    newer = [{"role": "assistant", "type": "message", "content": "newer"}]
+
+    def update_in_place(*_args, **_kwargs):
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(newer, handle)
+
+    monkeypatch.setattr(
+        "interpreter.core.core._preserve_conversation_permissions", update_in_place
+    )
+    oi._flush_deferred_conversation_save(key)
+
+    assert json.loads(path.read_text(encoding="utf-8")) == newer
+    assert key in oi._deferred_conversation_saves
+    assert any("contents changed during save" in notice for notice in notices)
+
+    oi._flush_deferred_conversation_save(key)
+
+    assert key not in oi._deferred_conversation_saves
+    assert json.loads(path.read_text(encoding="utf-8")) == newer
+    assert any("changed on disk" in notice for notice in notices)
+
+
+def test_sibling_save_preserves_established_windows_dacl_before_dump(tmp_path):
+    """A sibling diversion keeps the established transcript's DACL early."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+    name = "untitled__January_01_2025_12-00-00.json"
+    original = tmp_path / name
+    original.write_text(json.dumps({"messages": ["ours"]}), encoding="utf-8")
+    oi.conversation_filename = name
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(original))
+    sentinel = tmp_path / (name + ".reserve")
+    sentinel.write_text("", encoding="utf-8")
+    events = []
+    real_dump = json.dump
+
+    def record_dacl(existing, temp):
+        events.append(("windows_dacl", existing, temp))
+
+    def record_dump(value, handle, *args, **kwargs):
+        events.append(("dump", None, None))
+        return real_dump(value, handle, *args, **kwargs)
+
+    def fake_respond(_interpreter, stream_owner=None):
+        yield {"role": "assistant", "type": "message", "content": "new"}
+
+    with mock.patch(
+        "interpreter.core.core._copy_windows_export_dacl", side_effect=record_dacl
+    ), mock.patch(
+        "interpreter.core.core.json.dump", side_effect=record_dump
+    ), mock.patch("interpreter.core.core.respond", fake_respond):
+        list(oi._streaming_chat(message="hi", display=False))
+
+    assert oi.conversation_filename == "untitled__January_01_2025_12-00-00_2.json"
+    sibling = tmp_path / oi.conversation_filename
+    assert sibling.is_file()
+    assert json.loads(sibling.read_text(encoding="utf-8")) == oi.messages
+    assert events[0][0] == "windows_dacl"
+    assert events[0][1] == str(original)
+    assert events[1][0] == "dump"
+    windows_events = [event for event in events if event[0] == "windows_dacl"]
+    assert len(windows_events) >= 2
+    assert all(event[1] == str(original) for event in windows_events)
+
+
 def test_nested_relative_history_path_survives_chdir_after_save(tmp_path, monkeypatch):
     """A nested save under a relative history base pins its committed directory."""
     first = tmp_path / "first"

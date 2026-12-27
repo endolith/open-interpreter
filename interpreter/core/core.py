@@ -1878,15 +1878,39 @@ class OpenInterpreter:
             if not isinstance(checkpoint, tuple) or len(checkpoint) < 6:
                 self._discard_deferred_conversation_save(key)
                 return
-            pending[key] = checkpoint
-            item = checkpoint
-            path, filename, messages, completed, lifecycle, generation = item[:6]
-            expected_identity = (
-                item[6]
-                if len(item) > 6
+            (
+                checkpoint_path,
+                checkpoint_filename,
+                checkpoint_messages,
+                checkpoint_completed,
+                checkpoint_lifecycle,
+                checkpoint_generation,
+            ) = checkpoint[:6]
+            promoted_identity = (
+                checkpoint[6]
+                if len(checkpoint) > 6
                 else getattr(self, "_conversation_file_identity", None)
             )
-            expected_version = item[7] if len(item) > 7 else None
+            promoted_version = checkpoint[7] if len(checkpoint) > 7 else None
+            # Promote an eight-field retained checkpoint into the standard
+            # nine-field pending layout, so a failed replay retains the
+            # version at index 8 for its next retry.
+            promoted = (
+                checkpoint_path,
+                checkpoint_filename,
+                checkpoint_messages,
+                checkpoint_completed,
+                checkpoint_lifecycle,
+                checkpoint_generation,
+                promoted_identity,
+                None,
+                promoted_version,
+            )
+            pending[key] = promoted
+            item = promoted
+            path, filename, messages, completed, lifecycle, generation = item[:6]
+            expected_identity = promoted_identity
+            expected_version = promoted_version
             if (
                 not completed
                 or self._conversation_save_generation(key) != generation
@@ -2013,6 +2037,11 @@ class OpenInterpreter:
                         tmp_path,
                         existing_stat,
                         file_stat,
+                    )
+                if self._conversation_file_version_at(final_path) != expected_version:
+                    raise OSError(
+                        "Conversation file contents changed during save; "
+                        "not overwriting it."
                     )
                 try:
                     os.replace(tmp_path, final_path)
@@ -2953,6 +2982,7 @@ class OpenInterpreter:
                                 # replacing whichever conversation takes the freed one.
                                 first_save = allocated_filename and on_disk is None
                                 replacement_filename = None
+                                inherited_policy = None
                                 if path_reserved_elsewhere or (
                                     not first_save
                                     and on_disk != self._conversation_file_identity
@@ -2962,6 +2992,28 @@ class OpenInterpreter:
                                     # found its destination reserved). Writing over
                                     # it would destroy that conversation, so continue
                                     # under a free sibling name.
+                                    if not first_save and os.path.lexists(final_path):
+                                        # The sibling is a new destination, but it
+                                        # carries an established transcript. Keep
+                                        # that transcript's policy on the staged
+                                        # replacement so a restrictive DACL is not
+                                        # replaced by the directory's default.
+                                        permission_fd = os.open(
+                                            final_path, os.O_WRONLY
+                                        )
+                                        try:
+                                            inherited_stat = os.fstat(permission_fd)
+                                        finally:
+                                            os.close(permission_fd)
+                                        inherited_policy = (
+                                            final_path,
+                                            (
+                                                inherited_stat.st_dev,
+                                                inherited_stat.st_ino,
+                                            ),
+                                            inherited_stat,
+                                            _export_security_snapshot(final_path),
+                                        )
                                     replacement = self._reserve_replacement_conversation(
                                         final_path
                                     )
@@ -3037,6 +3089,7 @@ class OpenInterpreter:
                                                 if replacement_filename is not None
                                                 else selected_filename
                                             )
+                                            permission_source_path = final_path
                                             existing_identity = None
                                             existing_stat = None
                                             existing_security_snapshot = None
@@ -3063,6 +3116,13 @@ class OpenInterpreter:
                                                         final_path
                                                     )
                                                 )
+                                            elif inherited_policy is not None:
+                                                (
+                                                    permission_source_path,
+                                                    existing_identity,
+                                                    existing_stat,
+                                                    existing_security_snapshot,
+                                                ) = inherited_policy
                                             # Keep the staged transcript private
                                             # until the destination policy is
                                             # revalidated before publication.
@@ -3075,7 +3135,7 @@ class OpenInterpreter:
                                                 # it before json.dump writes
                                                 # any transcript bytes.
                                                 _copy_windows_export_dacl(
-                                                    final_path, tmp_path
+                                                    permission_source_path, tmp_path
                                                 )
                                         except BaseException:
                                             os.close(fd)
@@ -3091,7 +3151,7 @@ class OpenInterpreter:
                                         )
                                         if existing_identity is not None and not (
                                             _conversation_policy_matches(
-                                                final_path,
+                                                permission_source_path,
                                                 existing_identity,
                                                 existing_stat,
                                                 existing_security_snapshot,
@@ -3103,7 +3163,7 @@ class OpenInterpreter:
                                             )
                                         if existing_stat is not None:
                                             _preserve_conversation_permissions(
-                                                final_path,
+                                                permission_source_path,
                                                 tmp_path,
                                                 existing_stat,
                                                 file_stat,
