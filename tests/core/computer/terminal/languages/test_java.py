@@ -375,6 +375,45 @@ def test_effective_launcher_classpath_falls_back_to_classpath_and_cwd(monkeypatc
     assert _effective_launcher_classpath() == os.curdir
 
 
+def test_effective_launcher_classpath_prefers_classpath_over_tool_options(
+    monkeypatch,
+):
+    """A nonempty CLASSPATH beats a JAVA_TOOL_OPTIONS classpath property."""
+    monkeypatch.delenv("JDK_JAVA_OPTIONS", raising=False)
+    monkeypatch.setenv("CLASSPATH", "environment.jar")
+    monkeypatch.setenv(
+        "JAVA_TOOL_OPTIONS", "-Djava.class.path=tool-options.jar"
+    )
+
+    assert _effective_launcher_classpath() == "environment.jar"
+
+    monkeypatch.delenv("CLASSPATH")
+    assert _effective_launcher_classpath() == "tool-options.jar"
+
+
+def test_java_option_whitespace_is_ascii_only(tmp_path, monkeypatch):
+    """The launcher keeps Unicode whitespace inside options instead of splitting."""
+    classpath = "lib\u00a0dir"
+    assert _split_java_options(f"-cp {classpath}", argfile=False) == [
+        "-cp",
+        classpath,
+    ]
+    assert _split_java_options(f"-cp {classpath}", argfile=True) == [
+        "-cp",
+        classpath,
+    ]
+
+    monkeypatch.delenv("CLASSPATH", raising=False)
+    monkeypatch.delenv("JAVA_TOOL_OPTIONS", raising=False)
+    monkeypatch.setenv("JDK_JAVA_OPTIONS", f"-Djava.class.path={classpath}")
+    assert _effective_launcher_classpath() == classpath
+
+    argfile = tmp_path / "options.args"
+    argfile.write_text(f"-cp {classpath}\n", encoding="utf-8")
+    monkeypatch.setenv("JDK_JAVA_OPTIONS", _argfile_option(argfile))
+    assert _effective_launcher_classpath() == classpath
+
+
 def test_jdk_options_fallback_and_compact_classpath(monkeypatch):
     """Malformed JDK options fall back to splitting and honor compact -cp."""
     monkeypatch.setenv("JDK_JAVA_OPTIONS", '-cpfoo "unterminated')

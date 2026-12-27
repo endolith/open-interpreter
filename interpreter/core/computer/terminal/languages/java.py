@@ -8,6 +8,10 @@ import time
 import traceback
 from .subprocess_language import SubprocessLanguage
 
+# The launcher splits on C isspace() bytes, not Unicode whitespace.
+_JAVA_WHITESPACE = " \t\n\r\f\v"
+
+
 def _create_java_staging_directory():
     """Create a private workdir whose absolute path is one classpath entry."""
     candidates = []
@@ -119,7 +123,7 @@ def _split_java_options(text, *, argfile=False):
         if char in "'\"":
             quote = char
             started = True
-        elif char.isspace():
+        elif char in _JAVA_WHITESPACE:
             if started:
                 tokens.append("".join(token))
                 token = []
@@ -239,15 +243,23 @@ def _java_options_classpath(options):
 
 def _effective_launcher_classpath():
     """Return the classpath the Java launcher would use before our -cp flag."""
-    # JDK_JAVA_OPTIONS takes precedence over JAVA_TOOL_OPTIONS; only fall
-    # through to the latter when the former did not choose a classpath.
-    for environment_name in ("JDK_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS"):
-        options = os.environ.get(environment_name)
-        if options:
-            override = _java_options_classpath(options)
-            if override is not None:
-                return override
-    return os.environ.get("CLASSPATH") or os.curdir
+    # JDK_JAVA_OPTIONS takes precedence over both CLASSPATH and
+    # JAVA_TOOL_OPTIONS; CLASSPATH in turn wins over the JAVA_TOOL_OPTIONS
+    # property when the former is nonempty.
+    options = os.environ.get("JDK_JAVA_OPTIONS")
+    if options:
+        override = _java_options_classpath(options)
+        if override is not None:
+            return override
+    classpath = os.environ.get("CLASSPATH")
+    if classpath:
+        return classpath
+    options = os.environ.get("JAVA_TOOL_OPTIONS")
+    if options:
+        override = _java_options_classpath(options)
+        if override is not None:
+            return override
+    return os.curdir
 
 class Java(SubprocessLanguage):
     file_extension = "java"
