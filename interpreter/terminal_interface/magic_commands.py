@@ -807,6 +807,83 @@ def _copy_windows_export_dacl(existing_path, temp_path):
         kernel32.LocalFree(descriptor)
 
 
+def _restrict_windows_export_dacl(temp_path):
+    """Lock a new staged Windows export to its owner until publication."""
+    if os.name != "nt":
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    pointer = ctypes.POINTER(ctypes.c_void_p)
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        pointer,
+        ctypes.POINTER(wintypes.ULONG),
+    ]
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = (
+        wintypes.BOOL
+    )
+    advapi32.GetSecurityDescriptorDacl.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(wintypes.BOOL),
+        pointer,
+        ctypes.POINTER(wintypes.BOOL),
+    ]
+    advapi32.GetSecurityDescriptorDacl.restype = wintypes.BOOL
+    advapi32.SetNamedSecurityInfoW.argtypes = [
+        wintypes.LPWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    advapi32.SetNamedSecurityInfoW.restype = wintypes.DWORD
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+
+    descriptor = ctypes.c_void_p()
+    if not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)",
+        1,  # SDDL_REVISION_1
+        ctypes.byref(descriptor),
+        None,
+    ):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        present = wintypes.BOOL()
+        defaulted = wintypes.BOOL()
+        dacl = ctypes.c_void_p()
+        if not advapi32.GetSecurityDescriptorDacl(
+            descriptor,
+            ctypes.byref(present),
+            ctypes.byref(dacl),
+            ctypes.byref(defaulted),
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if not present.value or not dacl.value:
+            raise OSError("Windows staged export has no DACL")
+        dacl_security_information = 0x00000004
+        protected_dacl = 0x80000000
+        error = advapi32.SetNamedSecurityInfoW(
+            str(temp_path),
+            1,  # SE_FILE_OBJECT
+            dacl_security_information | protected_dacl,
+            None,
+            None,
+            dacl,
+            None,
+        )
+        if error:
+            raise ctypes.WinError(error)
+    finally:
+        kernel32.LocalFree(descriptor)
+
+
 def handle_undo(self, arguments):
     # Removes all messages after the most recent user entry (and the entry itself).
     # Therefore user can jump back to the latest point of conversation.
@@ -1075,6 +1152,11 @@ def handle_save_message(self, json_path):
                         # creates the file. Restrict it before json.dump writes
                         # any transcript bytes, not only before publication.
                         _copy_windows_export_dacl(export_path, temp_path)
+                    else:
+                        # A new destination has no target DACL to copy yet.
+                        # Keep staged bytes owner-only until the creation probe
+                        # policy is applied after serialization and validation.
+                        _restrict_windows_export_dacl(temp_path)
                 except OSError as exc:
                     self.display_message(
                         "> Export target permissions or ACL could not be "
@@ -1259,49 +1341,59 @@ def handle_save_message(self, json_path):
                         f"{cleanup_error}"
                     )
     finally:
-        if creation_probe is not None:
-            try:
-                os.unlink(creation_probe)
-            except FileNotFoundError:
-                pass
-            except OSError as exc:
-                self.display_message(
-                    f"> Could not remove temporary permission probe "
-                    f"{creation_probe}: {exc}"
-                )
         try:
-            if reservation_path is not None:
-                if reservation_content is not None:
-                    owned_release = getattr(
-                        self, "_release_owned_conversation_reservation", None
+            if creation_probe is not None:
+                try:
+                    os.unlink(creation_probe)
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    self.display_message(
+                        f"> Could not remove temporary permission probe "
+                        f"{creation_probe}: {exc}"
                     )
-                    if callable(owned_release):
-                        try:
-                            released = owned_release(
-                                reservation_path, reservation_content
-                            )
-                        except KeyboardInterrupt:
-                            # A Ctrl-C can land after the ownership check and
-                            # before unlink. Retry once with the same ownership
-                            # token, then propagate the interrupt after cleanup.
+        finally:
+            try:
+                if reservation_path is not None:
+                    if reservation_content is not None:
+                        owned_release = getattr(
+                            self, "_release_owned_conversation_reservation", None
+                        )
+                        if callable(owned_release):
                             try:
                                 released = owned_release(
                                     reservation_path, reservation_content
                                 )
+                            except KeyboardInterrupt:
+                                # A Ctrl-C can land after the ownership check and
+                                # before unlink. Retry once with the same ownership
+                                # token, then propagate the interrupt after cleanup.
+                                try:
+                                    released = owned_release(
+                                        reservation_path, reservation_content
+                                    )
+                                except OSError:
+                                    released = False
+                                release_unresolved = released is False
+                                raise
                             except OSError:
                                 released = False
+                            if released is False:
+                                try:
+                                    released = owned_release(
+                                        reservation_path, reservation_content
+                                    )
+                                except OSError:
+                                    released = False
                             release_unresolved = released is False
-                            raise
-                        except OSError:
-                            released = False
-                        if released is False:
-                            try:
-                                released = owned_release(
-                                    reservation_path, reservation_content
+                        else:
+                            release = getattr(
+                                self, "_release_conversation_reservation", None
+                            )
+                            if callable(release):
+                                release_unresolved = (
+                                    release(reservation_path) is not None
                                 )
-                            except OSError:
-                                released = False
-                        release_unresolved = released is False
                     else:
                         release = getattr(
                             self, "_release_conversation_reservation", None
@@ -1310,42 +1402,34 @@ def handle_save_message(self, json_path):
                             release_unresolved = (
                                 release(reservation_path) is not None
                             )
-                else:
-                    release = getattr(
-                        self, "_release_conversation_reservation", None
-                    )
-                    if callable(release):
-                        release_unresolved = (
-                            release(reservation_path) is not None
-                        )
-        finally:
-            try:
-                flush_deferred = getattr(
-                    self, "_flush_deferred_conversation_saves", None
-                )
-                if callable(flush_deferred):
-                    try:
-                        flush_deferred()
-                    except Exception as exc:
-                        self.display_message(
-                            f"> Could not save a deferred conversation turn: {exc}"
-                        )
             finally:
-                if release_unresolved:
-                    if export_committed:
-                        self.display_message(
-                            f"> Exported messages to {export_path}, but reservation "
-                            f"cleanup is unresolved: {reservation_path}"
-                        )
-                    else:
-                        self.display_message(
-                            "> Export did not overwrite the target, but reservation "
-                            f"cleanup is unresolved: {reservation_path}"
-                        )
-                elif export_committed:
-                    self.display_message(
-                        f"> messages json export to {export_path}"
+                try:
+                    flush_deferred = getattr(
+                        self, "_flush_deferred_conversation_saves", None
                     )
+                    if callable(flush_deferred):
+                        try:
+                            flush_deferred()
+                        except Exception as exc:
+                            self.display_message(
+                                f"> Could not save a deferred conversation turn: {exc}"
+                            )
+                finally:
+                    if release_unresolved:
+                        if export_committed:
+                            self.display_message(
+                                f"> Exported messages to {export_path}, but reservation "
+                                f"cleanup is unresolved: {reservation_path}"
+                            )
+                        else:
+                            self.display_message(
+                                "> Export did not overwrite the target, but reservation "
+                                f"cleanup is unresolved: {reservation_path}"
+                            )
+                    elif export_committed:
+                        self.display_message(
+                            f"> messages json export to {export_path}"
+                        )
 
 
 def handle_load_message(self, json_path):

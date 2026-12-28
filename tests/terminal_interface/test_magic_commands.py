@@ -1680,8 +1680,85 @@ def test_save_message_preserves_destination_security_descriptor(tmp_path):
     assert json.loads(path.read_text(encoding="utf-8")) == interpreter.messages
 
 
-def test_save_message_restricts_windows_dacl_before_serializing(tmp_path):
-    """The destination DACL is applied before transcript bytes reach the temp file."""
+@pytest.mark.parametrize("new_destination", [False, True])
+def test_save_message_restricts_windows_stage_dacl_before_serializing(
+    tmp_path, new_destination
+):
+    """New and replaced Windows exports protect the stage before writing bytes."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    path = tmp_path / "export.json"
+    if not new_destination:
+        path.write_text("old", encoding="utf-8")
+    events = []
+    real_dump = json.dump
+
+    def record_dump(value, file, *args, **kwargs):
+        events.append("dump")
+        return real_dump(value, file, *args, **kwargs)
+
+    with mock.patch.object(
+        magic_commands,
+        "_copy_windows_export_dacl",
+        side_effect=lambda existing, temp: events.append("existing_dacl"),
+    ), mock.patch.object(
+        magic_commands,
+        "_restrict_windows_export_dacl",
+        side_effect=lambda temp: events.append("restrict_dacl"),
+    ), mock.patch.object(
+        magic_commands.json, "dump", side_effect=record_dump
+    ):
+        magic_commands.handle_save_message(interpreter, str(path))
+
+    if new_destination:
+        assert events[:2] == ["restrict_dacl", "dump"]
+    else:
+        assert events[:2] == ["existing_dacl", "dump"]
+
+
+def test_restrict_windows_export_dacl_applies_protected_owner_only_acl(monkeypatch):
+    """A staged Windows export receives a protected owner-only DACL."""
+    import ctypes
+
+    advapi32 = mock.MagicMock()
+    kernel32 = mock.MagicMock()
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.return_value = 1
+    advapi32.SetNamedSecurityInfoW.return_value = 0
+
+    def get_dacl(descriptor, present_ref, dacl_ref, defaulted_ref):
+        present_ref._obj.value = True
+        dacl_ref._obj.value = 1234
+        defaulted_ref._obj.value = False
+        return 1
+
+    advapi32.GetSecurityDescriptorDacl.side_effect = get_dacl
+    monkeypatch.setattr(magic_commands.os, "name", "nt")
+    monkeypatch.setattr(
+        ctypes,
+        "WinDLL",
+        lambda *args, **kwargs: (
+            advapi32 if "advapi" in args[0] else kernel32
+        ),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        ctypes, "WinError", lambda code: OSError(f"win32 {code}"), raising=False
+    )
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: 0, raising=False)
+    magic_commands._restrict_windows_export_dacl("staged")
+
+    assert advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.call_args.args[0] == (
+        "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)"
+    )
+    assert advapi32.SetNamedSecurityInfoW.call_args.args[0] == "staged"
+    assert advapi32.SetNamedSecurityInfoW.call_args.args[2] == (4 | 0x80000000)
+    dacl = advapi32.SetNamedSecurityInfoW.call_args.args[5]
+    assert getattr(dacl, "value", dacl) == 1234
+    kernel32.LocalFree.assert_called_once()
+
+
+def test_save_message_preserves_destination_security_descriptor(tmp_path):
     interpreter = OpenInterpreter(conversation_history=False, offline=True)
     interpreter.display_message = mock.Mock()
     interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
@@ -3221,6 +3298,29 @@ def test_save_message_cleans_new_export_probe_when_acl_copy_fails(tmp_path):
         and "not overwriting" in call.args[0]
         for call in interpreter.display_message.call_args_list
     )
+
+
+def test_save_message_releases_reservation_when_probe_cleanup_interrupts(tmp_path):
+    """Ctrl-C while removing a creation probe still releases and flushes deferred saves."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    interpreter._flush_deferred_conversation_saves = mock.Mock()
+    path = tmp_path / "new-export.json"
+    real_unlink = os.unlink
+
+    def interrupt_probe_unlink(target):
+        if os.path.basename(target).startswith(".oi-mode-"):
+            raise KeyboardInterrupt
+        return real_unlink(target)
+
+    with mock.patch.object(magic_commands.os, "unlink", side_effect=interrupt_probe_unlink):
+        with pytest.raises(KeyboardInterrupt):
+            magic_commands.handle_save_message(interpreter, str(path))
+
+    assert json.loads(path.read_text(encoding="utf-8")) == interpreter.messages
+    assert list(tmp_path.glob("*.reserve")) == []
+    interpreter._flush_deferred_conversation_saves.assert_called_once_with()
 
 
 def test_save_message_preserves_new_export_creation_permissions(tmp_path):
