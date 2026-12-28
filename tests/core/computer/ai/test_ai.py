@@ -555,6 +555,28 @@ def test_query_renders_dynamic_prompts_once_before_parallel_workers():
     assert reducer.call_args.args[3] == "rendered"
 
 
+def test_query_renders_custom_instructions_once_before_summary_workers():
+    """Dynamic custom instructions are combined and rendered before dispatch."""
+    computer = _query_computer()
+    computer.interpreter.custom_instructions = "Always reply in {{'Spanish'}}."
+    ai = Ai(computer)
+
+    with mock.patch(
+        "interpreter.core.computer.ai.ai.split_into_chunks", return_value=["c1", "c2"]
+    ), mock.patch(
+        "interpreter.core.computer.ai.ai.query_map_chunks", return_value=["r1", "r2"]
+    ) as mapper, mock.patch(
+        "interpreter.core.computer.ai.ai.query_reduce_chunks", return_value="final"
+    ) as reducer:
+        result = ai.query("body", "Summarize")
+
+    assert result == "final"
+    assert computer.run.call_count == 1
+    expected = "Summarize\n\nAlways reply in rendered."
+    assert mapper.call_args.args[2] == expected
+    assert reducer.call_args.args[3] == expected
+
+
 def test_ai_warm_up_ollama_reports_dispatch_status_without_content():
     """An empty dispatched ping is success, while a skipped generator is not."""
     from interpreter.core.llm.llm import _AUXILIARY_REQUEST

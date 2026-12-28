@@ -99,12 +99,9 @@ def fast_llm(llm, system_message, user_message):
     Summary workers run in parallel, so swapping ``interpreter.messages`` and
     calling the shared chat stream would make concurrent workers reject one
     another. Pass an independent transcript straight to the LLM layer instead.
+    The system prompt is already assembled and rendered by the caller so
+    template expressions never execute inside a worker thread.
     """
-    custom_instructions = getattr(
-        getattr(llm, "interpreter", None), "custom_instructions", ""
-    )
-    if custom_instructions:
-        system_message = f"{system_message}\n\n{custom_instructions}"
     messages = [
         {"role": "system", "type": "message", "content": system_message},
         {"role": "user", "type": "message", "content": user_message},
@@ -271,13 +268,18 @@ class Ai:
 
     def query(self, text, query, custom_reduce_query=None):
         interpreter = self.computer.interpreter
-        rendered_query = render_message(interpreter, query)
+        custom_instructions = getattr(interpreter, "custom_instructions", "")
+
+        def render_summary_prompt(prompt):
+            if custom_instructions:
+                prompt = f"{prompt}\n\n{custom_instructions}"
+            return render_message(interpreter, prompt)
+
+        rendered_query = render_summary_prompt(query)
         if custom_reduce_query is None or custom_reduce_query == query:
             custom_reduce_query = rendered_query
         else:
-            custom_reduce_query = render_message(
-                interpreter, custom_reduce_query
-            )
+            custom_reduce_query = render_summary_prompt(custom_reduce_query)
         query = rendered_query
 
         chunk_size = 2000
