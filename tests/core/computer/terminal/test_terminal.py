@@ -650,6 +650,9 @@ def test_begin_run_dispatch_is_acknowledged_before_reset_lock_released():
         def _is_owned(self):
             return self._owner == threading.get_ident()
 
+        def locked(self):
+            return self._owner is not None
+
     terminal = Terminal(computer=_bare_computer())
     observing_lock = ConditionAwareObservingRLock()
     terminal._run_lock = observing_lock
