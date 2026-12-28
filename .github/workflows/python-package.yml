@@ -201,7 +201,7 @@ jobs:
         run: |
           uv pip install --system -e ".[server,dev]"
           pytest tests/core/computer/terminal/languages/test_subprocess_language_retry.py -q -rs \
-            -k "without_set_blocking"
+            -k "without_set_blocking or full_pipe_with_inherited_reader"
 
   test-macos:
     name: macOS

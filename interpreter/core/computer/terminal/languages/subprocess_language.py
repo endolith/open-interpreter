@@ -40,7 +40,7 @@ class SubprocessLanguage(BaseLanguage):
         # reader consumes these in order so a rejected submission cannot
         # replace a running block's filter.
         self._echoed_input_counts = deque()
-        self._echoed_input_lock = threading.Lock()
+        self._echoed_input_lock = threading.RLock()
         # Each replacement process gets fresh echo bookkeeping. Reader threads
         # carry their own generation so an old reader cannot consume a new
         # submission's echo count while its pipe drains.
@@ -126,7 +126,7 @@ class SubprocessLanguage(BaseLanguage):
             counts = self._echoed_input_counts = deque()
         lock = getattr(self, "_echoed_input_lock", None)
         if lock is None:
-            lock = self._echoed_input_lock = threading.Lock()
+            lock = self._echoed_input_lock = threading.RLock()
         return counts, lock
 
     def _queue_echoed_input_lines(self, count):
@@ -511,6 +511,7 @@ class SubprocessLanguage(BaseLanguage):
         clear_done=False,
         on_write_started=None,
         on_write_aborted=None,
+        write_guard=None,
     ):
         """Write a block without holding the launch lock on a full stdin pipe."""
         data = code + "\n"
@@ -634,78 +635,88 @@ class SubprocessLanguage(BaseLanguage):
 
                 def write_once():
                     nonlocal offset, filter_installed
-                    previous_done = None
-                    if offset == 0 and clear_done:
-                        previous_done = self.done.is_set()
-                        self.done.clear()
-                    installed_now = False
-                    if not filter_installed and offset == 0 and on_write_started is not None:
-                        on_write_started()
-                        installed_now = True
-                        filter_installed = True
-                    try:
-                        written = os.write(owned_fd, payload[offset:])
-                    except OSError as exc:
-                        if installed_now and on_write_aborted is not None:
-                            on_write_aborted()
-                            installed_now = False
-                            filter_installed = False
-                        if os.name == "nt" and exc.errno in (
-                            errno.EAGAIN,
-                            errno.EWOULDBLOCK,
-                            errno.EINVAL,
-                            errno.ENOSPC,
+                    guard = (
+                        write_guard
+                        if offset == 0 and write_guard is not None
+                        else contextlib.nullcontext()
+                    )
+                    with guard:
+                        previous_done = None
+                        if offset == 0 and clear_done:
+                            previous_done = self.done.is_set()
+                            self.done.clear()
+                        installed_now = False
+                        if (
+                            not filter_installed
+                            and offset == 0
+                            and on_write_started is not None
                         ):
-                            # Windows reports a full nonblocking pipe with
-                            # EINVAL/ENOSPC or no Win32 error instead of EAGAIN.
-                            written = 0
-                        else:
+                            on_write_started()
+                            installed_now = True
+                            filter_installed = True
+                        try:
+                            written = os.write(owned_fd, payload[offset:])
+                        except OSError as exc:
+                            if installed_now and on_write_aborted is not None:
+                                on_write_aborted()
+                                installed_now = False
+                                filter_installed = False
+                            if os.name == "nt" and exc.errno in (
+                                errno.EAGAIN,
+                                errno.EWOULDBLOCK,
+                                errno.EINVAL,
+                                errno.ENOSPC,
+                            ):
+                                # Windows reports a full nonblocking pipe with
+                                # EINVAL/ENOSPC or no Win32 error instead of EAGAIN.
+                                written = 0
+                            else:
+                                if offset == 0 and clear_done and previous_done:
+                                    self.done.set()
+                                raise
+                        except BaseException:
+                            if installed_now and on_write_aborted is not None:
+                                on_write_aborted()
+                                installed_now = False
+                                filter_installed = False
                             if offset == 0 and clear_done and previous_done:
                                 self.done.set()
                             raise
-                    except BaseException:
-                        if installed_now and on_write_aborted is not None:
-                            on_write_aborted()
-                            installed_now = False
-                            filter_installed = False
-                        if offset == 0 and clear_done and previous_done:
-                            self.done.set()
-                        raise
-                    if written == 0 and os.name == "nt":
-                        if installed_now and on_write_aborted is not None:
-                            on_write_aborted()
-                            installed_now = False
-                            filter_installed = False
-                        # A full Windows pipe can report zero bytes without an
-                        # exception. Treat it like EAGAIN so the caller waits
-                        # outside the lifecycle lock and retries.
-                        if offset == 0 and clear_done and previous_done:
-                            self.done.set()
-                        raise BlockingIOError(
-                            errno.EAGAIN, "stdin pipe is full"
-                        )
-                    if written <= 0:
-                        if installed_now and on_write_aborted is not None:
-                            on_write_aborted()
-                            installed_now = False
-                            filter_installed = False
-                        if offset == 0 and clear_done and previous_done:
-                            self.done.set()
-                        raise OSError("Incomplete stdin write")
-                    if offset == 0:
-                        # Record acceptance before activation so Ctrl-C in
-                        # either step still discards the partially written run.
-                        offset += written
-                        # The pipe accepted bytes: this submission is now
-                        # active and owns cancellation of the new command.
-                        activate_locked = getattr(
-                            admission, "_activate_locked", None
-                        )
-                        if activate_locked is not None:
-                            activate_locked()
-                    else:
-                        offset += written
-                    return written
+                        if written == 0 and os.name == "nt":
+                            if installed_now and on_write_aborted is not None:
+                                on_write_aborted()
+                                installed_now = False
+                                filter_installed = False
+                            # A full Windows pipe can report zero bytes without an
+                            # exception. Treat it like EAGAIN so the caller waits
+                            # outside the lifecycle lock and retries.
+                            if offset == 0 and clear_done and previous_done:
+                                self.done.set()
+                            raise BlockingIOError(
+                                errno.EAGAIN, "stdin pipe is full"
+                            )
+                        if written <= 0:
+                            if installed_now and on_write_aborted is not None:
+                                on_write_aborted()
+                                installed_now = False
+                                filter_installed = False
+                            if offset == 0 and clear_done and previous_done:
+                                self.done.set()
+                            raise OSError("Incomplete stdin write")
+                        if offset == 0:
+                            # Record acceptance before activation so Ctrl-C in
+                            # either step still discards the partially written run.
+                            offset += written
+                            # The pipe accepted bytes: this submission is now
+                            # active and owns cancellation of the new command.
+                            activate_locked = getattr(
+                                admission, "_activate_locked", None
+                            )
+                            if activate_locked is not None:
+                                activate_locked()
+                        else:
+                            offset += written
+                        return written
 
                 try:
                     while offset < len(payload):
@@ -804,6 +815,11 @@ class SubprocessLanguage(BaseLanguage):
                         ),
                         on_write_aborted=(
                             revert_echo_filter if echoed_line_count else None
+                        ),
+                        write_guard=(
+                            self._echoed_input_state()[1]
+                            if echoed_line_count
+                            else None
                         ),
                     ):
                         is_current = getattr(admission, "is_current", None)

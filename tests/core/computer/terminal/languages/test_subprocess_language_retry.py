@@ -737,6 +737,50 @@ def test_windows_full_pipe_error_reverts_echo_filter_only_once(monkeypatch):
     assert waits == [99]
 
 
+def test_nonblocking_write_rollback_is_atomic_with_echo_consumption(monkeypatch):
+    """A reader cannot consume echo debt before a failed first write rolls it back."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    lang = _language()
+    lang.process = SimpleNamespace(stdin=_Stdin(fileno_value=7))
+    subprocess_language, proxy = _use_os_proxy(monkeypatch, name="nt")
+    proxy.dup = lambda fd: 99
+    proxy.close = lambda fd: None
+    proxy.get_blocking = lambda fd: True
+    proxy.set_blocking = lambda fd, blocking: None
+    results = []
+    reader = None
+
+    def write(fd, data):
+        nonlocal reader
+        started = threading.Event()
+
+        def consume():
+            started.set()
+            results.append(lang._consume_echoed_input_line())
+
+        reader = threading.Thread(target=consume)
+        reader.start()
+        assert started.wait(2)
+        # The writer holds the echo guard across the failed nonblocking write.
+        time.sleep(0.05)
+        raise OSError(errno.EIO, "write failed")
+
+    proxy.write = write
+    with pytest.raises(OSError):
+        lang._write_submission(
+            "echo hi",
+            _admission(),
+            on_write_started=lambda: lang._queue_echoed_input_lines(2),
+            on_write_aborted=lambda: lang._remove_last_queued_echoed_input_lines(2),
+            write_guard=lang._echoed_input_state()[1],
+        )
+    reader.join(2)
+    assert not reader.is_alive()
+    assert results == [False]
+    assert list(lang._echoed_input_counts) == []
+
+
 def test_write_submission_activates_only_after_bytes_accepted(monkeypatch):
     """A blocked first write stays revocable and does not activate the launch token."""
     from interpreter.core.computer.terminal.languages import subprocess_language
@@ -1744,6 +1788,13 @@ def test_windows_blocking_fallback_quarantines_stuck_writer_after_bounded_wait(
         def run_if_inflight_submission(self, callback):
             return False
 
+    class CurrentAdmission:
+        def _is_current_locked(self):
+            return True
+
+        def run_if_inflight_submission(self, callback):
+            return False
+
     outcome = []
 
     def run():
@@ -1762,7 +1813,7 @@ def test_windows_blocking_fallback_quarantines_stuck_writer_after_bounded_wait(
         next_stdin = _Stdin()
         lang.process = SimpleNamespace(stdin=next_stdin)
         started_at = time.monotonic()
-        assert lang._write_submission("echo next", Admission()) is False
+        assert lang._write_submission("echo next", CurrentAdmission()) is False
         assert time.monotonic() - started_at < 0.2
         assert next_stdin.writes == []
         assert next_stdin.flush_count == 0
