@@ -699,6 +699,28 @@ def test_end_frame_reset_before_thread_start_does_not_reset_successor_iterator()
     assert async_i._respond_iterator_owner is successor_owner
 
 
+def test_direct_respond_installs_and_uses_missing_output_queue():
+    """A direct respond() creates one queue and publishes to that same channel."""
+    async_i = AsyncInterpreter()
+    async_i.output_queue = None
+    async_i.print = False
+    async_i.messages = []
+
+    with mock.patch.object(
+        async_i,
+        "_ownerless_respond_and_store",
+        return_value=iter([{"type": "message", "content": "hello"}]),
+    ):
+        async_i.respond()
+
+    assert async_i.output_queue is not None
+    assert async_i.output_queue.sync_q.get_nowait() == {
+        "type": "message",
+        "content": "hello",
+    }
+    async_i.output_queue.close()
+
+
 def test_reset_and_close_detached_output_queue_tolerate_none_and_errors():
     """Reset returns no old queue when absent; cleanup ignores put and close failures."""
     async_i = AsyncInterpreter()

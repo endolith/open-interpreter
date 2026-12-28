@@ -544,7 +544,10 @@ class AsyncInterpreter(OpenInterpreter):
 
         conversation_lock = getattr(self, "_conversation_lock", None)
         if output_queue is _OUTPUT_QUEUE_UNSET:
-            output_queue = self.output_queue
+            with conversation_lock or contextlib.nullcontext():
+                if self.output_queue is None:
+                    self.output_queue = janus.Queue()
+                output_queue = self.output_queue
         worker = object()
         worker_iterator = None
 
