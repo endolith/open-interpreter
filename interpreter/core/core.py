@@ -2064,23 +2064,61 @@ class OpenInterpreter:
         reservation_content = self._reservation_content_after_acquire(
             reservation_path
         )
+        retired_reservations = []
         try:
             maybe_path = getattr(reservation_path, "destination", None)
             if maybe_path:
                 final_path = maybe_path
             on_disk = self._conversation_file_identity_at(final_path)
             if on_disk != expected_identity:
-                # A recorded conversation whose path vanished, or a foreign
-                # file where an absent target was expected, means another
-                # writer changed this path. Recreating or overwriting it would
-                # strand the live conversation or destroy the other writer's
-                # transcript.
-                self._discard_deferred_conversation_save(key)
-                self.display_message(
-                    "> Could not save the latest conversation turn: the "
-                    "conversation file changed on disk."
+                preserve_replaced_turn = (
+                    completed
+                    and lifecycle
+                    is not getattr(self, "_conversation_lifecycle", None)
                 )
-                return
+                if not preserve_replaced_turn:
+                    # A recorded conversation whose path vanished, or a foreign
+                    # file where an absent target was expected, means another
+                    # writer changed this path. Recreating or overwriting it
+                    # would strand the live conversation or destroy the other
+                    # writer's transcript.
+                    self._discard_deferred_conversation_save(key)
+                    self.display_message(
+                        "> Could not save the latest conversation turn: the "
+                        "conversation file changed on disk."
+                    )
+                    return
+                replacement = self._reserve_replacement_conversation(
+                    final_path
+                )
+                if replacement is None:
+                    # Keep the completed turn queued for a later retry rather
+                    # than losing it while the replacement path is busy.
+                    self.display_message(
+                        "> Could not save the latest conversation turn yet: the "
+                        "conversation file changed on disk."
+                    )
+                    return
+                reserved_destination, replacement_reservation = replacement
+                new_reservation_content = (
+                    self._reservation_content_after_acquire(
+                        replacement_reservation
+                    )
+                )
+                retired_reservations.append(
+                    (reservation_path, reservation_content)
+                )
+                reservation_path = replacement_reservation
+                reservation_content = new_reservation_content
+                final_path = (
+                    getattr(reservation_path, "destination", None)
+                    or reserved_destination
+                )
+                on_disk = self._conversation_file_identity_at(final_path)
+                expected_identity = on_disk
+                expected_version = self._conversation_file_version_at(
+                    final_path
+                )
             if self._conversation_file_version_at(final_path) != expected_version:
                 # The inode can stay the same while another authorized writer
                 # updates its contents in place. Replaying a snapshot queued
@@ -2207,12 +2245,27 @@ class OpenInterpreter:
                     except OSError:
                         pass
         finally:
-            if reservation_content is not None:
-                self._release_owned_conversation_reservation_retrying(
-                    reservation_path, reservation_content
-                )
-            else:
-                self._release_conversation_reservation(reservation_path)
+            retired_interrupt = None
+            try:
+                if reservation_content is not None:
+                    self._release_owned_conversation_reservation_retrying(
+                        reservation_path, reservation_content
+                    )
+                else:
+                    self._release_conversation_reservation(reservation_path)
+            finally:
+                for retired_path, retired_content in retired_reservations:
+                    try:
+                        if retired_content is not None:
+                            self._release_owned_conversation_reservation_retrying(
+                                retired_path, retired_content
+                            )
+                        else:
+                            self._release_conversation_reservation(retired_path)
+                    except KeyboardInterrupt as exc:
+                        retired_interrupt = retired_interrupt or exc
+                if retired_interrupt is not None:
+                    raise retired_interrupt
 
     def _run_llm_for_conversation_title_slug(self, transcript, announce=False):
         """Ask the model for a title slug for `%rename`."""

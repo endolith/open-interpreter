@@ -5754,8 +5754,10 @@ def test_deferred_partial_overwrite_keeps_completed_checkpoint_after_reset(tmp_p
     assert key not in oi._deferred_conversation_saves
 
 
-def test_deferred_partial_overwrite_reports_changed_completed_checkpoint(tmp_path):
-    """A replaced file rejects the retained checkpoint with an explicit notice."""
+def test_deferred_partial_overwrite_preserves_changed_completed_checkpoint(
+    tmp_path,
+):
+    """A replaced file moves the retained checkpoint to a sibling instead of losing it."""
     oi = OpenInterpreter(conversation_history=True, offline=True)
     oi.conversation_history_path = str(tmp_path)
     notices = []
@@ -5788,7 +5790,9 @@ def test_deferred_partial_overwrite_reports_changed_completed_checkpoint(tmp_pat
 
     assert json.loads(path.read_text(encoding="utf-8")) == newer_export
     assert key not in oi._deferred_conversation_saves
-    assert any("changed on disk" in notice for notice in notices)
+    sibling = tmp_path / "chat__January_01_2025_12-00-00_2.json"
+    assert json.loads(sibling.read_text(encoding="utf-8")) == completed_messages
+    assert not any("changed on disk" in notice for notice in notices)
 
 
 def test_promoted_checkpoint_keeps_version_after_failed_replay_and_retry(tmp_path):
@@ -6947,6 +6951,49 @@ def test_finish_fallback_reservation_tolerates_cleanup_failure(tmp_path):
     ):
         with pytest.raises(OSError, match="not readable after creation"):
             oi._finish_fallback_reservation(fd, reservation_path)
+
+
+def test_deferred_replay_preserves_old_turn_when_successor_exports_same_path(
+    tmp_path,
+):
+    """A completed old-lifecycle turn moves to a sibling instead of being discarded."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = mock.Mock()
+    name = "chat__2025.json"
+    path = tmp_path / name
+    old_messages = [{"role": "user", "type": "message", "content": "old turn"}]
+    path.write_text(json.dumps(old_messages), encoding="utf-8")
+    oi.conversation_filename = name
+    oi.messages = list(old_messages)
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(path))
+    old_lifecycle = oi._conversation_lifecycle
+    key = _queue_deferred_save(oi, path)
+
+    successor_messages = [
+        {"role": "user", "type": "message", "content": "successor turn"}
+    ]
+    replacement = tmp_path / "successor.tmp"
+    replacement.write_text(json.dumps(successor_messages), encoding="utf-8")
+    os.replace(replacement, path)
+    successor_identity = oi._conversation_file_identity_at(str(path))
+    assert successor_identity != oi._conversation_file_identity
+    oi._conversation_lifecycle = object()
+    assert oi._conversation_lifecycle is not old_lifecycle
+    oi._conversation_file_identity = successor_identity
+    oi.messages = list(successor_messages)
+
+    oi._flush_deferred_conversation_save(key)
+
+    assert key not in oi._deferred_conversation_saves
+    assert json.loads(path.read_text(encoding="utf-8")) == successor_messages
+    assert oi._conversation_file_identity == successor_identity
+    sibling = tmp_path / "chat__2025_2.json"
+    assert json.loads(sibling.read_text(encoding="utf-8")) == old_messages
+    assert not any(
+        "changed on disk" in call.args[0]
+        for call in oi.display_message.call_args_list
+    )
 
 
 def test_reserve_replacement_skips_existing_and_raced_candidates(tmp_path):
