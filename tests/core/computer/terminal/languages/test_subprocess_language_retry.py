@@ -1255,12 +1255,12 @@ def test_real_windows_blocking_cancel_quarantines_full_pipe_with_inherited_reade
     from interpreter.core.computer.terminal.languages.shell import Shell
 
     pid_path = tmp_path / "child.pid"
-    command = (
-        'start "" /b python -c "'
+    code = (
         "import os,time;"
-        f"open(r'{pid_path}','w').write(str(os.getpid()));"
-        'time.sleep(30)"\r\n'
+        f"open({str(pid_path)!r},'w').write(str(os.getpid()));"
+        "time.sleep(30)"
     )
+    command = f'"{sys.executable}" -c "{code}"\r\n'
     proc = subprocess.Popen(
         ["cmd.exe"],
         stdin=subprocess.PIPE,
