@@ -266,8 +266,14 @@ class _RunAdmission:
             self._previous_run_token = terminal._active_run_tokens.get(
                 self._language
             )
+            previous_runtime = (
+                terminal._run_token_runtimes.get(self._previous_run_token)
+                if self._previous_run_token is not None
+                else None
+            )
             terminal._run_predecessors[self._run_token] = (
-                self._previous_run_token
+                self._previous_run_token,
+                previous_runtime,
             )
             self._activated = True
         terminal._active_run_tokens[self._language] = self._run_token
@@ -488,8 +494,10 @@ class Terminal:
         # successor can restore a still-live predecessor's cancellation owner.
         self._live_run_tokens = set()
         # Predecessor links survive a run finishing so a later successor can
-        # walk past a closed run to the nearest still-live cancellation owner.
+        # walk past a closed run to the nearest still-live cancellation owner
+        # for the same runtime rather than an older runtime replaced by reset.
         self._run_predecessors = {}
+        self._run_token_runtimes = {}
 
     def sudo_install(self, package):
         try:
@@ -694,6 +702,7 @@ class Terminal:
             if conversation_lifecycle is not _RUN_LIFECYCLE_UNSET:
                 self._pending_run_conversations[run_token] = conversation_lifecycle
             self._pending_run_tokens.setdefault(language, {})[run_token] = runtime
+            self._run_token_runtimes[run_token] = runtime
 
         launch_guard = _LaunchGuard(
             self, language, runtime, run_token, parent_guard=parent_guard
@@ -708,6 +717,7 @@ class Terminal:
                         self._pending_run_tokens.pop(language, None)
                 self._pending_run_order.pop(run_token, None)
                 self._pending_run_conversations.pop(run_token, None)
+                self._run_token_runtimes.pop(run_token, None)
 
         def launch_is_prepared_locked():
             if (
@@ -1030,16 +1040,20 @@ class Terminal:
                                 if item[1] is not claimed_runtime
                             ]
                         if self._active_languages.get(language) is runtime:
-                            previous = (
-                                admission._previous_run_token
-                                if admission is not None
-                                else self._run_predecessors.get(run_token)
+                            previous, previous_runtime = (
+                                self._run_predecessors.get(
+                                    run_token, (None, None)
+                                )
                             )
-                            while (
-                                previous is not None
-                                and previous not in self._live_run_tokens
+                            while previous is not None and (
+                                previous_runtime is not runtime
+                                or previous not in self._live_run_tokens
                             ):
-                                previous = self._run_predecessors.get(previous)
+                                previous, previous_runtime = (
+                                    self._run_predecessors.get(
+                                        previous, (None, None)
+                                    )
+                                )
                             if previous is not None:
                                 self._active_run_tokens[language] = previous
                             else:
@@ -1069,10 +1083,17 @@ class Terminal:
                             and token not in reachable
                         ):
                             reachable.add(token)
-                            token = self._run_predecessors.get(token)
+                            entry = self._run_predecessors.get(token)
+                            token = entry[0] if entry is not None else None
                     for token in list(self._run_predecessors):
                         if token not in reachable:
                             self._run_predecessors.pop(token, None)
+                    for token in list(self._run_token_runtimes):
+                        if (
+                            token not in reachable
+                            and token not in self._live_run_tokens
+                        ):
+                            self._run_token_runtimes.pop(token, None)
 
         return _PreparedRun(consume(), discard_pending)
 

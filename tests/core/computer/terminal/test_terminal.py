@@ -644,7 +644,16 @@ def test_unstarted_stream_throw_revokes_pending_token():
 
 def test_begin_run_dispatch_is_acknowledged_before_reset_lock_released():
     """Reset waits for backend dispatch on a claimed run instead of racing it."""
+    from tests.helpers import ObservingRLock
+
+    class ConditionAwareObservingRLock(ObservingRLock):
+        def _is_owned(self):
+            return self._owner == threading.get_ident()
+
     terminal = Terminal(computer=_bare_computer())
+    observing_lock = ConditionAwareObservingRLock()
+    terminal._run_lock = observing_lock
+    terminal._initialization_condition = threading.Condition(observing_lock)
     dispatch_started = threading.Event()
     allow_dispatch = threading.Event()
     reset_done = threading.Event()
@@ -677,6 +686,7 @@ def test_begin_run_dispatch_is_acknowledged_before_reset_lock_released():
         reset_done.set()
 
     reset_thread, reset_outcome = _start_captured_thread(reset)
+    assert observing_lock.attempted.wait(2)
     assert not reset_done.wait(0.1)
     assert "terminate" not in events
     allow_dispatch.set()
@@ -1941,6 +1951,46 @@ def test_stream_close_gives_successor_a_fresh_runtime_while_stopping():
     assert old_runtime in stopped
     assert successor_runtime in stopped
     assert stopped.count(old_runtime) == 1
+
+
+def test_successor_close_does_not_restore_predecessor_token_from_old_runtime():
+    """A successor runtime never inherits an old runtime's predecessor token."""
+    terminal = Terminal(computer=_bare_computer())
+    stop_started = threading.Event()
+    allow_stop = threading.Event()
+
+    class Runtime:
+        def __init__(self, label="new"):
+            self.label = label
+
+        def run(self, code):
+            yield {"type": "console", "format": "output", "content": code}
+
+        def stop(self):
+            if self.label == "old":
+                stop_started.set()
+                assert allow_stop.wait(2)
+
+    terminal.get_language = lambda language: Runtime
+    old_runtime = Runtime("old")
+    terminal._active_languages["custom"] = old_runtime
+    old_stream = terminal._streaming_run("custom", "old", display=False)
+    assert next(old_stream)["content"] == "old"
+    closer, closer_outcome = _start_captured_thread(old_stream.close)
+    assert stop_started.wait(2)
+
+    successor = terminal._streaming_run("custom", "new", display=False)
+    assert next(successor)["content"] == "new"
+    successor_runtime = terminal._active_languages["custom"]
+    assert successor_runtime is not old_runtime
+    assert terminal._active_run_tokens["custom"] is not None
+
+    successor.close()
+    assert terminal._active_languages["custom"] is successor_runtime
+    assert terminal._active_run_tokens.get("custom") is None
+
+    allow_stop.set()
+    assert _join_captured_thread(closer, closer_outcome) is None
 
 
 def test_detached_runtime_is_terminated_after_successor_replaces_mapping():
