@@ -145,6 +145,18 @@ class Terminal:
         conversation_filename = getattr(
             self.interpreter, "conversation_filename", None
         )
+        # The kernel's fresh `Interpreter` also builds its own Llm, whose
+        # default model is not the host's. Without this handover,
+        # `toolbox.interpreter.llm.model` reports that unrelated default and
+        # toolbox helpers that call the LLM inside the kernel use the wrong
+        # model. `getattr` keeps this working for interpreters built without
+        # `__init__` (tests).
+        host_model = getattr(getattr(self.interpreter, "llm", None), "model", None)
+        model_assignment = (
+            f"\ninterpreter.llm.model = {host_model!r}"
+            if isinstance(host_model, str) and host_model
+            else ""
+        )
         return f'''
 import os
 os.environ["INTERPRETER_TOOLBOX_API"] = "False" # To prevent infinite recurring injection of the toolbox API
@@ -159,7 +171,7 @@ import datetime
 from interpreter import interpreter, ai2
 
 interpreter.conversation_history_path = {conversation_history_path!r}
-interpreter.conversation_filename = {conversation_filename!r}
+interpreter.conversation_filename = {conversation_filename!r}{model_assignment}
 
 toolbox = interpreter.toolbox
 print("__TOOLBOX_API_IMPORTED__")

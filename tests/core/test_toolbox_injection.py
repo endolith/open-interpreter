@@ -4,6 +4,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from interpreter.core.core import OpenInterpreter
@@ -67,12 +68,23 @@ class TestBuildImportToolboxApiCode(unittest.TestCase):
             code,
         )
 
+    def test_code_hands_host_model_to_the_kernel(self):
+        """The kernel builds its own Interpreter with its own Llm, whose
+        default model differs from the host's; the injection must carry the
+        host's model or `toolbox.interpreter.llm.model` reports the default."""
+        host = OpenInterpreter.__new__(OpenInterpreter)
+        host.llm = SimpleNamespace(model="opencode_go/deepseek-v4.1-flash")
+        code = Terminal(host)._build_import_toolbox_api_code()
+        self.assertIn("interpreter.llm.model = 'opencode_go/deepseek-v4.1-flash'", code)
+
     def test_code_tolerates_an_interpreter_without_init(self):
         """`__new__`-built interpreters (tests) have no identity attributes;
-        injection must emit `None` instead of raising `AttributeError`."""
+        injection must emit `None` instead of raising `AttributeError`, and
+        must not try to copy a model from a missing `llm`."""
         code = Terminal(OpenInterpreter.__new__(OpenInterpreter))._build_import_toolbox_api_code()
         self.assertIn("interpreter.conversation_history_path = None", code)
         self.assertIn("interpreter.conversation_filename = None", code)
+        self.assertNotIn("interpreter.llm.model =", code)
 
 
 class TestToolboxInjectionGate(unittest.TestCase):
