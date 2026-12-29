@@ -1088,10 +1088,16 @@ class Terminal:
                     for token in list(self._run_predecessors):
                         if token not in reachable:
                             self._run_predecessors.pop(token, None)
+                    pending_tokens = {
+                        token
+                        for pending in self._pending_run_tokens.values()
+                        for token in pending
+                    }
                     for token in list(self._run_token_runtimes):
                         if (
                             token not in reachable
                             and token not in self._live_run_tokens
+                            and token not in pending_tokens
                         ):
                             self._run_token_runtimes.pop(token, None)
 

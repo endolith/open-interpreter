@@ -1467,6 +1467,34 @@ def test_prepared_run_discards_pending_token_on_destructor_failure():
     assert prepared._discard_pending is fail
 
 
+def test_pending_run_runtime_metadata_survives_other_stream_cleanup():
+    """A prepared stream's runtime metadata is retained until cancellation ownership returns."""
+    terminal = Terminal(computer=_bare_computer())
+
+    class Runtime:
+        def __init__(self):
+            self.stop = mock.Mock()
+
+        def run(self, code):
+            yield {"type": "console", "format": "output", "content": code}
+
+    runtime = Runtime()
+    terminal._active_languages["fake"] = runtime
+    stream_a = terminal._streaming_run("fake", "a", display=False)
+    stream_b = terminal._streaming_run("fake", "b", display=False)
+    assert list(stream_a) == [
+        {"type": "console", "format": "output", "content": "a"}
+    ]
+
+    iterator_b = iter(stream_b)
+    assert next(iterator_b)["content"] == "b"
+    assert list(
+        terminal._streaming_run("fake", "c", display=False)
+    ) == [{"type": "console", "format": "output", "content": "c"}]
+    iterator_b.close()
+    runtime.stop.assert_called_once_with()
+
+
 def test_custom_run_generator_keeps_predecessor_until_first_chunk():
     """Reset during a lazy custom run's first step leaves the predecessor active."""
     terminal = Terminal(computer=_bare_computer())
