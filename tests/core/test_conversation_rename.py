@@ -7440,10 +7440,13 @@ def test_manual_rename_rekeys_deferred_snapshot_to_new_path(
     assert old_key not in oi._deferred_conversation_saves
 
 
-def test_manual_rename_refuses_destination_with_other_deferred_turn(
-    interpreter_with_conversation_file,
+@pytest.mark.parametrize(
+    "same_lifecycle", [False, True], ids=["other-lifecycle", "same-lifecycle"]
+)
+def test_manual_rename_refuses_destination_with_deferred_turn(
+    interpreter_with_conversation_file, same_lifecycle
 ):
-    """A rename cannot overwrite a destination conversation's queued completed turn."""
+    """A rename cannot replace a destination's queued completed turn."""
     oi = interpreter_with_conversation_file
     old_path = Path(oi.conversation_history_path) / oi.conversation_filename
     new_name = "Some_title_here__January_01_2025_12-00-00.json"
@@ -7460,7 +7463,9 @@ def test_manual_rename_refuses_destination_with_other_deferred_turn(
             new_name,
             destination_messages,
             completed=True,
-            lifecycle=object(),
+            lifecycle=(
+                oi._conversation_lifecycle if same_lifecycle else object()
+            ),
         )
     finally:
         oi._conversation_file_identity = old_identity

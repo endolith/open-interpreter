@@ -1760,9 +1760,14 @@ class OpenInterpreter:
         return os.path.normcase(canonical_filesystem_path(path))
 
     @staticmethod
-    def _completed_deferred_snapshot_from_other_lifecycle(entry, lifecycle):
+    def _completed_deferred_snapshot(entry):
+        """Return whether a queued entry holds a completed deferred turn."""
+        return isinstance(entry, tuple) and len(entry) >= 4 and bool(entry[3])
+
+    @classmethod
+    def _completed_deferred_snapshot_from_other_lifecycle(cls, entry, lifecycle):
         """Return whether a queued entry holds another conversation's turn."""
-        if not isinstance(entry, tuple) or len(entry) < 4 or not entry[3]:
+        if not cls._completed_deferred_snapshot(entry):
             return False
         return len(entry) <= 4 or entry[4] is not lifecycle
 
@@ -1778,6 +1783,17 @@ class OpenInterpreter:
         return self._completed_deferred_snapshot_from_other_lifecycle(
             checkpoint, lifecycle
         )
+
+    def _deferred_conversation_save_has_completed(self, path):
+        """Check for any completed deferred snapshot at a path, including ours."""
+        pending = getattr(self, "_deferred_conversation_saves", None)
+        if not pending:
+            return False
+        item = pending.get(self._deferred_conversation_save_key(path))
+        if self._completed_deferred_snapshot(item):
+            return True
+        checkpoint = item[7] if isinstance(item, tuple) and len(item) > 7 else None
+        return self._completed_deferred_snapshot(checkpoint)
 
     def _queue_deferred_conversation_save(
         self, path, filename, messages, *, completed, lifecycle
@@ -2505,9 +2521,7 @@ class OpenInterpreter:
                             "> A conversation with that title already exists."
                         )
                         return False
-                    if self._deferred_conversation_save_conflicts(
-                        new_path, self._conversation_lifecycle
-                    ):
+                    if self._deferred_conversation_save_has_completed(new_path):
                         self.display_message(
                             "> That conversation has an unsaved turn; not "
                             "renaming over it."
