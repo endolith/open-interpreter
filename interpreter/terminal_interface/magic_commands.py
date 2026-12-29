@@ -1069,6 +1069,8 @@ def handle_save_message(self, json_path):
     reservation_content = None
     temp_path = None
     creation_probe = None
+    creation_mode = None
+    creation_acl_names = []
     staged_identity = None
     existing_identity = None
     existing_security_snapshot = None
@@ -1263,17 +1265,17 @@ def handle_save_message(self, json_path):
                             _new_export_creation_probe(export_directory)
                         )
                         creation_acl_names = _export_acl_names(creation_probe)
-                        if creation_acl_names:
-                            _copy_export_acl(creation_probe, temp_path)
-                        _copy_macos_export_acl(creation_probe, temp_path)
-                        os.chmod(temp_path, creation_mode)
-                        _copy_windows_export_dacl(creation_probe, temp_path)
                     except OSError as exc:
                         self.display_message(
                             "> Export target permissions or ACL could not be "
                             f"set; not overwriting it: {exc}"
                         )
                         return
+                    # Keep the populated staging inode private. Applying the
+                    # directory's creation policy here would let a reader of
+                    # that policy open the staging file even if publication
+                    # fails and the requested path never appears.
+
                 version_at = getattr(self, "_conversation_file_version_at", None)
                 adopt_with_version = callable(adopt) and callable(version_at)
                 staged_version = (
@@ -1303,6 +1305,70 @@ def handle_save_message(self, json_path):
                     os.replace(temp_path, export_path)
                     temp_path = None
                     export_committed = True
+                    if creation_probe is not None:
+                        try:
+                            published_stat = os.stat(export_path)
+                        except OSError:
+                            published_stat = None
+                        if (
+                            published_stat is not None
+                            and (published_stat.st_dev, published_stat.st_ino)
+                            == staged_identity
+                        ):
+                            try:
+                                if creation_acl_names:
+                                    _copy_export_acl(
+                                        creation_probe, export_path
+                                    )
+                                _copy_macos_export_acl(
+                                    creation_probe, export_path
+                                )
+                                os.chmod(export_path, creation_mode)
+                                _copy_windows_export_dacl(
+                                    creation_probe, export_path
+                                )
+                            except OSError as exc:
+                                rolled_back = False
+                                try:
+                                    current_stat = os.stat(export_path)
+                                except OSError:
+                                    current_stat = None
+                                if (
+                                    current_stat is not None
+                                    and (
+                                        current_stat.st_dev,
+                                        current_stat.st_ino,
+                                    )
+                                    == staged_identity
+                                ):
+                                    try:
+                                        if os.name == "nt" and not (
+                                            current_stat.st_mode
+                                            & stat.S_IWRITE
+                                        ):
+                                            os.chmod(
+                                                export_path,
+                                                stat.S_IMODE(
+                                                    current_stat.st_mode
+                                                )
+                                                | stat.S_IWRITE,
+                                            )
+                                        os.unlink(export_path)
+                                        rolled_back = True
+                                    except OSError as cleanup_exc:
+                                        self.display_message(
+                                            f"> Could not remove newly exported "
+                                            f"file {export_path}: {cleanup_exc}"
+                                        )
+                                if rolled_back:
+                                    export_committed = False
+                                else:
+                                    adopt_exported(file_identity)
+                                self.display_message(
+                                    "> Export target permissions or ACL could "
+                                    f"not be set; not overwriting it: {exc}"
+                                )
+                                return
                     adopt_exported(file_identity)
                 except BaseException:
                     # Ctrl-C can land after replace committed but before adoption.

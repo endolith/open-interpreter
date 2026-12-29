@@ -1693,10 +1693,15 @@ def test_save_message_restricts_windows_stage_dacl_before_serializing(
         path.write_text("old", encoding="utf-8")
     events = []
     real_dump = json.dump
+    real_replace = magic_commands.os.replace
 
     def record_dump(value, file, *args, **kwargs):
         events.append("dump")
         return real_dump(value, file, *args, **kwargs)
+
+    def record_replace(source, destination):
+        events.append("replace")
+        return real_replace(source, destination)
 
     with mock.patch.object(
         magic_commands,
@@ -1708,13 +1713,25 @@ def test_save_message_restricts_windows_stage_dacl_before_serializing(
         side_effect=lambda temp: events.append("restrict_dacl"),
     ), mock.patch.object(
         magic_commands.json, "dump", side_effect=record_dump
+    ), mock.patch.object(
+        magic_commands.os, "replace", side_effect=record_replace
     ):
         magic_commands.handle_save_message(interpreter, str(path))
 
     if new_destination:
-        assert events[:2] == ["restrict_dacl", "dump"]
+        assert events == [
+            "restrict_dacl",
+            "dump",
+            "replace",
+            "existing_dacl",
+        ]
     else:
-        assert events[:2] == ["existing_dacl", "dump"]
+        assert events == [
+            "existing_dacl",
+            "dump",
+            "existing_dacl",
+            "replace",
+        ]
 
 
 def test_restrict_windows_export_dacl_applies_protected_owner_only_acl(monkeypatch):
@@ -1758,7 +1775,10 @@ def test_restrict_windows_export_dacl_applies_protected_owner_only_acl(monkeypat
     kernel32.LocalFree.assert_called_once()
 
 
-def test_save_message_preserves_destination_security_descriptor(tmp_path):
+def test_save_message_copies_destination_security_descriptor_before_serializing(
+    tmp_path,
+):
+    """A replaced Windows export copies its destination DACL before dump."""
     interpreter = OpenInterpreter(conversation_history=False, offline=True)
     interpreter.display_message = mock.Mock()
     interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
@@ -3207,10 +3227,10 @@ def test_save_message_refuses_efs_encrypted_export_target(tmp_path, monkeypatch)
     )
 
 
-def test_save_message_transfers_new_export_creation_acl_after_serialization(
+def test_save_message_transfers_new_export_creation_acl_after_publication(
     tmp_path,
 ):
-    """A new export keeps staged bytes private, then adopts the probe ACL and mode."""
+    """A new export stays private until published, then adopts probe ACL and mode."""
     interpreter = OpenInterpreter(conversation_history=False, offline=True)
     interpreter.display_message = mock.Mock()
     interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
@@ -3231,14 +3251,17 @@ def test_save_message_transfers_new_export_creation_acl_after_serialization(
 
     def copy_acl(source, temp):
         assert os.path.exists(source)
+        assert temp == str(path)
         events.append(("copy_acl", source, temp))
 
     def copy_macos(source, temp):
         assert os.path.exists(source)
+        assert temp == str(path)
         events.append(("copy_macos", source, temp))
 
     def copy_windows(source, temp):
         assert os.path.exists(source)
+        assert temp == str(path)
         events.append(("copy_windows", source, temp))
 
     with mock.patch.object(
@@ -3264,7 +3287,7 @@ def test_save_message_transfers_new_export_creation_acl_after_serialization(
     ]
     for _kind, source, temp in transferred:
         assert os.path.basename(source).startswith(".oi-mode-")
-        assert os.path.basename(temp).startswith(".tmp-")
+        assert temp == str(path)
     assert json.loads(path.read_text(encoding="utf-8")) == interpreter.messages
     assert list(tmp_path.glob(".oi-mode-*")) == []
     assert list(tmp_path.glob(".tmp-*")) == []
@@ -3298,6 +3321,46 @@ def test_save_message_cleans_new_export_probe_when_acl_copy_fails(tmp_path):
         and "not overwriting" in call.args[0]
         for call in interpreter.display_message.call_args_list
     )
+
+
+def test_save_message_never_applies_new_export_acl_before_publication(tmp_path):
+    """A failed new export leaves its populated staging file private and unpublished."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    path = tmp_path / "new-export.json"
+    copied = []
+
+    with mock.patch.object(
+        magic_commands,
+        "_export_acl_names",
+        lambda source: (
+            ["system.posix_acl_access"]
+            if os.path.basename(source).startswith(".oi-mode-")
+            else []
+        ),
+    ), mock.patch.object(
+        magic_commands,
+        "_copy_export_acl",
+        side_effect=lambda source, target: copied.append(("posix", target)),
+    ), mock.patch.object(
+        magic_commands,
+        "_copy_macos_export_acl",
+        side_effect=lambda source, target: copied.append(("macos", target)),
+    ), mock.patch.object(
+        magic_commands,
+        "_copy_windows_export_dacl",
+        side_effect=lambda source, target: copied.append(("windows", target)),
+    ), mock.patch.object(
+        magic_commands.os, "replace", side_effect=OSError("replace denied")
+    ):
+        with pytest.raises(OSError, match="replace denied"):
+            magic_commands.handle_save_message(interpreter, str(path))
+
+    assert copied == []
+    assert not path.exists()
+    assert list(tmp_path.glob(".tmp-*")) == []
+    assert list(tmp_path.glob(".oi-mode-*")) == []
 
 
 def test_save_message_releases_reservation_when_probe_cleanup_interrupts(tmp_path):
