@@ -536,18 +536,24 @@ class AsyncInterpreter(OpenInterpreter):
         conversation_lifecycle=_RESPOND_LIFECYCLE_UNSET,
         output_queue=_OUTPUT_QUEUE_UNSET,
     ):
-        stream_lifecycle = (
-            getattr(self, "_conversation_lifecycle", None)
-            if conversation_lifecycle is _RESPOND_LIFECYCLE_UNSET
-            else conversation_lifecycle
-        )
-
         conversation_lock = getattr(self, "_conversation_lock", None)
-        if output_queue is _OUTPUT_QUEUE_UNSET:
+        if (
+            conversation_lifecycle is _RESPOND_LIFECYCLE_UNSET
+            or output_queue is _OUTPUT_QUEUE_UNSET
+        ):
             with conversation_lock or contextlib.nullcontext():
-                if self.output_queue is None:
-                    self.output_queue = janus.Queue()
-                output_queue = self.output_queue
+                if conversation_lifecycle is _RESPOND_LIFECYCLE_UNSET:
+                    stream_lifecycle = getattr(
+                        self, "_conversation_lifecycle", None
+                    )
+                else:
+                    stream_lifecycle = conversation_lifecycle
+                if output_queue is _OUTPUT_QUEUE_UNSET:
+                    if self.output_queue is None:
+                        self.output_queue = janus.Queue()
+                    output_queue = self.output_queue
+        else:
+            stream_lifecycle = conversation_lifecycle
         worker = object()
         worker_iterator = None
 

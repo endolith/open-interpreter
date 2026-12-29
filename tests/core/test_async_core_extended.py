@@ -721,6 +721,58 @@ def test_direct_respond_installs_and_uses_missing_output_queue():
     async_i.output_queue.close()
 
 
+def test_direct_respond_captures_lifecycle_and_queue_together_under_reset():
+    """A reset before direct respond() locks cannot pair an old lifecycle with the successor queue."""
+    async_i = AsyncInterpreter(offline=True)
+    async_i.print = False
+    async_i.messages = []
+    original_queue = mock.MagicMock(sync_q=mock.MagicMock())
+    original_lifecycle = object()
+    async_i.output_queue = original_queue
+    async_i._conversation_lifecycle = original_lifecycle
+    successor_lifecycle = object()
+    successor_queue = mock.MagicMock(sync_q=mock.MagicMock())
+    inner_lock = async_i._conversation_lock
+    reset_pending = {"value": True}
+
+    class ResettingLock:
+        def __enter__(self):
+            inner_lock.acquire()
+            if reset_pending["value"]:
+                reset_pending["value"] = False
+                async_i._conversation_lifecycle = successor_lifecycle
+                async_i.output_queue = successor_queue
+                async_i.messages = []
+            return self
+
+        def __exit__(self, *_exc):
+            inner_lock.release()
+            return False
+
+    async_i._conversation_lock = ResettingLock()
+    seen_lifecycles = []
+
+    def fresh_response(lifecycle=None):
+        seen_lifecycles.append(lifecycle)
+        return iter([{"type": "message", "content": "fresh"}])
+
+    with mock.patch.object(
+        async_i,
+        "_ownerless_respond_and_store",
+        side_effect=fresh_response,
+    ):
+        async_i.respond()
+
+    assert seen_lifecycles == [successor_lifecycle]
+    payloads = [
+        call.args[0]
+        for call in successor_queue.sync_q.put.call_args_list
+    ]
+    assert cancelled_message not in payloads
+    assert payloads[0] == {"type": "message", "content": "fresh"}
+    assert complete_message in payloads
+
+
 def test_reset_and_close_detached_output_queue_tolerate_none_and_errors():
     """Reset returns no old queue when absent; cleanup ignores put and close failures."""
     async_i = AsyncInterpreter()
