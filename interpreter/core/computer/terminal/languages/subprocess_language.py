@@ -478,6 +478,13 @@ class SubprocessLanguage(BaseLanguage):
             cancel_and_cleanup()
             return False
 
+        if outcome.get("revoked"):
+            # The worker stayed revoked even if this later check could now
+            # succeed. Return False before activating a submission that wrote
+            # no bytes.
+            cancel_and_cleanup()
+            return False
+
         error = outcome.get("error")
         if error is not None:
             abort_filter_locked()

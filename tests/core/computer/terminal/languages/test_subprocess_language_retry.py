@@ -1509,6 +1509,36 @@ def test_windows_python_311_blocking_fallback_rechecks_admission_before_write(
     assert stdin.flush_count == 0
 
 
+def test_blocking_writer_revocation_wins_over_later_admission(monkeypatch):
+    """A worker that revoked without writing cannot be activated by the final admission check."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    _module, proxy = _use_os_proxy(monkeypatch, name="nt")
+    monkeypatch.delattr(proxy, "set_blocking")
+    lang = _language()
+    stdin = _Stdin()
+    lang.process = SimpleNamespace(stdin=stdin)
+    lang.done.set()
+    main_thread = threading.current_thread()
+
+    class RevokedInWorker:
+        def __init__(self):
+            self.activated = False
+
+        def _is_current_locked(self):
+            return threading.current_thread() is main_thread
+
+        def _activate_locked(self):
+            self.activated = True
+
+    admission = RevokedInWorker()
+    assert lang._write_submission("echo hi", admission, clear_done=True) is False
+    assert admission.activated is False
+    assert stdin.writes == []
+    assert stdin.flush_count == 0
+    assert lang.done.is_set()
+
+
 def test_stream_processed_code_reports_unavailable_windows_descriptor_setup(
     monkeypatch,
 ):
