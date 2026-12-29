@@ -740,8 +740,11 @@ def test_windows_full_pipe_error_reverts_echo_filter_only_once(monkeypatch):
 def test_nonblocking_write_rollback_is_atomic_with_echo_consumption(monkeypatch):
     """A reader cannot consume echo debt before a failed first write rolls it back."""
     from interpreter.core.computer.terminal.languages import subprocess_language
+    from tests.helpers import ObservingRLock
 
     lang = _language()
+    echo_lock = ObservingRLock()
+    lang._echoed_input_lock = echo_lock
     lang.process = SimpleNamespace(stdin=_Stdin(fileno_value=7))
     subprocess_language, proxy = _use_os_proxy(monkeypatch, name="nt")
     proxy.dup = lambda fd: 99
@@ -753,17 +756,15 @@ def test_nonblocking_write_rollback_is_atomic_with_echo_consumption(monkeypatch)
 
     def write(fd, data):
         nonlocal reader
-        started = threading.Event()
 
         def consume():
-            started.set()
             results.append(lang._consume_echoed_input_line())
 
         reader = threading.Thread(target=consume)
         reader.start()
-        assert started.wait(2)
-        # The writer holds the echo guard across the failed nonblocking write.
-        time.sleep(0.05)
+        # Wait until the reader is blocked acquiring the echo guard held by
+        # this failed write, so rollback must complete before consumption.
+        assert echo_lock.attempted.wait(2)
         raise OSError(errno.EIO, "write failed")
 
     proxy.write = write
@@ -773,7 +774,7 @@ def test_nonblocking_write_rollback_is_atomic_with_echo_consumption(monkeypatch)
             _admission(),
             on_write_started=lambda: lang._queue_echoed_input_lines(2),
             on_write_aborted=lambda: lang._remove_last_queued_echoed_input_lines(2),
-            write_guard=lang._echoed_input_state()[1],
+            write_guard=echo_lock,
         )
     reader.join(2)
     assert not reader.is_alive()
@@ -1756,6 +1757,109 @@ def test_process_restart_clears_echo_counts_and_retires_old_readers(monkeypatch)
     lang._reader_local.generation = lang._process_generation
     assert lang._consume_echoed_input_line() is True
     assert list(lang._echoed_input_counts) == [1]
+
+
+def test_retired_reader_discards_echo_and_completion_marker():
+    """A retired reader cannot consume successor echo debt or finish its turn."""
+    lang = _language()
+    lang.done.clear()
+    lang._process_generation = 1
+    lang._reader_local = threading.local()
+    lang._queue_echoed_input_lines(2)
+    output_queue = queue.Queue()
+    lang.output_queue = output_queue
+    lang.line_postprocessor = lambda line: (
+        None if lang._consume_echoed_input_line() else line
+    )
+    lang.detect_end_of_execution = lambda line: "##end_of_execution##" in line
+    lines = iter(["echoed input\n", "##end_of_execution##\n"])
+    stream = SimpleNamespace(readline=lambda: next(lines, ""))
+
+    lang.handle_stream_output(stream, False, generation=0)
+
+    assert list(lang._echoed_input_counts) == [2]
+    assert not lang.done.is_set()
+    assert output_queue.empty()
+
+
+def test_windows_blocking_writer_startup_interrupt_does_not_write(monkeypatch):
+    """An interrupt from Thread.start leaves no worker that can submit bytes."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    lang = _language()
+    lang.done.set()
+    writes = []
+    created = []
+    real_thread = threading.Thread
+
+    class InterruptingThread:
+        def __init__(self, target=None, args=(), daemon=None):
+            self._thread = real_thread(target=target, args=args, daemon=daemon)
+            created.append(self)
+
+        def start(self):
+            self._thread.start()
+            raise KeyboardInterrupt
+
+        def join(self, *args, **kwargs):
+            return self._thread.join(*args, **kwargs)
+
+        def is_alive(self):
+            return self._thread.is_alive()
+
+    monkeypatch.setattr(
+        subprocess_language,
+        "threading",
+        SimpleNamespace(
+            Thread=InterruptingThread,
+            Event=threading.Event,
+            Lock=threading.Lock,
+            RLock=threading.RLock,
+            local=threading.local,
+        ),
+    )
+
+    class BlockingStdin:
+        encoding = "utf-8"
+        errors = "replace"
+
+        def write(self, data):
+            writes.append(data)
+
+        def flush(self):
+            pass
+
+        def fileno(self):
+            return 7
+
+    started = []
+    aborted = []
+
+    class Admission:
+        def _is_current_locked(self):
+            return True
+
+        def run_if_inflight_submission(self, callback):
+            return False
+
+    with pytest.raises(KeyboardInterrupt):
+        lang._write_blocking_submission(
+            "echo interrupted",
+            Admission(),
+            BlockingStdin(),
+            clear_done=True,
+            on_write_started=lambda: started.append(True),
+            on_write_aborted=lambda: aborted.append(True),
+        )
+
+    assert writes == []
+    assert started == []
+    assert aborted == []
+    assert lang.done.is_set()
+    assert len(created) == 1
+    created[0].join(2)
+    assert not created[0].is_alive()
+    assert not lang._has_unfinished_stdin_writer()
 
 
 def test_terminate_clears_residual_echo_counts_for_partial_submission():

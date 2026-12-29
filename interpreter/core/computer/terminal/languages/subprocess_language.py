@@ -148,13 +148,16 @@ class SubprocessLanguage(BaseLanguage):
         with lock:
             counts.clear()
 
+    def _reader_is_current(self, generation):
+        """Return whether a reader belongs to the active process generation."""
+        return generation is None or generation == getattr(
+            self, "_process_generation", 0
+        )
+
     def _consume_echoed_input_line(self):
         reader_local = getattr(self, "_reader_local", None)
         reader_generation = getattr(reader_local, "generation", None)
-        if (
-            reader_generation is not None
-            and reader_generation != getattr(self, "_process_generation", 0)
-        ):
+        if not self._reader_is_current(reader_generation):
             return False
         counts, lock = self._echoed_input_state()
         with lock:
@@ -382,7 +385,10 @@ class SubprocessLanguage(BaseLanguage):
                 state["write_started"] = True
             return True
 
+        startup_gate = threading.Event()
+
         def writer():
+            startup_gate.wait()
             try:
                 admitted, prepared = self._admitted_locked(
                     admission, prepare_write_locked
@@ -451,14 +457,16 @@ class SubprocessLanguage(BaseLanguage):
         try:
             writer_thread.start()
         except BaseException:
-            if filter_installed and on_write_aborted is not None:
-                try:
-                    on_write_aborted()
-                except BaseException:
-                    pass
+            # Thread.start() can raise after creating the worker. Keep the
+            # worker behind the gate until cancellation is recorded so an
+            # interrupted startup cannot later write the cancelled command.
+            with state_lock:
+                cancel_requested.set()
             if clear_done and previous_done:
                 self.done.set()
             raise
+        finally:
+            startup_gate.set()
 
         revoked = False
         try:
@@ -944,6 +952,11 @@ class SubprocessLanguage(BaseLanguage):
             reader_local.generation = generation
         try:
             for line in iter(stream.readline, ""):
+                if not self._reader_is_current(generation):
+                    # A replacement reader owns the current process. Retired
+                    # readers must not publish output, consume echo counts, or
+                    # finish the successor's turn with stale markers.
+                    return
                 if self.verbose:
                     print(f"Received output line:\n{line}\n---")
 
@@ -1001,10 +1014,11 @@ class SubprocessLanguage(BaseLanguage):
             if "operation on closed file" in str(e):
                 if self.verbose:
                     print("Stream closed while reading.")
-            else:
+            elif self._reader_is_current(generation):
                 self._abort_stream(e)
         except Exception as e:
-            self._abort_stream(e)
+            if self._reader_is_current(generation):
+                self._abort_stream(e)
 
     def _abort_stream(self, error):
         """End the turn after an unexpected reader failure, and report it.
