@@ -28,6 +28,23 @@ def _interpreter(**kwargs):
     return SimpleNamespace(**base)
 
 
+class _TrackingLlm:
+    """Minimal Llm stand-in whose model setter clears the loaded flag."""
+
+    def __init__(self, model):
+        self._model = model
+        self._is_loaded = True
+
+    @property
+    def model(self):
+        return self._model
+
+    @model.setter
+    def model(self, value):
+        self._model = value
+        self._is_loaded = False
+
+
 def test_handle_undo_removes_messages_after_last_user():
     """%undo drops the last user turn and every message after it."""
     interpreter = _interpreter(
@@ -129,6 +146,77 @@ def test_handle_auto_run_toggles_flag():
     assert interpreter.auto_run_mode == "all"
 
 
+def test_handle_model_switches_model_and_preserves_messages():
+    """%model changes the active model without touching conversation history."""
+    messages = [
+        {"role": "user", "type": "message", "content": "hello"},
+        {"role": "assistant", "type": "message", "content": "hi"},
+    ]
+    interpreter = _interpreter(messages=messages)
+    magic_commands.handle_model(interpreter, "deepseek/deepseek-chat")
+    assert interpreter.llm.model == "deepseek/deepseek-chat"
+    assert interpreter.messages == messages
+    assert "deepseek/deepseek-chat" in interpreter.display_message.call_args[0][0]
+
+
+@pytest.mark.parametrize("arguments", ["", "   "])
+def test_handle_model_without_argument_shows_current_model(arguments):
+    """%model with no model name reports the current model and usage."""
+    interpreter = _interpreter()
+    magic_commands.handle_model(interpreter, arguments)
+    text = interpreter.display_message.call_args[0][0]
+    assert TEST_LLM_MODEL in text
+    assert "%model <model-name>" in text
+    assert interpreter.llm.model == TEST_LLM_MODEL
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        "model with spaces",
+        "bad//model",
+        "/leading-slash",
+        "trailing-slash/",
+        "line\nbreak",
+    ],
+)
+def test_handle_model_rejects_invalid_names_without_changing_model(arguments):
+    """An invalid model name reports an error and leaves the conversation intact."""
+    messages = [{"role": "user", "type": "message", "content": "keep me"}]
+    interpreter = _interpreter(messages=messages)
+    magic_commands.handle_model(interpreter, arguments)
+    text = interpreter.display_message.call_args[0][0]
+    assert "Invalid model name" in text
+    assert "Current model is still" in text
+    assert interpreter.llm.model == TEST_LLM_MODEL
+    assert interpreter.messages == messages
+
+
+def test_handle_model_uses_setter_and_resets_loaded_state():
+    """%model assigns through the model setter so the new model gets loaded."""
+    llm = _TrackingLlm("old/model")
+    interpreter = _interpreter(llm=llm)
+    magic_commands.handle_model(interpreter, "new/model")
+    assert llm.model == "new/model"
+    assert llm._is_loaded is False
+
+
+def test_handle_model_same_model_is_noop():
+    """%model with the active model reports it without resetting loaded state."""
+    llm = _TrackingLlm("same/model")
+    interpreter = _interpreter(llm=llm)
+    magic_commands.handle_model(interpreter, "same/model")
+    assert llm._is_loaded is True
+    assert "Already using model" in interpreter.display_message.call_args[0][0]
+
+
+def test_handle_magic_command_routes_model():
+    """%model is dispatched through handle_magic_command's command switch."""
+    interpreter = _interpreter()
+    magic_commands.handle_magic_command(interpreter, "%model new/model")
+    assert interpreter.llm.model == "new/model"
+
+
 def test_handle_save_and_load_message_round_trip(tmp_path):
     """Saved messages can be reloaded from disk with %save_message and %load_message."""
     interpreter = _interpreter(messages=[{"role": "user", "content": "saved"}])
@@ -214,6 +302,7 @@ def test_handle_help_lists_commands():
     text = interpreter.display_message.call_args[0][0]
     assert "%undo" in text
     assert "%jupyter" in text
+    assert "- `%model [model-name]`" in text
 
 
 def test_handle_reset_displays_confirmation():

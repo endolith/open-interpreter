@@ -345,6 +345,7 @@ In the interactive mode, you can use the below commands to enhance your experien
 - `%verbose [true/false]`: Toggle verbose mode. Without arguments or with `true` it
   enters verbose mode. With `false` it exits verbose mode.
 - `%auto_run [true/false]`: Toggle whether code runs without confirmation. Without arguments or with `true` it enters auto_run mode. With `false` it exits auto_run mode.
+- `%model [model-name]`: Show the current model, or switch to another model without clearing the conversation.
 - `%reset`: Resets the current session's conversation.
 - `%undo`: Removes the previous user message and the AI's response from the message history.
 - `%save_message [path]`: Saves messages to a specified JSON path. If no path is provided, it defaults to 'messages.json'.

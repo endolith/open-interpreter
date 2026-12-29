@@ -271,6 +271,7 @@ $ interpreter
 - `%% [command]`：在系统 Shell 中运行命令（绕过 LLM）。
 - `%verbose [true/false]`：切换详细模式。无参数或使用 `true` 时进入详细模式。使用 `false` 时退出详细模式。
 - `%auto_run [true/false]`：切换代码是否无需确认即可运行。无参数或使用 `true` 时进入 auto_run 模式。使用 `false` 时退出 auto_run 模式。
+- `%model [model-name]`：显示当前模型，或在不清除对话的情况下切换到其他模型。
 - `%reset`：重置当前会话的对话。
 - `%undo`：从消息历史中移除上一条用户消息和 AI 的回复。
 - `%save_message [path]`：将消息保存到指定的 JSON 路径。如果未提供路径，默认为 'messages.json'。

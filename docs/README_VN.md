@@ -271,6 +271,7 @@ Trong chế độ tương tác, bạn có thể dùng các lệnh sau để cả
 - `%% [lệnh]`: Chạy lệnh trong shell hệ thống (bỏ qua LLM).
 - `%verbose [true/false]`: Bật/tắt chế độ verbose. Không có tham số hoặc với `true` thì vào chế độ verbose. Với `false` thì thoát chế độ verbose.
 - `%auto_run [true/false]`: Bật/tắt việc chạy mã không cần xác nhận. Không có tham số hoặc với `true` thì vào chế độ auto_run. Với `false` thì thoát chế độ auto_run.
+- `%model [model-name]`: Hiển thị mô hình hiện tại hoặc chuyển sang mô hình khác mà không xóa cuộc hội thoại.
 - `%reset`: Đặt lại cuộc trò chuyện của phiên hiện tại.
 - `%undo`: Xóa tin nhắn người dùng trước đó và phản hồi của AI khỏi lịch sử tin nhắn.
 - `%save_message [path]`: Lưu tin nhắn vào đường dẫn JSON chỉ định. Nếu không có đường dẫn, mặc định là `messages.json`.

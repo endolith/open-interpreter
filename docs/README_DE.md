@@ -271,6 +271,7 @@ Im interaktiven Modus können Sie die folgenden Befehle nutzen, um Ihre Erfahrun
 - `%% [Befehl]`: Führt einen Befehl in Ihrer System-Shell aus (umgeht das LLM).
 - `%verbose [true/false]`: Schaltet den Verbose-Modus um. Ohne Argumente oder mit `true` wird der Verbose-Modus aktiviert. Mit `false` wird er deaktiviert.
 - `%auto_run [true/false]`: Schaltet um, ob Code ohne Bestätigung ausgeführt wird. Ohne Argumente oder mit `true` wird der auto_run-Modus aktiviert. Mit `false` wird er deaktiviert.
+- `%model [model-name]`: Zeigt das aktuelle Modell an oder wechselt zu einem anderen Modell, ohne die Unterhaltung zu löschen.
 - `%reset`: Setzt die Konversation der aktuellen Sitzung zurück.
 - `%undo`: Entfernt die vorherige Benutzernachricht und die KI-Antwort aus dem Nachrichtenverlauf.
 - `%save_message [Pfad]`: Speichert Nachrichten in einem angegebenen JSON-Pfad. Wenn kein Pfad angegeben ist, wird standardmäßig 'messages.json' verwendet.

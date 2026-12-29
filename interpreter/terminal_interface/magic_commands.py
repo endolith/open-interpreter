@@ -99,6 +99,7 @@ def handle_help(self, arguments):
         "%% [commands]": "Run commands in system shell",
         "%verbose [true/false]": "Toggle verbose mode. Without arguments or with 'true', it enters verbose mode. With 'false', it exits verbose mode.",
         "%auto_run [true/false]": "Toggle whether code runs without confirmation. Without arguments or with 'true', it enters auto_run mode. With 'false', it exits auto_run mode.",
+        "%model [model-name]": "Show the current model, or switch to a different model without clearing the conversation.",
         "%reset": "Resets the current session.",
         "%undo": "Remove previous messages and its response from the message history.",
         "%save_message [path]": "Saves messages to a specified JSON path. If no path is provided, it defaults to 'messages.json'.",
@@ -194,6 +195,39 @@ def handle_auto_run(self, arguments=None):
         self.auto_run_mode = "allowlist"
     else:
         self.display_message("> Unknown argument to auto_run command.")
+
+
+def handle_model(self, arguments):
+    requested = (arguments or "").strip()
+    current_model = self.llm.model
+
+    if not requested:
+        self.display_message(
+            f"> Current model: `{current_model}`\n\n"
+            "Use `%model <model-name>` to switch models."
+        )
+        return
+
+    if (
+        any(ch.isspace() for ch in requested)
+        or not requested.isprintable()
+        or requested.startswith("/")
+        or requested.endswith("/")
+        or "//" in requested
+    ):
+        self.display_message(
+            f"> Invalid model name: `{requested}`. "
+            "Use a single model name with no whitespace or empty path segments. "
+            f"Current model is still `{current_model}`."
+        )
+        return
+
+    if requested == current_model:
+        self.display_message(f"> Already using model `{requested}`.")
+        return
+
+    self.llm.model = requested
+    self.display_message(f"> Model set to `{self.llm.model}`")
 
 
 def handle_info(self, arguments):
@@ -493,6 +527,7 @@ def handle_magic_command(self, user_input):
         "verbose": handle_verbose,
         "debug": handle_debug,
         "auto_run": handle_auto_run,
+        "model": handle_model,
         "reset": handle_reset,
         "save_message": handle_save_message,
         "load_message": handle_load_message,

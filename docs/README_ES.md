@@ -271,6 +271,7 @@ En el modo interactivo, puede utilizar los siguientes comandos para mejorar su e
 - `%% [comando]`: Ejecuta un comando en el shell del sistema (omite el LLM).
 - `%verbose [true/false]`: Activa o desactiva el modo detallado. Sin parámetros o con `true` entra en modo detallado. Con `false` sale del modo detallado.
 - `%auto_run [true/false]`: Activa o desactiva si el código se ejecuta sin confirmación. Sin parámetros o con `true` entra en modo auto_run. Con `false` sale del modo auto_run.
+- `%model [model-name]`: Muestra el modelo actual o cambia a otro modelo sin borrar la conversación.
 - `%reset`: Reinicia la sesión actual de conversación.
 - `%undo`: Elimina el mensaje de usuario previo y la respuesta del AI del historial de mensajes.
 - `%save_message [ruta]`: Guarda mensajes en una ruta JSON especificada. Si no se proporciona ruta, el valor predeterminado es `messages.json`.
