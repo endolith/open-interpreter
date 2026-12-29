@@ -5,3 +5,9 @@ title: Settings
 The `interpreter.terminal` is responsible for executing code.
 
 [Click here](https://docs.openinterpreter.com/settings/all-settings#toolbox) to view `interpreter.toolbox` settings (convenience functions), or see the terminal settings for code execution configuration.
+
+## Shell command timeouts
+
+Shell and other subprocess-backed languages kill a command that has produced no output for 120 seconds (`INTERPRETER_COMMAND_IDLE_TIMEOUT`). Every chunk of stdout or stderr resets the idle timer, so a long-running command that keeps printing is not killed by it. An optional wall-clock limit (`INTERPRETER_COMMAND_TIMEOUT`) is disabled by default.
+
+Both variables take seconds; set either to `0` (or a negative number) to disable that limit. When a limit fires, the shell and every process it started are terminated, and the output explains which limit was hit and which variable to raise. Raise `INTERPRETER_COMMAND_IDLE_TIMEOUT` for commands that legitimately run silently for a long time (compiles, `tar`, package installs), or run them in the background (`nohup ... &`).
