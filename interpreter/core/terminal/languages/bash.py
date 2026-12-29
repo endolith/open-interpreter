@@ -29,7 +29,7 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
         return self._insert_cwd_marker(code, end_marker)
 
     def _cwd_marker_echo(self):
-        return '\necho "##oi_cwd##$PWD"'
+        return '\necho "' + self._cwd_marker + '$PWD"'
 
     def _exit_marker_echo(self):
         # $? is the status of the last command, which at this point is the
