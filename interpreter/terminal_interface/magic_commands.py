@@ -1301,74 +1301,71 @@ def handle_save_message(self, json_path):
                             expected_lifecycle=export_lifecycle,
                         )
 
+                creation_policy_pending = creation_probe is not None
+
+                def rollback_new_export():
+                    try:
+                        current_stat = os.stat(export_path)
+                    except OSError:
+                        return False
+                    if (
+                        current_stat.st_dev,
+                        current_stat.st_ino,
+                    ) != staged_identity:
+                        return False
+                    try:
+                        if os.name == "nt" and not (
+                            current_stat.st_mode & stat.S_IWRITE
+                        ):
+                            os.chmod(
+                                export_path,
+                                stat.S_IMODE(current_stat.st_mode)
+                                | stat.S_IWRITE,
+                            )
+                        os.unlink(export_path)
+                        return True
+                    except OSError as cleanup_exc:
+                        self.display_message(
+                            f"> Could not remove newly exported "
+                            f"file {export_path}: {cleanup_exc}"
+                        )
+                        return False
+
+                def complete_creation_policy():
+                    nonlocal creation_policy_pending
+                    try:
+                        published_stat = os.stat(export_path)
+                    except OSError:
+                        published_stat = None
+                    if (
+                        published_stat is not None
+                        and (published_stat.st_dev, published_stat.st_ino)
+                        == staged_identity
+                    ):
+                        if creation_acl_names:
+                            _copy_export_acl(creation_probe, export_path)
+                        _copy_macos_export_acl(creation_probe, export_path)
+                        os.chmod(export_path, creation_mode)
+                        _copy_windows_export_dacl(creation_probe, export_path)
+                    creation_policy_pending = False
+
                 try:
                     os.replace(temp_path, export_path)
                     temp_path = None
                     export_committed = True
-                    if creation_probe is not None:
+                    if creation_policy_pending:
                         try:
-                            published_stat = os.stat(export_path)
-                        except OSError:
-                            published_stat = None
-                        if (
-                            published_stat is not None
-                            and (published_stat.st_dev, published_stat.st_ino)
-                            == staged_identity
-                        ):
-                            try:
-                                if creation_acl_names:
-                                    _copy_export_acl(
-                                        creation_probe, export_path
-                                    )
-                                _copy_macos_export_acl(
-                                    creation_probe, export_path
-                                )
-                                os.chmod(export_path, creation_mode)
-                                _copy_windows_export_dacl(
-                                    creation_probe, export_path
-                                )
-                            except OSError as exc:
-                                rolled_back = False
-                                try:
-                                    current_stat = os.stat(export_path)
-                                except OSError:
-                                    current_stat = None
-                                if (
-                                    current_stat is not None
-                                    and (
-                                        current_stat.st_dev,
-                                        current_stat.st_ino,
-                                    )
-                                    == staged_identity
-                                ):
-                                    try:
-                                        if os.name == "nt" and not (
-                                            current_stat.st_mode
-                                            & stat.S_IWRITE
-                                        ):
-                                            os.chmod(
-                                                export_path,
-                                                stat.S_IMODE(
-                                                    current_stat.st_mode
-                                                )
-                                                | stat.S_IWRITE,
-                                            )
-                                        os.unlink(export_path)
-                                        rolled_back = True
-                                    except OSError as cleanup_exc:
-                                        self.display_message(
-                                            f"> Could not remove newly exported "
-                                            f"file {export_path}: {cleanup_exc}"
-                                        )
-                                if rolled_back:
-                                    export_committed = False
-                                else:
-                                    adopt_exported(file_identity)
-                                self.display_message(
-                                    "> Export target permissions or ACL could "
-                                    f"not be set; not overwriting it: {exc}"
-                                )
-                                return
+                            complete_creation_policy()
+                        except OSError as exc:
+                            if rollback_new_export():
+                                export_committed = False
+                            else:
+                                adopt_exported(file_identity)
+                            self.display_message(
+                                "> Export target permissions or ACL could "
+                                f"not be set; not overwriting it: {exc}"
+                            )
+                            return
                     adopt_exported(file_identity)
                 except BaseException:
                     # Ctrl-C can land after replace committed but before adoption.
@@ -1384,8 +1381,24 @@ def handle_save_message(self, json_path):
                                 destination_stat.st_dev,
                                 destination_stat.st_ino,
                             ) == staged_identity:
-                                export_committed = True
-                                adopt_exported(staged_identity)
+                                if creation_policy_pending:
+                                    if rollback_new_export():
+                                        export_committed = False
+                                    else:
+                                        try:
+                                            complete_creation_policy()
+                                        except OSError as policy_exc:
+                                            self.display_message(
+                                                "> Could not complete or remove "
+                                                f"newly exported file {export_path}: "
+                                                f"{policy_exc}"
+                                            )
+                                        else:
+                                            export_committed = True
+                                            adopt_exported(staged_identity)
+                                else:
+                                    export_committed = True
+                                    adopt_exported(staged_identity)
                     raise
         finally:
             if temp_path is not None and os.path.exists(temp_path):

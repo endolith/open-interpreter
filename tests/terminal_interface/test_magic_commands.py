@@ -1295,6 +1295,32 @@ def test_save_message_rejects_untraversable_missing_parent(tmp_path):
     )
 
 
+def test_save_message_rolls_back_new_export_interrupted_after_replace(tmp_path):
+    """Ctrl-C immediately after publishing a new export removes the incomplete file."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [
+        {"role": "user", "type": "message", "content": "saved"}
+    ]
+    path = tmp_path / "new-export.json"
+    real_replace = magic_commands.os.replace
+
+    def replace_then_interrupt(source, destination):
+        real_replace(source, destination)
+        raise KeyboardInterrupt
+
+    with mock.patch.object(
+        magic_commands.os, "replace", side_effect=replace_then_interrupt
+    ):
+        with pytest.raises(KeyboardInterrupt):
+            magic_commands.handle_save_message(interpreter, str(path))
+
+    assert not path.exists()
+    assert list(tmp_path.glob("*.reserve")) == []
+    assert list(tmp_path.glob(".tmp-*")) == []
+    assert list(tmp_path.glob(".oi-mode-*")) == []
+
+
 def test_save_message_reconciles_active_identity_if_replace_is_interrupted(tmp_path):
     """Ctrl-C after os.replace commits still updates the active conversation identity."""
     name = "chat__January_01_2025_12-00-00.json"
