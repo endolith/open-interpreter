@@ -2505,6 +2505,14 @@ class OpenInterpreter:
                             "> A conversation with that title already exists."
                         )
                         return False
+                    if self._deferred_conversation_save_conflicts(
+                        new_path, self._conversation_lifecycle
+                    ):
+                        self.display_message(
+                            "> That conversation has an unsaved turn; not "
+                            "renaming over it."
+                        )
+                        return False
                     try:
                         try:
                             os.replace(old_path, new_path)
@@ -3998,7 +4006,7 @@ class OpenInterpreter:
         if claims_taken:
             terminate_claimed(terminate_claims)
             default_terminate = (
-                type(computer).terminate is Computer.terminate
+                getattr(type(computer), "terminate", None) is Computer.terminate
                 and "terminate" not in vars(computer)
             )
             if not default_terminate:

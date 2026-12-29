@@ -7440,6 +7440,53 @@ def test_manual_rename_rekeys_deferred_snapshot_to_new_path(
     assert old_key not in oi._deferred_conversation_saves
 
 
+def test_manual_rename_refuses_destination_with_other_deferred_turn(
+    interpreter_with_conversation_file,
+):
+    """A rename cannot overwrite a destination conversation's queued completed turn."""
+    oi = interpreter_with_conversation_file
+    old_path = Path(oi.conversation_history_path) / oi.conversation_filename
+    new_name = "Some_title_here__January_01_2025_12-00-00.json"
+    new_path = old_path.with_name(new_name)
+    destination_messages = [
+        {"role": "user", "type": "message", "content": "destination"}
+    ]
+    source_messages = [{"role": "user", "type": "message", "content": "source"}]
+    old_identity = oi._conversation_file_identity
+    oi._conversation_file_identity = None
+    try:
+        oi._queue_deferred_conversation_save(
+            str(new_path),
+            new_name,
+            destination_messages,
+            completed=True,
+            lifecycle=object(),
+        )
+    finally:
+        oi._conversation_file_identity = old_identity
+    oi._queue_deferred_conversation_save(
+        str(old_path),
+        old_path.name,
+        source_messages,
+        completed=True,
+        lifecycle=oi._conversation_lifecycle,
+    )
+
+    assert (
+        oi.rename_conversation_file_from_llm_title(
+            manual_title="Some title here!"
+        )
+        is False
+    )
+    assert old_path.exists()
+    assert json.loads(old_path.read_text(encoding="utf-8")) == source_messages
+    assert json.loads(new_path.read_text(encoding="utf-8")) == destination_messages
+    new_key = oi._deferred_conversation_save_key(str(new_path))
+    old_key = oi._deferred_conversation_save_key(str(old_path))
+    assert new_key not in oi._deferred_conversation_saves
+    assert old_key not in oi._deferred_conversation_saves
+
+
 def test_rename_deferred_migration_survives_interrupt_after_install(tmp_path):
     """A migration stopped before popping the source leaves both replayable."""
     oi = OpenInterpreter(conversation_history=True, offline=True)

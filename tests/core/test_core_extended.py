@@ -500,6 +500,29 @@ def test_reset_preserves_successor_python_flags_after_teardown_hook():
     terminal.terminate()
 
 
+def test_reset_calls_instance_terminate_when_computer_class_lacks_it():
+    """reset() calls a duck-typed computer's instance terminate without class lookup failure."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    terminal = interpreter.computer.terminal
+    terminated = []
+
+    class DuckComputer:
+        pass
+
+    computer = DuckComputer()
+    computer.terminal = terminal
+    computer._has_imported_computer_api = False
+    computer._has_imported_skills = False
+    computer.terminate = lambda: terminated.append(True)
+    interpreter.computer = computer
+    interpreter.messages = [{"role": "user", "content": "hi"}]
+
+    interpreter.reset()
+
+    assert terminated == [True]
+    assert interpreter.messages == []
+
+
 def test_reset_clears_imported_skills_flag_for_next_kernel():
     """reset() allows the successor Python kernel to import skills again."""
     interpreter = OpenInterpreter()
