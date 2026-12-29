@@ -87,6 +87,49 @@ class TestBuildImportToolboxApiCode(unittest.TestCase):
         self.assertNotIn("interpreter.llm.model =", code)
 
 
+class TestUpdateInjectedKernelModel(unittest.TestCase):
+    def _terminal(self, model="opencode_go/beam-contributor"):
+        host = OpenInterpreter.__new__(OpenInterpreter)
+        host.llm = SimpleNamespace(model=model)
+        host.toolbox = FakeToolbox()
+        host.toolbox._has_imported_toolbox_api = True
+        terminal = Terminal.__new__(Terminal)
+        terminal.interpreter = host
+        terminal._active_languages = {"python": object()}
+        return terminal
+
+    def test_reruns_injection_with_the_new_model(self):
+        """A host model change must update the kernel's separate Interpreter
+        immediately, not wait for a restart or the next toolbox import."""
+        terminal = self._terminal()
+        with patch.object(terminal, "run") as run:
+            terminal.update_injected_kernel_model()
+        run.assert_called_once()
+        args, kwargs = run.call_args
+        self.assertEqual(args[0], "python")
+        self.assertIn(
+            "interpreter.llm.model = 'opencode_go/beam-contributor'", args[1]
+        )
+        self.assertEqual(kwargs, {"stream": False, "display": False})
+
+    def test_noop_when_toolbox_has_not_been_injected(self):
+        """Before the kernel has imported the toolbox, initial injection will
+        pick up the model, so there is nothing to re-send."""
+        terminal = self._terminal()
+        terminal.interpreter.toolbox._has_imported_toolbox_api = False
+        with patch.object(terminal, "run") as run:
+            terminal.update_injected_kernel_model()
+        run.assert_not_called()
+
+    def test_noop_when_python_kernel_instance_does_not_exist(self):
+        """Do not start a kernel just to update a model nobody has imported."""
+        terminal = self._terminal()
+        terminal._active_languages = {}
+        with patch.object(terminal, "run") as run:
+            terminal.update_injected_kernel_model()
+        run.assert_not_called()
+
+
 class TestToolboxInjectionGate(unittest.TestCase):
     def _terminal(self):
         return Terminal(FakeInterpreter())

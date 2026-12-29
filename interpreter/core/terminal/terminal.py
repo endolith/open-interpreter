@@ -177,6 +177,30 @@ toolbox = interpreter.toolbox
 print("__TOOLBOX_API_IMPORTED__")
 '''.strip()
 
+    def update_injected_kernel_model(self):
+        """Re-send the host's current model to an already-injected Python kernel.
+
+        The kernel's `Interpreter` is a separate instance and the toolbox API
+        injection only runs once per session. If the host switches models later
+        (for example via `%model`), re-run the injection so the kernel's
+        `toolbox.interpreter.llm.model` reflects the active model immediately
+        instead of keeping the value copied at initial injection.
+        """
+        if not getattr(
+            getattr(self.interpreter, "toolbox", None),
+            "_has_imported_toolbox_api",
+            False,
+        ):
+            return
+        if self.get_language_instance("python") is None:
+            return
+        self.run(
+            "python",
+            self._build_import_toolbox_api_code(),
+            stream=False,
+            display=False,
+        )
+
     def get_language(self, language):
         for lang in self.languages:
             if language.lower() == lang.name.lower():

@@ -227,6 +227,11 @@ def handle_model(self, arguments):
         return
 
     self.llm.model = requested
+    update_kernel_model = getattr(
+        getattr(self, "terminal", None), "update_injected_kernel_model", None
+    )
+    if callable(update_kernel_model):
+        update_kernel_model()
     self.display_message(f"> Model set to `{self.llm.model}`")
 
 

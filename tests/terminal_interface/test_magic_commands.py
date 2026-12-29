@@ -217,6 +217,14 @@ def test_handle_magic_command_routes_model():
     assert interpreter.llm.model == "new/model"
 
 
+def test_handle_model_updates_already_injected_kernel_model():
+    """%model mirrors the new model into an already-injected kernel toolbox."""
+    interpreter = _interpreter()
+    interpreter.terminal = SimpleNamespace(update_injected_kernel_model=mock.Mock())
+    magic_commands.handle_model(interpreter, "new/model")
+    interpreter.terminal.update_injected_kernel_model.assert_called_once_with()
+
+
 def test_handle_save_and_load_message_round_trip(tmp_path):
     """Saved messages can be reloaded from disk with %save_message and %load_message."""
     interpreter = _interpreter(messages=[{"role": "user", "content": "saved"}])
