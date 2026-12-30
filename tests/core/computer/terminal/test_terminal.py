@@ -483,6 +483,70 @@ def test_stream_close_tolerates_runtime_removed_without_token_cleanup():
     language.stop.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "close_during_teardown",
+    [False, True],
+    ids=["stream-open", "stream-closed"],
+)
+def test_terminate_failure_honors_stream_close_and_skips_closed_token(
+    close_during_teardown,
+):
+    """Failed teardown restores open streams and stops streams closed during it."""
+    terminal = Terminal(computer=_bare_computer())
+    terminate_started = threading.Event()
+    allow_terminate = threading.Event()
+    stops = []
+
+    class Runtime:
+        def run(self, code):
+            yield {"type": "console", "format": "output", "content": "x"}
+            yield {"type": "console", "format": "output", "content": "y"}
+
+        def terminate(self):
+            terminate_started.set()
+            assert allow_terminate.wait(2)
+            raise RuntimeError("teardown interrupted")
+
+        def stop(self):
+            acquired = []
+            checker = threading.Thread(
+                target=lambda: (
+                    terminal._run_lock.acquire(),
+                    terminal._run_lock.release(),
+                    acquired.append(True),
+                )
+            )
+            checker.start()
+            checker.join(1)
+            assert acquired == [True], "stop() ran while _run_lock was held"
+            stops.append("stop")
+
+    runtime = Runtime()
+    terminal._active_languages["fake"] = runtime
+    stream = terminal._streaming_run("fake", "x", display=False)
+    assert next(stream)["content"] == "x"
+    token = terminal._active_run_tokens["fake"]
+    worker, outcome = _start_captured_thread(terminal.terminate)
+    assert terminate_started.wait(2)
+    if close_during_teardown:
+        stream.close()
+
+    allow_terminate.set()
+    with pytest.raises(RuntimeError, match="teardown interrupted"):
+        _join_captured_thread(worker, outcome)
+
+    if close_during_teardown:
+        assert stops == ["stop"]
+        assert terminal._active_run_tokens.get("fake") is None
+        assert token not in terminal._active_run_tokens.values()
+    else:
+        assert stops == []
+        assert terminal._active_run_tokens["fake"] is token
+        stream.close()
+        assert stops == ["stop"]
+    assert terminal._active_languages.get("fake") is runtime
+
+
 def test_terminate_skips_none_languages_and_clears():
     """terminate() tolerates None entries and drops every active language."""
     terminal = Terminal(computer=_bare_computer())

@@ -483,6 +483,12 @@ class Terminal:
         ]
         self._active_languages = {}
         self._active_run_tokens = {}
+        # Run tokens whose runtimes are currently claimed for terminate(), and
+        # tokens whose streams closed while that teardown owned them. Closing a
+        # stream cannot stop a runtime another thread is terminating, but a
+        # failed teardown must still honor that close request.
+        self._teardown_run_tokens = {}
+        self._closed_during_teardown_run_tokens = set()
         # Runtimes detached while their closing stream stops them, tracked until
         # they are restored or terminal teardown can dispose of them.
         self._detached_languages = []
@@ -1057,6 +1063,10 @@ class Terminal:
                             self._retain_detached_language_locked(
                                 language, claimed_runtime
                             )
+                    elif (
+                        self._teardown_run_tokens.get(run_token) is runtime
+                    ):
+                        self._closed_during_teardown_run_tokens.add(run_token)
                 if claimed_runtime is not None:
                     claimed_runtime.stop()
             finally:
@@ -1218,12 +1228,25 @@ class Terminal:
         for language_name, language in detached:
             if all(claim[1] is not language for claim in claims):
                 claims.append((language_name, language, None, True, None))
+        for _language_name, language, run_token, _detached, _flags in claims:
+            if run_token is not None:
+                self._teardown_run_tokens[run_token] = language
         self._initialization_condition.notify_all()
         return claims
+
+    def _finish_teardown_run_tokens_locked(self, claimed_tokens):
+        for run_token in claimed_tokens:
+            self._teardown_run_tokens.pop(run_token, None)
+            self._closed_during_teardown_run_tokens.discard(run_token)
 
     def _terminate_claimed_runtimes(self, claims):
         """Invoke teardown for runtimes claimed under the launch lock."""
         pending = list(claims)
+        claimed_tokens = [
+            run_token
+            for _name, _language, run_token, _detached, _flags in claims
+            if run_token is not None
+        ]
         try:
             while pending:
                 (
@@ -1240,7 +1263,11 @@ class Terminal:
                 pending.pop(0)
         except BaseException:
             # Keep an interrupted terminate's runtime stoppable by its stream,
-            # unless a successor runtime already replaced the mapping.
+            # unless a successor runtime already replaced the mapping. A stream
+            # that closed while teardown owned its runtime already made its
+            # stop request, so honor it once the failed hook releases the lock
+            # and do not restore that closed stream's token.
+            missed_stops = []
             with self._run_lock:
                 for (
                     language_name,
@@ -1249,6 +1276,11 @@ class Terminal:
                     detached,
                     setup_flags,
                 ) in pending:
+                    closed_while_tearing_down = (
+                        run_token is not None
+                        and run_token
+                        in self._closed_during_teardown_run_tokens
+                    )
                     if detached:
                         self._retain_detached_language_locked(
                             language_name, language
@@ -1260,7 +1292,7 @@ class Terminal:
                                 self.computer._has_imported_computer_api,
                                 self.computer._has_imported_skills,
                             ) = setup_flags
-                        if run_token is not None:
+                        if run_token is not None and not closed_while_tearing_down:
                             self._active_run_tokens[language_name] = run_token
                     else:
                         # A successor occupied the slot while the hook ran.
@@ -1269,8 +1301,15 @@ class Terminal:
                         self._retain_detached_language_locked(
                             language_name, language
                         )
+                    if closed_while_tearing_down:
+                        missed_stops.append(language)
+                self._finish_teardown_run_tokens_locked(claimed_tokens)
                 self._initialization_condition.notify_all()
+            for language in missed_stops:
+                language.stop()
             raise
+        with self._run_lock:
+            self._finish_teardown_run_tokens_locked(claimed_tokens)
 
     def terminate(self):
         with self._run_lock:
