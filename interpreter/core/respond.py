@@ -336,22 +336,29 @@ def respond(
             is conversation_lifecycle
         )
 
-    def run_computer(language, code, **kwargs):
-        run = interpreter.computer.run
+    def run_accepts_keyword(run, name):
         try:
             parameters = inspect.signature(run).parameters
-            accepts_var_kwargs = any(
-                parameter.kind is inspect.Parameter.VAR_KEYWORD
-                for parameter in parameters.values()
-            )
-            accepts_lifecycle = "conversation_lifecycle" in parameters or accepts_var_kwargs
-            accepts_submit = "_on_submit" in parameters or accepts_var_kwargs
         except (TypeError, ValueError):
-            accepts_lifecycle = True
-            accepts_submit = False
-        if conversation_lifecycle is not None and accepts_lifecycle:
+            return None
+        parameter = parameters.get(name)
+        if (
+            parameter is not None
+            and parameter.kind is not inspect.Parameter.POSITIONAL_ONLY
+        ):
+            return True
+        return any(
+            parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in parameters.values()
+        )
+
+    def run_computer(language, code, **kwargs):
+        run = interpreter.computer.run
+        accepts_lifecycle = run_accepts_keyword(run, "conversation_lifecycle")
+        accepts_submit = run_accepts_keyword(run, "_on_submit")
+        if conversation_lifecycle is not None and accepts_lifecycle is not False:
             kwargs["conversation_lifecycle"] = conversation_lifecycle
-        if "_on_submit" in kwargs and not accepts_submit:
+        if "_on_submit" in kwargs and accepts_submit is not True:
             kwargs.pop("_on_submit")
         return run(language, code, **kwargs)
 
@@ -406,6 +413,17 @@ def respond(
             return None
         return output_messages
 
+    def prune_result_messages(transcript):
+        if stream_owner is None:
+            return
+        result_messages = getattr(stream_owner, "result_messages", None)
+        if not isinstance(result_messages, list):
+            return
+        live_ids = {id(message) for message in transcript}
+        result_messages[:] = [
+            message for message in result_messages if id(message) in live_ids
+        ]
+
     def discard_incomplete_response(
         previous_last_message=None,
         transcript=None,
@@ -420,6 +438,7 @@ def respond(
             # the live transcript so failed partial writes do not survive it.
             if tracker is not None:
                 tracker.undo(interpreter.messages)
+                prune_result_messages(interpreter.messages)
                 return
             if transcript is None:
                 transcript = interpreter.messages
@@ -456,6 +475,7 @@ def respond(
                         )
                     )
                 ]
+            prune_result_messages(transcript)
 
     recovery_pending = False
     while True:
@@ -1001,6 +1021,9 @@ def respond(
 
                 submitted = False
                 stream_yielded_output = False
+                submission_tracked = (
+                    run_accepts_keyword(interpreter.computer.run, "_on_submit") is True
+                )
 
                 def mark_submitted():
                     nonlocal submitted
@@ -1030,7 +1053,7 @@ def respond(
 
                 if not launch_is_current(active_messages):
                     return
-                if not submitted and not stream_yielded_output:
+                if submission_tracked and not submitted and not stream_yielded_output:
                     yield {
                         "role": "computer",
                         "type": "console",

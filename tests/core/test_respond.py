@@ -952,6 +952,52 @@ def test_respond_keeps_custom_run_without_submit_parameter_compatible():
     assert any(chunk.get("content") == "done" for chunk in chunks)
 
 
+def test_respond_preserves_silent_legacy_run_without_submit_parameter():
+    """A legacy run without _on_submit executes silently without a not-run warning."""
+    interpreter = _code_interpreter(code="1+1")
+    calls = []
+
+    def run(lang, code_to_run, stream=False):
+        calls.append((lang, code_to_run, stream))
+        return iter(())
+
+    interpreter.computer.run = run
+    chunks = _chunks_through_active_line(interpreter)
+
+    assert calls == [("python", "1+1", True)]
+    assert not any(
+        chunk.get("format") == "output"
+        and "not run" in chunk.get("content", "").lower()
+        for chunk in chunks
+    )
+    assert any(chunk.get("format") == "active_line" for chunk in chunks)
+
+
+def test_respond_preserves_silent_run_when_signature_inspection_fails():
+    """Uninspectable runs are not labelled not-run when silent execution succeeds."""
+    interpreter = _code_interpreter(code="1+1")
+    calls = []
+
+    def run(lang, code_to_run, stream=False):
+        calls.append((lang, code_to_run, stream))
+        return iter(())
+
+    interpreter.computer.run = run
+    with mock.patch(
+        "interpreter.core.respond.inspect.signature",
+        side_effect=ValueError("no signature"),
+    ):
+        chunks = _chunks_through_active_line(interpreter)
+
+    assert calls == [("python", "1+1", True)]
+    assert not any(
+        chunk.get("format") == "output"
+        and "not run" in chunk.get("content", "").lower()
+        for chunk in chunks
+    )
+    assert any(chunk.get("format") == "active_line" for chunk in chunks)
+
+
 def test_respond_keeps_silent_submitted_run_empty():
     """A submitted run that produces no output is not relabelled as not run."""
     interpreter = _code_interpreter(code="1+1")
@@ -2653,6 +2699,33 @@ def test_chat_result_survives_other_response_rollback():
         message.get("content") != "async partial"
         for message in interpreter.messages
     )
+
+
+def test_chat_budget_rollback_result_survives_reset_during_notice():
+    """A partial reply removed before reset stays out of the chat result."""
+    import litellm
+
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.llm.max_budget = 5
+    reset_during_notice = []
+
+    def run(_messages):
+        yield {"type": "message", "content": "partial reply"}
+        raise litellm.exceptions.BudgetExceededError(current_cost=0, max_budget=5)
+
+    interpreter.llm.run = run
+
+    def display(message):
+        if "Max budget exceeded" in message:
+            interpreter.reset()
+            reset_during_notice.append(True)
+
+    interpreter.display_message = display
+    result = interpreter.chat("hello", display=False)
+
+    assert reset_during_notice == [True]
+    assert result == []
+    assert interpreter.messages == []
 
 
 def test_response_write_tracker_undo_skips_non_string_and_unknown_operations():
