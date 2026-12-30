@@ -7933,6 +7933,60 @@ def test_manual_rename_refuses_destination_with_deferred_turn(
     assert old_key not in oi._deferred_conversation_saves
 
 
+def test_case_only_rename_migration_keeps_deferred_partial_turn(tmp_path):
+    """A case-only rename preserves A's partial turn for replay after B fails."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    old_name = "topic__January_01_2025_12-00-00.json"
+    new_name = "Topic__January_01_2025_12-00-00.json"
+    old_path = tmp_path / old_name
+    new_path = tmp_path / new_name
+    initial = [{"role": "user", "type": "message", "content": "prior"}]
+    old_path.write_text(json.dumps({"messages": initial}), encoding="utf-8")
+    oi.conversation_filename = old_name
+    oi.messages = list(initial)
+    oi.display_message = lambda _message: None
+    # Emulate Windows normcase: names differing only by case share one key.
+    oi._deferred_conversation_save_key = (
+        lambda path: os.path.abspath(path).casefold()
+    )
+    lifecycle = oi._conversation_lifecycle
+    oi._conversation_file_identity = oi._conversation_file_identity_at(
+        str(old_path)
+    )
+    partial = initial + [
+        {"role": "user", "type": "message", "content": "A request"},
+        {"role": "assistant", "type": "message", "content": "A partial"},
+    ]
+    assert oi._queue_deferred_conversation_save(
+        str(old_path), old_name, partial, completed=False, lifecycle=lifecycle
+    )
+
+    os.replace(old_path, new_path)
+    oi.conversation_filename = new_name
+    oi._conversation_file_identity = oi._conversation_file_identity_at(
+        str(new_path)
+    )
+    oi._migrate_deferred_conversation_save(str(old_path), str(new_path), new_name)
+
+    key = oi._deferred_conversation_save_key(str(new_path))
+    assert oi._deferred_conversation_saves[key][:4] == (
+        str(new_path),
+        new_name,
+        partial,
+        False,
+    )
+    # B's provider fails before persisting a turn; the queued A snapshot must
+    # still be replayable under the renamed path.
+    with mock.patch(
+        "interpreter.core.core.respond", side_effect=RuntimeError("provider failed")
+    ), pytest.raises(RuntimeError, match="provider failed"):
+        list(oi._streaming_chat(message="B request", display=False))
+
+    oi._flush_deferred_conversation_save(key)
+    assert json.loads(new_path.read_text(encoding="utf-8")) == partial
+
+
 def test_rename_deferred_migration_survives_interrupt_after_install(tmp_path):
     """A migration stopped before popping the source leaves both replayable."""
     oi = OpenInterpreter(conversation_history=True, offline=True)

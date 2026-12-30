@@ -1988,8 +1988,11 @@ class OpenInterpreter:
         )
         # Install the destination copy before removing the old key: an
         # interrupt between these dict operations must leave a retryable
-        # snapshot rather than dropping the completed turn.
-        pending.pop(old_key, None)
+        # snapshot rather than dropping the completed turn. On a
+        # case-insensitive filesystem a case-only rename can produce equal
+        # keys, so only drop a distinct source entry.
+        if old_key != new_key:
+            pending.pop(old_key, None)
 
     def _flush_deferred_conversation_saves(
         self, *, reservation_released=False, released_path=None
