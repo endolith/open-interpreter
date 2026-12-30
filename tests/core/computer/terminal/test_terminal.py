@@ -592,6 +592,128 @@ def test_terminate_failure_restores_live_cancellation_predecessor():
     assert stops == ["stop"]
 
 
+def test_terminate_failure_stops_closed_stream_before_republishing_runtime():
+    """A stream that closes during failed teardown stops before its runtime returns."""
+    terminal = Terminal(computer=_bare_computer())
+    terminate_started = threading.Event()
+    allow_terminate = threading.Event()
+    republished_during_stop = []
+
+    class Runtime:
+        def __init__(self):
+            pass
+
+        def run(self, code):
+            yield {"type": "console", "format": "output", "content": code}
+
+        def terminate(self):
+            terminate_started.set()
+            assert allow_terminate.wait(2)
+            raise RuntimeError("teardown interrupted")
+
+        def stop(self):
+            republished_during_stop.append(
+                (
+                    terminal._active_languages.get("custom") is self,
+                    any(
+                        item[1] is self
+                        for item in terminal._detached_languages
+                    ),
+                )
+            )
+
+    terminal.get_language = lambda language: Runtime
+    stream = terminal._streaming_run("custom", "a", display=False)
+    assert next(stream)["content"] == "a"
+    runtime = terminal._active_languages["custom"]
+    worker, outcome = _start_captured_thread(terminal.terminate)
+    assert terminate_started.wait(2)
+    stream.close()
+    allow_terminate.set()
+    with pytest.raises(RuntimeError, match="teardown interrupted"):
+        _join_captured_thread(worker, outcome)
+
+    assert republished_during_stop == [(False, True)]
+    assert terminal._active_languages["custom"] is runtime
+    assert not any(
+        item[1] is runtime for item in terminal._detached_languages
+    )
+
+
+def test_terminate_failure_restores_runtime_when_deferred_stop_raises():
+    """A failing deferred stop still restores the runtime for later cleanup."""
+    terminal = Terminal(computer=_bare_computer())
+    terminate_started = threading.Event()
+    allow_terminate = threading.Event()
+
+    class Runtime:
+        def __init__(self):
+            pass
+
+        def run(self, code):
+            yield {"type": "console", "format": "output", "content": code}
+
+        def terminate(self):
+            terminate_started.set()
+            assert allow_terminate.wait(2)
+            raise RuntimeError("teardown interrupted")
+
+        def stop(self):
+            raise RuntimeError("stop failed")
+
+    terminal.get_language = lambda language: Runtime
+    stream = terminal._streaming_run("custom", "a", display=False)
+    assert next(stream)["content"] == "a"
+    runtime = terminal._active_languages["custom"]
+    worker, outcome = _start_captured_thread(terminal.terminate)
+    assert terminate_started.wait(2)
+    stream.close()
+    allow_terminate.set()
+    with pytest.raises(RuntimeError, match="stop failed"):
+        _join_captured_thread(worker, outcome)
+
+    assert terminal._active_languages["custom"] is runtime
+
+
+def test_terminate_failure_keeps_successor_created_during_deferred_stop():
+    """A successor published while the deferred stop runs remains the active runtime."""
+    terminal = Terminal(computer=_bare_computer())
+    terminate_started = threading.Event()
+    allow_terminate = threading.Event()
+    successor = SimpleNamespace(stop=mock.Mock())
+
+    class Runtime:
+        def __init__(self):
+            pass
+
+        def run(self, code):
+            yield {"type": "console", "format": "output", "content": code}
+
+        def terminate(self):
+            terminate_started.set()
+            assert allow_terminate.wait(2)
+            raise RuntimeError("teardown interrupted")
+
+        def stop(self):
+            terminal._active_languages["custom"] = successor
+            terminal._active_run_tokens["custom"] = "successor-token"
+
+    terminal.get_language = lambda language: Runtime
+    stream = terminal._streaming_run("custom", "a", display=False)
+    assert next(stream)["content"] == "a"
+    runtime = terminal._active_languages["custom"]
+    worker, outcome = _start_captured_thread(terminal.terminate)
+    assert terminate_started.wait(2)
+    stream.close()
+    allow_terminate.set()
+    with pytest.raises(RuntimeError, match="teardown interrupted"):
+        _join_captured_thread(worker, outcome)
+
+    assert terminal._active_languages["custom"] is successor
+    assert terminal._active_run_tokens["custom"] == "successor-token"
+    assert any(item[1] is runtime for item in terminal._detached_languages)
+
+
 def test_terminate_skips_none_languages_and_clears():
     """terminate() tolerates None entries and drops every active language."""
     terminal = Terminal(computer=_bare_computer())
