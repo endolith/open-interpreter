@@ -406,6 +406,52 @@ def test_stale_respond_worker_preserves_successor_state():
     ] == [cancelled_message, complete_message]
 
 
+def test_direct_respond_after_reset_replaces_revoked_iterator():
+    """A replacement direct respond starts its provider instead of seeing stale ownership."""
+    async_i = AsyncInterpreter(offline=True)
+    async_i.print = False
+    async_i.auto_run = False
+    old_queue = mock.MagicMock()
+    new_queue = mock.MagicMock()
+    async_i.output_queue = old_queue
+    old_lifecycle = object()
+    new_lifecycle = object()
+    async_i._conversation_lifecycle = old_lifecycle
+    entered = threading.Event()
+    release = threading.Event()
+    seen = []
+
+    def provider(lifecycle=None):
+        seen.append(lifecycle)
+        if lifecycle is old_lifecycle:
+            entered.set()
+            assert release.wait(5)
+        yield {"role": "assistant", "type": "message", "content": "fresh"}
+
+    with mock.patch.object(
+        async_i, "_ownerless_respond_and_store", side_effect=provider
+    ):
+        worker = threading.Thread(target=async_i.respond, daemon=True)
+        worker.start()
+        assert entered.wait(5)
+        async_i._conversation_lifecycle = new_lifecycle
+        async_i.output_queue = new_queue
+        async_i._conversation_lock = threading.RLock()
+        async_i.respond()
+        payloads = [
+            call.args[0] for call in new_queue.sync_q.put.call_args_list
+        ]
+        assert seen == [old_lifecycle, new_lifecycle]
+        assert {"role": "assistant", "type": "message", "content": "fresh"} in payloads
+        assert complete_message in payloads
+        release.set()
+        worker.join(5)
+
+    assert not worker.is_alive()
+    assert async_i._respond_iterator is None
+    assert async_i._respond_iterator_owner is None
+
+
 def test_keyboard_interrupt_during_respond_releases_owned_iterator():
     """Ctrl-C from a provider iterator clears only that worker's response state."""
     async_i = AsyncInterpreter(offline=True)

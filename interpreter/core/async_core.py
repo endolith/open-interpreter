@@ -117,6 +117,7 @@ class AsyncInterpreter(OpenInterpreter):
         self._reset_detached_output_queue_local = threading.local()
         self._respond_iterator = None
         self._respond_iterator_owner = None
+        self._respond_iterator_lifecycle = None
         self._approval_event = threading.Event()
         self._approval_granted = False
         self._approval_owner = None
@@ -322,6 +323,7 @@ class AsyncInterpreter(OpenInterpreter):
             if owner is _ANY_WORKER:
                 self._respond_iterator = None
                 self._respond_iterator_owner = None
+                self._respond_iterator_lifecycle = None
                 self._approval_owner = None
                 self._approval_lifecycle = None
                 self._clear_pending_confirmation()
@@ -329,6 +331,7 @@ class AsyncInterpreter(OpenInterpreter):
             if self._respond_iterator_owner is owner:
                 self._respond_iterator = None
                 self._respond_iterator_owner = None
+                self._respond_iterator_lifecycle = None
             if self._approval_owner is owner:
                 self._approval_owner = None
                 self._approval_lifecycle = None
@@ -590,6 +593,18 @@ class AsyncInterpreter(OpenInterpreter):
                         settle_cancelled_turn()
                         return
 
+                    if (
+                        self._respond_iterator_lifecycle is not None
+                        and self._respond_iterator_lifecycle is not stream_lifecycle
+                    ):
+                        revoked_owner = self._respond_iterator_owner
+                        self._respond_iterator = None
+                        self._respond_iterator_owner = None
+                        self._respond_iterator_lifecycle = None
+                        if revoked_owner is not None:
+                            self._cancel_pending_approval(revoked_owner)
+                            self._reset_respond_iterator(revoked_owner)
+
                     if self._respond_iterator is None:
                         respond_source = self._ownerless_respond_and_store(
                             stream_lifecycle
@@ -597,8 +612,10 @@ class AsyncInterpreter(OpenInterpreter):
                         worker_iterator = iter(respond_source)
                         self._respond_iterator = worker_iterator
                         self._respond_iterator_owner = worker
+                        self._respond_iterator_lifecycle = stream_lifecycle
                     elif self._respond_iterator_owner is None:
                         self._respond_iterator_owner = worker
+                        self._respond_iterator_lifecycle = stream_lifecycle
                         worker_iterator = self._respond_iterator
                     elif self._respond_iterator_owner is worker:
                         worker_iterator = self._respond_iterator
