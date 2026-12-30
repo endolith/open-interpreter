@@ -4072,15 +4072,35 @@ def test_streaming_save_transfers_acl_before_mode_and_windows_dacl(tmp_path):
         yield {"role": "assistant", "type": "message", "content": "new"}
 
     real_chmod = os.chmod
+    real_fchmod = getattr(os, "fchmod", None)
     real_dump = json.dump
 
     def record_chmod(target, mode):
         events.append(("chmod", os.fspath(target), mode))
         return real_chmod(target, mode)
 
+    saw_dump = [False]
+
+    def record_fchmod(fd, mode):
+        if saw_dump[0]:
+            events.append(("fchmod", fd, mode))
+        return real_fchmod(fd, mode)
+
     def record_dump(value, file, *args, **kwargs):
+        saw_dump[0] = True
         events.append(("dump", None, None))
         return real_dump(value, file, *args, **kwargs)
+
+    mode_patch = (
+        mock.patch(
+            "interpreter.core.core.os.fchmod", side_effect=record_fchmod
+        )
+        if os.name != "nt" and real_fchmod is not None
+        else mock.patch(
+            "interpreter.core.core.os.chmod", side_effect=record_chmod
+        )
+    )
+    mode_event = "fchmod" if os.name != "nt" and real_fchmod is not None else "chmod"
 
     with mock.patch(
         "interpreter.core.core._export_acl_names",
@@ -4102,9 +4122,7 @@ def test_streaming_save_transfers_acl_before_mode_and_windows_dacl(tmp_path):
         ),
     ), mock.patch(
         "interpreter.core.core.json.dump", side_effect=record_dump
-    ), mock.patch(
-        "interpreter.core.core.os.chmod", side_effect=record_chmod
-    ), mock.patch("interpreter.core.core.respond", fake_respond):
+    ), mode_patch, mock.patch("interpreter.core.core.respond", fake_respond):
         list(oi._streaming_chat(message="hi", display=False))
 
     names = [event[0] for event in events]
@@ -4113,12 +4131,44 @@ def test_streaming_save_transfers_acl_before_mode_and_windows_dacl(tmp_path):
         "dump",
         "posix_acl",
         "macos_acl",
-        "chmod",
+        mode_event,
         "windows_dacl",
     ]
     assert events[0][1] == str(path)
     assert events[0][2] == events[2][2]
-    assert events[4][1] == events[0][2]
+    if mode_event == "chmod":
+        assert events[4][1] == str(path)
+    else:
+        assert isinstance(events[4][1], int)
+
+
+def test_deferred_snapshot_deep_copies_queued_messages(tmp_path):
+    """Later transcript mutations cannot rewrite a queued deferred snapshot."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    path = tmp_path / "chat__2025.json"
+    path.write_text(json.dumps([]), encoding="utf-8")
+    oi.conversation_filename = path.name
+    messages = [
+        {"role": "user", "type": "message", "content": "first"},
+        {"role": "assistant", "type": "message", "content": "reply A"},
+    ]
+    key = oi._deferred_conversation_save_key(str(path))
+    assert oi._queue_deferred_conversation_save(
+        str(path),
+        path.name,
+        messages,
+        completed=True,
+        lifecycle=getattr(oi, "_conversation_lifecycle", None),
+    )
+    messages[0]["content"] += "\nsecond"
+    messages[1]["content"] = "mutated"
+
+    queued = oi._deferred_conversation_saves[key][2]
+    assert queued == [
+        {"role": "user", "type": "message", "content": "first"},
+        {"role": "assistant", "type": "message", "content": "reply A"},
+    ]
 
 
 def test_deferred_replay_restricts_windows_dacl_before_serializing(tmp_path):
@@ -7603,6 +7653,66 @@ def test_deferred_flush_guard_serializes_with_conversation_lock(tmp_path):
     assert calls == [key, key]
 
 
+def test_streaming_save_refuses_unprotected_writable_directory(tmp_path):
+    """Streaming autosave refuses publication in a non-sticky shared directory."""
+    if os.name == "nt":
+        pytest.skip("POSIX directory mode policy applies on Unix hosts")
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(0o777)
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(shared)
+    oi.conversation_filename = "chat__2025.json"
+    path = shared / oi.conversation_filename
+    path.write_text(json.dumps([]), encoding="utf-8")
+    oi.display_message = lambda _message: None
+    oi._respond_and_store = lambda: iter(
+        [{"role": "assistant", "type": "message", "content": "reply"}]
+    )
+    try:
+        with pytest.raises(OSError, match="writable by other users"):
+            list(oi._streaming_chat(message="hello", display=False))
+    finally:
+        shared.chmod(0o700)
+
+    assert json.loads(path.read_text(encoding="utf-8")) == []
+    assert list(shared.glob(".tmp-*")) == []
+    assert list(shared.glob("*.reserve")) == []
+
+
+def test_deferred_replay_refuses_unprotected_writable_directory(tmp_path):
+    """Deferred replay keeps the snapshot queued when its directory is shared."""
+    if os.name == "nt":
+        pytest.skip("POSIX directory mode policy applies on Unix hosts")
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    oi.conversation_history_path = str(shared)
+    oi.conversation_filename = "chat__2025.json"
+    path = shared / oi.conversation_filename
+    path.write_text("[]", encoding="utf-8")
+    oi.display_message = lambda _message: None
+    messages = [{"role": "user", "type": "message", "content": "latest"}]
+    key = oi._deferred_conversation_save_key(str(path))
+    assert oi._queue_deferred_conversation_save(
+        str(path),
+        path.name,
+        messages,
+        completed=True,
+        lifecycle=getattr(oi, "_conversation_lifecycle", None),
+    )
+    shared.chmod(0o777)
+    try:
+        oi._flush_deferred_conversation_save(key)
+    finally:
+        shared.chmod(0o700)
+
+    assert json.loads(path.read_text(encoding="utf-8")) == []
+    assert key in oi._deferred_conversation_saves
+    assert list(shared.glob(".tmp-*")) == []
+    assert list(shared.glob("*.reserve")) == []
+
+
 def test_autosave_writes_private_staged_bytes_before_copying_permissions(
     interpreter_with_conversation_file,
 ):
@@ -7614,11 +7724,13 @@ def test_autosave_writes_private_staged_bytes_before_copying_permissions(
     observed = []
     original = core_module._preserve_conversation_permissions
 
-    def observe(existing, temp, existing_stat, replacement_stat):
+    def observe(existing, temp, existing_stat, replacement_stat, temp_fd=None):
         observed.append(Path(temp).read_bytes())
         if os.name != "nt":
             assert stat.S_IMODE(os.stat(temp).st_mode) & 0o077 == 0
-        return original(existing, temp, existing_stat, replacement_stat)
+        return original(
+            existing, temp, existing_stat, replacement_stat, temp_fd=temp_fd
+        )
 
     oi._respond_and_store = lambda: iter(
         [{"type": "message", "content": "reply"}]
@@ -7645,11 +7757,13 @@ def test_deferred_replay_writes_private_staged_bytes_before_copying_permissions(
     observed = []
     original = core_module._preserve_conversation_permissions
 
-    def observe(existing, temp, existing_stat, replacement_stat):
+    def observe(existing, temp, existing_stat, replacement_stat, temp_fd=None):
         observed.append(Path(temp).read_bytes())
         if os.name != "nt":
             assert stat.S_IMODE(os.stat(temp).st_mode) & 0o077 == 0
-        return original(existing, temp, existing_stat, replacement_stat)
+        return original(
+            existing, temp, existing_stat, replacement_stat, temp_fd=temp_fd
+        )
 
     key = oi._deferred_conversation_save_key(str(path))
     oi._queue_deferred_conversation_save(

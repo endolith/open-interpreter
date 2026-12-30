@@ -4,6 +4,7 @@ It's the main file. `from interpreter import interpreter` will import an instanc
 """
 import contextlib
 import contextvars
+import copy
 from collections import deque
 import hashlib
 import inspect
@@ -23,6 +24,7 @@ from datetime import datetime
 import psutil
 
 from ..terminal_interface.magic_commands import (
+    _apply_staged_mode,
     _apply_windows_export_dacl_snapshot,
     _clear_macos_staged_acl,
     _conversation_rename_state,
@@ -35,6 +37,8 @@ from ..terminal_interface.magic_commands import (
     _reject_windows_encrypted_replacement,
     _reject_windows_encrypted_snapshot,
     _remove_export_acl,
+    _require_safe_publication_directory,
+    _verify_staged_file,
     _windows_efs_replacement_error,
     _windows_export_dacl_snapshot,
 )
@@ -151,7 +155,7 @@ def _conversation_policy_matches(
 
 
 def _preserve_conversation_permissions(
-    existing_path, temp_path, existing_stat, replacement_stat
+    existing_path, temp_path, existing_stat, replacement_stat, temp_fd=None
 ):
     """Carry an existing transcript's ACLs onto its replacement inode.
 
@@ -163,15 +167,16 @@ def _preserve_conversation_permissions(
     tolerated on filesystems without POSIX permission bits.
     """
     replacement_stat = _preserve_staged_ownership(
-        existing_stat, temp_path, existing_path
+        existing_stat, temp_path, existing_path, temp_fd=temp_fd
     )
     if _export_acl_names(existing_path):
         _copy_export_acl(existing_path, temp_path)
     _copy_macos_export_acl(existing_path, temp_path)
     try:
-        os.chmod(
+        _apply_staged_mode(
             temp_path,
             _conversation_replacement_mode(existing_stat, replacement_stat),
+            temp_fd=temp_fd,
         )
     except OSError:
         pass
@@ -1887,7 +1892,7 @@ class OpenInterpreter:
         pending[key] = (
             path,
             filename,
-            messages,
+            copy.deepcopy(messages),
             completed,
             lifecycle,
             generation,
@@ -2155,6 +2160,7 @@ class OpenInterpreter:
             )
             return
         final_path = os.path.join(os.path.realpath(parent), os.path.basename(path))
+        _require_safe_publication_directory(os.path.realpath(parent))
         if os.path.islink(final_path):
             self._discard_deferred_conversation_save(key)
             self.display_message(
@@ -2278,6 +2284,7 @@ class OpenInterpreter:
                 suffix=".tmp",
                 dir=tempfile_directory(os.path.dirname(final_path)),
             )
+            staged_fd = fd
             try:
                 try:
                     file_stat = os.fstat(fd)
@@ -2296,10 +2303,14 @@ class OpenInterpreter:
                             source_windows_dacl, tmp_path
                         )
                 except BaseException:
-                    os.close(fd)
+                    os.close(staged_fd)
+                    staged_fd = None
                     raise
-                with os.fdopen(fd, "w", encoding="utf-8") as file:
+                with os.fdopen(
+                    fd, "w", encoding="utf-8", closefd=False
+                ) as file:
                     json.dump(messages, file)
+                    file.flush()
                     file_stat = os.fstat(file.fileno())
                 new_identity = (file_stat.st_dev, file_stat.st_ino)
                 if existing_stat is not None and not _conversation_policy_matches(
@@ -2318,12 +2329,20 @@ class OpenInterpreter:
                         tmp_path,
                         existing_stat,
                         file_stat,
+                        temp_fd=staged_fd,
                     )
                 if self._conversation_file_version_at(final_path) != expected_version:
                     raise OSError(
                         "Conversation file contents changed during save; "
                         "not overwriting it."
                     )
+                _require_safe_publication_directory(
+                    os.path.realpath(os.path.dirname(final_path))
+                )
+                _verify_staged_file(tmp_path, new_identity, staged_fd)
+                if os.name == "nt":
+                    os.close(staged_fd)
+                    staged_fd = None
                 try:
                     os.replace(tmp_path, final_path)
                     tmp_path = None
@@ -2362,6 +2381,12 @@ class OpenInterpreter:
                         )
                     raise
             finally:
+                if staged_fd is not None:
+                    try:
+                        os.close(staged_fd)
+                    except OSError:
+                        pass
+                    staged_fd = None
                 if tmp_path is not None and os.path.exists(tmp_path):
                     try:
                         os.unlink(tmp_path)
@@ -3211,6 +3236,9 @@ class OpenInterpreter:
                             )
                             selected_parent = os.path.dirname(selected_path)
                             require_traversable_directory(selected_parent)
+                            _require_safe_publication_directory(
+                                os.path.realpath(selected_parent)
+                            )
                             final_path = os.path.join(
                                 os.path.realpath(selected_parent),
                                 os.path.basename(selected_path),
@@ -3504,6 +3532,7 @@ class OpenInterpreter:
                                             original_reservation, original_content
                                         )
                                 committed = False
+                                staged_fd = None
                                 try:
                                     fd, tmp_path = tempfile.mkstemp(
                                         prefix=".tmp-",
@@ -3512,6 +3541,7 @@ class OpenInterpreter:
                                             os.path.dirname(final_path)
                                         ),
                                     )
+                                    staged_fd = fd
                                     try:
                                         try:
                                             file_stat = os.fstat(fd)
@@ -3598,12 +3628,17 @@ class OpenInterpreter:
                                                     tmp_path,
                                                 )
                                         except BaseException:
-                                            os.close(fd)
+                                            os.close(staged_fd)
+                                            staged_fd = None
                                             raise
                                         with os.fdopen(
-                                            fd, "w", encoding="utf-8"
+                                            fd,
+                                            "w",
+                                            encoding="utf-8",
+                                            closefd=False,
                                         ) as f:
                                             json.dump(saved_messages, f)
+                                            f.flush()
                                             file_stat = os.fstat(f.fileno())
                                         file_identity = (
                                             file_stat.st_dev,
@@ -3627,7 +3662,19 @@ class OpenInterpreter:
                                                 tmp_path,
                                                 existing_stat,
                                                 file_stat,
+                                                temp_fd=staged_fd,
                                             )
+                                        _require_safe_publication_directory(
+                                            os.path.realpath(
+                                                os.path.dirname(final_path)
+                                            )
+                                        )
+                                        _verify_staged_file(
+                                            tmp_path, file_identity, staged_fd
+                                        )
+                                        if os.name == "nt":
+                                            os.close(staged_fd)
+                                            staged_fd = None
                                         try:
                                             os.replace(tmp_path, final_path)
                                             (
@@ -3676,6 +3723,12 @@ class OpenInterpreter:
                                                 exc.rename_committed = committed
                                             raise
                                     finally:
+                                        if staged_fd is not None:
+                                            try:
+                                                os.close(staged_fd)
+                                            except OSError:
+                                                pass
+                                            staged_fd = None
                                         if os.path.exists(tmp_path):
                                             os.unlink(tmp_path)
                                 except BaseException:
