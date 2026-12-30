@@ -2158,6 +2158,170 @@ def test_copy_windows_export_dacl_reports_win32_failures(monkeypatch, failure_st
         kernel32.LocalFree.assert_called_once()
 
 
+def test_apply_windows_integrity_label_snapshot_restores_label(monkeypatch):
+    """Captured mandatory label SDDL is applied to the staged export via its SACL."""
+    import ctypes
+
+    advapi32 = mock.MagicMock()
+    kernel32 = mock.MagicMock()
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.return_value = 1
+    advapi32.SetNamedSecurityInfoW.return_value = 0
+
+    def get_sacl(descriptor, present_ref, sacl_ref, defaulted_ref):
+        present_ref._obj.value = True
+        sacl_ref._obj.value = 4321
+        defaulted_ref._obj.value = False
+        return 1
+
+    advapi32.GetSecurityDescriptorSacl.side_effect = get_sacl
+    monkeypatch.setattr(magic_commands.os, "name", "nt")
+    monkeypatch.setattr(
+        ctypes,
+        "WinDLL",
+        lambda *args, **kwargs: advapi32 if "advapi" in args[0] else kernel32,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        ctypes, "WinError", lambda code: OSError(f"win32 {code}"), raising=False
+    )
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: 0, raising=False)
+
+    magic_commands._apply_windows_integrity_label_snapshot(
+        "S:(ML;;NR;;;ME)", "staged"
+    )
+
+    assert (
+        advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.call_args.args[0]
+        == "S:(ML;;NR;;;ME)"
+    )
+    assert advapi32.SetNamedSecurityInfoW.call_args.args[0] == "staged"
+    assert advapi32.SetNamedSecurityInfoW.call_args.args[2] == 0x10
+    assert advapi32.SetNamedSecurityInfoW.call_args.args[6].value == 4321
+    kernel32.LocalFree.assert_called_once()
+
+
+def test_windows_export_integrity_label_snapshot_serializes_label(monkeypatch):
+    """The Windows snapshot reads and serializes the mandatory label as SDDL."""
+    import ctypes
+
+    advapi32 = mock.MagicMock()
+    kernel32 = mock.MagicMock()
+    advapi32.GetNamedSecurityInfoW.return_value = 0
+
+    def convert(_descriptor, revision, info, sddl_ref, _length_ref):
+        assert revision == 1
+        assert info == 0x10
+        sddl_ref._obj.value = "S:(ML;;NR;;;ME)"
+        return 1
+
+    advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW.side_effect = convert
+    monkeypatch.setattr(magic_commands.os, "name", "nt")
+    monkeypatch.setattr(
+        ctypes,
+        "WinDLL",
+        lambda *args, **kwargs: advapi32 if "advapi" in args[0] else kernel32,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        ctypes, "WinError", lambda code: OSError(f"win32 {code}"), raising=False
+    )
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: 0, raising=False)
+
+    assert (
+        magic_commands._windows_export_integrity_label_snapshot("existing")
+        == "S:(ML;;NR;;;ME)"
+    )
+    assert advapi32.GetNamedSecurityInfoW.call_args.args[2] == 0x10
+    assert kernel32.LocalFree.call_count == 2
+
+
+def test_copy_windows_export_integrity_label_preserves_no_read_up(monkeypatch):
+    """A labelled export target transfers its mandatory integrity label to staging."""
+    monkeypatch.setattr(magic_commands.os, "name", "nt")
+    applied = []
+    monkeypatch.setattr(
+        magic_commands,
+        "_windows_export_integrity_label_snapshot",
+        lambda path: "S:(ML;;NR;;;ME)",
+    )
+    monkeypatch.setattr(
+        magic_commands,
+        "_apply_windows_integrity_label_snapshot",
+        lambda label, path: applied.append((label, path)),
+    )
+
+    magic_commands._copy_windows_export_integrity_label("existing", "staged")
+
+    assert applied == [("S:(ML;;NR;;;ME)", "staged")]
+
+
+def test_copy_windows_export_integrity_label_skips_unlabelled_target(monkeypatch):
+    """An unlabelled export target needs no mandatory label transfer."""
+    monkeypatch.setattr(magic_commands.os, "name", "nt")
+    monkeypatch.setattr(
+        magic_commands, "_windows_export_integrity_label_snapshot", lambda _path: ""
+    )
+    monkeypatch.setattr(
+        magic_commands,
+        "_apply_windows_integrity_label_snapshot",
+        mock.Mock(side_effect=AssertionError("must not apply an empty label")),
+    )
+
+    magic_commands._copy_windows_export_integrity_label("existing", "staged")
+
+
+def test_save_message_refuses_export_when_label_preservation_fails(
+    tmp_path, monkeypatch
+):
+    """A failed mandatory-label copy leaves the existing export untouched."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    path = tmp_path / "export.json"
+    path.write_text("old", encoding="utf-8")
+    monkeypatch.setattr(
+        magic_commands,
+        "_copy_windows_export_integrity_label",
+        mock.Mock(side_effect=OSError("cannot set label")),
+    )
+
+    magic_commands.handle_save_message(interpreter, str(path))
+
+    assert path.read_text(encoding="utf-8") == "old"
+    assert list(tmp_path.glob(".tmp-*")) == []
+    assert any(
+        "cannot set label" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
+
+
+@pytest.mark.windows_ci
+def test_save_message_preserves_no_read_up_integrity_label(tmp_path):
+    """Publishing over a NO_READ_UP export keeps the mandatory label on Windows."""
+    if sys.platform != "win32":
+        pytest.skip("requires Windows mandatory integrity labels")
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    path = tmp_path / "export.json"
+    path.write_text("old", encoding="utf-8")
+    magic_commands._apply_windows_integrity_label_snapshot(
+        "S:(ML;;NR;;;ME)", str(path)
+    )
+    expected_label = magic_commands._windows_export_integrity_label_snapshot(
+        str(path)
+    )
+    assert "NR" in expected_label
+
+    magic_commands.handle_save_message(interpreter, str(path))
+
+    assert json.loads(path.read_text(encoding="utf-8")) == interpreter.messages
+    assert (
+        magic_commands._windows_export_integrity_label_snapshot(str(path))
+        == expected_label
+    )
+
+
 def test_handle_auto_run_unknown_and_disable(capsys):
     """%auto_run reports unknown arguments and disables an already-enabled flag."""
     interpreter = _interpreter(auto_run=True)
@@ -3457,10 +3621,16 @@ def test_export_security_snapshot_records_windows_efs_state(monkeypatch):
         magic_commands, "_windows_export_dacl_snapshot", lambda _path: ("dacl",)
     )
     monkeypatch.setattr(
+        magic_commands,
+        "_windows_export_integrity_label_snapshot",
+        lambda _path: "S:(ML;;NR;;;ME)",
+    )
+    monkeypatch.setattr(
         magic_commands, "_windows_file_attributes", lambda _path: 0x4000
     )
     assert magic_commands._export_security_snapshot("export.json") == (
         ("windows", ("dacl",)),
+        ("windows_label", "S:(ML;;NR;;;ME)"),
         ("windows_efs", True),
     )
 

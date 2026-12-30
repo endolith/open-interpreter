@@ -680,6 +680,167 @@ def _windows_export_dacl_snapshot(path):
         kernel32.LocalFree(descriptor)
 
 
+_WINDOWS_LABEL_SECURITY_INFORMATION = 0x00000010
+
+
+def _windows_export_integrity_label_snapshot(path):
+    """Return a Windows mandatory integrity label SDDL string, or empty if none."""
+    if os.name != "nt":
+        return ""
+    import ctypes
+    from ctypes import wintypes
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    pointer = ctypes.POINTER(ctypes.c_void_p)
+    advapi32.GetNamedSecurityInfoW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        pointer,
+        pointer,
+        pointer,
+        pointer,
+        pointer,
+    ]
+    advapi32.GetNamedSecurityInfoW.restype = wintypes.DWORD
+    convert = advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW
+    convert.argtypes = [
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.LPWSTR),
+        ctypes.POINTER(wintypes.ULONG),
+    ]
+    convert.restype = wintypes.BOOL
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+
+    owner = ctypes.c_void_p()
+    group = ctypes.c_void_p()
+    dacl = ctypes.c_void_p()
+    sacl = ctypes.c_void_p()
+    descriptor = ctypes.c_void_p()
+    error = advapi32.GetNamedSecurityInfoW(
+        str(path),
+        1,  # SE_FILE_OBJECT
+        _WINDOWS_LABEL_SECURITY_INFORMATION,
+        ctypes.byref(owner),
+        ctypes.byref(group),
+        ctypes.byref(dacl),
+        ctypes.byref(sacl),
+        ctypes.byref(descriptor),
+    )
+    if error:
+        raise ctypes.WinError(error)
+    try:
+        sddl = wintypes.LPWSTR()
+        length = wintypes.ULONG()
+        if not convert(
+            descriptor,
+            1,  # SDDL_REVISION_1
+            _WINDOWS_LABEL_SECURITY_INFORMATION,
+            ctypes.byref(sddl),
+            ctypes.byref(length),
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            return sddl.value or ""
+        finally:
+            kernel32.LocalFree(sddl)
+    finally:
+        kernel32.LocalFree(descriptor)
+
+
+def _apply_windows_integrity_label_snapshot(label_snapshot, path):
+    """Apply a previously captured Windows mandatory integrity label SDDL."""
+    if os.name != "nt" or not label_snapshot:
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    pointer = ctypes.POINTER(ctypes.c_void_p)
+    convert = advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW
+    convert.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        pointer,
+        ctypes.POINTER(wintypes.ULONG),
+    ]
+    convert.restype = wintypes.BOOL
+    advapi32.GetSecurityDescriptorSacl.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(wintypes.BOOL),
+        pointer,
+        ctypes.POINTER(wintypes.BOOL),
+    ]
+    advapi32.GetSecurityDescriptorSacl.restype = wintypes.BOOL
+    advapi32.SetNamedSecurityInfoW.argtypes = [
+        wintypes.LPWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    advapi32.SetNamedSecurityInfoW.restype = wintypes.DWORD
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+
+    descriptor = ctypes.c_void_p()
+    if not convert(
+        str(label_snapshot),
+        1,  # SDDL_REVISION_1
+        ctypes.byref(descriptor),
+        None,
+    ):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        present = wintypes.BOOL()
+        defaulted = wintypes.BOOL()
+        sacl = ctypes.c_void_p()
+        if not advapi32.GetSecurityDescriptorSacl(
+            descriptor,
+            ctypes.byref(present),
+            ctypes.byref(sacl),
+            ctypes.byref(defaulted),
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if not present.value or not sacl.value:
+            raise OSError("Captured Windows export integrity label has no SACL")
+        error = advapi32.SetNamedSecurityInfoW(
+            str(path),
+            1,  # SE_FILE_OBJECT
+            _WINDOWS_LABEL_SECURITY_INFORMATION,
+            None,
+            None,
+            None,
+            sacl,
+        )
+        if error:
+            raise ctypes.WinError(error)
+    finally:
+        kernel32.LocalFree(descriptor)
+
+
+def _copy_windows_export_integrity_label(existing_path, temp_path):
+    """Preserve a replaced Windows export's mandatory integrity label on staging.
+
+    An explicit ``NO_READ_UP`` label is a security boundary separate from the
+    DACL. The staged inode starts with the directory's default label, so it
+    must receive the existing target's label before publication. A failed
+    lookup or application raises so the caller refuses the replacement.
+    """
+    if os.name != "nt":
+        return
+    label = _windows_export_integrity_label_snapshot(existing_path)
+    if label:
+        _apply_windows_integrity_label_snapshot(label, temp_path)
+
+
 _WINDOWS_FILE_ATTRIBUTE_ENCRYPTED = 0x4000
 
 
@@ -773,6 +934,12 @@ def _export_security_snapshot(path):
         snapshot.append(("macos", _macos_export_acl_snapshot(path)))
     if os.name == "nt":
         snapshot.append(("windows", _windows_export_dacl_snapshot(path)))
+        snapshot.append(
+            (
+                "windows_label",
+                _windows_export_integrity_label_snapshot(path),
+            )
+        )
         attributes = _windows_file_attributes(path)
         snapshot.append(
             (
@@ -1584,6 +1751,9 @@ def handle_save_message(self, json_path):
                             temp_fd=fd_owned,
                         )
                         _copy_windows_export_dacl(export_path, temp_path)
+                        _copy_windows_export_integrity_label(
+                            export_path, temp_path
+                        )
                     except OSError as exc:
                         self.display_message(
                             "> Export target permissions or ACL could not be "
