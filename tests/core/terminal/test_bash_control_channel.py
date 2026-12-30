@@ -175,6 +175,54 @@ def test_prepare_falls_back_to_marker_channel_when_fd_reservation_fails(
     assert "##end_of_execution##" in language.preprocess_code("echo hi")
 
 
+def test_terminate_marker_fallback_does_not_join_live_readers(monkeypatch):
+    """Terminating a marker-fallback shell must not wait on blocking readers.
+
+    The control monitor polls its stop event, but the marker fallback uses the
+    base reader threads, which only exit after the process is killed. Joining
+    them before super().terminate() deadlocks on Windows and on descriptor-
+    limited POSIX starts.
+    """
+    require_bash_compatible_shell()
+    if os.name != "posix":
+        pytest.skip("Bash control descriptor is POSIX-only")
+
+    import fcntl
+    import threading
+
+    def fail(*args, **kwargs):
+        raise OSError("descriptor limit")
+
+    monkeypatch.setattr(fcntl, "fcntl", fail)
+    language = Bash()
+    language.start_process()
+    try:
+        assert language._control_channel_active is False
+        list(language.run("echo fallback"))
+        finished = threading.Event()
+
+        def stop():
+            language.terminate()
+            finished.set()
+
+        thread = threading.Thread(target=stop, daemon=True)
+        thread.start()
+        terminated = finished.wait(3)
+        if not terminated:
+            try:
+                language.process.kill()
+            except Exception:
+                pass
+        assert terminated, "terminate() hung joining marker-fallback readers"
+        thread.join(3)
+    finally:
+        if language.process is not None:
+            try:
+                language.process.kill()
+            except Exception:
+                pass
+
+
 def test_completion_record_survives_disabled_printf_and_builtin(bash):
     """Disabling Bash's printf and builtin builtins cannot suppress completion."""
     out = _output(
