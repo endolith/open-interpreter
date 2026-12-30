@@ -156,6 +156,11 @@ class _RunAdmission:
         with self._terminal._run_lock:
             return self._rejected_for_teardown
 
+    def was_dispatched(self):
+        """Return whether this launch reached backend dispatch."""
+        with self._terminal._run_lock:
+            return self._activated
+
     @contextlib.contextmanager
     def nested_run_context(self):
         """Keep preprocessing inside this launch's nested setup scope."""
@@ -775,6 +780,14 @@ class Terminal:
             admission = None
             in_progress_flags = []
             claimed_runtime = None
+            submission_acknowledged = False
+
+            def acknowledge_submission():
+                nonlocal submission_acknowledged
+                if on_submit is None or submission_acknowledged:
+                    return
+                submission_acknowledged = True
+                on_submit()
             with self._run_lock:
                 self._live_run_tokens.add(run_token)
             try:
@@ -978,9 +991,12 @@ class Terminal:
                             conversation_lifecycle=conversation_lifecycle,
                         )
 
-                if on_submit is not None:
-                    on_submit()
                 for chunk in runtime_iterator:
+                    # A backend can reject a revoked launch before yielding.
+                    # Wait for the first accepted chunk, or for an admitted
+                    # launch that finishes without output, before reporting
+                    # submission.
+                    acknowledge_submission()
                     yielded_output = True
                     # self.format_to_recipient can format some messages as having a certain recipient.
                     # Here we add that to the LMC messages:
@@ -1007,6 +1023,13 @@ class Terminal:
                         and chunk.get("content")
                     ):
                         print(chunk["content"], end="")
+                if (
+                    not submission_acknowledged
+                    and admission is not None
+                    and admission.was_dispatched()
+                ):
+                    # Accepted code can legitimately produce no chunks.
+                    acknowledge_submission()
                 if (
                     admission is not None
                     and not yielded_output

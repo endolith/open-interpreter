@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import hashlib
+import inspect
 import json
 import os
 import shutil
@@ -452,13 +453,25 @@ class AsyncInterpreter(OpenInterpreter):
                 if conversation_output_queue is None:
                     conversation_output_queue = janus.Queue()
                     self.output_queue = conversation_output_queue
+            respond_args = (
+                run_code,
+                conversation_lifecycle,
+                conversation_output_queue,
+            )
+            try:
+                respond_signature = inspect.signature(self.respond)
+            except (TypeError, ValueError):
+                pass
+            else:
+                try:
+                    respond_signature.bind(*respond_args)
+                except TypeError:
+                    # Subclasses written before the lifecycle and queue
+                    # parameters still receive the merge-base run_code turn.
+                    respond_args = (run_code,)
             respond_thread = threading.Thread(
                 target=self.respond,
-                args=(
-                    run_code,
-                    conversation_lifecycle,
-                    conversation_output_queue,
-                ),
+                args=respond_args,
             )
             with conversation_lock or contextlib.nullcontext():
                 # Re-check at the actual launch point, after Thread creation.

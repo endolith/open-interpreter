@@ -8257,3 +8257,99 @@ def test_sibling_recovery_refuses_efs_enabled_after_initial_check(tmp_path, monk
 
     assert json.loads(path.read_text(encoding="utf-8")) == old
     assert [entry.name for entry in tmp_path.iterdir()] == [name]
+
+
+def test_reservation_metadata_readers_use_nonblocking_regular_file_open(tmp_path):
+    """Reservation metadata readers open nonblocking and ignore non-regular files."""
+    if not hasattr(os, "O_NONBLOCK"):
+        pytest.skip("O_NONBLOCK unavailable on this platform")
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    directory = tmp_path / "reservation-dir"
+    directory.mkdir()
+    flags_seen = []
+    real_open = os.open
+
+    def tracked_open(path, flags, *args, **kwargs):
+        flags_seen.append(flags)
+        return real_open(path, flags, *args, **kwargs)
+
+    with mock.patch(
+        "interpreter.core.core.os.open", side_effect=tracked_open
+    ):
+        assert oi._reservation_file_content(str(directory)) is None
+        assert oi._reservation_owner_is_dead(str(directory)) is False
+        assert oi._clear_stale_reservation(str(directory)) is False
+
+    assert flags_seen
+    assert all(flags & os.O_NONBLOCK for flags in flags_seen)
+
+
+def test_reservation_metadata_readers_reject_fifo_without_blocking(tmp_path):
+    """FIFO reservation metadata is rejected instead of waiting for a writer."""
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("FIFOs unavailable on this platform")
+    sentinel = tmp_path / "chat.reserve"
+    try:
+        os.mkfifo(sentinel)
+    except (AttributeError, NotImplementedError) as exc:
+        pytest.skip(f"FIFO creation unavailable on this platform: {exc}")
+    except OSError as exc:
+        if exc.errno not in {
+            errno.EPERM,
+            errno.ENOSYS,
+            getattr(errno, "EOPNOTSUPP", errno.ENOSYS),
+        }:
+            raise
+        pytest.skip(f"FIFO creation unsupported by this filesystem: {exc}")
+
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    assert oi._reservation_file_content(str(sentinel)) is None
+    assert oi._reservation_owner_is_dead(str(sentinel)) is False
+    assert oi._clear_stale_reservation(str(sentinel)) is False
+    assert stat.S_ISFIFO(os.stat(sentinel).st_mode)
+
+
+def test_streaming_save_refuses_moved_efs_source_without_plaintext_sibling(
+    tmp_path, monkeypatch
+):
+    """A stale interpreter cannot publish a plaintext sibling after its EFS source moved."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+    name = "chat__January_01_2025_12-00-00.json"
+    path = tmp_path / name
+    old_messages = [{"role": "user", "type": "message", "content": "old"}]
+    path.write_text(json.dumps(old_messages), encoding="utf-8")
+    monkeypatch.setattr(
+        "interpreter.terminal_interface.magic_commands._windows_file_attributes",
+        lambda candidate: 0x4000 if os.fspath(candidate) == str(path) else 0,
+    )
+    oi.conversation_filename = name
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(path))
+    oi.messages = list(old_messages)
+    moved = tmp_path / "renamed-encrypted.json"
+    os.replace(path, moved)
+
+    def fake_respond(_interpreter, stream_owner=None):
+        yield {"role": "assistant", "type": "message", "content": "new"}
+
+    with mock.patch("interpreter.core.core.respond", fake_respond):
+        with pytest.raises(OSError, match="EFS-encrypted"):
+            list(oi._streaming_chat(message="hi", display=False))
+
+    assert not path.exists()
+    assert json.loads(moved.read_text(encoding="utf-8")) == old_messages
+    assert [entry.name for entry in tmp_path.iterdir()] == [moved.name]
+
+
+def test_reservation_reader_caps_regular_file_and_handles_read_errors(tmp_path):
+    """Metadata reads stop at the byte cap and return None on I/O errors."""
+    path = tmp_path / "reserve"
+    path.write_bytes(b"a" * 1500)
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+
+    assert oi._reservation_file_content(str(path)) == b"a" * 1024
+    with mock.patch(
+        "interpreter.core.core.os.read", side_effect=OSError("read failed")
+    ):
+        assert oi._reservation_file_content(str(path)) is None

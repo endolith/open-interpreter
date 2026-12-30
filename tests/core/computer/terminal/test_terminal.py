@@ -2364,3 +2364,488 @@ def test_terminate_does_not_remove_successor_runtime_started_during_hook():
     assert terminal._active_languages["custom"] is successor_runtime
     assert terminal._active_run_tokens["custom"] is successor_token
     successor.close()
+
+
+def test_streaming_sudo_install_yields_failure_when_installer_fails():
+    """A failed streaming sudo_install reports a failure chunk instead of success."""
+    terminal = Terminal(computer=_bare_computer())
+    with mock.patch.object(terminal, "sudo_install", return_value=False) as installer:
+        chunks = list(terminal._streaming_sudo_install("cowsay"))
+    installer.assert_called_once_with("cowsay")
+    assert chunks == [
+        {
+            "type": "console",
+            "format": "output",
+            "content": "Failed to install package cowsay.",
+        }
+    ]
+
+
+def test_run_forwards_on_submit_callback_and_invokes_it():
+    """A run's _on_submit callback is forwarded to _streaming_run and fired once."""
+    terminal = Terminal(computer=_bare_computer())
+    chunk = {"type": "console", "format": "output", "content": "done"}
+    runtime = SimpleNamespace(run=lambda code: iter([chunk]), stop=mock.Mock())
+    terminal._active_languages["custom"] = runtime
+    submitted = []
+
+    stream = terminal.run(
+        "custom",
+        "x",
+        stream=True,
+        _on_submit=lambda: submitted.append(True),
+    )
+    assert list(stream) == [chunk]
+    assert submitted == [True]
+
+
+def test_computer_api_initializer_aborts_when_settings_change_before_run(monkeypatch):
+    """A queued computer-API initializer returns False if its setting is disabled."""
+    monkeypatch.delenv("INTERPRETER_COMPUTER_API", raising=False)
+    computer = _bare_computer(import_computer_api=True)
+    terminal = Terminal(computer=computer)
+    initializations = dict(
+        terminal._python_initializations("python", "computer.display.view()")
+    )
+    computer.import_computer_api = False
+    assert initializations["_has_imported_computer_api"]() is False
+
+
+def test_skills_initializer_aborts_when_skills_disabled_before_run():
+    """A queued skills initializer returns False if import_skills was turned off."""
+    computer = _bare_computer(import_skills=True)
+    terminal = Terminal(computer=computer)
+    initializations = dict(
+        terminal._python_initializations("python", "print(1)")
+    )
+    computer.import_skills = False
+    assert initializations["_has_imported_skills"]() is False
+
+
+def test_computer_api_initializer_returns_true_when_nested_run_submits(monkeypatch):
+    """A computer-API initializer succeeds once its nested run invokes _on_submit."""
+    monkeypatch.delenv("INTERPRETER_COMPUTER_API", raising=False)
+    monkeypatch.setattr("time.sleep", lambda _seconds: None)
+    computer = _bare_computer(import_computer_api=True)
+
+    def fake_run(**kwargs):
+        kwargs["_on_submit"]()
+
+    computer.run = fake_run
+    terminal = Terminal(computer=computer)
+    initializations = dict(
+        terminal._python_initializations("python", "computer.display.view()")
+    )
+    assert initializations["_has_imported_computer_api"]() is True
+
+
+def test_streaming_run_parent_guard_revoked_between_prepare_and_consume():
+    """A parent revoked before consumption prevents dispatch without running code."""
+    terminal = Terminal(computer=_bare_computer())
+    ran = []
+    runtime = SimpleNamespace(
+        run=lambda code: ran.append(code) or iter(()), stop=mock.Mock()
+    )
+    terminal._active_languages["custom"] = runtime
+
+    class Parent:
+        current = True
+
+        def _is_current_locked(self):
+            return self.current
+
+    parent = Parent()
+    stream = terminal._streaming_run(
+        "custom", "x", display=False, parent_guard=parent
+    )
+    parent.current = False
+    assert list(stream) == []
+    assert ran == []
+
+
+def test_reentrant_initializer_claim_skips_setup_in_same_launch_chain():
+    """A nested run from an initializer reuses the active claim instead of waiting."""
+    computer = _bare_computer(import_skills=True)
+    terminal = Terminal(computer=computer)
+    runtime = SimpleNamespace(
+        run=lambda code: iter(
+            [{"type": "console", "format": "output", "content": code}]
+        ),
+        stop=mock.Mock(),
+        terminate=mock.Mock(),
+    )
+    terminal._active_languages["python"] = runtime
+    nested = []
+
+    def import_skills():
+        nested.extend(terminal.run("python", "nested", stream=False))
+
+    computer.skills.import_skills = import_skills
+    result = terminal.run("python", "outer", stream=False)
+    assert nested == [{"type": "console", "format": "output", "content": "nested"}]
+    assert result == [{"type": "console", "format": "output", "content": "outer"}]
+    assert computer._has_imported_skills is True
+
+
+def test_prepared_python_launch_rejected_when_runtime_detached_for_teardown():
+    """A python launch whose runtime is detached during teardown reports the rejection."""
+    terminal = Terminal(computer=_bare_computer())
+    runtime = SimpleNamespace(run=lambda code: iter(()), stop=mock.Mock())
+    terminal._active_languages["python"] = runtime
+    stream = terminal._streaming_run("python", "x", display=False)
+    with terminal._run_lock:
+        terminal._active_languages.pop("python")
+        terminal._detached_languages.append(("python", runtime))
+
+    assert list(stream) == [
+        {
+            "type": "console",
+            "format": "output",
+            "content": (
+                "Could not submit code: the runtime was detached for teardown "
+                "before this launch could start."
+            ),
+        }
+    ]
+
+
+def test_initializer_run_rejected_when_launch_detached_before_callback():
+    """Detaching the runtime after initializer selection rejects the launch before running it."""
+    terminal = Terminal(computer=_bare_computer())
+    runtime = SimpleNamespace(run=lambda code: iter(()), stop=mock.Mock())
+    terminal._active_languages["custom"] = runtime
+    initialized = []
+
+    class DetachingParent:
+        calls = 0
+        _run_token = object()
+        _parent_guard = None
+
+        def _is_current_locked(self):
+            self.calls += 1
+            if self.calls >= 3:
+                with terminal._run_lock:
+                    terminal._active_languages.pop("custom", None)
+                    terminal._detached_languages.append(("custom", runtime))
+                return False
+            return True
+
+    def initializer():
+        initialized.append(True)
+
+    stream = terminal._streaming_run(
+        "custom",
+        "x",
+        display=False,
+        initializations=[("_has_imported_computer_api", initializer)],
+        parent_guard=DetachingParent(),
+    )
+    chunks = list(stream)
+    assert initialized == []
+    assert chunks[0]["content"].startswith("Could not submit code:")
+
+
+def test_initializer_completion_rejected_when_detached_during_callback():
+    """Detaching the runtime while an initializer runs rejects the launch after it returns."""
+    computer = _bare_computer()
+    terminal = Terminal(computer=computer)
+    runtime = SimpleNamespace(run=lambda code: iter(()), stop=mock.Mock())
+    terminal._active_languages["custom"] = runtime
+
+    def initializer():
+        with terminal._run_lock:
+            terminal._active_languages.pop("custom", None)
+            terminal._detached_languages.append(("custom", runtime))
+        return False
+
+    stream = terminal._streaming_run(
+        "custom",
+        "x",
+        display=False,
+        initializations=[("_has_imported_computer_api", initializer)],
+    )
+    chunks = list(stream)
+    assert chunks[0]["content"].startswith("Could not submit code:")
+    assert computer._has_imported_computer_api is False
+    assert terminal._initializing_flags == {}
+
+
+def test_custom_runtime_revoked_before_invocation_reports_teardown():
+    """A custom runtime detached after admission creation yields the teardown error."""
+    terminal = Terminal(computer=_bare_computer())
+    ran = []
+
+    class Runtime:
+        @property
+        def begin_run(self):
+            with terminal._run_lock:
+                terminal._active_languages.pop("custom", None)
+                terminal._detached_languages.append(("custom", self))
+            return None
+
+        def run(self, code):
+            ran.append(code)
+            return iter(())
+
+    runtime = Runtime()
+    terminal._active_languages["custom"] = runtime
+    chunks = list(terminal._streaming_run("custom", "x", display=False))
+    assert ran == []
+    assert chunks[0]["content"].startswith("Could not submit code:")
+
+
+def test_eager_custom_stream_revoked_and_teardown_close_error_swallowed():
+    """An eager stream closed after revocation swallows close errors and reports teardown."""
+    terminal = Terminal(computer=_bare_computer())
+
+    class EagerStream:
+        def __iter__(self):
+            return iter(())
+
+        def close(self):
+            raise RuntimeError("close failed")
+
+    def run(code):
+        with terminal._run_lock:
+            terminal._active_languages.pop("custom", None)
+            terminal._detached_languages.append(("custom", runtime))
+        return EagerStream()
+
+    runtime = SimpleNamespace(run=run, stop=mock.Mock())
+    terminal._active_languages["custom"] = runtime
+    chunks = list(terminal._streaming_run("custom", "x", display=False))
+    assert chunks[0]["content"].startswith("Could not submit code:")
+
+
+def test_streaming_run_emits_teardown_error_after_empty_rejected_iterator():
+    """An empty iterator whose teardown rejection is observed still yields an explicit error."""
+    terminal = Terminal(computer=_bare_computer())
+
+    class Runtime:
+        def begin_run(self, code, admission):
+            runtime = self
+
+            class EmptyIterator:
+                def __iter__(self):
+                    return self
+
+                def __next__(self):
+                    with terminal._run_lock:
+                        terminal._active_languages.pop("custom", None)
+                        terminal._detached_languages.append(("custom", runtime))
+                    admission._is_current_locked()
+                    raise StopIteration
+
+            return EmptyIterator()
+
+        def stop(self):
+            pass
+
+    terminal._active_languages["custom"] = Runtime()
+    chunks = list(terminal._streaming_run("custom", "x", display=False))
+    assert chunks == [
+        {
+            "type": "console",
+            "format": "output",
+            "content": (
+                "Could not submit code: the runtime was detached for teardown "
+                "before this launch could start."
+            ),
+        }
+    ]
+
+
+def test_initializer_exception_releases_claim_in_finally():
+    """An initializer exception clears its in-progress claim and notifies waiters."""
+    computer = _bare_computer()
+    terminal = Terminal(computer=computer)
+    runtime = SimpleNamespace(run=lambda code: iter(()), stop=mock.Mock())
+    terminal._active_languages["custom"] = runtime
+
+    def failing_initializer():
+        raise RuntimeError("setup failed")
+
+    stream = terminal._streaming_run(
+        "custom",
+        "x",
+        display=False,
+        initializations=[("_has_imported_computer_api", failing_initializer)],
+    )
+    with pytest.raises(RuntimeError, match="setup failed"):
+        list(stream)
+    assert terminal._initializing_flags == {}
+    assert terminal._pending_run_tokens == {}
+
+
+def test_stop_skips_duplicate_runtime_active_and_detached():
+    """stop() stops a runtime once even when it is both active and detached."""
+    terminal = Terminal(computer=_bare_computer())
+    runtime = SimpleNamespace(stop=mock.Mock())
+    terminal._active_languages["a"] = runtime
+    terminal._detached_languages.append(("a", runtime))
+
+    terminal.stop()
+
+    runtime.stop.assert_called_once_with()
+
+
+def test_terminate_claims_detached_runtime_only_once():
+    """terminate() does not duplicate a runtime that is both active and detached."""
+    terminal = Terminal(computer=_bare_computer())
+    runtime = SimpleNamespace(terminate=mock.Mock())
+    terminal._active_languages["a"] = runtime
+    terminal._detached_languages.append(("a", runtime))
+
+    terminal.terminate()
+
+    runtime.terminate.assert_called_once_with()
+    assert terminal._active_languages == {}
+    assert terminal._detached_languages == []
+
+
+def test_terminate_interrupt_retains_detached_runtime():
+    """An interrupted terminate keeps failed detached claims reachable for later cleanup."""
+    terminal = Terminal(computer=_bare_computer())
+    runtime = SimpleNamespace(
+        terminate=mock.Mock(side_effect=RuntimeError("teardown interrupted"))
+    )
+    terminal._detached_languages.append(("detached", runtime))
+
+    with pytest.raises(RuntimeError, match="teardown interrupted"):
+        terminal.terminate()
+    assert terminal._detached_languages == [("detached", runtime)]
+
+
+def test_run_admission_detached_runtime_marks_rejected_for_teardown():
+    """An admission whose runtime is detached records the teardown rejection."""
+    terminal = Terminal(computer=_bare_computer())
+    runtime = object()
+    token = object()
+    terminal._pending_run_tokens["x"] = {token: runtime}
+    terminal._detached_languages.append(("x", runtime))
+    admission = _RunAdmission(terminal, "x", runtime, token)
+
+    assert admission.is_current() is False
+    assert admission.rejected_for_teardown() is True
+
+
+def test_admitted_generator_swallows_close_error_in_finally():
+    """Closing a generator in the wrapper's finally swallows close exceptions."""
+    terminal = Terminal(computer=_bare_computer())
+
+    class Admission:
+        def _is_current_locked(self):
+            return True
+
+        def _activate_locked(self):
+            pass
+
+    class Iterator:
+        def __init__(self):
+            self.count = 0
+            self.closed = False
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            if self.count == 0:
+                self.count += 1
+                return "value"
+            raise StopIteration
+
+        def close(self):
+            self.closed = True
+            raise RuntimeError("close failed")
+
+    iterator = Iterator()
+    chunks = list(
+        _admitted_generator_start(iterator, Admission(), terminal._run_lock)
+    )
+    assert chunks == ["value"]
+    assert iterator.closed is True
+
+
+def test_streaming_run_display_prints_chunk_content(capsys):
+    """display=True prints each non-empty, non-active-line chunk to stdout."""
+    terminal = Terminal(computer=_bare_computer())
+    runtime = SimpleNamespace(
+        run=lambda code: iter(
+            [
+                {"type": "console", "format": "output", "content": "shown"},
+                {"type": "console", "format": "active_line", "content": "hidden"},
+            ]
+        ),
+        stop=mock.Mock(),
+    )
+    terminal._active_languages["fake"] = runtime
+    chunks = list(terminal._streaming_run("fake", "x", display=True))
+    assert len(chunks) == 2
+    assert capsys.readouterr().out == "shown"
+
+
+def test_on_submit_waits_for_backend_acceptance():
+    """A revoked backend launch that yields nothing does not report submission."""
+    terminal = Terminal(computer=_bare_computer())
+    submitted = []
+
+    class Runtime:
+        def begin_run(self, code, admission):
+            runtime = self
+
+            class EmptyIterator:
+                def __iter__(self):
+                    return self
+
+                def __next__(self):
+                    with terminal._run_lock:
+                        terminal._active_languages.pop("custom", None)
+                        terminal._detached_languages.append(("custom", runtime))
+                    admission._is_current_locked()
+                    raise StopIteration
+
+            return EmptyIterator()
+
+        def stop(self):
+            pass
+
+    terminal._active_languages["custom"] = Runtime()
+    chunks = list(
+        terminal._streaming_run(
+            "custom",
+            "x",
+            display=False,
+            on_submit=lambda: submitted.append(True),
+        )
+    )
+
+    assert submitted == []
+    assert chunks[0]["content"].startswith("Could not submit code:")
+
+
+def test_on_submit_acknowledges_accepted_empty_backend_start():
+    """An accepted backend launch with no output still reports submission once."""
+    terminal = Terminal(computer=_bare_computer())
+    submitted = []
+
+    class Runtime:
+        def begin_run(self, code, admission):
+            admission.dispatch(lambda: None)
+            if False:
+                yield None
+
+        def stop(self):
+            pass
+
+    terminal._active_languages["custom"] = Runtime()
+    chunks = list(
+        terminal._streaming_run(
+            "custom",
+            "x",
+            display=False,
+            on_submit=lambda: submitted.append(True),
+        )
+    )
+
+    assert chunks == []
+    assert submitted == [True]

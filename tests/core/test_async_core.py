@@ -3357,3 +3357,59 @@ def test_ownerless_respond_and_store_retries_legacy_signatures():
     interpreter._respond_and_store = mock.Mock(side_effect=TypeError("broken argument"))
     with pytest.raises(TypeError, match="broken argument"):
         interpreter._ownerless_respond_and_store(None)
+
+
+def test_end_chunk_preserves_legacy_respond_override_compatibility():
+    """An override with the merge-base respond(run_code=None) signature still runs."""
+    import asyncio
+
+    seen = []
+
+    class LegacyAsyncInterpreter(AsyncInterpreter):
+        def respond(self, run_code=None):
+            seen.append(run_code)
+
+    interpreter = LegacyAsyncInterpreter()
+    interpreter.messages = [
+        {"role": "user", "type": "message", "content": "turn"}
+    ]
+    interpreter.respond_thread = None
+
+    asyncio.run(
+        interpreter.input({"role": "user", "type": "message", "end": True})
+    )
+    interpreter.respond_thread.join(timeout=5)
+
+    assert not interpreter.respond_thread.is_alive()
+    assert seen == [None]
+
+
+def test_end_chunk_falls_back_to_full_args_when_signature_unavailable(monkeypatch):
+    """Uninspectable respond callables still receive lifecycle and queue arguments."""
+    import asyncio
+
+    received = []
+
+    class ModernAsyncInterpreter(AsyncInterpreter):
+        def respond(self, *args):
+            received.append(args)
+
+    interpreter = ModernAsyncInterpreter()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "turn"}]
+    interpreter.respond_thread = None
+
+    def unavailable_signature(_callable):
+        raise ValueError("signature unavailable")
+
+    monkeypatch.setattr(
+        "interpreter.core.async_core.inspect.signature",
+        unavailable_signature,
+    )
+    asyncio.run(
+        interpreter.input({"role": "user", "type": "message", "end": True})
+    )
+    interpreter.respond_thread.join(timeout=5)
+
+    assert not interpreter.respond_thread.is_alive()
+    assert len(received) == 1
+    assert len(received[0]) == 3

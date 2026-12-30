@@ -81,6 +81,30 @@ def _conversation_source_is_windows_efs_encrypted(path):
     return False
 
 
+def _read_regular_file_nonblocking(path, limit=1024):
+    """Read up to limit bytes only from a regular file without blocking on special files."""
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return None
+            data = bytearray()
+            while len(data) < limit:
+                chunk = os.read(fd, limit - len(data))
+                if not chunk:
+                    break
+                data.extend(chunk)
+            return bytes(data)
+        except OSError:
+            return None
+    finally:
+        os.close(fd)
+
+
 def _conversation_policy_matches(
     path, expected_identity, expected_stat, expected_security_snapshot
 ):
@@ -398,6 +422,9 @@ class OpenInterpreter:
         # filename setter records which file the name currently points at.
         self.conversation_history = conversation_history
         self._conversation_file_identity = None
+        # Remember the source transcript's EFS state so a later recovery save
+        # still refuses a plaintext sibling after the source has moved.
+        self._conversation_source_efs_encrypted = False
         # Distinguishes this interpreter's reservations from another
         # interpreter's export in the same process. Only an export this
         # instance owns can notify its deferred autosave queue.
@@ -840,17 +867,20 @@ class OpenInterpreter:
             self._conversation_filename = value
             if directory is not None:
                 self.conversation_history_path = directory
+            path = getattr(self, "conversation_history_path", None)
+            active_path = os.path.join(path, value) if value and path else None
             if identity is not _CONVERSATION_IDENTITY_UNSET:
                 self._conversation_file_identity = identity
-                return
-            self._conversation_file_identity = None
-            path = getattr(self, "conversation_history_path", None)
-            if value and path:
-                self._conversation_file_identity = (
-                    self._conversation_file_identity_at(
-                        os.path.join(path, value)
+            else:
+                self._conversation_file_identity = None
+                if active_path is not None:
+                    self._conversation_file_identity = (
+                        self._conversation_file_identity_at(active_path)
                     )
-                )
+            self._conversation_source_efs_encrypted = bool(
+                active_path
+                and _conversation_source_is_windows_efs_encrypted(active_path)
+            )
 
     def _conversation_commit_selectors(self, filename, committed_path):
         """Choose selectors that resolve to the committed file without duplication.
@@ -1201,13 +1231,7 @@ class OpenInterpreter:
         creation time; on the same host a dead PID (or a reused PID with a
         different creation time) is safely stale.
         """
-        try:
-            with open(reservation_path, "rb") as f:
-                raw = f.read(1024)
-        except FileNotFoundError:
-            return False
-        except OSError:
-            return False
+        raw = _read_regular_file_nonblocking(reservation_path)
         if not raw:
             return False
         try:
@@ -1366,8 +1390,7 @@ class OpenInterpreter:
                 content = self._write_reservation_metadata(fd)
             finally:
                 os.close(fd)
-            with open(reservation_path, "rb") as check:
-                readable_content = check.read(1024)
+            readable_content = _read_regular_file_nonblocking(reservation_path)
             if readable_content != content:
                 raise OSError(
                     "Conversation reservation metadata is not readable after creation"
@@ -1653,11 +1676,7 @@ class OpenInterpreter:
     @staticmethod
     def _reservation_file_content(reservation_path):
         """Read the sentinel's metadata bytes to identify the reservation file."""
-        try:
-            with open(reservation_path, "rb") as f:
-                return f.read(1024)
-        except OSError:
-            return None
+        return _read_regular_file_nonblocking(reservation_path)
 
     def _release_owned_conversation_reservation(self, reservation_path, content):
         """Remove a sentinel only while it is still the file this save reserved.
@@ -3318,6 +3337,9 @@ class OpenInterpreter:
                                                     captured_identity
                                                     == self._conversation_file_identity
                                                 ):
+                                                    self._conversation_source_efs_encrypted = _conversation_source_is_windows_efs_encrypted(
+                                                        final_path
+                                                    )
                                                     # A recovery sibling is a
                                                     # new file, so it would be
                                                     # plaintext even when the
@@ -3343,6 +3365,17 @@ class OpenInterpreter:
                                                         inherited_stat,
                                                         inherited_snapshot,
                                                     )
+                                    if (
+                                        not first_save
+                                        and self._conversation_source_efs_encrypted
+                                    ):
+                                        # The source may already have moved to a
+                                        # rename destination, leaving no live path
+                                        # to inspect; the captured state still
+                                        # forbids publishing a plaintext sibling.
+                                        raise OSError(
+                                            _windows_efs_replacement_error(final_path)
+                                        )
                                     replacement = self._reserve_replacement_conversation(
                                         final_path
                                     )
