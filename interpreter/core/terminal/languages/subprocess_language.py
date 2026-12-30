@@ -166,9 +166,11 @@ class SubprocessLanguage(BaseLanguage):
 
         # A new queue/event belongs to the new process. Reader threads from a
         # previous process keep a reference to the old pair, so their late EOF
-        # cannot end this run or inject stale output into it.
+        # cannot end this run or inject stale output into it. A new reader also
+        # clears the previous process's failure so a restart gets a fresh start.
         self.output_queue = queue.Queue()
         self.done = threading.Event()
+        self._stream_error = None
 
         my_env = os.environ.copy()
         my_env["PYTHONIOENCODING"] = "utf-8"
@@ -205,10 +207,12 @@ class SubprocessLanguage(BaseLanguage):
 
         # Setup
         try:
-            if self._process_is_dead():
+            if self._process_is_dead() or getattr(self, "_stream_error", None) is not None:
                 # A hard exit (node process.exit, ruby syntax error killing
-                # irb, os._exit) leaves a Popen object behind. Restart instead
-                # of writing to a dead pipe and waiting for a marker forever.
+                # irb, os._exit) leaves a Popen object behind. A reader failure
+                # leaves a shell nobody is monitoring. Restart instead of
+                # writing to a dead pipe or an unmonitored shell and waiting
+                # forever for a completion marker.
                 self.start_process()
             code = self.preprocess_code(code)
         except:
@@ -229,6 +233,12 @@ class SubprocessLanguage(BaseLanguage):
                 print(f"(after processing) Running processed code:\n{code}\n---")
 
             self.done.clear()
+            # A monitor can fail between start_process() and this point and
+            # set done before we clear it. Re-arm it so the failure is not
+            # erased and run() does not wait forever for a completion that can
+            # never arrive.
+            if getattr(self, "_stream_error", None) is not None:
+                self.done.set()
 
             try:
                 self.write_block_to_stdin(code)
