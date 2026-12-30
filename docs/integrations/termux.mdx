@@ -16,7 +16,7 @@ pkg install -y git python python-pip python-numpy python-pillow python-psutil py
 ```
 
 <Note>
-  `pkg upgrade -y` updates the shared Termux environment for every installed tool, so run it as a separate decision before installing Open Interpreter. The installer refreshes package lists and installs its packages but does not run a full upgrade. If installation fails after the upgrade, the upgraded system packages remain in place.
+  `pkg upgrade -y` updates the shared Termux environment for every installed tool, so run it as a separate decision before installing Open Interpreter. The installer refreshes package lists and installs its packages but does not run a full upgrade. If installation fails after the upgrade, the upgraded system packages remain in place. The installer also does not record or roll back the packages and fallback build tools it adds to the shared Termux prefix if the Python install later fails; treat those changes as shared environment changes rather than part of an atomic Open Interpreter install.
 </Note>
 
 4. Grant storage access when prompted. If the permission dialog does not appear or the command fails, run it again:
@@ -57,7 +57,7 @@ Use the `pip`, `setuptools`, and `wheel` versions provided by Termux's Python pa
 </Warning>
 
 <Note>
-  `--extra-index-url` lets pip consider candidates from both PyPI and the Termux User Repository for every requirement, not only for packages with Android wheels. Treat the Termux User Repository index as a trusted package source. If you need tighter control, review the `pip install --dry-run` resolution or install selected packages from sources you have verified before running the requirements file.
+  `--extra-index-url` lets pip consider candidates from both PyPI and the Termux User Repository for every requirement, not only for packages with Android wheels. Treat the Termux User Repository index as a trusted package source. If you need tighter control, verify the exact artifacts in a separate environment or install selected packages from sources you have verified before running the requirements file. A `pip install --dry-run` is only a resolution preview: pip can still invoke a source distribution's build backend while resolving metadata, so it is not a safety boundary before package code runs.
 </Note>
 
 Avoid the `[local]` and `[os]` extras on Android unless you are prepared for large source builds; OS mode is not supported.
