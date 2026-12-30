@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import contextvars
 import hashlib
 import inspect
 import json
@@ -63,6 +64,7 @@ _OUTPUT_QUEUE_RESET = object()
 _ANY_WORKER = object()
 _DETACHED_QUEUE_CLEANUP_TASKS = set()
 _DETACHED_QUEUE_CLEANUP_LOCK = threading.Lock()
+_OUTPUT_SOURCE_HOLDER = contextvars.ContextVar("_OUTPUT_SOURCE_HOLDER", default=None)
 
 LOCAL_ORIGIN_HOSTS = frozenset({"127.0.0.1", "localhost", "[::1]"})
 
@@ -536,8 +538,11 @@ class AsyncInterpreter(OpenInterpreter):
                 continue
             # Remember which channel produced this frame so websocket overrides
             # can distinguish a revoked predecessor frame from replacement-turn
-            # output after a reset.
-            self._last_output_source_queue = _queue
+            # output after a reset. The holder is task-local so overlapping
+            # override reads cannot overwrite each other's metadata.
+            source_holder = _OUTPUT_SOURCE_HOLDER.get()
+            if source_holder is not None:
+                source_holder["queue"] = _queue
             return output
 
     def _ownerless_respond_and_store(self, conversation_lifecycle=None):
@@ -1236,81 +1241,79 @@ def create_router(async_interpreter):
                             async_interpreter, "output_queue", None
                         )
                         pending_reset = start_serial != settled_reset_serial
-                        if not pending_reset:
-                            try:
-                                async_interpreter._last_output_source_queue = (
-                                    no_recorded_queue
-                                )
-                            except AttributeError:
-                                pass
                     if pending_reset:
                         # Reset landed after the previous settle point but
                         # before this read captured its baseline. Surface it so
                         # terminal reset frames are not skipped.
                         return _OUTPUT_QUEUE_RESET, None
-                    task = asyncio.ensure_future(async_interpreter.output())
+                    source_holder = {"queue": no_recorded_queue}
+                    source_token = _OUTPUT_SOURCE_HOLDER.set(source_holder)
                     try:
-                        while not task.done():
+                        task = asyncio.ensure_future(async_interpreter.output())
+                        try:
+                            while not task.done():
+                                current_serial = getattr(
+                                    async_interpreter,
+                                    "_conversation_reset_serial",
+                                    0,
+                                )
+                                if current_serial != start_serial:
+                                    recorded_queue = source_holder["queue"]
+                                    with (
+                                        conversation_lock
+                                        or contextlib.nullcontext()
+                                    ):
+                                        current_queue = getattr(
+                                            async_interpreter,
+                                            "output_queue",
+                                            None,
+                                        )
+                                    if (
+                                        recorded_queue is not no_recorded_queue
+                                        and current_queue is not None
+                                        and recorded_queue is current_queue
+                                    ):
+                                        # The override already consumed a frame
+                                        # from the replacement channel. Let its
+                                        # post-processing finish so the fresh
+                                        # frame is delivered after reset settles.
+                                        await asyncio.wait({task}, timeout=0.05)
+                                        continue
+                                    retire_output_task(task)
+                                    return _OUTPUT_QUEUE_RESET, None
+                                await asyncio.wait({task}, timeout=0.05)
+                            output = task.result()
+                        except asyncio.CancelledError:
+                            if not task.done():
+                                retire_output_task(task)
+                            raise
+                        recorded_queue = source_holder["queue"]
+                        with conversation_lock or contextlib.nullcontext():
                             current_serial = getattr(
                                 async_interpreter,
                                 "_conversation_reset_serial",
                                 0,
                             )
-                            if current_serial != start_serial:
-                                recorded_queue = getattr(
-                                    async_interpreter,
-                                    "_last_output_source_queue",
-                                    no_recorded_queue,
-                                )
-                                with (
-                                    conversation_lock or contextlib.nullcontext()
-                                ):
-                                    current_queue = getattr(
-                                        async_interpreter, "output_queue", None
-                                    )
-                                if (
-                                    recorded_queue is not no_recorded_queue
-                                    and current_queue is not None
-                                    and recorded_queue is current_queue
-                                ):
-                                    # The override already consumed a frame
-                                    # from the replacement channel. Let its
-                                    # post-processing finish so the fresh
-                                    # frame is delivered after reset settles.
-                                    await asyncio.wait({task}, timeout=0.05)
-                                    continue
-                                retire_output_task(task)
+                            current_queue = getattr(
+                                async_interpreter, "output_queue", None
+                            )
+                        if recorded_queue is no_recorded_queue:
+                            if current_serial != start_serial or (
+                                start_queue is not None
+                                and current_queue is not start_queue
+                            ):
                                 return _OUTPUT_QUEUE_RESET, None
-                            await asyncio.wait({task}, timeout=0.05)
-                        output = task.result()
-                    except asyncio.CancelledError:
-                        if not task.done():
-                            retire_output_task(task)
-                        raise
-                    recorded_queue = getattr(
-                        async_interpreter,
-                        "_last_output_source_queue",
-                        no_recorded_queue,
-                    )
-                    with conversation_lock or contextlib.nullcontext():
-                        current_serial = getattr(
-                            async_interpreter, "_conversation_reset_serial", 0
-                        )
-                        current_queue = getattr(
-                            async_interpreter, "output_queue", None
-                        )
-                    if recorded_queue is no_recorded_queue:
-                        if current_serial != start_serial or (
-                            start_queue is not None
-                            and current_queue is not start_queue
+                            return output, current_queue
+                        if (
+                            current_queue is not None
+                            and recorded_queue is current_queue
                         ):
-                            return _OUTPUT_QUEUE_RESET, None
-                        return output, current_queue
-                    if current_queue is not None and recorded_queue is current_queue:
-                        # Replacement queue output is fresh even when a reset
-                        # changed the serial during the read.
-                        return output, recorded_queue
-                    return _OUTPUT_QUEUE_RESET, None
+                            # Replacement queue output is fresh even when a
+                            # reset changed the serial during the read.
+                            return output, recorded_queue
+                        return _OUTPUT_QUEUE_RESET, None
+                    finally:
+                        _OUTPUT_SOURCE_HOLDER.reset(source_token)
 
                 async def settle_reset():
                     """Settle a reset that happened while delivery was in flight.

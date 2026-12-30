@@ -536,6 +536,37 @@ def test_subclass_output_override_bypasses_channel_internal(ws_pair):
         assert any(message.get("content") == "subclass" for message in messages)
 
 
+def test_overlapping_output_overrides_keep_source_metadata_local(ws_pair):
+    """Concurrent override reads must not mistake each other's frame for a reset."""
+    client, interp, _ = ws_pair
+    del interp.output
+    release_reads = threading.Event()
+    readers = 0
+    frame = {"role": "assistant", "type": "message", "content": "shared frame"}
+
+    class SubclassOutputInterpreter(AsyncInterpreter):
+        async def output(self):
+            nonlocal readers
+            readers += 1
+            while not release_reads.is_set():
+                await asyncio.sleep(0.01)
+            return dict(frame)
+
+    interp.__class__ = SubclassOutputInterpreter
+    with client.websocket_connect("/") as first_ws, client.websocket_connect(
+        "/"
+    ) as second_ws:
+        _handshake(first_ws)
+        _handshake(second_ws)
+        deadline = time.monotonic() + 5
+        while readers < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert readers == 2
+        release_reads.set()
+        assert first_ws.receive_json() == frame
+        assert second_ws.receive_json() == frame
+
+
 def test_reset_during_output_retrieval_drops_stale_channel_frame(ws_pair):
     """Output obtained before a channel switch is not delivered after the reset."""
     client, interp, _ = ws_pair
