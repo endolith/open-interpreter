@@ -2462,6 +2462,28 @@ class OpenInterpreter:
             return ""
         return self._sanitize_conversation_title_slug(heading)
 
+    @staticmethod
+    def _rename_destination_aliases_source(new_path, old_path, source_identity):
+        """Return whether new_path names the source entry with only case changed."""
+        if source_identity is None or os.path.dirname(new_path) != os.path.dirname(old_path):
+            return False
+        old_name = os.path.basename(old_path)
+        new_name = os.path.basename(new_path)
+        if old_name == new_name or old_name.casefold() != new_name.casefold():
+            return False
+        try:
+            destination_stat = os.lstat(new_path)
+        except OSError:
+            return False
+        if (
+            destination_stat.st_dev,
+            destination_stat.st_ino,
+        ) != source_identity:
+            return False
+        # A separate hardlink to the source is a distinct directory entry and
+        # must still collide; a case-only alias has a single link count.
+        return getattr(destination_stat, "st_nlink", 1) == 1
+
     def rename_conversation_file_from_llm_title(
         self, use_full_transcript=False, manual_title=None
     ):
@@ -2577,33 +2599,47 @@ class OpenInterpreter:
         renamed_selector = os.path.join(
             os.path.dirname(source_filename), new_filename
         )
-        try:
-            reservation_path = self._reserve_conversation_path(new_path)
-        except OSError as e:
-            self.display_message(f"> Could not rename conversation file: {e}")
-            return False
-        if reservation_path is None:
-            self.display_message("> A conversation with that title already exists.")
-            return False
-        cleanup_errors = []
-        cleanup_interrupt = None
-        committed = False
-        try:
-            if os.path.lexists(new_path):
+        destination_is_source = self._rename_destination_aliases_source(
+            new_path, old_path, source_identity
+        )
+        reservation_path = None
+        if not destination_is_source:
+            try:
+                reservation_path = self._reserve_conversation_path(new_path)
+            except OSError as e:
+                self.display_message(f"> Could not rename conversation file: {e}")
+                return False
+            if reservation_path is None:
                 self.display_message(
                     "> A conversation with that title already exists."
                 )
                 return False
-            try:
-                source_reservation_path = self._reserve_conversation_path(old_path)
-            except OSError as e:
-                self.display_message(f"> Could not rename conversation file: {e}")
-                return False
-            if source_reservation_path is None:
+        cleanup_errors = []
+        cleanup_interrupt = None
+        committed = False
+        try:
+            if os.path.lexists(new_path) and not destination_is_source:
                 self.display_message(
-                    "> The conversation file is being saved; not renaming."
+                    "> A conversation with that title already exists."
                 )
                 return False
+            if destination_is_source and reservation_path is not None:
+                source_reservation_path = None
+            else:
+                try:
+                    source_reservation_path = self._reserve_conversation_path(
+                        old_path
+                    )
+                except OSError as e:
+                    self.display_message(
+                        f"> Could not rename conversation file: {e}"
+                    )
+                    return False
+                if source_reservation_path is None:
+                    self.display_message(
+                        "> The conversation file is being saved; not renaming."
+                    )
+                    return False
             try:
                 # The model call above runs unlocked. Recheck under the lock that a
                 # concurrent load, rename, or replacement did not swap this
@@ -2655,7 +2691,12 @@ class OpenInterpreter:
                     # A writer may also have created the destination between the
                     # name calculation and this reservation. Holding the sentinel
                     # keeps other protocol-aware writers out while it is checked.
-                    if os.path.lexists(new_path):
+                    destination_is_source = (
+                        self._rename_destination_aliases_source(
+                            new_path, old_path, current_identity
+                        )
+                    )
+                    if os.path.lexists(new_path) and not destination_is_source:
                         self.display_message(
                             "> A conversation with that title already exists."
                         )
