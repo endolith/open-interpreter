@@ -4195,6 +4195,11 @@ def test_streaming_save_transfers_acl_before_mode_and_windows_dacl(tmp_path):
             ("windows_dacl", existing, temp)
         ),
     ), mock.patch(
+        "interpreter.core.core._copy_windows_export_integrity_label",
+        side_effect=lambda existing, temp: events.append(
+            ("windows_label", existing, temp)
+        ),
+    ), mock.patch(
         "interpreter.core.core.json.dump", side_effect=record_dump
     ), mode_patch, mock.patch("interpreter.core.core.respond", fake_respond):
         list(oi._streaming_chat(message="hi", display=False))
@@ -4202,6 +4207,7 @@ def test_streaming_save_transfers_acl_before_mode_and_windows_dacl(tmp_path):
     names = [event[0] for event in events]
     assert names == [
         "windows_dacl",
+        "windows_label",
         "dump",
         "posix_acl",
         "macos_acl",
@@ -4209,11 +4215,12 @@ def test_streaming_save_transfers_acl_before_mode_and_windows_dacl(tmp_path):
         "windows_dacl",
     ]
     assert events[0][1] == str(path)
-    assert events[0][2] == events[2][2]
+    assert events[0][2] == events[3][2]
+    assert events[1] == ("windows_label", str(path), events[0][2])
     if mode_event == "chmod":
-        assert events[4][1] == events[2][2]
+        assert events[5][1] == events[3][2]
     else:
-        assert isinstance(events[4][1], int)
+        assert isinstance(events[5][1], int)
 
 
 def test_deferred_snapshot_deep_copies_queued_messages(tmp_path):
@@ -4267,13 +4274,53 @@ def test_deferred_replay_restricts_windows_dacl_before_serializing(tmp_path):
         "interpreter.core.core._copy_windows_export_dacl",
         side_effect=lambda existing, temp: events.append("windows_dacl"),
     ), mock.patch(
+        "interpreter.core.core._copy_windows_export_integrity_label",
+        side_effect=lambda existing, temp: events.append("windows_label"),
+    ), mock.patch(
         "interpreter.core.core.json.dump", side_effect=record_dump
     ):
         oi._flush_deferred_conversation_save(key)
 
-    assert events[:2] == ["windows_dacl", "dump"]
+    assert events[:3] == ["windows_dacl", "windows_label", "dump"]
     assert key not in oi._deferred_conversation_saves
     assert json.loads(path.read_text(encoding="utf-8")) == oi.messages
+
+
+@pytest.mark.parametrize("mode", ["autosave", "deferred"])
+def test_save_refuses_publication_when_windows_label_copy_fails(tmp_path, mode):
+    """A failed Windows integrity-label copy aborts staging before serializing."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = mock.Mock()
+    path = tmp_path / "chat__2025.json"
+    original = [{"role": "user", "type": "message", "content": "old"}]
+    path.write_text(json.dumps(original), encoding="utf-8")
+    oi.conversation_filename = path.name
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(path))
+
+    def fake_respond(_interpreter, stream_owner=None):
+        yield {"role": "assistant", "type": "message", "content": "new"}
+
+    key = None
+    if mode == "deferred":
+        oi.messages = [{"role": "assistant", "type": "message", "content": "new"}]
+        key = _queue_deferred_save(oi, path)
+    with mock.patch(
+        "interpreter.core.core._copy_windows_export_integrity_label",
+        side_effect=OSError("label denied"),
+    ), mock.patch("interpreter.core.core.json.dump") as dump, mock.patch(
+        "interpreter.core.core.respond", fake_respond
+    ):
+        if mode == "deferred":
+            oi._flush_deferred_conversation_save(key)
+        else:
+            with pytest.raises(OSError, match="label denied"):
+                list(oi._streaming_chat(message="hi", display=False))
+
+    dump.assert_not_called()
+    assert json.loads(path.read_text(encoding="utf-8")) == original
+    if mode == "deferred":
+        assert key in oi._deferred_conversation_saves
 
 
 def test_streaming_save_clears_inherited_acl_when_target_has_none(tmp_path):

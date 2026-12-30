@@ -31,6 +31,7 @@ from ..terminal_interface.magic_commands import (
     _copy_export_acl,
     _copy_macos_export_acl,
     _copy_windows_export_dacl,
+    _copy_windows_export_integrity_label,
     _export_acl_names,
     _export_security_snapshot,
     _preserve_staged_ownership,
@@ -2307,6 +2308,7 @@ class OpenInterpreter:
                         # json.dump writes transcript bytes. Restrict it first
                         # instead of waiting until after serialization.
                         _copy_windows_export_dacl(final_path, tmp_path)
+                        _copy_windows_export_integrity_label(final_path, tmp_path)
                     elif source_windows_dacl:
                         _apply_windows_export_dacl_snapshot(
                             source_windows_dacl, tmp_path
@@ -3677,6 +3679,9 @@ class OpenInterpreter:
                                                 # it before json.dump writes
                                                 # any transcript bytes.
                                                 _copy_windows_export_dacl(
+                                                    permission_source_path, tmp_path
+                                                )
+                                                _copy_windows_export_integrity_label(
                                                     permission_source_path, tmp_path
                                                 )
                                             elif (
