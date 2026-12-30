@@ -327,8 +327,6 @@ def conversation_navigator(interpreter):
                             getattr(interpreter, "responding", False),
                         )
                         try:
-                            if callable(invalidate):
-                                invalidate()
                             interpreter.messages = messages
                             interpreter.conversation_history_path = (
                                 conversations_dir
@@ -341,6 +339,12 @@ def conversation_navigator(interpreter):
                                 selected_stat.st_dev,
                                 selected_stat.st_ino,
                             )
+                            # Invalidate only after every fallible assignment,
+                            # including the filename setter's security snapshot,
+                            # succeeds. Both locks are still held so the old run
+                            # cannot dispatch while adoption is in progress.
+                            if callable(invalidate):
+                                invalidate()
                         except BaseException:
                             # Adoption must be all-or-nothing: a failed setter
                             # cannot leave the new transcript under the old
