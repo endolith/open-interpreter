@@ -1424,7 +1424,7 @@ def fixed_litellm_completions(**params):
             ):
                 notice = "LiteLLM requires an API key. Trying again with a dummy API key. In the future, if this fixes it, please set a dummy API key to prevent this message. (e.g `interpreter --api_key x` or `self.api_key = 'x'`)"
                 if suppress_dummy_key_notice:
-                    logger.warning(notice)
+                    logger.debug(notice)
                 else:
                     print(notice)
                 # So, let's try one more time with a dummy API key:

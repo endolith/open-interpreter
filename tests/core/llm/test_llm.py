@@ -1672,7 +1672,7 @@ def test_auxiliary_title_request_skips_when_system_alone_exceeds_budget():
 
 
 def test_fixed_litellm_completions_suppresses_dummy_key_notice(capsys):
-    """A quiet auxiliary request logs the dummy-key retry instead of printing."""
+    """A quiet auxiliary request keeps the dummy-key retry off the terminal."""
     import interpreter.core.llm.llm as llm_mod
     from interpreter.core.llm.llm import fixed_litellm_completions
 
@@ -1692,18 +1692,22 @@ def test_fixed_litellm_completions_suppresses_dummy_key_notice(capsys):
             auth_error,
         ):
             with mock.patch.object(llm_mod.logger, "warning") as warning:
-                list(
-                    fixed_litellm_completions(
-                        model="gpt-4o",
-                        messages=[],
-                        suppress_dummy_key_notice=True,
+                with mock.patch.object(llm_mod.logger, "debug") as debug:
+                    list(
+                        fixed_litellm_completions(
+                            model="gpt-4o",
+                            messages=[],
+                            suppress_dummy_key_notice=True,
+                        )
                     )
-                )
 
     assert calls[1]["api_key"] == "x"
     assert "suppress_dummy_key_notice" not in calls[0]
-    assert capsys.readouterr().out == ""
-    warning.assert_called_once()
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == ""
+    warning.assert_not_called()
+    debug.assert_called_once()
 
 
 def test_auxiliary_title_request_skips_function_support_detection():
