@@ -1,5 +1,7 @@
 from unittest import mock
 
+import pytest
+
 from interpreter import OpenInterpreter
 
 
@@ -98,7 +100,8 @@ def test_respond_and_store_passes_check_in_through_without_storing():
     assert interpreter.messages == []
 
 
-def test_respond_and_store_preserves_check_in_interval_when_merging_code():
+@pytest.mark.parametrize("interval", [0, 30])
+def test_respond_and_store_preserves_check_in_interval_when_merging_code(interval):
     """A later code delta merged into an earlier one must not lose its check-in interval."""
     interpreter = OpenInterpreter()
     interpreter.messages = []
@@ -109,18 +112,17 @@ def test_respond_and_store_preserves_check_in_interval_when_merging_code():
             "type": "code",
             "format": "bash",
             "content": "echo ",
-            "check_in_interval": 30,
         }
         yield {
             "role": "assistant",
             "type": "code",
             "format": "bash",
             "content": "hi",
-            "check_in_interval": 30,
+            "check_in_interval": interval,
         }
 
     with mock.patch("interpreter.core.core.respond", fake_respond):
         list(interpreter._respond_and_store())
 
     assert interpreter.messages[-1]["content"] == "echo hi"
-    assert interpreter.messages[-1]["check_in_interval"] == 30
+    assert interpreter.messages[-1]["check_in_interval"] == interval
