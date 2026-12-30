@@ -418,6 +418,11 @@ def _admitted_generator_start(
     try:
         first = advance()
     except StopIteration:
+        # A silent generator has already completed its backend startup; if it
+        # is still current, promote the launch just as a yielding start would.
+        with lock:
+            if activate and admission._is_current_locked():
+                admission._activate_locked()
         return
     with lock:
         if not admission._is_current_locked():

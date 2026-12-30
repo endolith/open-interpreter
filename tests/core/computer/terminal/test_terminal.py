@@ -1453,6 +1453,54 @@ def test_run_admission_activation_preserves_waiting_launches_for_setup():
     assert terminal._active_run_tokens["x"] is user_token
 
 
+def test_admitted_generator_activates_silent_current_start():
+    """An empty first step still activates a current admitted generator launch."""
+    terminal = Terminal(computer=_bare_computer())
+    terminal._run_lock = threading.RLock()
+    events = []
+
+    class Admission:
+        current = True
+
+        def _is_current_locked(self):
+            return self.current
+
+        def _activate_locked(self):
+            events.append("activated")
+
+    admission = Admission()
+    assert (
+        list(
+            _admitted_generator_start(
+                iter(()), admission, terminal._run_lock
+            )
+        )
+        == []
+    )
+    assert events == ["activated"]
+
+    revoked = Admission()
+    revoked.current = False
+    assert (
+        list(
+            _admitted_generator_start(iter(()), revoked, terminal._run_lock)
+        )
+        == []
+    )
+    assert events == ["activated"]
+
+    passive = Admission()
+    assert (
+        list(
+            _admitted_generator_start(
+                iter(()), passive, terminal._run_lock, activate=False
+            )
+        )
+        == []
+    )
+    assert events == ["activated"]
+
+
 def test_admitted_generator_skips_stale_start_and_activates_current_start():
     """The lazy custom-run wrapper activates only a still-current first iteration."""
     terminal = Terminal(computer=_bare_computer())
@@ -2439,6 +2487,43 @@ def test_computer_api_initializer_returns_true_when_nested_run_submits(monkeypat
     assert initializations["_has_imported_computer_api"]() is True
 
 
+def test_computer_api_initializer_succeeds_for_silent_custom_run_generator(
+    monkeypatch,
+):
+    """A silent custom run generator reports the computer-API initializer as submitted."""
+    monkeypatch.delenv("INTERPRETER_COMPUTER_API", raising=False)
+    monkeypatch.setattr("time.sleep", lambda _seconds: None)
+    computer = _bare_computer(import_computer_api=True)
+    terminal = Terminal(computer=computer)
+    custom_terminal = Terminal(computer=_bare_computer())
+
+    class Runtime:
+        def run(self, code):
+            if False:
+                yield None
+
+        def stop(self):
+            pass
+
+    custom_terminal._active_languages["custom"] = Runtime()
+
+    def fake_run(**kwargs):
+        list(
+            custom_terminal._streaming_run(
+                "custom",
+                kwargs["code"],
+                display=kwargs["display"],
+                on_submit=kwargs["_on_submit"],
+            )
+        )
+
+    computer.run = fake_run
+    initializations = dict(
+        terminal._python_initializations("python", "computer.display.view()")
+    )
+    assert initializations["_has_imported_computer_api"]() is True
+
+
 def test_streaming_run_parent_guard_revoked_between_prepare_and_consume():
     """A parent revoked before consumption prevents dispatch without running code."""
     terminal = Terminal(computer=_bare_computer())
@@ -2821,6 +2906,33 @@ def test_on_submit_waits_for_backend_acceptance():
 
     assert submitted == []
     assert chunks[0]["content"].startswith("Could not submit code:")
+
+
+def test_on_submit_acknowledges_silent_custom_run_generator():
+    """A silent custom run() generator still reports submission once."""
+    terminal = Terminal(computer=_bare_computer())
+    submitted = []
+
+    class Runtime:
+        def run(self, code):
+            if False:
+                yield None
+
+        def stop(self):
+            pass
+
+    terminal._active_languages["custom"] = Runtime()
+    chunks = list(
+        terminal._streaming_run(
+            "custom",
+            "x",
+            display=False,
+            on_submit=lambda: submitted.append(True),
+        )
+    )
+
+    assert chunks == []
+    assert submitted == [True]
 
 
 def test_on_submit_acknowledges_accepted_empty_backend_start():
