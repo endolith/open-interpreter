@@ -5930,6 +5930,118 @@ def test_sibling_save_preserves_established_windows_dacl_before_dump(tmp_path):
     assert all(event[1] == str(original) for event in windows_events)
 
 
+def test_renamed_transcript_sibling_applies_captured_windows_dacl(
+    tmp_path, monkeypatch
+):
+    """A stale session's save after rename keeps its captured Windows DACL."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+    name = "untitled__January_01_2025_12-00-00.json"
+    original = tmp_path / name
+    original.write_text(json.dumps({"messages": ["ours"]}), encoding="utf-8")
+    captured_dacl = "O:BAG:SYD:PAI(A;;FA;;;OW)"
+    monkeypatch.setattr(
+        "interpreter.core.core._windows_export_dacl_snapshot",
+        lambda candidate: (
+            captured_dacl
+            if os.path.abspath(os.fspath(candidate)) == str(original)
+            else ""
+        ),
+    )
+    oi.conversation_filename = name
+    assert oi._conversation_source_windows_dacl == captured_dacl
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(original))
+    oi.messages = [{"role": "user", "type": "message", "content": "ours"}]
+    moved = tmp_path / "renamed.json"
+    os.replace(original, moved)
+    events = []
+    real_dump = json.dump
+
+    def record_apply(snapshot, temp):
+        events.append(("apply", snapshot, temp))
+
+    def record_dump(value, handle, *args, **kwargs):
+        events.append(("dump", None, None))
+        return real_dump(value, handle, *args, **kwargs)
+
+    def fake_respond(_interpreter, stream_owner=None):
+        yield {"role": "assistant", "type": "message", "content": "new"}
+
+    monkeypatch.setattr(
+        "interpreter.core.core._apply_windows_export_dacl_snapshot",
+        record_apply,
+    )
+    with mock.patch(
+        "interpreter.core.core.json.dump", side_effect=record_dump
+    ), mock.patch("interpreter.core.core.respond", fake_respond):
+        list(oi._streaming_chat(message="hi", display=False))
+
+    sibling = tmp_path / oi.conversation_filename
+    assert sibling.is_file()
+    assert sibling != moved
+    assert json.loads(sibling.read_text(encoding="utf-8")) == oi.messages
+    assert events[0][0] == "apply"
+    assert events[0][1] == captured_dacl
+    assert events[1][0] == "dump"
+    apply_events = [event for event in events if event[0] == "apply"]
+    assert apply_events
+    assert all(event[1] == captured_dacl for event in apply_events)
+
+
+@pytest.mark.windows_ci
+@pytest.mark.skipif(os.name != "nt", reason="Windows ACL APIs required")
+def test_windows_renamed_transcript_sibling_keeps_restrictive_dacl(tmp_path):
+    """A renamed Windows transcript's sibling keeps a DACL excluding ordinary users."""
+    import subprocess
+    from interpreter.terminal_interface.magic_commands import (
+        _windows_export_dacl_snapshot,
+    )
+
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+    name = "untitled__January_01_2025_12-00-00.json"
+    original = tmp_path / name
+    old_messages = [{"role": "user", "type": "message", "content": "ours"}]
+    original.write_text(json.dumps(old_messages), encoding="utf-8")
+    username = os.environ.get("USERNAME")
+    if not username:
+        pytest.skip("USERNAME unavailable for Windows ACL test")
+    subprocess.run(
+        [
+            "icacls",
+            str(original),
+            "/inheritance:r",
+            "/grant:r",
+            f"{username}:(F)",
+            "*S-1-5-18:(F)",
+            "*S-1-5-32-544:(F)",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    captured_dacl = _windows_export_dacl_snapshot(str(original))
+    oi.conversation_filename = name
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(original))
+    oi.messages = list(old_messages)
+    moved = tmp_path / "renamed.json"
+    os.replace(original, moved)
+
+    def fake_respond(_interpreter, stream_owner=None):
+        yield {"role": "assistant", "type": "message", "content": "new"}
+
+    with mock.patch("interpreter.core.core.respond", fake_respond):
+        list(oi._streaming_chat(message="hi", display=False))
+
+    sibling = tmp_path / oi.conversation_filename
+    assert sibling.is_file()
+    assert sibling != moved
+    assert _windows_export_dacl_snapshot(str(sibling)) == captured_dacl
+
+
 def test_nested_relative_history_path_survives_chdir_after_save(tmp_path, monkeypatch):
     """A nested save under a relative history base pins its committed directory."""
     first = tmp_path / "first"
@@ -7836,8 +7948,31 @@ def test_deferred_replay_closes_staged_fd_when_acl_preparation_fails(tmp_path, m
         "interpreter.core.core._remove_export_acl",
         mock.Mock(side_effect=OSError("restrict failed")),
     )
+    staged_fds = []
+    real_mkstemp = tempfile.mkstemp
 
-    oi._flush_deferred_conversation_save_locked(key)
+    def record_mkstemp(*args, **kwargs):
+        fd, temp_path = real_mkstemp(*args, **kwargs)
+        staged_fds.append(fd)
+        return fd, temp_path
+
+    monkeypatch.setattr(
+        "interpreter.core.core.tempfile.mkstemp", record_mkstemp
+    )
+    try:
+        oi._flush_deferred_conversation_save_locked(key)
+
+        assert staged_fds
+        for fd in staged_fds:
+            with pytest.raises(OSError) as exc_info:
+                os.fstat(fd)
+            assert exc_info.value.errno == errno.EBADF
+    finally:
+        for fd in staged_fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
     assert key in oi._deferred_conversation_saves
     assert any("restrict failed" in notice for notice in notices)

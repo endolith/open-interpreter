@@ -182,7 +182,39 @@ def _macos_acl_api():
     acl_free = libc.acl_free
     acl_free.argtypes = [ctypes.c_void_p]
     acl_free.restype = ctypes.c_int
+    acl_get_entry = getattr(libc, "acl_get_entry", None)
+    if acl_get_entry is not None:
+        acl_get_entry.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        acl_get_entry.restype = ctypes.c_int
     return ctypes, libc, acl_get_file, acl_set_file, acl_free, 0x00000100
+
+
+def _macos_acl_has_entries(ctypes, libc, acl, temp_path):
+    """Return whether a non-null macOS ACL handle carries any entries."""
+    acl_get_entry = getattr(libc, "acl_get_entry", None)
+    if acl_get_entry is None:
+        # Without an entry iterator, a non-null ACL must still be treated as a
+        # possible grant rather than silently accepting an unknown handle.
+        return True
+    entry = ctypes.c_void_p()
+    ctypes.set_errno(0)
+    result = acl_get_entry(acl, 0, ctypes.byref(entry))  # ACL_FIRST_ENTRY
+    if result == 1:
+        return True
+    if result == 0:
+        return False
+    if not isinstance(result, int):
+        return True
+    error = ctypes.get_errno()
+    raise OSError(
+        error or errno.EIO,
+        "Cannot inspect inherited macOS export ACL",
+        temp_path,
+    )
 
 
 def _clear_macos_staged_acl_loaded(
@@ -227,46 +259,58 @@ def _clear_macos_staged_acl_loaded(
     # staging is ACL-free: confirm by reading it back.
     staged_acl, staged_error = read_staged_acl()
     if staged_acl:
-        acl_free(staged_acl)
-        # Some filesystems reject ACL deletion even though setting an empty
-        # extended ACL clears inherited grants. Use that supported native path
-        # before concluding the inherited ACL cannot be removed.
-        acl_init = getattr(libc, "acl_init", None)
-        acl_set_file = getattr(libc, "acl_set_file", None)
-        if acl_init is None or acl_set_file is None:
-            raise OSError(
-                errno.EPERM,
-                "Inherited macOS export ACL remains on staged file",
-                temp_path,
-            )
-        ctypes.set_errno(0)
-        empty_acl = acl_init(0)
-        if not empty_acl:
-            clear_error = ctypes.get_errno()
-            raise OSError(
-                clear_error or errno.EPERM,
-                "Cannot clear inherited macOS export ACL",
-                temp_path,
-            )
         try:
+            has_entries = _macos_acl_has_entries(
+                ctypes, libc, staged_acl, temp_path
+            )
+        finally:
+            acl_free(staged_acl)
+        if has_entries:
+            # Some filesystems reject ACL deletion even though setting an empty
+            # extended ACL clears inherited grants. Use that supported native
+            # path before concluding the inherited ACL cannot be removed.
+            acl_init = getattr(libc, "acl_init", None)
+            acl_set_file = getattr(libc, "acl_set_file", None)
+            if acl_init is None or acl_set_file is None:
+                raise OSError(
+                    errno.EPERM,
+                    "Inherited macOS export ACL remains on staged file",
+                    temp_path,
+                )
             ctypes.set_errno(0)
-            if acl_set_file(encoded_path, acl_type, empty_acl) != 0:
+            empty_acl = acl_init(0)
+            if not empty_acl:
                 clear_error = ctypes.get_errno()
                 raise OSError(
                     clear_error or errno.EPERM,
                     "Cannot clear inherited macOS export ACL",
                     temp_path,
                 )
-        finally:
-            acl_free(empty_acl)
+            try:
+                ctypes.set_errno(0)
+                if acl_set_file(encoded_path, acl_type, empty_acl) != 0:
+                    clear_error = ctypes.get_errno()
+                    raise OSError(
+                        clear_error or errno.EPERM,
+                        "Cannot clear inherited macOS export ACL",
+                        temp_path,
+                    )
+            finally:
+                acl_free(empty_acl)
         staged_acl, staged_error = read_staged_acl()
         if staged_acl:
-            acl_free(staged_acl)
-            raise OSError(
-                errno.EPERM,
-                "Inherited macOS export ACL remains on staged file",
-                temp_path,
-            )
+            try:
+                has_entries = _macos_acl_has_entries(
+                    ctypes, libc, staged_acl, temp_path
+                )
+            finally:
+                acl_free(staged_acl)
+            if has_entries:
+                raise OSError(
+                    errno.EPERM,
+                    "Inherited macOS export ACL remains on staged file",
+                    temp_path,
+                )
     if staged_error not in (
         0,
         errno.ENOENT,
@@ -795,6 +839,97 @@ def _copy_windows_export_dacl(existing_path, temp_path):
         error = advapi32.SetNamedSecurityInfoW(
             str(temp_path),
             1,
+            security_information,
+            None,
+            None,
+            dacl,
+            None,
+        )
+        if error:
+            raise ctypes.WinError(error)
+    finally:
+        kernel32.LocalFree(descriptor)
+
+
+def _apply_windows_export_dacl_snapshot(snapshot, temp_path):
+    """Apply a previously captured Windows owner/DACL SDDL to a staged file."""
+    if os.name != "nt":
+        return
+    if not snapshot:
+        raise OSError(errno.EINVAL, "Captured Windows export DACL is empty", temp_path)
+    import ctypes
+    from ctypes import wintypes
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    pointer = ctypes.POINTER(ctypes.c_void_p)
+    convert = advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW
+    convert.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        pointer,
+        ctypes.POINTER(wintypes.ULONG),
+    ]
+    convert.restype = wintypes.BOOL
+    advapi32.GetSecurityDescriptorControl.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    advapi32.GetSecurityDescriptorControl.restype = wintypes.BOOL
+    advapi32.GetSecurityDescriptorDacl.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(wintypes.BOOL),
+        pointer,
+        ctypes.POINTER(wintypes.BOOL),
+    ]
+    advapi32.GetSecurityDescriptorDacl.restype = wintypes.BOOL
+    advapi32.SetNamedSecurityInfoW.argtypes = [
+        wintypes.LPWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    advapi32.SetNamedSecurityInfoW.restype = wintypes.DWORD
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+
+    descriptor = ctypes.c_void_p()
+    if not convert(str(snapshot), 1, ctypes.byref(descriptor), None):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        control = wintypes.DWORD()
+        revision = wintypes.DWORD()
+        if not advapi32.GetSecurityDescriptorControl(
+            descriptor, ctypes.byref(control), ctypes.byref(revision)
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        present = wintypes.BOOL()
+        defaulted = wintypes.BOOL()
+        dacl = ctypes.c_void_p()
+        if not advapi32.GetSecurityDescriptorDacl(
+            descriptor,
+            ctypes.byref(present),
+            ctypes.byref(dacl),
+            ctypes.byref(defaulted),
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if not present.value or not dacl.value:
+            raise OSError("Captured Windows export DACL has no DACL")
+        dacl_security_information = 0x00000004
+        protected_dacl = 0x80000000
+        unprotected_dacl = 0x20000000
+        security_information = dacl_security_information | (
+            protected_dacl
+            if control.value & 0x1000  # SE_DACL_PROTECTED
+            else unprotected_dacl
+        )
+        error = advapi32.SetNamedSecurityInfoW(
+            str(temp_path),
+            1,  # SE_FILE_OBJECT
             security_information,
             None,
             None,

@@ -23,6 +23,7 @@ from datetime import datetime
 import psutil
 
 from ..terminal_interface.magic_commands import (
+    _apply_windows_export_dacl_snapshot,
     _clear_macos_staged_acl,
     _conversation_rename_state,
     _copy_export_acl,
@@ -35,6 +36,7 @@ from ..terminal_interface.magic_commands import (
     _reject_windows_encrypted_snapshot,
     _remove_export_acl,
     _windows_efs_replacement_error,
+    _windows_export_dacl_snapshot,
 )
 from ..terminal_interface.local_setup import local_setup
 from ..terminal_interface.terminal_interface import terminal_interface
@@ -79,6 +81,18 @@ def _conversation_source_is_windows_efs_encrypted(path):
     except OSError:
         return True
     return False
+
+
+def _windows_dacl_from_security_snapshot(snapshot):
+    """Extract a captured Windows owner/DACL SDDL string from a snapshot."""
+    for entry in snapshot or ():
+        if (
+            isinstance(entry, tuple)
+            and len(entry) == 2
+            and entry[0] == "windows"
+        ):
+            return entry[1]
+    return None
 
 
 def _read_regular_file_nonblocking(path, limit=1024):
@@ -422,9 +436,10 @@ class OpenInterpreter:
         # filename setter records which file the name currently points at.
         self.conversation_history = conversation_history
         self._conversation_file_identity = None
-        # Remember the source transcript's EFS state so a later recovery save
-        # still refuses a plaintext sibling after the source has moved.
+        # Remember the source transcript's EFS state and Windows DACL so a
+        # later recovery save still applies them after the source has moved.
         self._conversation_source_efs_encrypted = False
+        self._conversation_source_windows_dacl = None
         # Distinguishes this interpreter's reservations from another
         # interpreter's export in the same process. Only an export this
         # instance owns can notify its deferred autosave queue.
@@ -881,6 +896,10 @@ class OpenInterpreter:
                 active_path
                 and _conversation_source_is_windows_efs_encrypted(active_path)
             )
+            source_dacl = None
+            if active_path and os.path.lexists(active_path):
+                source_dacl = _windows_export_dacl_snapshot(active_path)
+            self._conversation_source_windows_dacl = source_dacl
 
     def _conversation_commit_selectors(self, filename, committed_path):
         """Choose selectors that resolve to the committed file without duplication.
@@ -2217,6 +2236,11 @@ class OpenInterpreter:
                     _reject_windows_encrypted_snapshot(
                         existing_security_snapshot, final_path
                     )
+                    source_dacl = _windows_dacl_from_security_snapshot(
+                        existing_security_snapshot
+                    )
+                    if source_dacl is not None:
+                        self._conversation_source_windows_dacl = source_dacl
                 except OSError as exc:
                     self._discard_deferred_conversation_save(key)
                     self.display_message(
@@ -2241,6 +2265,10 @@ class OpenInterpreter:
                         # json.dump writes transcript bytes. Restrict it first
                         # instead of waiting until after serialization.
                         _copy_windows_export_dacl(final_path, tmp_path)
+                    elif self._conversation_source_windows_dacl:
+                        _apply_windows_export_dacl_snapshot(
+                            self._conversation_source_windows_dacl, tmp_path
+                        )
                 except BaseException:
                     os.close(fd)
                     raise
@@ -3359,6 +3387,15 @@ class OpenInterpreter:
                                                         inherited_snapshot,
                                                         final_path,
                                                     )
+                                                    source_dacl = (
+                                                        _windows_dacl_from_security_snapshot(
+                                                            inherited_snapshot
+                                                        )
+                                                    )
+                                                    if source_dacl is not None:
+                                                        self._conversation_source_windows_dacl = (
+                                                            source_dacl
+                                                        )
                                                     inherited_policy = (
                                                         final_path,
                                                         captured_identity,
@@ -3491,6 +3528,15 @@ class OpenInterpreter:
                                                     existing_security_snapshot,
                                                     final_path,
                                                 )
+                                                source_dacl = (
+                                                    _windows_dacl_from_security_snapshot(
+                                                        existing_security_snapshot
+                                                    )
+                                                )
+                                                if source_dacl is not None:
+                                                    self._conversation_source_windows_dacl = (
+                                                        source_dacl
+                                                    )
                                             elif inherited_policy is not None:
                                                 (
                                                     permission_source_path,
@@ -3511,6 +3557,19 @@ class OpenInterpreter:
                                                 # any transcript bytes.
                                                 _copy_windows_export_dacl(
                                                     permission_source_path, tmp_path
+                                                )
+                                            elif (
+                                                not first_save
+                                                and self._conversation_source_windows_dacl
+                                            ):
+                                                # The source may have moved to a
+                                                # rename destination, leaving no
+                                                # live path to copy from; apply
+                                                # the captured transcript DACL
+                                                # before serializing bytes.
+                                                _apply_windows_export_dacl_snapshot(
+                                                    self._conversation_source_windows_dacl,
+                                                    tmp_path,
                                                 )
                                         except BaseException:
                                             os.close(fd)

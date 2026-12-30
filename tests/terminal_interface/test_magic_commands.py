@@ -1815,6 +1815,104 @@ def test_restrict_windows_export_dacl_applies_protected_owner_only_acl(monkeypat
     kernel32.LocalFree.assert_called_once()
 
 
+@pytest.mark.parametrize("protected", [True, False])
+def test_apply_windows_export_dacl_snapshot_restores_dacl(monkeypatch, protected):
+    """A captured SDDL snapshot restores its DACL and protection state on staging."""
+    import ctypes
+
+    advapi32 = mock.MagicMock()
+    kernel32 = mock.MagicMock()
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.return_value = 1
+    advapi32.SetNamedSecurityInfoW.return_value = 0
+
+    def control(descriptor, control_ref, revision_ref):
+        control_ref._obj.value = 0x1000 if protected else 0
+        return 1
+
+    def get_dacl(descriptor, present_ref, dacl_ref, defaulted_ref):
+        present_ref._obj.value = True
+        dacl_ref._obj.value = 4321
+        defaulted_ref._obj.value = False
+        return 1
+
+    advapi32.GetSecurityDescriptorControl.side_effect = control
+    advapi32.GetSecurityDescriptorDacl.side_effect = get_dacl
+    monkeypatch.setattr(magic_commands.os, "name", "nt")
+    monkeypatch.setattr(
+        ctypes,
+        "WinDLL",
+        lambda *args, **kwargs: advapi32 if "advapi" in args[0] else kernel32,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        ctypes, "WinError", lambda code: OSError(f"win32 {code}"), raising=False
+    )
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: 0, raising=False)
+
+    magic_commands._apply_windows_export_dacl_snapshot(
+        "O:BAG:SYD:PAI(A;;FA;;;OW)", "staged"
+    )
+
+    assert (
+        advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.call_args.args[0]
+        == "O:BAG:SYD:PAI(A;;FA;;;OW)"
+    )
+    assert advapi32.SetNamedSecurityInfoW.call_args.args[0] == "staged"
+    assert advapi32.SetNamedSecurityInfoW.call_args.args[2] == (
+        4 | (0x80000000 if protected else 0x20000000)
+    )
+    assert advapi32.SetNamedSecurityInfoW.call_args.args[5].value == 4321
+    kernel32.LocalFree.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "failure_stage", ["convert", "control", "dacl", "empty", "publish"]
+)
+def test_apply_windows_export_dacl_snapshot_reports_failures(
+    monkeypatch, failure_stage
+):
+    """Failed Win32 snapshot calls abort publication and free the descriptor."""
+    import ctypes
+
+    advapi32 = mock.MagicMock()
+    kernel32 = mock.MagicMock()
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.return_value = (
+        0 if failure_stage == "convert" else 1
+    )
+    advapi32.GetSecurityDescriptorControl.return_value = (
+        0 if failure_stage == "control" else 1
+    )
+
+    def get_dacl(descriptor, present_ref, dacl_ref, defaulted_ref):
+        present_ref._obj.value = failure_stage != "empty"
+        dacl_ref._obj.value = 0 if failure_stage == "empty" else 4321
+        defaulted_ref._obj.value = False
+        return 0 if failure_stage == "dacl" else 1
+
+    advapi32.GetSecurityDescriptorDacl.side_effect = get_dacl
+    advapi32.SetNamedSecurityInfoW.return_value = (
+        5 if failure_stage == "publish" else 0
+    )
+    monkeypatch.setattr(magic_commands.os, "name", "nt")
+    monkeypatch.setattr(
+        ctypes,
+        "WinDLL",
+        lambda *args, **kwargs: advapi32 if "advapi" in args[0] else kernel32,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        ctypes, "WinError", lambda code: OSError(f"win32 {code}"), raising=False
+    )
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: 123, raising=False)
+
+    with pytest.raises(OSError):
+        magic_commands._apply_windows_export_dacl_snapshot("D:PAI", "staged")
+    if failure_stage == "convert":
+        kernel32.LocalFree.assert_not_called()
+    else:
+        kernel32.LocalFree.assert_called_once()
+
+
 def test_save_message_copies_destination_security_descriptor_before_serializing(
     tmp_path,
 ):
@@ -2949,6 +3047,44 @@ def test_copy_macos_export_acl_verifies_ignored_delete_left_no_acl(monkeypatch):
     libc.acl_set_file.assert_called_once_with(b"staged.json", 0x100, 456)
     libc.acl_free.assert_any_call(123)
     libc.acl_free.assert_any_call(456)
+
+
+def test_copy_macos_export_acl_accepts_empty_acl_object_after_clearing(monkeypatch):
+    """A non-null zero-entry ACL read-back is empty, not a remaining grant."""
+    import ctypes
+
+    state = {"errno": 0, "reads": 0}
+    libc = mock.MagicMock()
+
+    def get_acl(path, kind):
+        if path == b"existing.json":
+            state["errno"] = errno.ENOENT
+            return None
+        state["reads"] += 1
+        state["errno"] = 0
+        return 123 if state["reads"] == 1 else 789
+
+    libc.acl_get_file.side_effect = get_acl
+    libc.acl_get_entry.side_effect = [1, 0]
+    libc.acl_delete_file_np.side_effect = lambda path, kind: (
+        state.__setitem__("errno", errno.ENOTSUP) or -1
+    )
+    libc.acl_init.return_value = 456
+    libc.acl_set_file.return_value = 0
+    libc.acl_free.return_value = 0
+    monkeypatch.setattr(magic_commands.sys, "platform", "darwin")
+    monkeypatch.setattr(ctypes, "CDLL", lambda *args, **kwargs: libc)
+    monkeypatch.setattr(
+        ctypes, "set_errno", lambda value: state.__setitem__("errno", value)
+    )
+    monkeypatch.setattr(ctypes, "get_errno", lambda: state["errno"])
+
+    magic_commands._copy_macos_export_acl("existing.json", "staged.json")
+
+    libc.acl_set_file.assert_called_once_with(b"staged.json", 0x100, 456)
+    libc.acl_free.assert_any_call(123)
+    libc.acl_free.assert_any_call(456)
+    libc.acl_free.assert_any_call(789)
 
 
 def test_copy_macos_export_acl_rejects_missing_fallback_api(monkeypatch):
