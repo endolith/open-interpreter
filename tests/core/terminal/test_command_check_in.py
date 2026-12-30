@@ -263,6 +263,28 @@ def test_format_check_in_log_keeps_only_bounded_tail():
     assert "- at 0s: wait" not in text
 
 
+def test_zero_interval_reports_check_ins_disabled():
+    """A zero wait interval disables future check-ins instead of promising 0s."""
+    values = dict(
+        elapsed=10,
+        silent=5,
+        new_output_chars=0,
+        metrics={},
+        decision="wait",
+    )
+    status = check_in.format_check_in_status(**values, next_interval=0)
+    entry = check_in.format_check_in_log_entry(**values, next_interval=0)
+    assert "further check-ins disabled" in status
+    assert "next in 0s" not in status
+    assert "further check-ins disabled" in entry
+    assert "next 0s" not in entry
+
+    status = check_in.format_check_in_status(**values, next_interval=7)
+    entry = check_in.format_check_in_log_entry(**values, next_interval=7)
+    assert "next in 7s" in status
+    assert "next 7s" in entry
+
+
 @pytest.mark.skipif(os.name != "posix", reason="Bash check-ins require the POSIX control channel")
 def test_stop_leaves_an_idle_persistent_session_alive(
     fast_check_in, live_bash
@@ -1505,10 +1527,7 @@ def test_shared_stream_reader_reassembles_chunks_split_inside_line():
         assert language._last_output_activity is not None
         assert outq.empty()
         os.write(write_fd, b"second\nthird")
-        time.sleep(0.05)
-        contents = []
-        while not outq.empty():
-            contents.append(outq.get_nowait()["content"])
+        contents = [outq.get(timeout=2)["content"]]
         assert "first-second\n" in contents
         assert "third" not in contents, "partial final line must wait for EOF"
         os.close(write_fd)
@@ -2057,11 +2076,19 @@ def test_claim_run_waits_for_model_teardown_to_finish():
     language._termination_event = event
     claimed = []
     token = object()
+    waiting = threading.Event()
+    original_wait = event.wait
+
+    def wait(*args, **kwargs):
+        waiting.set()
+        return original_wait(*args, **kwargs)
+
+    event.wait = wait
     thread = threading.Thread(
         target=lambda: claimed.append(language._claim_run_ownership(token))
     )
     thread.start()
-    time.sleep(0.05)
+    assert waiting.wait(2), "claimant never reached the teardown wait"
     assert claimed == []
     with language._state_lock:
         language._termination_event = None
@@ -2460,15 +2487,92 @@ def test_bash_preserves_caller_urg_handler_changes(live_bash):
         language.terminate()
 
 
+@pytest.mark.skipif(os.name != "posix", reason="root interrupt test uses POSIX SIGINT")
+@pytest.mark.parametrize(
+    "language_name,binary,code,after,expected",
+    [
+        (
+            "javascript",
+            "node",
+            'console.log("READY"); while(true){}',
+            'console.log("AFTER_ROOT")',
+            "AFTER_ROOT",
+        ),
+        (
+            "perl",
+            "perl",
+            '$saved = 42; print "READY\\n"; while(1){}',
+            'print "$saved AFTER_ROOT\\n"',
+            "42 AFTER_ROOT",
+        ),
+        (
+            "r",
+            "R",
+            'cat("READY\\n"); while(TRUE){}',
+            'cat("AFTER_ROOT\\n")',
+            "AFTER_ROOT",
+        ),
+    ],
+)
+def test_stop_interrupts_root_owned_repl_loop(
+    language_name, binary, code, after, expected
+):
+    """Stopping a tight loop evaluated in the REPL root must complete."""
+    import importlib
+    import shutil
+
+    if shutil.which(binary) is None:
+        pytest.skip(f"{binary} not installed")
+    module = importlib.import_module(
+        f"interpreter.core.terminal.languages.{language_name}"
+    )
+    language = getattr(module, {"javascript": "JavaScript", "perl": "Perl", "r": "R"}[language_name])()
+    language.start_process()
+    try:
+        ready = threading.Event()
+        errors = []
+
+        def consume():
+            try:
+                for chunk in language.run(code, check_in_interval=0):
+                    if "READY" in str(chunk.get("content", "")):
+                        ready.set()
+            except BaseException as exc:
+                errors.append(exc)
+
+        thread = threading.Thread(target=consume)
+        thread.start()
+        assert ready.wait(5), "root loop never reported readiness"
+        assert language.stop() is True
+        thread.join(3)
+        assert not thread.is_alive()
+        assert errors == []
+        assert language.done.is_set()
+
+        output = "\n".join(
+            str(chunk.get("content", ""))
+            for chunk in language.run(after, check_in_interval=0)
+            if chunk.get("format") == "output"
+        )
+        assert expected in output
+    finally:
+        language.terminate()
+
+
 def test_side_channel_cancelled_initialization_never_calls_provider(monkeypatch):
     """A route load that completes after the deadline starts no provider call."""
     import litellm
     from interpreter.core.llm.utils import side_channel
 
     calls = []
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
 
     def slow_params(*args, **kwargs):
-        time.sleep(0.2)
+        started.set()
+        assert release.wait(2)
+        finished.set()
         return {"model": "local/test", "messages": []}
 
     def fake_completion(**kwargs):
@@ -2479,7 +2583,9 @@ def test_side_channel_cancelled_initialization_never_calls_provider(monkeypatch)
     monkeypatch.setattr(litellm, "completion", fake_completion)
     with pytest.raises(TimeoutError):
         side_channel.complete_side_channel(_interpreter(), [], timeout=0.05)
-    time.sleep(0.25)
+    assert started.wait(2), "route initialization never started"
+    release.set()
+    assert finished.wait(2), "route initialization never completed"
     assert calls == []
 
 
@@ -2604,12 +2710,17 @@ def test_successor_check_in_does_not_include_earlier_unread_backlog(
         old_chunks = list(old)
     finally:
         language.terminate()
-    prompt = "\n".join(
-        str(message.get("content", ""))
-        for messages in captured
-        for message in messages
-    )
-    assert "OLD_BACKLOG" not in prompt
+    assert captured, "successor check-in was never requested"
+    marker = "New output since the previous check-in:\n"
+    new_outputs = []
+    for messages in captured:
+        prompt = "\n".join(
+            str(message.get("content", "")) for message in messages
+        )
+        assert marker in prompt
+        new_outputs.append(prompt.split(marker, 1)[1])
+    assert any("NEW_BLOCK" in section for section in new_outputs)
+    assert not any("OLD_BACKLOG" in section for section in new_outputs)
     assert not any(
         "NEW_BLOCK" in str(chunk.get("content", "")) for chunk in old_chunks
     )
@@ -2723,6 +2834,14 @@ def test_bash_interrupt_waits_for_wrapper_handler_ready(monkeypatch):
     language._control_handler_ready_token = token
     language._control_handler_ready.clear()
     done = threading.Event()
+    waiting = threading.Event()
+    original_wait = done.wait
+
+    def wait(*args, **kwargs):
+        waiting.set()
+        return original_wait(*args, **kwargs)
+
+    done.wait = wait
     kills = []
 
     def fake_kill(pid, sig):
@@ -2738,7 +2857,7 @@ def test_bash_interrupt_waits_for_wrapper_handler_ready(monkeypatch):
     )
     stopper.start()
     try:
-        time.sleep(0.05)
+        assert waiting.wait(2), "stopper never reached the readiness wait"
         assert kills == []
         assert language._handle_control_record(b"ready") is False
         stopper.join(2)
@@ -2763,6 +2882,7 @@ def test_bash_interrupt_rechecks_completion_under_state_lock(monkeypatch):
     language._active_run_token = token
     done = threading.Event()
     lock_held = threading.Event()
+    attempted = threading.Event()
     release = threading.Event()
     kills = []
     monkeypatch.setattr(bash_module.os, "kill", lambda *args: kills.append(args))
@@ -2776,6 +2896,19 @@ def test_bash_interrupt_rechecks_completion_under_state_lock(monkeypatch):
     holder = threading.Thread(target=hold_lock)
     holder.start()
     assert lock_held.wait(2)
+
+    real_lock = language._state_lock
+
+    class TrackingLock:
+        def __enter__(self):
+            attempted.set()
+            real_lock.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return real_lock.__exit__(*args)
+
+    language._state_lock = TrackingLock()
     results = []
     stopper = threading.Thread(
         target=lambda: results.append(
@@ -2783,10 +2916,13 @@ def test_bash_interrupt_rechecks_completion_under_state_lock(monkeypatch):
         )
     )
     stopper.start()
-    time.sleep(0.05)
-    release.set()
-    holder.join(2)
-    stopper.join(2)
+    try:
+        assert attempted.wait(2), "stopper never attempted the state lock"
+        release.set()
+        holder.join(2)
+        stopper.join(2)
+    finally:
+        language._state_lock = real_lock
 
     assert results == [True]
     assert kills == []
