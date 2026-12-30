@@ -2052,6 +2052,27 @@ def test_successor_close_does_not_restore_predecessor_token_from_old_runtime():
     assert _join_captured_thread(closer, closer_outcome) is None
 
 
+def test_inflight_submission_cancellation_keeps_detached_runtime_only():
+    """A blocked writer can cancel its detached runtime but not a successor."""
+    terminal = Terminal(computer=_bare_computer())
+    runtime = object()
+    admission = _RunAdmission(terminal, "custom", runtime, object())
+    calls = []
+    terminal._active_languages["custom"] = runtime
+    terminal._detached_languages.append(("custom", runtime))
+    terminal._active_languages.pop("custom")
+
+    assert admission.run_if_inflight_submission(lambda: calls.append("run"))
+    assert calls == ["run"]
+
+    terminal._active_languages["custom"] = object()
+    assert not admission.run_if_inflight_submission(lambda: calls.append("wrong"))
+    terminal._active_languages.pop("custom")
+    terminal._detached_languages.clear()
+    assert not admission.run_if_inflight_submission(lambda: calls.append("wrong"))
+    assert calls == ["run"]
+
+
 def test_detached_runtime_is_terminated_after_successor_replaces_mapping():
     """A superseded stream runtime stays reachable for later terminal teardown."""
     terminal = Terminal(computer=_bare_computer())

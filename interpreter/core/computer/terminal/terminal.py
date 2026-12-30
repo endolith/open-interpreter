@@ -204,13 +204,19 @@ class _RunAdmission:
         reset has already taken over.
         """
         with self._terminal._run_lock:
-            if (
-                self._terminal._active_languages.get(self._language)
-                is not self._runtime
-            ):
+            active = self._terminal._active_languages.get(self._language)
+            if active is self._runtime:
+                callback()
+                return True
+            if active is not None:
                 return False
-            callback()
-            return True
+            if any(
+                item[1] is self._runtime
+                for item in self._terminal._detached_languages
+            ):
+                callback()
+                return True
+            return False
 
     def _activate_locked(self):
         terminal = self._terminal
