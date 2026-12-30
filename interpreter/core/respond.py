@@ -340,14 +340,19 @@ def respond(
         run = interpreter.computer.run
         try:
             parameters = inspect.signature(run).parameters
-            accepts_lifecycle = "conversation_lifecycle" in parameters or any(
+            accepts_var_kwargs = any(
                 parameter.kind is inspect.Parameter.VAR_KEYWORD
                 for parameter in parameters.values()
             )
+            accepts_lifecycle = "conversation_lifecycle" in parameters or accepts_var_kwargs
+            accepts_submit = "_on_submit" in parameters or accepts_var_kwargs
         except (TypeError, ValueError):
             accepts_lifecycle = True
+            accepts_submit = False
         if conversation_lifecycle is not None and accepts_lifecycle:
             kwargs["conversation_lifecycle"] = conversation_lifecycle
+        if "_on_submit" in kwargs and not accepts_submit:
+            kwargs.pop("_on_submit")
         return run(language, code, **kwargs)
 
     def launch_is_current(transcript, pending=None):
@@ -994,6 +999,13 @@ def respond(
 
                 ## ↓ CODE IS RUN HERE
 
+                submitted = False
+                stream_yielded_output = False
+
+                def mark_submitted():
+                    nonlocal submitted
+                    submitted = True
+
                 with terminal_lock or contextlib.nullcontext():
                     if not launch_is_current(active_messages, code_message):
                         return
@@ -1001,11 +1013,15 @@ def respond(
                     # streaming run; do not hold the conversation lock across
                     # the call, which could block reset during execution.
                     computer_stream = run_computer(
-                        language, code, stream=True
+                        language,
+                        code,
+                        stream=True,
+                        _on_submit=mark_submitted,
                     )
                 for line in computer_stream:
                     if not launch_is_current(active_messages):
                         return
+                    stream_yielded_output = True
                     yield {"role": "computer", **line}
                     if not launch_is_current(active_messages):
                         return
@@ -1014,6 +1030,16 @@ def respond(
 
                 if not launch_is_current(active_messages):
                     return
+                if not submitted and not stream_yielded_output:
+                    yield {
+                        "role": "computer",
+                        "type": "console",
+                        "format": "output",
+                        "content": (
+                            "Code was not run: the submission was superseded "
+                            "before execution."
+                        ),
+                    }
 
                 # sync up your computer with the interpreter's computer
                 try:

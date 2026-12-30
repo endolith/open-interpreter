@@ -65,6 +65,16 @@ def _code_interpreter(*, language="python", code="1+1"):
     )
 
 
+def _chunks_through_active_line(interpreter):
+    """Collect response chunks up to and including the final active-line marker."""
+    chunks = []
+    for chunk in respond(interpreter):
+        chunks.append(chunk)
+        if chunk.get("format") == "active_line":
+            break
+    return chunks
+
+
 def test_unsupported_language_yields_console_output():
     """Unknown language names produce a console error instead of executing code."""
     interpreter = _code_interpreter(language="brainfuck", code="++")
@@ -896,6 +906,89 @@ def test_respond_stops_after_computer_iterator_ends_when_ownership_lost():
     assert next(generator)["type"] == "confirmation"
     assert list(generator) == []
     assert calls == [("sync", True), ("user", True)]
+
+
+def test_respond_reports_superseded_unsubmitted_code_as_not_run():
+    """A run that never reaches submission reports that its code was not run."""
+    interpreter = _code_interpreter(code="1+1")
+    seen_callbacks = []
+
+    def run(lang, code_to_run, **run_kwargs):
+        seen_callbacks.append(run_kwargs.get("_on_submit"))
+        return iter(())
+
+    interpreter.computer.run = run
+    chunks = _chunks_through_active_line(interpreter)
+    not_run = [
+        chunk
+        for chunk in chunks
+        if chunk.get("format") == "output"
+        and "not run" in chunk.get("content", "").lower()
+    ]
+    assert len(seen_callbacks) == 1 and callable(seen_callbacks[0])
+    assert len(not_run) == 1
+    active_line_index = next(
+        index
+        for index, chunk in enumerate(chunks)
+        if chunk.get("format") == "active_line"
+    )
+    assert chunks.index(not_run[0]) < active_line_index
+
+
+def test_respond_keeps_custom_run_without_submit_parameter_compatible():
+    """A custom computer run without _on_submit is called without that kwarg."""
+    interpreter = _code_interpreter(code="1+1")
+    calls = []
+
+    def run(lang, code_to_run, stream=False):
+        calls.append((lang, code_to_run, stream))
+        return iter(
+            [{"type": "console", "format": "output", "content": "done"}]
+        )
+
+    interpreter.computer.run = run
+    chunks = _chunks_through_active_line(interpreter)
+    assert calls and calls[0][0] == "python"
+    assert any(chunk.get("content") == "done" for chunk in chunks)
+
+
+def test_respond_keeps_silent_submitted_run_empty():
+    """A submitted run that produces no output is not relabelled as not run."""
+    interpreter = _code_interpreter(code="1+1")
+
+    def run(lang, code_to_run, stream=False, _on_submit=None):
+        assert stream is True and _on_submit is not None
+        _on_submit()
+        return iter(())
+
+    interpreter.computer.run = run
+    chunks = _chunks_through_active_line(interpreter)
+    assert not any(
+        chunk.get("format") == "output"
+        and "not run" in chunk.get("content", "").lower()
+        for chunk in chunks
+    )
+    assert any(chunk.get("format") == "active_line" for chunk in chunks)
+
+
+def test_respond_does_not_duplicate_unsubmitted_diagnostic():
+    """A diagnostic yielded without submission suppresses the not-run message."""
+    interpreter = _code_interpreter(code="1+1")
+
+    def run(lang, code_to_run, stream=False, _on_submit=None):
+        assert stream is True and _on_submit is not None
+        yield {
+            "type": "console",
+            "format": "output",
+            "content": "Could not submit code: runtime detached.",
+        }
+
+    interpreter.computer.run = run
+    chunks = _chunks_through_active_line(interpreter)
+    outputs = [c for c in chunks if c.get("format") == "output"]
+    assert [c["content"] for c in outputs] == [
+        "Could not submit code: runtime detached."
+    ]
 
 
 def test_pre_execution_sync_rechecks_ownership_after_computer_dict_export():
