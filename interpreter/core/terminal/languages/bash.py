@@ -138,16 +138,17 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
             stop_event.set()
 
     def terminate(self):
-        stop_event = getattr(self, "_monitor_stop", None)
-        if stop_event is not None:
-            stop_event.set()
-        current = threading.current_thread()
-        for thread in list(getattr(self, "stream_threads", [])):
-            if thread is not current:
-                # The monitor polls stop_event every 0.1s. Wait until it has
-                # exited before closing descriptors so a late read or close
-                # cannot touch a replacement process that reused the fd.
-                thread.join()
+        if self._control_channel_active:
+            stop_event = getattr(self, "_monitor_stop", None)
+            if stop_event is not None:
+                stop_event.set()
+            current = threading.current_thread()
+            for thread in list(getattr(self, "stream_threads", [])):
+                if thread is not current:
+                    # The monitor polls stop_event every 0.1s. Wait until it has
+                    # exited before closing descriptors so a late read or close
+                    # cannot touch a replacement process that reused the fd.
+                    thread.join()
         super().terminate()
         read_fd = getattr(self, "_control_read_fd", None)
         if read_fd is not None:
