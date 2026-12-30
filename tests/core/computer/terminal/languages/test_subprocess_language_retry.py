@@ -3205,3 +3205,53 @@ def test_stream_processed_code_exit_drains_remaining_output_and_skips_warnings(m
     ]
     process.terminate.assert_called_once_with()
     assert lang.process is None
+
+
+@pytest.mark.parametrize(
+    "queued_before_interrupt",
+    [True, False],
+    ids=["queued", "before-queue"],
+)
+def test_echo_filter_installation_interrupt_rolls_back_only_queued_record(
+    monkeypatch, queued_before_interrupt
+):
+    """An interrupted echo-filter install removes its own record, not a predecessor's."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    _module, _proxy = _use_os_proxy(monkeypatch, name="posix")
+    lang = _language()
+    lang.done.set()
+    stdin = _Stdin()
+    lang.process = SimpleNamespace(stdin=stdin)
+    lang._queue_echoed_input_lines(2)
+    branch = {"token": None, "aborted": []}
+
+    def install():
+        token = object()
+        branch["token"] = token
+        if queued_before_interrupt:
+            lang._queue_echoed_input_lines(3, token=token)
+        raise KeyboardInterrupt
+
+    def abort():
+        branch["aborted"].append(
+            lang._remove_echoed_input_record(branch["token"])
+        )
+
+    class Admission:
+        def _is_current_locked(self):
+            return True
+
+    with pytest.raises(KeyboardInterrupt):
+        lang._write_submission(
+            "echo hi",
+            Admission(),
+            clear_done=True,
+            on_write_started=install,
+            on_write_aborted=abort,
+        )
+
+    assert branch["aborted"] == [queued_before_interrupt]
+    assert list(lang._echoed_input_counts) == [2]
+    assert lang.done.is_set()
+    assert stdin.writes == []

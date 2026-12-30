@@ -16,6 +16,15 @@ from ..base_language import BaseLanguage
 _WRITER_CLEANUP_TIMEOUT = 0.5
 
 
+class _EchoedInputCount(int):
+    """Echoed-input count tagged with the submission that queued it."""
+
+    def __new__(cls, value, token):
+        instance = super().__new__(cls, value)
+        instance.token = token
+        return instance
+
+
 class SubprocessLanguage(BaseLanguage):
     def __init__(self):
         self.start_cmd = []
@@ -129,11 +138,14 @@ class SubprocessLanguage(BaseLanguage):
             lock = self._echoed_input_lock = threading.RLock()
         return counts, lock
 
-    def _queue_echoed_input_lines(self, count):
+    def _queue_echoed_input_lines(self, count, token=None):
         if count:
             counts, lock = self._echoed_input_state()
             with lock:
-                counts.append(count)
+                if token is None:
+                    counts.append(count)
+                else:
+                    counts.append(_EchoedInputCount(count, token))
 
     def _remove_last_queued_echoed_input_lines(self, count):
         if not count:
@@ -142,6 +154,18 @@ class SubprocessLanguage(BaseLanguage):
         with lock:
             if counts and counts[-1] == count:
                 counts.pop()
+
+    def _remove_echoed_input_record(self, token):
+        """Remove exactly the record queued by a specific installation attempt."""
+        if token is None:
+            return False
+        counts, lock = self._echoed_input_state()
+        with lock:
+            for index in range(len(counts) - 1, -1, -1):
+                if getattr(counts[index], "token", None) is token:
+                    del counts[index]
+                    return True
+        return False
 
     def _clear_echoed_input_lines(self):
         counts, lock = self._echoed_input_state()
@@ -170,7 +194,12 @@ class SubprocessLanguage(BaseLanguage):
                 if count <= 0:
                     counts.popleft()
                 else:
-                    counts[0] = count
+                    token = getattr(counts[0], "token", None)
+                    counts[0] = (
+                        _EchoedInputCount(count, token)
+                        if token is not None
+                        else count
+                    )
                 return True
         return False
 
@@ -372,6 +401,13 @@ class SubprocessLanguage(BaseLanguage):
                     on_write_started()
                     filter_installed = True
             except BaseException:
+                if on_write_started is not None:
+                    if on_write_aborted is not None:
+                        try:
+                            on_write_aborted()
+                        except BaseException:
+                            pass
+                    filter_installed = False
                 if clear_done and previous_done:
                     self.done.set()
                 previous_done = None
@@ -597,7 +633,12 @@ class SubprocessLanguage(BaseLanguage):
                     installed_filter = False
                     try:
                         if on_write_started is not None:
-                            on_write_started()
+                            try:
+                                on_write_started()
+                            except BaseException:
+                                if on_write_aborted is not None:
+                                    on_write_aborted()
+                                raise
                             installed_filter = True
                         stdin.write(data)
                     except BaseException:
@@ -666,7 +707,15 @@ class SubprocessLanguage(BaseLanguage):
                             and offset == 0
                             and on_write_started is not None
                         ):
-                            on_write_started()
+                            try:
+                                on_write_started()
+                            except BaseException:
+                                if on_write_aborted is not None:
+                                    on_write_aborted()
+                                filter_installed = False
+                                if offset == 0 and clear_done and previous_done:
+                                    self.done.set()
+                                raise
                             installed_now = True
                             filter_installed = True
                         try:
@@ -802,11 +851,13 @@ class SubprocessLanguage(BaseLanguage):
             if self.verbose:
                 print(f"(after processing) Running processed code:\n{code}\n---")
 
+            echo_token = object()
+
             def install_echo_filter():
-                self._queue_echoed_input_lines(echoed_line_count)
+                self._queue_echoed_input_lines(echoed_line_count, token=echo_token)
 
             def revert_echo_filter():
-                self._remove_last_queued_echoed_input_lines(echoed_line_count)
+                self._remove_echoed_input_record(echo_token)
 
             try:
                 if admission is None:
