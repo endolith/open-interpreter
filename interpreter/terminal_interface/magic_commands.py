@@ -46,6 +46,76 @@ def _export_acl_names(path):
     return [name for name in names if "acl" in name.lower()]
 
 
+def _require_safe_publication_directory(directory):
+    """Refuse publication in a POSIX directory other users can modify.
+
+    A non-sticky group/world-writable directory lets another local user swap
+    our staged file for a symlink between serialization and publication. That
+    turns path-based permission calls into arbitrary chmod/chown and lets
+    recovery publish the symlink instead of the transcript.
+    """
+    if os.name == "nt":
+        return
+    info = os.stat(directory)
+    if not stat.S_ISDIR(info.st_mode):
+        raise OSError(
+            errno.ENOTDIR,
+            "Publication directory is not a directory",
+            directory,
+        )
+    if (
+        info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+        and not info.st_mode & stat.S_ISVTX
+    ):
+        raise OSError(
+            errno.EPERM,
+            "Refusing to publish in a directory writable by other users; "
+            "choose a private directory or enable sticky-bit protection",
+            directory,
+        )
+
+
+def _verify_staged_file(temp_path, staged_identity, temp_fd=None):
+    """Require the staged pathname and open descriptor to match the saved inode."""
+    expected = tuple(staged_identity)
+    try:
+        path_stat = os.lstat(temp_path)
+    except OSError as exc:
+        raise OSError(
+            exc.errno or errno.ENOENT,
+            "Staged file disappeared before publication",
+            temp_path,
+        ) from exc
+    if (
+        not stat.S_ISREG(path_stat.st_mode)
+        or (path_stat.st_dev, path_stat.st_ino) != expected
+    ):
+        raise OSError(
+            errno.ELOOP,
+            "Staged file was replaced before publication",
+            temp_path,
+        )
+    if temp_fd is not None:
+        fd_stat = os.fstat(temp_fd)
+        if (
+            not stat.S_ISREG(fd_stat.st_mode)
+            or (fd_stat.st_dev, fd_stat.st_ino) != expected
+        ):
+            raise OSError(
+                errno.ESTALE,
+                "Staged file descriptor changed before publication",
+                temp_path,
+            )
+
+
+def _apply_staged_mode(temp_path, mode, temp_fd=None):
+    """Apply mode bits to the open staged inode rather than a replaceable path."""
+    if temp_fd is not None and os.name != "nt" and hasattr(os, "fchmod"):
+        os.fchmod(temp_fd, mode)
+    else:
+        os.chmod(temp_path, mode)
+
+
 def _remove_export_acl(path):
     """Remove inherited ACL attributes from a newly staged export inode."""
     removexattr = getattr(os, "removexattr", None)
@@ -63,14 +133,18 @@ def _remove_export_acl(path):
             raise
 
 
-def _preserve_staged_ownership(existing_stat, temp_path, existing_path=None):
+def _preserve_staged_ownership(
+    existing_stat, temp_path, existing_path=None, temp_fd=None
+):
     """Keep an existing destination owner on its replacement inode.
 
     A replacement of another owner's file creates an inode owned by the
     writer. Masking mode bits narrows access but still transfers ownership,
     so try to keep both POSIX ids and refuse publication when that fails.
+    When the staged descriptor is retained, change ownership through it so a
+    replaced pathname cannot redirect chown to an unrelated file.
     """
-    temp_stat = os.stat(temp_path)
+    temp_stat = os.fstat(temp_fd) if temp_fd is not None else os.stat(temp_path)
     if os.name == "nt":
         if existing_path is None:
             raise OSError(
@@ -79,7 +153,7 @@ def _preserve_staged_ownership(existing_stat, temp_path, existing_path=None):
                 temp_path,
             )
         _preserve_windows_staged_owner(existing_path, temp_path)
-        return os.stat(temp_path)
+        return os.fstat(temp_fd) if temp_fd is not None else os.stat(temp_path)
     existing_uid = getattr(existing_stat, "st_uid", None)
     existing_gid = getattr(existing_stat, "st_gid", None)
     if existing_uid is None or existing_gid is None:
@@ -89,8 +163,9 @@ def _preserve_staged_ownership(existing_stat, temp_path, existing_path=None):
         and getattr(temp_stat, "st_gid", None) == existing_gid
     ):
         return temp_stat
+    fchown = getattr(os, "fchown", None) if temp_fd is not None else None
     chown = getattr(os, "chown", None)
-    if chown is None:
+    if fchown is None and chown is None:
         raise OSError(
             errno.EPERM,
             "Export target belongs to different file ownership; cannot "
@@ -98,7 +173,10 @@ def _preserve_staged_ownership(existing_stat, temp_path, existing_path=None):
             temp_path,
         )
     try:
-        chown(temp_path, existing_uid, existing_gid)
+        if fchown is not None:
+            fchown(temp_fd, existing_uid, existing_gid)
+        else:
+            chown(temp_path, existing_uid, existing_gid)
     except OSError as exc:
         raise OSError(
             exc.errno or errno.EPERM,
@@ -106,7 +184,9 @@ def _preserve_staged_ownership(existing_stat, temp_path, existing_path=None):
             "preserve its ownership on the staged replacement",
             temp_path,
         ) from exc
-    preserved_stat = os.stat(temp_path)
+    preserved_stat = (
+        os.fstat(temp_fd) if temp_fd is not None else os.stat(temp_path)
+    )
     if (
         getattr(preserved_stat, "st_uid", None) != existing_uid
         or getattr(preserved_stat, "st_gid", None) != existing_gid
@@ -1208,10 +1288,18 @@ def handle_save_message(self, json_path):
         )
         return
     export_directory = os.path.realpath(export_directory)
+    try:
+        _require_safe_publication_directory(export_directory)
+    except OSError as exc:
+        self.display_message(
+            f"> Could not export messages to {export_path}: {exc}"
+        )
+        return
     export_path = os.path.join(export_directory, os.path.basename(export_path))
     reserve_export = getattr(self, "_reserve_export_path", reserve)
     reservation_path = None
     reservation_content = None
+    fd_owned = None
     temp_path = None
     creation_probe = None
     creation_mode = None
@@ -1247,84 +1335,82 @@ def handle_save_message(self, json_path):
                 dir=tempfile_directory(export_directory),
             )
             fd_owned = fd
-            try:
-                temp_stat = os.fstat(fd_owned)
-                existing_stat = None
-                if os.path.lexists(export_path):
-                    existing_stat = os.stat(export_path)
-                    if not stat.S_ISREG(existing_stat.st_mode):
-                        self.display_message(
-                            "> Export target is not a regular file; not overwriting it."
-                        )
-                        return
-                    try:
-                        _reject_windows_encrypted_replacement(export_path)
-                    except OSError as exc:
-                        self.display_message(
-                            f"> Export target cannot be safely replaced: {exc}"
-                        )
-                        return
-                    existing_identity = (existing_stat.st_dev, existing_stat.st_ino)
-                    read_only = (
-                        not (existing_stat.st_mode & stat.S_IWRITE)
-                        if os.name == "nt"
-                        else not os.access(export_path, os.W_OK)
-                    )
-                    if read_only:
-                        self.display_message(
-                            "> Export target is read-only; not overwriting it."
-                        )
-                        return
-                if existing_stat is not None:
-                    try:
-                        existing_security_snapshot = _export_security_snapshot(
-                            export_path
-                        )
-                        _reject_windows_encrypted_snapshot(
-                            existing_security_snapshot, export_path
-                        )
-                    except OSError as exc:
-                        self.display_message(
-                            f"> Export target cannot be safely replaced: {exc}"
-                        )
-                        return
-                # Keep the staged file private while writing transcript bytes.
-                # Reader grants are copied only after publication policy
-                # passes, so a refused replacement cannot expose them.
-                try:
-                    _remove_export_acl(temp_path)
-                    _clear_macos_staged_acl(temp_path)
-                    if existing_stat is not None:
-                        # Windows inherits the directory DACL when mkstemp
-                        # creates the file. Restrict it before json.dump writes
-                        # any transcript bytes, not only before publication.
-                        _copy_windows_export_dacl(export_path, temp_path)
-                    else:
-                        # A new destination has no target DACL to copy yet.
-                        # Keep staged bytes owner-only until the creation probe
-                        # policy is applied after serialization and validation.
-                        _restrict_windows_export_dacl(temp_path)
-                except OSError as exc:
+            temp_stat = os.fstat(fd_owned)
+            existing_stat = None
+            if os.path.lexists(export_path):
+                existing_stat = os.stat(export_path)
+                if not stat.S_ISREG(existing_stat.st_mode):
                     self.display_message(
-                        "> Export target permissions or ACL could not be "
-                        f"preserved; not overwriting it: {exc}"
+                        "> Export target is not a regular file; not overwriting it."
                     )
                     return
-                conversation_lock = getattr(self, "_conversation_lock", None)
-                with conversation_lock or contextlib.nullcontext():
-                    export_lifecycle = getattr(
-                        self, "_conversation_lifecycle", None
+                try:
+                    _reject_windows_encrypted_replacement(export_path)
+                except OSError as exc:
+                    self.display_message(
+                        f"> Export target cannot be safely replaced: {exc}"
                     )
-                    export_messages = copy.deepcopy(self.messages)
-                with os.fdopen(fd_owned, "w", encoding="utf-8") as f:
-                    fd_owned = None
-                    json.dump(export_messages, f, indent=2)
-                    temp_stat = os.fstat(f.fileno())
-                file_identity = (temp_stat.st_dev, temp_stat.st_ino)
-                staged_identity = file_identity
-            finally:
-                if fd_owned is not None:
-                    os.close(fd_owned)
+                    return
+                existing_identity = (existing_stat.st_dev, existing_stat.st_ino)
+                read_only = (
+                    not (existing_stat.st_mode & stat.S_IWRITE)
+                    if os.name == "nt"
+                    else not os.access(export_path, os.W_OK)
+                )
+                if read_only:
+                    self.display_message(
+                        "> Export target is read-only; not overwriting it."
+                    )
+                    return
+            if existing_stat is not None:
+                try:
+                    existing_security_snapshot = _export_security_snapshot(
+                        export_path
+                    )
+                    _reject_windows_encrypted_snapshot(
+                        existing_security_snapshot, export_path
+                    )
+                except OSError as exc:
+                    self.display_message(
+                        f"> Export target cannot be safely replaced: {exc}"
+                    )
+                    return
+            # Keep the staged file private while writing transcript bytes.
+            # Reader grants are copied only after publication policy
+            # passes, so a refused replacement cannot expose them.
+            try:
+                _remove_export_acl(temp_path)
+                _clear_macos_staged_acl(temp_path)
+                if existing_stat is not None:
+                    # Windows inherits the directory DACL when mkstemp
+                    # creates the file. Restrict it before json.dump writes
+                    # any transcript bytes, not only before publication.
+                    _copy_windows_export_dacl(export_path, temp_path)
+                else:
+                    # A new destination has no target DACL to copy yet.
+                    # Keep staged bytes owner-only until the creation probe
+                    # policy is applied after serialization and validation.
+                    _restrict_windows_export_dacl(temp_path)
+            except OSError as exc:
+                self.display_message(
+                    "> Export target permissions or ACL could not be "
+                    f"preserved; not overwriting it: {exc}"
+                )
+                return
+            conversation_lock = getattr(self, "_conversation_lock", None)
+            with conversation_lock or contextlib.nullcontext():
+                export_lifecycle = getattr(
+                    self, "_conversation_lifecycle", None
+                )
+                export_messages = copy.deepcopy(self.messages)
+            with os.fdopen(
+                fd_owned, "w", encoding="utf-8", closefd=False
+            ) as f:
+                json.dump(export_messages, f, indent=2)
+                f.flush()
+                temp_stat = os.fstat(f.fileno())
+            file_identity = (temp_stat.st_dev, temp_stat.st_ino)
+            staged_identity = file_identity
             adopt = getattr(self, "_adopt_exported_conversation_identity", None)
             conversation_lock = getattr(self, "_conversation_lock", None)
             with conversation_lock or contextlib.nullcontext():
@@ -1381,10 +1467,16 @@ def handle_save_message(self, json_path):
                         return
                 if existing_stat is not None:
                     try:
+                        _verify_staged_file(
+                            temp_path, staged_identity, fd_owned
+                        )
                         # Copy grants only after the destination policy has
                         # passed; the staged bytes stayed private beforehand.
                         temp_stat = _preserve_staged_ownership(
-                            existing_stat, temp_path, export_path
+                            existing_stat,
+                            temp_path,
+                            export_path,
+                            temp_fd=fd_owned,
                         )
                         existing_acl_names = _export_acl_names(export_path)
                         if existing_acl_names:
@@ -1393,9 +1485,10 @@ def handle_save_message(self, json_path):
                         # there is no ACL to remove again when the target has
                         # none either.
                         _copy_macos_export_acl(export_path, temp_path)
-                        os.chmod(
+                        _apply_staged_mode(
                             temp_path,
                             replacement_file_mode(existing_stat, temp_stat),
+                            temp_fd=fd_owned,
                         )
                         _copy_windows_export_dacl(export_path, temp_path)
                     except OSError as exc:
@@ -1406,20 +1499,26 @@ def handle_save_message(self, json_path):
                         return
                 else:
                     try:
+                        _verify_staged_file(
+                            temp_path, staged_identity, fd_owned
+                        )
                         creation_probe, creation_mode = (
                             _new_export_creation_probe(export_directory)
                         )
                         creation_acl_names = _export_acl_names(creation_probe)
+                        if creation_acl_names:
+                            _copy_export_acl(creation_probe, temp_path)
+                        _copy_macos_export_acl(creation_probe, temp_path)
+                        _apply_staged_mode(
+                            temp_path, creation_mode, temp_fd=fd_owned
+                        )
+                        _copy_windows_export_dacl(creation_probe, temp_path)
                     except OSError as exc:
                         self.display_message(
                             "> Export target permissions or ACL could not be "
                             f"set; not overwriting it: {exc}"
                         )
                         return
-                    # Keep the populated staging inode private. Applying the
-                    # directory's creation policy here would let a reader of
-                    # that policy open the staging file even if publication
-                    # fails and the requested path never appears.
 
                 version_at = getattr(self, "_conversation_file_version_at", None)
                 adopt_with_version = callable(adopt) and callable(version_at)
@@ -1446,68 +1545,15 @@ def handle_save_message(self, json_path):
                             expected_lifecycle=export_lifecycle,
                         )
 
-                creation_policy_pending = creation_probe is not None
-
-                def rollback_new_export():
-                    try:
-                        current_stat = os.stat(export_path)
-                    except OSError:
-                        return False
-                    if (
-                        current_stat.st_dev,
-                        current_stat.st_ino,
-                    ) != staged_identity:
-                        return False
-                    try:
-                        if os.name == "nt" and not (
-                            current_stat.st_mode & stat.S_IWRITE
-                        ):
-                            os.chmod(
-                                export_path,
-                                stat.S_IMODE(current_stat.st_mode)
-                                | stat.S_IWRITE,
-                            )
-                        os.unlink(export_path)
-                        return True
-                    except OSError as cleanup_exc:
-                        self.display_message(
-                            f"> Could not remove newly exported "
-                            f"file {export_path}: {cleanup_exc}"
-                        )
-                        return False
-
-                def complete_creation_policy():
-                    nonlocal creation_policy_pending
-                    published_stat = os.stat(export_path)
-                    if (
-                        published_stat.st_dev,
-                        published_stat.st_ino,
-                    ) == staged_identity:
-                        if creation_acl_names:
-                            _copy_export_acl(creation_probe, export_path)
-                        _copy_macos_export_acl(creation_probe, export_path)
-                        os.chmod(export_path, creation_mode)
-                        _copy_windows_export_dacl(creation_probe, export_path)
-                    creation_policy_pending = False
-
                 try:
+                    _require_safe_publication_directory(export_directory)
+                    _verify_staged_file(temp_path, staged_identity, fd_owned)
+                    if os.name == "nt":
+                        os.close(fd_owned)
+                        fd_owned = None
                     os.replace(temp_path, export_path)
                     temp_path = None
                     export_committed = True
-                    if creation_policy_pending:
-                        try:
-                            complete_creation_policy()
-                        except OSError as exc:
-                            if rollback_new_export():
-                                export_committed = False
-                            else:
-                                adopt_exported(file_identity)
-                                export_committed = False
-                            self.display_message(
-                                "> Export target permissions or ACL could "
-                                f"not be set; not overwriting it: {exc}"
-                            )
-                            return
                     adopt_exported(file_identity)
                 except BaseException:
                     # Ctrl-C can land after replace committed but before adoption.
@@ -1523,26 +1569,16 @@ def handle_save_message(self, json_path):
                                 destination_stat.st_dev,
                                 destination_stat.st_ino,
                             ) == staged_identity:
-                                if creation_policy_pending:
-                                    if rollback_new_export():
-                                        export_committed = False
-                                    else:
-                                        try:
-                                            complete_creation_policy()
-                                        except OSError as policy_exc:
-                                            self.display_message(
-                                                "> Could not complete or remove "
-                                                f"newly exported file {export_path}: "
-                                                f"{policy_exc}"
-                                            )
-                                        else:
-                                            export_committed = True
-                                            adopt_exported(staged_identity)
-                                else:
-                                    export_committed = True
-                                    adopt_exported(staged_identity)
+                                export_committed = True
+                                adopt_exported(staged_identity)
                     raise
         finally:
+            if fd_owned is not None:
+                try:
+                    os.close(fd_owned)
+                except OSError:
+                    pass
+                fd_owned = None
             if temp_path is not None and os.path.exists(temp_path):
                 cleanup_error = None
                 if os.name == "nt":

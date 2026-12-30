@@ -916,7 +916,11 @@ def test_save_message_preserves_existing_mode_and_refuses_chmod_failure(tmp_path
 
     previous = path.read_text(encoding="utf-8")
     interpreter.messages = [{"role": "user", "type": "message", "content": "second"}]
-    with mock.patch.object(magic_commands.os, "chmod", side_effect=OSError("no chmod")):
+    with mock.patch.object(
+        magic_commands,
+        "_apply_staged_mode",
+        side_effect=OSError("no chmod"),
+    ):
         magic_commands.handle_save_message(interpreter, str(path))
 
     assert path.read_text(encoding="utf-8") == previous
@@ -925,6 +929,21 @@ def test_save_message_preserves_existing_mode_and_refuses_chmod_failure(tmp_path
         "ACL" in call.args[0] and "not overwriting" in call.args[0]
         for call in interpreter.display_message.call_args_list
     )
+
+
+def test_apply_staged_mode_operates_on_retained_descriptor(tmp_path):
+    """POSIX mode changes target the open staged inode even after pathname removal."""
+    if os.name == "nt" or not hasattr(os, "fchmod"):
+        pytest.skip("POSIX descriptor mode changes apply on Unix hosts")
+    path = tmp_path / "staged"
+    path.write_text("data", encoding="utf-8")
+    fd = os.open(path, os.O_RDWR)
+    try:
+        path.unlink()
+        magic_commands._apply_staged_mode(str(path), 0o640, temp_fd=fd)
+        assert stat.S_IMODE(os.fstat(fd).st_mode) == 0o640
+    finally:
+        os.close(fd)
 
 
 def test_save_message_ignores_temp_unlink_failure_after_replace_error(tmp_path):
@@ -1309,8 +1328,8 @@ def test_save_message_rejects_untraversable_missing_parent(tmp_path):
     )
 
 
-def test_save_message_rolls_back_new_export_interrupted_after_replace(tmp_path):
-    """Ctrl-C immediately after publishing a new export removes the incomplete file."""
+def test_save_message_keeps_new_export_interrupted_after_replace(tmp_path):
+    """Ctrl-C after a complete staged publication keeps the requested file."""
     interpreter = OpenInterpreter(conversation_history=False, offline=True)
     interpreter.display_message = mock.Mock()
     interpreter.messages = [
@@ -1329,7 +1348,7 @@ def test_save_message_rolls_back_new_export_interrupted_after_replace(tmp_path):
         with pytest.raises(KeyboardInterrupt):
             magic_commands.handle_save_message(interpreter, str(path))
 
-    assert not path.exists()
+    assert json.loads(path.read_text(encoding="utf-8")) == interpreter.messages
     assert list(tmp_path.glob("*.reserve")) == []
     assert list(tmp_path.glob(".tmp-*")) == []
     assert list(tmp_path.glob(".oi-mode-*")) == []
@@ -1762,8 +1781,8 @@ def test_save_message_restricts_windows_stage_dacl_before_serializing(
         assert events == [
             "restrict_dacl",
             "dump",
-            "replace",
             "existing_dacl",
+            "replace",
         ]
     else:
         assert events == [
@@ -2956,10 +2975,20 @@ def test_save_message_refuses_replacing_another_owners_acl_free_file(tmp_path):
     path = tmp_path / "export.json"
     path.write_text("old", encoding="utf-8")
     real_stat = magic_commands.os.stat
+    real_fstat = magic_commands.os.fstat
 
-    def changed_temp_owner(target, *args, **kwargs):
-        info = real_stat(target, *args, **kwargs)
-        if os.path.basename(str(target)).startswith(".tmp-"):
+    def is_temp_fd(fd):
+        for root in ("/proc/self/fd", "/dev/fd"):
+            try:
+                name = os.path.basename(os.readlink(f"{root}/{fd}"))
+            except OSError:
+                continue
+            return name.startswith(".tmp-")
+        return False
+
+    def changed_temp_owner(fd):
+        info = real_fstat(fd)
+        if is_temp_fd(fd):
             return SimpleNamespace(
                 st_mode=info.st_mode,
                 st_uid=getattr(info, "st_uid", 0) + 1,
@@ -2970,7 +2999,10 @@ def test_save_message_refuses_replacing_another_owners_acl_free_file(tmp_path):
         return info
 
     with mock.patch.object(
-        magic_commands.os, "stat", side_effect=changed_temp_owner
+        magic_commands.os, "fstat", side_effect=changed_temp_owner
+    ), mock.patch.object(
+        magic_commands.os, "fchown", side_effect=PermissionError("denied"),
+        create=True,
     ), mock.patch.object(
         magic_commands.os, "chown", side_effect=PermissionError("denied")
     ):
@@ -3414,20 +3446,25 @@ def test_save_message_refuses_efs_encrypted_export_target(tmp_path, monkeypatch)
     )
 
 
-def test_save_message_transfers_new_export_creation_acl_after_publication(
+def test_save_message_transfers_new_export_creation_acl_before_publication(
     tmp_path,
 ):
-    """A new export stays private until published, then adopts probe ACL and mode."""
+    """A new export receives its probe ACL and mode on the private staged inode."""
     interpreter = OpenInterpreter(conversation_history=False, offline=True)
     interpreter.display_message = mock.Mock()
     interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
     path = tmp_path / "new-export.json"
     events = []
     real_dump = magic_commands.json.dump
+    real_replace = magic_commands.os.replace
 
     def record_dump(value, file, *args, **kwargs):
         events.append("dump")
         return real_dump(value, file, *args, **kwargs)
+
+    def record_replace(source, destination):
+        events.append("replace")
+        return real_replace(source, destination)
 
     def acl_names(source):
         if not os.path.basename(source).startswith(".oi-mode-"):
@@ -3436,23 +3473,28 @@ def test_save_message_transfers_new_export_creation_acl_after_publication(
         events.append("acl_names")
         return ["system.posix_acl_access"]
 
-    def copy_acl(source, temp):
+    def check_target(source, temp):
         assert os.path.exists(source)
-        assert temp == str(path)
+        assert os.path.basename(temp).startswith(".tmp-")
+        assert os.path.exists(temp)
+        assert os.path.abspath(temp) != os.path.abspath(str(path))
+
+    def copy_acl(source, temp):
+        check_target(source, temp)
         events.append(("copy_acl", source, temp))
 
     def copy_macos(source, temp):
-        assert os.path.exists(source)
-        assert temp == str(path)
+        check_target(source, temp)
         events.append(("copy_macos", source, temp))
 
     def copy_windows(source, temp):
-        assert os.path.exists(source)
-        assert temp == str(path)
+        check_target(source, temp)
         events.append(("copy_windows", source, temp))
 
     with mock.patch.object(
         magic_commands.json, "dump", side_effect=record_dump
+    ), mock.patch.object(
+        magic_commands.os, "replace", side_effect=record_replace
     ), mock.patch.object(
         magic_commands, "_export_acl_names", side_effect=acl_names
     ), mock.patch.object(
@@ -3472,9 +3514,11 @@ def test_save_message_transfers_new_export_creation_acl_after_publication(
         "copy_macos",
         "copy_windows",
     ]
+    assert events[-1] == "replace"
     for _kind, source, temp in transferred:
         assert os.path.basename(source).startswith(".oi-mode-")
-        assert temp == str(path)
+        assert os.path.basename(temp).startswith(".tmp-")
+        assert os.path.abspath(temp) != os.path.abspath(str(path))
     assert json.loads(path.read_text(encoding="utf-8")) == interpreter.messages
     assert list(tmp_path.glob(".oi-mode-*")) == []
     assert list(tmp_path.glob(".tmp-*")) == []
@@ -3510,8 +3554,8 @@ def test_save_message_cleans_new_export_probe_when_acl_copy_fails(tmp_path):
     )
 
 
-def test_save_message_never_applies_new_export_acl_before_publication(tmp_path):
-    """A failed new export leaves its populated staging file private and unpublished."""
+def test_save_message_applies_new_export_policy_before_failed_replace(tmp_path):
+    """A failed publication still applied creation policy only to the staged inode."""
     interpreter = OpenInterpreter(conversation_history=False, offline=True)
     interpreter.display_message = mock.Mock()
     interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
@@ -3544,7 +3588,10 @@ def test_save_message_never_applies_new_export_acl_before_publication(tmp_path):
         with pytest.raises(OSError, match="replace denied"):
             magic_commands.handle_save_message(interpreter, str(path))
 
-    assert copied == []
+    assert [name for name, _target in copied] == ["posix", "macos", "windows"]
+    for _name, target in copied:
+        assert os.path.basename(target).startswith(".tmp-")
+        assert os.path.abspath(target) != os.path.abspath(str(path))
     assert not path.exists()
     assert list(tmp_path.glob(".tmp-*")) == []
     assert list(tmp_path.glob(".oi-mode-*")) == []
@@ -4140,76 +4187,21 @@ def test_save_message_adopts_without_content_version_when_hook_missing(tmp_path)
     assert kwargs == {"expected_lifecycle": None}
 
 
-def test_save_message_adopts_after_rollback_cannot_identify_new_export(tmp_path):
-    """A published export with a replaced inode is adopted instead of rolled back."""
+def test_save_message_refuses_new_export_when_staged_policy_fails(tmp_path):
+    """A staged mode failure before publication leaves no target and no adoption."""
     interpreter = _export_stub()
     adopt = interpreter._adopt_exported_conversation_identity
     path = tmp_path / "export.json"
-    real_chmod = os.chmod
-    real_replace = os.replace
-
-    def chmod_replacing_target(target, mode):
-        if os.path.abspath(str(target)) == os.path.abspath(str(path)):
-            foreign = tmp_path / "foreign.json"
-            foreign.write_text("foreign", encoding="utf-8")
-            real_replace(str(foreign), str(path))
-            raise OSError("chmod failed")
-        return real_chmod(target, mode)
 
     with mock.patch.object(
-        magic_commands.os, "chmod", side_effect=chmod_replacing_target
+        magic_commands,
+        "_apply_staged_mode",
+        side_effect=OSError("mode failed"),
     ):
         magic_commands.handle_save_message(interpreter, str(path))
 
-    assert path.read_text(encoding="utf-8") == "foreign"
-    adopt.assert_called_once()
-    assert list(tmp_path.glob(".tmp-*")) == []
-    assert list(tmp_path.glob(".oi-mode-*")) == []
-    assert any(
-        "permissions or ACL could not be set" in call.args[0]
-        and "chmod failed" in call.args[0]
-        for call in interpreter.display_message.call_args_list
-    )
-
-
-def test_save_message_rolls_back_read_only_windows_export_after_policy_failure(
-    tmp_path, monkeypatch
-):
-    """Rolling back a failed new Windows export clears read-only mode before unlink."""
-    interpreter = _export_stub()
-    path = tmp_path / "export.json"
-    real_chmod = os.chmod
-
-    class WindowsChmodOS:
-        name = "nt"
-
-        def __init__(self, export_path):
-            self.export_path = os.path.abspath(export_path)
-            self.injected = False
-
-        def __getattr__(self, name):
-            return getattr(os, name)
-
-        def chmod(self, target, mode):
-            if (
-                os.path.abspath(str(target)) == self.export_path
-                and not self.injected
-            ):
-                self.injected = True
-                real_chmod(target, 0o444)
-                raise OSError("mode failed")
-            return real_chmod(target, mode)
-
-    fake_os = WindowsChmodOS(str(path))
-    monkeypatch.setattr(magic_commands, "os", fake_os)
-    monkeypatch.setattr(
-        magic_commands, "_restrict_windows_export_dacl", lambda _temp: None
-    )
-
-    magic_commands.handle_save_message(interpreter, str(path))
-
-    assert fake_os.injected
     assert not path.exists()
+    adopt.assert_not_called()
     assert list(tmp_path.glob(".tmp-*")) == []
     assert list(tmp_path.glob(".oi-mode-*")) == []
     assert any(
@@ -4219,97 +4211,107 @@ def test_save_message_rolls_back_read_only_windows_export_after_policy_failure(
     )
 
 
-def test_save_message_warns_when_published_stat_fails(
-    tmp_path, monkeypatch
-):
-    """A stat failure after publication reports the incomplete creation policy."""
+def test_save_message_preserves_existing_file_when_staged_policy_fails(tmp_path):
+    """A staged mode failure preserves the previous destination contents."""
     interpreter = _export_stub()
     adopt = interpreter._adopt_exported_conversation_identity
     path = tmp_path / "export.json"
-    real_stat = os.stat
-    real_replace = os.replace
-    state = {"replaced": False}
+    path.write_text("old", encoding="utf-8")
 
-    class StatFailOS:
-        name = os.name
-
-        def __getattr__(self, name):
-            return getattr(os, name)
-
-        def stat(self, target, *args, **kwargs):
-            if state["replaced"] and os.path.abspath(str(target)) == str(path):
-                raise OSError("stat failed")
-            return real_stat(target, *args, **kwargs)
-
-        def replace(self, source, destination):
-            result = real_replace(source, destination)
-            state["replaced"] = True
-            return result
-
-    copy_windows = mock.Mock()
-    monkeypatch.setattr(magic_commands, "os", StatFailOS())
-    monkeypatch.setattr(magic_commands, "_copy_windows_export_dacl", copy_windows)
-
-    magic_commands.handle_save_message(interpreter, str(path))
-
-    assert state["replaced"]
-    assert json.loads(path.read_text(encoding="utf-8")) == interpreter.messages
-    copy_windows.assert_not_called()
-    adopt.assert_called_once()
-    messages = [call.args[0] for call in interpreter.display_message.call_args_list]
-    assert any("permissions or ACL could not be set" in msg for msg in messages)
-    assert not any("messages json export to" in msg for msg in messages)
-
-
-def test_save_message_skips_creation_policy_when_published_inode_differs(
-    tmp_path, monkeypatch
-):
-    """A destination replaced by another inode after publication skips policy copy."""
-    interpreter = _export_stub()
-    adopt = interpreter._adopt_exported_conversation_identity
-    path = tmp_path / "export.json"
-    real_replace = os.replace
-
-    def replace_then_swap(source, destination):
-        result = real_replace(source, destination)
-        foreign = tmp_path / "foreign.json"
-        foreign.write_text("foreign", encoding="utf-8")
-        real_replace(str(foreign), destination)
-        return result
-
-    copy_windows = mock.Mock()
-    monkeypatch.setattr(magic_commands, "_copy_windows_export_dacl", copy_windows)
     with mock.patch.object(
-        magic_commands.os, "replace", side_effect=replace_then_swap
+        magic_commands,
+        "_apply_staged_mode",
+        side_effect=OSError("mode failed"),
     ):
         magic_commands.handle_save_message(interpreter, str(path))
 
-    assert path.read_text(encoding="utf-8") == "foreign"
-    copy_windows.assert_not_called()
-    adopt.assert_called_once()
+    assert path.read_text(encoding="utf-8") == "old"
+    adopt.assert_not_called()
+    assert list(tmp_path.glob(".tmp-*")) == []
+    assert list(tmp_path.glob(".oi-mode-*")) == []
+    assert any(
+        "permissions or ACL could not be preserved" in call.args[0]
+        and "mode failed" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
 
 
-def test_save_message_completes_policy_when_rollback_cannot_remove_new_export(
+def test_save_message_refuses_unprotected_writable_directory(tmp_path):
+    """Publication refuses a non-sticky group/world-writable POSIX directory."""
+    if os.name == "nt":
+        pytest.skip("POSIX directory mode policy applies on Unix hosts")
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(0o777)
+    path = shared / "export.json"
+    try:
+        magic_commands.handle_save_message(interpreter, str(path))
+    finally:
+        shared.chmod(0o700)
+
+    assert not path.exists()
+    assert list(shared.glob(".tmp-*")) == []
+    assert list(shared.glob(".oi-mode-*")) == []
+    assert list(shared.glob("*.reserve")) == []
+    assert any(
+        "writable by other users" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
+
+
+def test_save_message_refuses_replaced_staging_inode_before_publish(
+    tmp_path,
+):
+    """A staged pathname swapped before publication is never published."""
+    interpreter = _export_stub()
+    adopt = interpreter._adopt_exported_conversation_identity
+    path = tmp_path / "export.json"
+    path.write_text("old", encoding="utf-8")
+    original = magic_commands._preserve_staged_ownership
+
+    def swap_staged(existing_stat, temp_path, existing_path=None, temp_fd=None):
+        result = original(
+            existing_stat,
+            temp_path,
+            existing_path,
+            temp_fd=temp_fd,
+        )
+        foreign = tmp_path / "foreign.json"
+        foreign.write_text("foreign", encoding="utf-8")
+        os.replace(str(foreign), temp_path)
+        return result
+
+    with mock.patch.object(
+        magic_commands,
+        "_preserve_staged_ownership",
+        side_effect=swap_staged,
+    ):
+        with pytest.raises(OSError, match="Staged file was replaced"):
+            magic_commands.handle_save_message(interpreter, str(path))
+
+    assert path.read_text(encoding="utf-8") == "old"
+    adopt.assert_not_called()
+    assert list(tmp_path.glob(".tmp-*")) == []
+    assert list(tmp_path.glob(".oi-mode-*")) == []
+
+
+def test_save_message_adopts_new_export_interrupted_after_replace(
     tmp_path, monkeypatch
 ):
-    """An interrupt after replace still applies policy if rollback unlink fails."""
+    """An interrupt after replace still adopts the completed new export."""
     interpreter = _export_stub()
     adopt = interpreter._adopt_exported_conversation_identity
     path = tmp_path / "export.json"
     real_replace = os.replace
-    real_unlink = os.unlink
 
     def replace_then_interrupt(source, destination):
         real_replace(source, destination)
         raise KeyboardInterrupt
 
-    def fail_target_unlink(target):
-        if os.path.abspath(str(target)) == os.path.abspath(str(path)):
-            raise OSError("unlink denied")
-        return real_unlink(target)
-
     monkeypatch.setattr(magic_commands.os, "replace", replace_then_interrupt)
-    monkeypatch.setattr(magic_commands.os, "unlink", fail_target_unlink)
 
     with pytest.raises(KeyboardInterrupt):
         magic_commands.handle_save_message(interpreter, str(path))
@@ -4319,50 +4321,32 @@ def test_save_message_completes_policy_when_rollback_cannot_remove_new_export(
     assert list(tmp_path.glob(".tmp-*")) == []
     assert list(tmp_path.glob(".oi-mode-*")) == []
     messages = [call.args[0] for call in interpreter.display_message.call_args_list]
-    assert any("Could not remove newly exported file" in msg for msg in messages)
-    assert not any("Could not complete or remove" in msg for msg in messages)
+    assert not any("Could not remove newly exported file" in msg for msg in messages)
 
 
-def test_save_message_reports_policy_failure_when_rollback_cannot_remove_new_export(
+def test_save_message_cleans_new_export_when_staged_policy_interrupted(
     tmp_path, monkeypatch
 ):
-    """A policy failure during interrupt recovery is reported after rollback fails."""
+    """Ctrl-C during staged policy setup removes the temp file and probe."""
     interpreter = _export_stub()
     adopt = interpreter._adopt_exported_conversation_identity
     path = tmp_path / "export.json"
-    real_replace = os.replace
-    real_unlink = os.unlink
-    real_chmod = os.chmod
 
-    def replace_then_interrupt(source, destination):
-        real_replace(source, destination)
+    def interrupt_policy(_temp_path, _mode, temp_fd=None):
         raise KeyboardInterrupt
 
-    def fail_target_unlink(target):
-        if os.path.abspath(str(target)) == os.path.abspath(str(path)):
-            raise OSError("unlink denied")
-        return real_unlink(target)
-
-    def fail_policy_chmod(target, mode):
-        if os.path.abspath(str(target)) == os.path.abspath(str(path)):
-            raise OSError("policy failed")
-        return real_chmod(target, mode)
-
-    monkeypatch.setattr(magic_commands.os, "replace", replace_then_interrupt)
-    monkeypatch.setattr(magic_commands.os, "unlink", fail_target_unlink)
-    monkeypatch.setattr(magic_commands.os, "chmod", fail_policy_chmod)
+    monkeypatch.setattr(
+        magic_commands, "_apply_staged_mode", interrupt_policy
+    )
 
     with pytest.raises(KeyboardInterrupt):
         magic_commands.handle_save_message(interpreter, str(path))
 
-    assert path.exists()
+    assert not path.exists()
     adopt.assert_not_called()
-    messages = [call.args[0] for call in interpreter.display_message.call_args_list]
-    assert any(
-        "Could not complete or remove newly exported file" in msg
-        and "policy failed" in msg
-        for msg in messages
-    )
+    assert list(tmp_path.glob(".tmp-*")) == []
+    assert list(tmp_path.glob(".oi-mode-*")) == []
+    assert list(tmp_path.glob("*.reserve")) == []
 
 
 def test_save_message_reports_windows_temp_stat_failure_during_cleanup(
@@ -4395,6 +4379,9 @@ def test_save_message_reports_windows_temp_stat_failure_during_cleanup(
     monkeypatch.setattr(magic_commands, "os", fake_os)
     monkeypatch.setattr(
         magic_commands, "_restrict_windows_export_dacl", lambda _temp: None
+    )
+    monkeypatch.setattr(
+        magic_commands, "_copy_windows_export_dacl", lambda *_args: None
     )
 
     with pytest.raises(OSError, match="replace failed"):
