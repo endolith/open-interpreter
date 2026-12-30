@@ -62,6 +62,8 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
         self._control_write_fd = None
         self._control_fd = None
         self._control_printf = "builtin printf"
+        self._control_handler_ready = threading.Event()
+        self._control_handler_ready_token = None
         self._monitor_stop = None
         self._last_preprocessed_body = None
         self._pending_lock = threading.Lock()
@@ -70,6 +72,8 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
     def _prepare_popen(self, env, popen_kwargs):
         self._control_channel_active = False
         self._control_fd = None
+        self._control_handler_ready.clear()
+        self._control_handler_ready_token = None
         self.binary_stdio = False
         if os.name != "posix":
             return
@@ -120,6 +124,8 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
                     pass
         self._control_fd = None
         self._control_channel_active = False
+        self._control_handler_ready.clear()
+        self._control_handler_ready_token = None
 
     @staticmethod
     def _ansi_c_quote(value):
@@ -231,6 +237,7 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
             'case $- in *T*) __oi_prev_functrace=1;; *) __oi_prev_functrace=0;; esac\n'
             f'trap "$__oi_abort_handler" {sig}\n'
             f'__oi_installed_sig_trap="$(trap -p {sig})"\n'
+            f"{self._control_printf} 'ready\\000' >&{self._control_fd}\n"
             "__oi_payload=$'"
             # The completion flag keeps signals ignored through wrapper setup
             # after the previous block; the sourced payload clears it before
@@ -286,19 +293,31 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
                 return True
             if proc.poll() is not None:
                 return True
+            if self._control_channel_active and not (
+                self._control_handler_ready_token is run_token
+                and self._control_handler_ready.is_set()
+            ):
+                if done is not None and done.wait(timeout=0.01):
+                    return True
+                continue
             with self._state_lock:
                 # Recheck completion under the same lock the monitor uses to
                 # publish it: the loop-top check can race a block that just
                 # finished and is already restoring its trap.
                 if done is not None and done.is_set():
                     return True
+                if not self._owns_active_run(proc, run_token):
+                    return False
+                if self._control_channel_active and not (
+                    self._control_handler_ready_token is run_token
+                    and self._control_handler_ready.is_set()
+                ):
+                    continue
                 # Send Bash's abort signal before releasing the foreground child
                 # wait, so the block cannot run its continuation before the
                 # shell has received the interruption. The Bash trap silences
                 # itself after the first delivery, so re-sending during unwinding
                 # cannot interrupt the wrapper's completion record.
-                if not self._owns_active_run(proc, run_token):
-                    return False
                 try:
                     os.kill(proc.pid, _ABORT_SIGNAL)
                 except ProcessLookupError:
@@ -334,6 +353,17 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
                 pass
             if getattr(self, "_control_read_fd", None) == read_fd:
                 self._control_read_fd = None
+
+    def write_block_to_stdin(self, code):
+        if self._control_channel_active:
+            # The wrapper reports its trap installation over the control fd;
+            # until that arrives, a stop must not signal the shell with the
+            # previous block's disposition still installed.
+            self._control_handler_ready.clear()
+            self._control_handler_ready_token = getattr(
+                self, "_active_run_token", None
+            )
+        super().write_block_to_stdin(code)
 
     def line_postprocessor(self, line):
         if self._control_channel_active:
@@ -663,6 +693,12 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
         try:
             record = raw_record.decode("utf-8", errors="replace")
         except Exception:
+            return False
+        if record == "ready":
+            self._control_handler_ready_token = getattr(
+                self, "_active_run_token", None
+            )
+            self._control_handler_ready.set()
             return False
         parts = record.split("\t", 2)
         if len(parts) != 3 or parts[0] != "end":
