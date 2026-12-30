@@ -1334,6 +1334,108 @@ def test_real_windows_blocking_cancel_quarantines_full_pipe_with_inherited_reade
     assert not lang._has_unfinished_stdin_writer()
 
 
+@pytest.mark.timeout(30)
+def test_blocking_cancel_keeps_run_lock_free_when_stdin_close_would_block(tmp_path):
+    """Cancellation must time out and release the launch lock while a pipe stays held."""
+    import signal
+    import subprocess
+
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    pid_path = tmp_path / "grandchild.pid"
+    child_code = (
+        "import subprocess, sys, time;"
+        "grandchild = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']);"
+        f"open({str(pid_path)!r}, 'w').write(str(grandchild.pid));"
+        "time.sleep(60)"
+    )
+    lang = SubprocessLanguage()
+    lang.start_cmd = [sys.executable, "-c", child_code]
+    terminal = Terminal(computer=SimpleNamespace())
+    descendant_pid = None
+    try:
+        lang.start_process()
+        deadline = time.monotonic() + 10
+        while not pid_path.exists() or not pid_path.read_text().strip():
+            assert time.monotonic() < deadline, "descendant did not start"
+            time.sleep(0.05)
+        descendant_pid = int(pid_path.read_text().strip())
+
+        runtime = lang
+        run_token = object()
+        terminal._active_languages["custom"] = runtime
+        terminal._pending_run_tokens["custom"] = {run_token: runtime}
+        admission = _RunAdmission(terminal, "custom", runtime, run_token)
+
+        write_started = threading.Event()
+        revoked = threading.Event()
+        lock_acquired_after_revoke = threading.Event()
+
+        def revoke_submission():
+            assert write_started.wait(5)
+            # Let the writer fill the pipe and block in stdin.write().
+            time.sleep(0.2)
+            with terminal._run_lock:
+                terminal._pending_run_tokens.pop("custom", None)
+            revoked.set()
+
+        def observe_run_lock():
+            assert revoked.wait(5)
+            # Cancellation is now running; if it held _run_lock while waiting
+            # on a blocked stdin close, this acquisition could not succeed.
+            time.sleep(0.1)
+            if terminal._run_lock.acquire(timeout=2):
+                try:
+                    lock_acquired_after_revoke.set()
+                finally:
+                    terminal._run_lock.release()
+
+        revoker = threading.Thread(target=revoke_submission, daemon=True)
+        lock_observer = threading.Thread(target=observe_run_lock, daemon=True)
+        revoker.start()
+        lock_observer.start()
+
+        started_at = time.monotonic()
+        assert (
+            lang._write_blocking_submission(
+                "x" * 2_000_000 + "\n",
+                admission,
+                lang.process.stdin,
+                on_write_started=write_started.set,
+            )
+            is False
+        )
+        elapsed = time.monotonic() - started_at
+        revoker.join(2)
+        lock_observer.join(3)
+
+        assert elapsed < subprocess_language._WRITER_CLEANUP_TIMEOUT + 0.7
+        assert lock_acquired_after_revoke.is_set()
+        assert lang._has_unfinished_stdin_writer()
+    finally:
+        if descendant_pid is not None:
+            if sys.platform == "win32":
+                subprocess.run(
+                    ["taskkill", "/F", "/PID", str(descendant_pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=10,
+                )
+            else:
+                try:
+                    os.kill(descendant_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        try:
+            lang.terminate()
+        except Exception:
+            pass
+    deadline = time.monotonic() + 5
+    while lang._has_unfinished_stdin_writer() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not lang._has_unfinished_stdin_writer()
+
+
 def test_windows_python_311_blocking_fallback_writes_admitted_submission(
     monkeypatch,
 ):

@@ -45,6 +45,13 @@ class SubprocessLanguage(BaseLanguage):
         # until the writer exits instead of letting them interleave.
         self._unfinished_stdin_writers = []
         self._unfinished_stdin_writers_lock = threading.Lock()
+        # A blocking writer can still be inside stdin.write() when a restart
+        # terminates the old process. Closing that stdout/stderr/stdin from
+        # another thread can wait on the writer on Windows, so track active
+        # blocking writers and defer stdin.close until the writer exits.
+        self._active_stdin_writer_pipes = []
+        self._deferred_stdin_closes = []
+        self._stdin_writer_lifecycle_lock = threading.Lock()
         # Echoed-input line counts for accepted blocks, oldest first. The
         # reader consumes these in order so a rejected submission cannot
         # replace a running block's filter.
@@ -81,6 +88,56 @@ class SubprocessLanguage(BaseLanguage):
             ]
             entries[:] = live
             return bool(live)
+
+    def _stdin_writer_lifecycle_state(self):
+        lock = getattr(self, "_stdin_writer_lifecycle_lock", None)
+        active = getattr(self, "_active_stdin_writer_pipes", None)
+        deferred = getattr(self, "_deferred_stdin_closes", None)
+        if lock is None or active is None or deferred is None:
+            lock = threading.Lock()
+            active = []
+            deferred = []
+            self._stdin_writer_lifecycle_lock = lock
+            self._active_stdin_writer_pipes = active
+            self._deferred_stdin_closes = deferred
+        return active, deferred, lock
+
+    def _begin_active_stdin_write(self, stdin):
+        active, _deferred, lock = self._stdin_writer_lifecycle_state()
+        with lock:
+            active.append(stdin)
+
+    def _finish_active_stdin_write(self, stdin):
+        active, deferred, lock = self._stdin_writer_lifecycle_state()
+        close_deferred = False
+        with lock:
+            for index, entry in enumerate(active):
+                if entry is stdin:
+                    del active[index]
+                    break
+            if all(entry is not stdin for entry in active):
+                matching = [entry for entry in deferred if entry is stdin]
+                if matching:
+                    deferred[:] = [
+                        entry for entry in deferred if entry is not stdin
+                    ]
+                    close_deferred = True
+        if close_deferred:
+            try:
+                stdin.close()
+            except Exception:
+                pass
+
+    def _close_stdin_when_writer_idle(self, stdin):
+        if stdin is None:
+            return
+        active, deferred, lock = self._stdin_writer_lifecycle_state()
+        with lock:
+            if any(entry is stdin for entry in active):
+                if all(entry is not stdin for entry in deferred):
+                    deferred.append(stdin)
+                return
+        stdin.close()
 
     def detect_active_line(self, line):
         return None
@@ -207,7 +264,12 @@ class SubprocessLanguage(BaseLanguage):
         self._clear_echoed_input_lines()
         if self.process:
             self.process.terminate()
-            self.process.stdin.close()
+            # A blocked stdin writer must not make terminate (or a restart
+            # holding the terminal launch lock) wait on a Windows pipe close.
+            # Defer closing that pipe until the writer thread exits.
+            self._close_stdin_when_writer_idle(
+                getattr(self.process, "stdin", None)
+            )
             self.process.stdout.close()
 
     def start_process(self):
@@ -438,6 +500,7 @@ class SubprocessLanguage(BaseLanguage):
             except BaseException as exc:
                 outcome["error"] = exc
             finally:
+                self._finish_active_stdin_write(stdin)
                 finished.set()
 
         def abort_filter_locked():
@@ -490,9 +553,11 @@ class SubprocessLanguage(BaseLanguage):
                 raise cleanup_error
 
         writer_thread = threading.Thread(target=writer, daemon=True)
+        self._begin_active_stdin_write(stdin)
         try:
             writer_thread.start()
         except BaseException:
+            self._finish_active_stdin_write(stdin)
             # Thread.start() can raise after creating the worker. Keep the
             # worker behind the gate until cancellation is recorded so an
             # interrupted startup cannot later write the cancelled command.
