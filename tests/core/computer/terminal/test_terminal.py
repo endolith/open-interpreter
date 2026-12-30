@@ -7,6 +7,7 @@ import pytest
 
 from interpreter.core.computer.terminal.terminal import (
     Terminal,
+    _SETUP_NOT_SUBMITTED,
     _admitted_generator_start,
     _LaunchGuard,
     _PreparedRun,
@@ -1242,6 +1243,24 @@ def test_initializer_flag_marks_completion_only_after_callback_returns():
     assert _join_captured_thread(worker, worker_outcome) == []
     assert computer._has_imported_skills is True
     assert terminal._initializing_flags == {}
+
+
+def test_rejected_skills_initializer_stays_retryable():
+    """A rejected skills setup leaves its completed flag false for the next run."""
+    computer = _bare_computer(import_skills=True)
+    terminal = Terminal(computer=computer)
+    runtime = SimpleNamespace(run=mock.Mock(return_value=iter(())), stop=mock.Mock())
+    terminal._active_languages["python"] = runtime
+    computer.skills.import_skills.return_value = _SETUP_NOT_SUBMITTED
+
+    assert list(terminal.run("python", "print(1)", stream=True)) == []
+    assert computer._has_imported_skills is False
+    runtime.run.assert_not_called()
+
+    computer.skills.import_skills.return_value = True
+    assert list(terminal.run("python", "print(2)", stream=True)) == []
+    assert computer._has_imported_skills is True
+    runtime.run.assert_called_once_with("print(2)")
 
 
 def test_revoked_initializer_clears_claim_and_successor_retries():

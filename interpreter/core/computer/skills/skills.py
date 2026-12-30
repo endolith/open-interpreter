@@ -119,15 +119,29 @@ class Skills:
                     f"Skills at path {self.path} can't exceed 100mb. Try deleting some."
                 )
 
+            from ..terminal.terminal import _SETUP_NOT_SUBMITTED
+
             code_to_run = ""
             for file in glob.glob(os.path.join(self.path, "*.py")):
                 with open(file, "r") as f:
                     code_to_run += f.read() + "\n"
 
+            if not code_to_run:
+                return True
+
             if self.computer.interpreter.debug:
                 print("IMPORTING SKILLS:\n", code_to_run)
 
-            output = self.computer.run("python", code_to_run)
+            def run_skill_code(code):
+                submitted = []
+                output = self.computer.run(
+                    "python", code, _on_submit=lambda: submitted.append(True)
+                )
+                return output, bool(submitted)
+
+            output, submitted = run_skill_code(code_to_run)
+            if not submitted:
+                return _SETUP_NOT_SUBMITTED
 
             if "traceback" in str(output).lower():
                 # Import them individually
@@ -139,12 +153,15 @@ class Skills:
                         print(self.path)
                         print("IMPORTING SKILL:\n", code_to_run)
 
-                    output = self.computer.run("python", code_to_run)
+                    output, submitted = run_skill_code(code_to_run)
+                    if not submitted:
+                        return _SETUP_NOT_SUBMITTED
 
                     if "traceback" in str(output).lower():
                         print(
                             f"Skill at {file} might be broken— it produces a traceback when run."
                         )
+            return True
         finally:
             self.computer.save_skills = previous_save_skills_setting
 

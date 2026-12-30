@@ -681,8 +681,7 @@ class Terminal:
             def import_skills():
                 if not self.computer.import_skills:
                     return False
-                self.computer.skills.import_skills()
-                return True
+                return self.computer.skills.import_skills()
 
             import_skills._oi_builtin_setup = True
             initializations.append(("_has_imported_skills", import_skills))
