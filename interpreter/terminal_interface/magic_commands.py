@@ -934,7 +934,7 @@ def handle_help(self, arguments):
         "%info": "Show system and interpreter information",
         "%jupyter": "Export the conversation to a Jupyter notebook file",
         "%markdown [path]": "Export the conversation to a specified Markdown path. If no path is provided, it will be saved to the Downloads folder with a generated conversation name.",
-        "%rename [title]": "Rename the saved conversation JSON on disk. With no title, the model generates one from the available transcript (up to 250,000 characters). With text, that title is sanitized into a filename and may be shortened to fit the filesystem limit.",
+        "%rename [title]": "Rename the saved conversation JSON on disk. With no title, the model generates one from the available transcript (up to 250,000 characters). With text, that title is sanitized into a filename, truncated to 80 characters, and may be shortened further to fit the filesystem limit.",
     }
 
     base_message = ["> **Available Commands:**\n\n"]
