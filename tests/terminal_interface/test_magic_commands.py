@@ -2270,6 +2270,41 @@ def test_copy_windows_export_integrity_label_skips_unlabelled_target(monkeypatch
     magic_commands._copy_windows_export_integrity_label("existing", "staged")
 
 
+def test_save_message_applies_integrity_label_before_serializing(tmp_path):
+    """A labelled export protects staged bytes with that label before json.dump."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    path = tmp_path / "export.json"
+    path.write_text("old", encoding="utf-8")
+    events = []
+    real_dump = json.dump
+
+    def record_label(existing, temp):
+        events.append(("label", existing, temp))
+
+    def record_dump(value, file, *args, **kwargs):
+        events.append(("dump", None, None))
+        return real_dump(value, file, *args, **kwargs)
+
+    with mock.patch.object(
+        magic_commands,
+        "_copy_windows_export_integrity_label",
+        side_effect=record_label,
+    ), mock.patch.object(
+        magic_commands.json, "dump", side_effect=record_dump
+    ):
+        magic_commands.handle_save_message(interpreter, str(path))
+
+    assert events[0][0] == "label"
+    assert events[0][1] == str(path)
+    assert events[1][0] == "dump"
+    assert events[2][0] == "label"
+    assert events[2][1] == str(path)
+    assert events[0][2] == events[2][2]
+    assert json.loads(path.read_text(encoding="utf-8")) == interpreter.messages
+
+
 def test_save_message_refuses_export_when_label_preservation_fails(
     tmp_path, monkeypatch
 ):
@@ -2284,9 +2319,12 @@ def test_save_message_refuses_export_when_label_preservation_fails(
         "_copy_windows_export_integrity_label",
         mock.Mock(side_effect=OSError("cannot set label")),
     )
+    dump = mock.Mock()
 
-    magic_commands.handle_save_message(interpreter, str(path))
+    with mock.patch.object(magic_commands.json, "dump", dump):
+        magic_commands.handle_save_message(interpreter, str(path))
 
+    dump.assert_not_called()
     assert path.read_text(encoding="utf-8") == "old"
     assert list(tmp_path.glob(".tmp-*")) == []
     assert any(

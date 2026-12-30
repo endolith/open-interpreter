@@ -1641,9 +1641,11 @@ def handle_save_message(self, json_path):
                 _clear_macos_staged_acl(temp_path, temp_fd=fd_owned)
                 if existing_stat is not None:
                     # Windows inherits the directory DACL when mkstemp
-                    # creates the file. Restrict it before json.dump writes
-                    # any transcript bytes, not only before publication.
+                    # creates the file. Restrict it and apply any mandatory
+                    # integrity label before json.dump writes transcript
+                    # bytes, not only before publication.
                     _copy_windows_export_dacl(export_path, temp_path)
+                    _copy_windows_export_integrity_label(export_path, temp_path)
                 else:
                     # A new destination has no target DACL to copy yet.
                     # Keep staged bytes owner-only until the creation probe
