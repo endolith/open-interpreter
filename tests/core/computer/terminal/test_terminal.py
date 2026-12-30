@@ -347,6 +347,34 @@ def test_run_imports_computer_api_for_python_once(monkeypatch):
     assert output[0]["content"] == "done"
 
 
+def test_rejected_computer_api_setup_aborts_before_user_block(monkeypatch):
+    """A nested setup run that never submits does not mark setup complete."""
+    computer = _bare_computer()
+    computer.import_computer_api = True
+    computer.run = mock.Mock(return_value=[])
+    terminal = Terminal(computer=computer)
+    started = []
+
+    def user_run(code):
+        started.append(code)
+        yield {"type": "console", "format": "output", "content": "user"}
+
+    terminal._active_languages["python"] = SimpleNamespace(
+        run=user_run, stop=mock.Mock(), terminate=mock.Mock()
+    )
+    monkeypatch.setattr("time.sleep", lambda _seconds: None)
+    monkeypatch.delenv("INTERPRETER_COMPUTER_API", raising=False)
+
+    chunks = list(
+        terminal._streaming_run("python", "computer.display.view()", display=False)
+    )
+
+    assert chunks == []
+    assert started == []
+    assert computer._has_imported_computer_api is False
+    assert terminal._initializing_flags == {}
+
+
 def test_run_imports_skills_once_before_python():
     """Python runs import skills exactly once when enabled but not imported."""
     computer = _bare_computer(import_skills=True)

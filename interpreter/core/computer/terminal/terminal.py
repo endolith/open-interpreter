@@ -57,6 +57,7 @@ atexit.register(_terminate_live_terminals)
 
 
 _RUN_LIFECYCLE_UNSET = object()
+_SETUP_NOT_SUBMITTED = object()
 
 
 class _LaunchGuard:
@@ -556,6 +557,7 @@ class Terminal:
         stream=False,
         display=False,
         conversation_lifecycle=_RUN_LIFECYCLE_UNSET,
+        _on_submit=None,
     ):
         # Normalize aliases ("bash" -> "shell", "py" -> "python") so aliased
         # blocks share one persistent process and hit the exact-name checks
@@ -588,6 +590,8 @@ class Terminal:
             conversation_lifecycle = _NESTED_RUN_LIFECYCLE.get()
         if conversation_lifecycle is not _RUN_LIFECYCLE_UNSET:
             extra["conversation_lifecycle"] = conversation_lifecycle
+        if _on_submit is not None:
+            extra["on_submit"] = _on_submit
 
         if language == "shell" and apt_install and stream:
             return self._streaming_run(
@@ -642,11 +646,15 @@ class Terminal:
                 ):
                     return False
                 time.sleep(0.5)
+                submitted = []
                 self.computer.run(
                     language="python",
                     code=import_computer_api_code,
                     display=self.computer.verbose,
+                    _on_submit=lambda: submitted.append(True),
                 )
+                if not submitted:
+                    return _SETUP_NOT_SUBMITTED
                 return True
 
             import_computer_api._oi_builtin_setup = True
@@ -673,6 +681,7 @@ class Terminal:
         parent_guard=None,
         conversation_lifecycle=_RUN_LIFECYCLE_UNSET,
         package_install=None,
+        on_submit=None,
     ):
         if conversation_lifecycle is _RUN_LIFECYCLE_UNSET:
             conversation_lifecycle = _NESTED_RUN_LIFECYCLE.get()
@@ -843,11 +852,14 @@ class Terminal:
                         finally:
                             _reset_nested_run_context(context)
                         teardown_rejected = False
+                        setup_not_submitted = False
                         with self._run_lock:
                             if not launch_is_prepared_locked():
                                 teardown_rejected = detached_for_teardown_locked()
                             else:
-                                if performed is not False:
+                                if performed is _SETUP_NOT_SUBMITTED:
+                                    setup_not_submitted = True
+                                elif performed is not False:
                                     setattr(self.computer, flag_name, True)
                                 if self._initializing_flags.get(flag_name) == (
                                     runtime,
@@ -858,6 +870,8 @@ class Terminal:
                                 in_progress_flags.remove(flag_name)
                         if teardown_rejected:
                             yield teardown_rejected_chunk()
+                            return
+                        if setup_not_submitted:
                             return
                         if not launch_is_prepared():
                             return
@@ -958,6 +972,8 @@ class Terminal:
                             conversation_lifecycle=conversation_lifecycle,
                         )
 
+                if on_submit is not None:
+                    on_submit()
                 for chunk in runtime_iterator:
                     yielded_output = True
                     # self.format_to_recipient can format some messages as having a certain recipient.
