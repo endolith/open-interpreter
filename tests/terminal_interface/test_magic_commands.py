@@ -1718,7 +1718,7 @@ def test_save_message_reports_unresolved_reservation_cleanup(tmp_path):
 
 
 def test_save_message_preserves_destination_security_descriptor(tmp_path):
-    """Replacing an export restricts and then transfers its security descriptor."""
+    """Replacing an export transfers its security descriptor after serializing."""
     interpreter = OpenInterpreter(conversation_history=False, offline=True)
     interpreter.display_message = mock.Mock()
     interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
@@ -1730,12 +1730,10 @@ def test_save_message_preserves_destination_security_descriptor(tmp_path):
     ) as copy_descriptor:
         magic_commands.handle_save_message(interpreter, str(path))
 
-    assert copy_descriptor.call_count == 2
-    first_source, first_temp = copy_descriptor.call_args_list[0].args
-    final_source, final_temp = copy_descriptor.call_args_list[-1].args
-    assert first_source == final_source == str(path)
-    assert first_temp == final_temp
-    assert os.path.basename(first_temp).startswith(".tmp-")
+    assert copy_descriptor.call_count == 1
+    source, temp = copy_descriptor.call_args.args
+    assert source == str(path)
+    assert os.path.basename(temp).startswith(".tmp-")
     assert json.loads(path.read_text(encoding="utf-8")) == interpreter.messages
 
 
@@ -1777,20 +1775,12 @@ def test_save_message_restricts_windows_stage_dacl_before_serializing(
     ):
         magic_commands.handle_save_message(interpreter, str(path))
 
-    if new_destination:
-        assert events == [
-            "restrict_dacl",
-            "dump",
-            "existing_dacl",
-            "replace",
-        ]
-    else:
-        assert events == [
-            "existing_dacl",
-            "dump",
-            "existing_dacl",
-            "replace",
-        ]
+    assert events == [
+        "restrict_dacl",
+        "dump",
+        "existing_dacl",
+        "replace",
+    ]
 
 
 def test_restrict_windows_export_dacl_applies_protected_owner_only_acl(monkeypatch):
@@ -1932,10 +1922,10 @@ def test_apply_windows_export_dacl_snapshot_reports_failures(
         kernel32.LocalFree.assert_called_once()
 
 
-def test_save_message_copies_destination_security_descriptor_before_serializing(
+def test_save_message_restricts_stage_before_destination_security_descriptor(
     tmp_path,
 ):
-    """A replaced Windows export copies its destination DACL before dump."""
+    """A replaced Windows export keeps the stage private until publication."""
     interpreter = OpenInterpreter(conversation_history=False, offline=True)
     interpreter.display_message = mock.Mock()
     interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
@@ -1950,6 +1940,10 @@ def test_save_message_copies_destination_security_descriptor_before_serializing(
 
     with mock.patch.object(
         magic_commands,
+        "_restrict_windows_export_dacl",
+        side_effect=lambda temp: events.append("restrict_dacl"),
+    ), mock.patch.object(
+        magic_commands,
         "_copy_windows_export_dacl",
         side_effect=lambda existing, temp: events.append("windows_dacl"),
     ), mock.patch.object(
@@ -1957,7 +1951,7 @@ def test_save_message_copies_destination_security_descriptor_before_serializing(
     ):
         magic_commands.handle_save_message(interpreter, str(path))
 
-    assert events[:2] == ["windows_dacl", "dump"]
+    assert events == ["restrict_dacl", "dump", "windows_dacl"]
     assert json.loads(path.read_text(encoding="utf-8")) == interpreter.messages
 
 
