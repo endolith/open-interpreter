@@ -1864,6 +1864,8 @@ class OpenInterpreter:
                     candidate = candidate + (existing[8],)
                 if len(existing) > 9:
                     candidate = candidate + (existing[9],)
+                if len(existing) > 10:
+                    candidate = candidate + (existing[10],)
             else:
                 candidate = existing[7] if len(existing) > 7 else None
             if isinstance(candidate, tuple) and len(candidate) >= 4:
@@ -1873,6 +1875,15 @@ class OpenInterpreter:
                         checkpoint = checkpoint + (candidate[7],)
                     if len(candidate) > 8:
                         checkpoint = checkpoint + (candidate[8],)
+                    if len(candidate) > 9:
+                        checkpoint = checkpoint + (candidate[9],)
+        source_windows_dacl = None
+        if path and os.path.lexists(path):
+            source_windows_dacl = _windows_export_dacl_snapshot(path)
+        else:
+            source_windows_dacl = getattr(
+                self, "_conversation_source_windows_dacl", None
+            )
         pending[key] = (
             path,
             filename,
@@ -1884,6 +1895,7 @@ class OpenInterpreter:
             checkpoint,
             self._conversation_file_version_at(path),
             _conversation_source_is_windows_efs_encrypted(path),
+            source_windows_dacl,
         )
         return True
 
@@ -1907,6 +1919,7 @@ class OpenInterpreter:
         expected_identity = item[6] if len(item) > 6 else None
         expected_version = item[8] if len(item) > 8 else None
         source_efs_encrypted = item[9] if len(item) > 9 else False
+        source_windows_dacl = item[10] if len(item) > 10 else None
         old_generation = self._conversation_save_generation(old_key)
         if old_generation != generation:
             # A newer committed save already superseded this snapshot.  Re-keying
@@ -1935,6 +1948,7 @@ class OpenInterpreter:
             cp_efs_encrypted = (
                 item[7][8] if len(item[7]) > 8 else False
             )
+            cp_windows_dacl = item[7][9] if len(item[7]) > 9 else None
             if cp_completed and cp_generation == old_generation:
                 checkpoint = (
                     new_path,
@@ -1946,6 +1960,7 @@ class OpenInterpreter:
                     cp_expected_identity,
                     cp_expected_version,
                     cp_efs_encrypted,
+                    cp_windows_dacl,
                 )
         pending[new_key] = (
             new_path,
@@ -1958,6 +1973,7 @@ class OpenInterpreter:
             checkpoint,
             expected_version,
             source_efs_encrypted,
+            source_windows_dacl,
         )
         # Install the destination copy before removing the old key: an
         # interrupt between these dict operations must leave a retryable
@@ -2044,6 +2060,8 @@ class OpenInterpreter:
         )
         expected_version = item[8] if len(item) > 8 else None
         source_efs_encrypted = item[9] if len(item) > 9 else False
+        dacl_captured = len(item) > 10
+        source_windows_dacl = item[10] if dacl_captured else None
         if self._conversation_owner is not None:
             return
         if self._conversation_save_generation(key) != generation:
@@ -2087,6 +2105,10 @@ class OpenInterpreter:
             promoted_efs_encrypted = (
                 checkpoint[8] if len(checkpoint) > 8 else False
             )
+            dacl_captured = len(checkpoint) > 9
+            promoted_windows_dacl = (
+                checkpoint[9] if dacl_captured else None
+            )
             # Promote a retained checkpoint into the standard pending layout,
             # so a failed replay keeps the destination metadata for its next
             # retry.
@@ -2101,6 +2123,7 @@ class OpenInterpreter:
                 None,
                 promoted_version,
                 promoted_efs_encrypted,
+                promoted_windows_dacl,
             )
             pending[key] = promoted
             item = promoted
@@ -2108,12 +2131,20 @@ class OpenInterpreter:
             expected_identity = promoted_identity
             expected_version = promoted_version
             source_efs_encrypted = promoted_efs_encrypted
+            source_windows_dacl = promoted_windows_dacl
             if (
                 not completed
                 or self._conversation_save_generation(key) != generation
             ):
                 self._discard_deferred_conversation_save(key)
                 return
+        if not dacl_captured and attached:
+            # Backward compatibility for entries queued before snapshots
+            # carried a DACL. Detached replays must not read the live field:
+            # it belongs to the replacement conversation.
+            source_windows_dacl = getattr(
+                self, "_conversation_source_windows_dacl", None
+            )
         try:
             parent = os.path.dirname(filesystem_absolute_path(path))
             require_traversable_directory(parent)
@@ -2236,11 +2267,6 @@ class OpenInterpreter:
                     _reject_windows_encrypted_snapshot(
                         existing_security_snapshot, final_path
                     )
-                    source_dacl = _windows_dacl_from_security_snapshot(
-                        existing_security_snapshot
-                    )
-                    if source_dacl is not None:
-                        self._conversation_source_windows_dacl = source_dacl
                 except OSError as exc:
                     self._discard_deferred_conversation_save(key)
                     self.display_message(
@@ -2265,9 +2291,9 @@ class OpenInterpreter:
                         # json.dump writes transcript bytes. Restrict it first
                         # instead of waiting until after serialization.
                         _copy_windows_export_dacl(final_path, tmp_path)
-                    elif self._conversation_source_windows_dacl:
+                    elif source_windows_dacl:
                         _apply_windows_export_dacl_snapshot(
-                            self._conversation_source_windows_dacl, tmp_path
+                            source_windows_dacl, tmp_path
                         )
                 except BaseException:
                     os.close(fd)

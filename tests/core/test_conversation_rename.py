@@ -5829,7 +5829,7 @@ def test_promoted_checkpoint_keeps_version_after_failed_replay_and_retry(tmp_pat
         oi._flush_deferred_conversation_save(key)
 
     promoted = oi._deferred_conversation_saves[key]
-    assert len(promoted) == 10
+    assert len(promoted) == 11
     assert promoted[7] is None
     assert promoted[8] == expected_version
     assert promoted[9] is False
@@ -5987,6 +5987,142 @@ def test_renamed_transcript_sibling_applies_captured_windows_dacl(
     apply_events = [event for event in events if event[0] == "apply"]
     assert apply_events
     assert all(event[1] == captured_dacl for event in apply_events)
+
+
+def test_deferred_replay_after_reset_uses_queued_windows_dacl(
+    tmp_path, monkeypatch
+):
+    """A queued turn after reset stages with the DACL captured when queued."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+    path = tmp_path / "chat.json"
+    path.write_text(json.dumps([]), encoding="utf-8")
+    captured = "O:BAG:SYD:PAI(A;;FA;;;OW)"
+    monkeypatch.setattr(
+        "interpreter.core.core._windows_export_dacl_snapshot",
+        lambda candidate: (
+            captured
+            if os.path.abspath(os.fspath(candidate)) == str(path)
+            else ""
+        ),
+    )
+    lifecycle = oi._conversation_lifecycle
+    oi.conversation_filename = path.name
+    assert oi._conversation_source_windows_dacl == captured
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(path))
+    messages = [{"role": "user", "type": "message", "content": "queued"}]
+    oi.messages = messages
+    key = oi._deferred_conversation_save_key(str(path))
+    assert oi._queue_deferred_conversation_save(
+        str(path),
+        path.name,
+        list(messages),
+        completed=True,
+        lifecycle=lifecycle,
+    )
+    assert oi._deferred_conversation_saves[key][10] == captured
+    moved = tmp_path / "moved.json"
+    os.replace(path, moved)
+    # Simulate reset: revoke the live conversation and forget its live DACL.
+    oi._conversation_lifecycle = object()
+    oi._conversation_source_windows_dacl = None
+    oi.conversation_filename = None
+    applied = []
+    real_dump = json.dump
+
+    def record_apply(snapshot, temp):
+        applied.append(snapshot)
+
+    def record_dump(value, handle, *args, **kwargs):
+        applied.append("dump")
+        return real_dump(value, handle, *args, **kwargs)
+
+    monkeypatch.setattr(
+        "interpreter.core.core._apply_windows_export_dacl_snapshot",
+        record_apply,
+    )
+    with mock.patch("interpreter.core.core.json.dump", side_effect=record_dump):
+        oi._flush_deferred_conversation_save(key)
+
+    assert applied == [captured, "dump"]
+    saved = list(tmp_path.glob("chat*.json"))
+    assert len(saved) == 1
+    assert json.loads(saved[0].read_text(encoding="utf-8")) == messages
+    assert oi._conversation_source_windows_dacl is None
+
+
+def test_deferred_replay_keeps_live_windows_dacl_untouched_when_detached(
+    tmp_path, monkeypatch
+):
+    """A detached replay must not replace the active conversation's DACL."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+    path = tmp_path / "chat.json"
+    path.write_text(json.dumps([]), encoding="utf-8")
+    monkeypatch.setattr(
+        "interpreter.core.core._windows_export_dacl_snapshot",
+        lambda candidate: "queued-dacl",
+    )
+    lifecycle = oi._conversation_lifecycle
+    oi.conversation_filename = path.name
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(path))
+    messages = [{"role": "user", "type": "message", "content": "queued"}]
+    oi.messages = messages
+    key = oi._deferred_conversation_save_key(str(path))
+    assert oi._queue_deferred_conversation_save(
+        str(path),
+        path.name,
+        list(messages),
+        completed=True,
+        lifecycle=lifecycle,
+    )
+    oi._conversation_lifecycle = object()
+    oi._conversation_source_windows_dacl = "live-dacl"
+    monkeypatch.setattr(
+        "interpreter.core.core._export_security_snapshot",
+        lambda candidate: (("windows", "destination-dacl"),),
+    )
+    monkeypatch.setattr(
+        "interpreter.core.core._copy_windows_export_dacl", mock.Mock()
+    )
+    oi._flush_deferred_conversation_save(key)
+
+    assert json.loads(path.read_text(encoding="utf-8")) == messages
+    assert oi._conversation_source_windows_dacl == "live-dacl"
+
+
+def test_deferred_migration_preserves_checkpoint_windows_dacl(
+    tmp_path, monkeypatch
+):
+    """Rename migration keeps the completed checkpoint's captured DACL."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    old_path = tmp_path / "old.json"
+    new_path = tmp_path / "new.json"
+    old_path.write_text(json.dumps([]), encoding="utf-8")
+    monkeypatch.setattr(
+        "interpreter.core.core._windows_export_dacl_snapshot",
+        lambda candidate: "queued-dacl",
+    )
+    lifecycle = oi._conversation_lifecycle
+    completed = [{"role": "user", "type": "message", "content": "completed"}]
+    partial = completed + [{"role": "assistant", "type": "message", "content": "partial"}]
+    oi._queue_deferred_conversation_save(
+        str(old_path), old_path.name, completed, completed=True, lifecycle=lifecycle
+    )
+    oi._queue_deferred_conversation_save(
+        str(old_path), old_path.name, partial, completed=False, lifecycle=lifecycle
+    )
+    oi._migrate_deferred_conversation_save(
+        str(old_path), str(new_path), new_path.name
+    )
+
+    migrated = oi._deferred_conversation_saves[
+        oi._deferred_conversation_save_key(str(new_path))
+    ]
+    assert migrated[7][9] == "queued-dacl"
+    assert migrated[10] == "queued-dacl"
 
 
 @pytest.mark.windows_ci
@@ -6345,11 +6481,13 @@ def test_deferred_migration_preserves_checkpoint_content_version(tmp_path):
     old_checkpoint = oi._deferred_conversation_saves.get(old_key)
     assert old_checkpoint is None
     assert migrated[7] is not None
-    assert len(migrated[7]) == 9
+    assert len(migrated[7]) == 10
     assert migrated[7][6] is None
     assert migrated[7][7] == migrated[8]
     assert migrated[7][8] is False
+    assert migrated[7][9] is None
     assert migrated[9] is False
+    assert migrated[10] is None
 
 
 def test_deferred_flush_reconciles_interrupt_after_replace(tmp_path):
