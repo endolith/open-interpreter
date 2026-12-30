@@ -510,6 +510,47 @@ def test_unacked_fresh_output_survives_disconnect(ws_pair, monkeypatch):
     ), "unacknowledged fresh output must be parked for the next connection"
 
 
+def test_cancel_after_override_consumes_output_parks_completed_frame(
+    ws_pair, monkeypatch
+):
+    """A cancelled sender keeps a frame its completed override read consumed."""
+    client, interp, _ = ws_pair
+    delattr(interp, "output")
+    frame = {"role": "assistant", "type": "message", "content": "consumed"}
+
+    class SubclassOutputInterpreter(AsyncInterpreter):
+        async def output(self):
+            return await super().output()
+
+    interp.__class__ = SubclassOutputInterpreter
+    real_wait = asyncio.wait
+
+    async def wait_then_cancel(tasks, *args, **kwargs):
+        if len(tasks) == 1 and kwargs.get("timeout") == 0.05:
+            while not all(task.done() for task in tasks):
+                await real_wait(tasks, timeout=0.05)
+            raise asyncio.CancelledError
+        return await real_wait(tasks, *args, **kwargs)
+
+    monkeypatch.setattr("interpreter.core.async_core.asyncio.wait", wait_then_cancel)
+    try:
+        with client.websocket_connect("/") as ws:
+            _handshake(ws)
+            deadline = time.time() + 5
+            while interp.output_queue is None and time.time() < deadline:
+                time.sleep(0.01)
+            assert interp.output_queue is not None
+            interp.output_queue.sync_q.put(frame)
+            deadline = time.time() + 5
+            while not interp.unsent_messages and time.time() < deadline:
+                time.sleep(0.01)
+            assert frame in interp.unsent_messages
+    finally:
+        monkeypatch.setattr(
+            "interpreter.core.async_core.asyncio.wait", real_wait
+        )
+
+
 def test_subclass_output_override_bypasses_channel_internal(ws_pair):
     """An AsyncInterpreter subclass output override is awaited instead of bypassed."""
     client, interp, _ = ws_pair

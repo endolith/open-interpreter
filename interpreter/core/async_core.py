@@ -1286,6 +1286,45 @@ def create_router(async_interpreter):
                         except asyncio.CancelledError:
                             if not task.done():
                                 retire_output_task(task)
+                            else:
+                                try:
+                                    completed_output = task.result()
+                                except BaseException:
+                                    completed_output = None
+                                else:
+                                    if completed_output is not _OUTPUT_QUEUE_RESET:
+                                        recorded_queue = source_holder["queue"]
+                                        with (
+                                            conversation_lock
+                                            or contextlib.nullcontext()
+                                        ):
+                                            current_serial = getattr(
+                                                async_interpreter,
+                                                "_conversation_reset_serial",
+                                                0,
+                                            )
+                                            current_queue = getattr(
+                                                async_interpreter,
+                                                "output_queue",
+                                                None,
+                                            )
+                                        if recorded_queue is no_recorded_queue:
+                                            still_current = (
+                                                current_serial == start_serial
+                                                and (
+                                                    start_queue is None
+                                                    or current_queue is start_queue
+                                                )
+                                            )
+                                        else:
+                                            still_current = (
+                                                current_queue is not None
+                                                and recorded_queue is current_queue
+                                            )
+                                        if still_current:
+                                            park_output(
+                                                completed_output, current_queue
+                                            )
                             raise
                         recorded_queue = source_holder["queue"]
                         with conversation_lock or contextlib.nullcontext():
