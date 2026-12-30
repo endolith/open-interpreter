@@ -547,6 +547,51 @@ def test_terminate_failure_honors_stream_close_and_skips_closed_token(
     assert terminal._active_languages.get("fake") is runtime
 
 
+def test_terminate_failure_restores_live_cancellation_predecessor():
+    """A successor finishing during failed teardown leaves the live owner stoppable."""
+    terminal = Terminal(computer=_bare_computer())
+    terminate_started = threading.Event()
+    allow_terminate = threading.Event()
+    stops = []
+
+    class Runtime:
+        def __init__(self):
+            pass
+
+        def run(self, code):
+            yield {"type": "console", "format": "output", "content": code}
+
+        def terminate(self):
+            terminate_started.set()
+            assert allow_terminate.wait(2)
+            raise RuntimeError("teardown interrupted")
+
+        def stop(self):
+            stops.append("stop")
+
+    terminal.get_language = lambda language: Runtime
+    stream_a = terminal._streaming_run("custom", "a", display=False)
+    assert next(stream_a)["content"] == "a"
+    token_a = terminal._active_run_tokens["custom"]
+    stream_b = terminal._streaming_run("custom", "b", display=False)
+    assert next(stream_b)["content"] == "b"
+    token_b = terminal._active_run_tokens["custom"]
+    assert token_b is not token_a
+
+    worker, outcome = _start_captured_thread(terminal.terminate)
+    assert terminate_started.wait(2)
+    with pytest.raises(StopIteration):
+        next(stream_b)
+
+    allow_terminate.set()
+    with pytest.raises(RuntimeError, match="teardown interrupted"):
+        _join_captured_thread(worker, outcome)
+
+    assert terminal._active_run_tokens["custom"] is token_a
+    stream_a.close()
+    assert stops == ["stop"]
+
+
 def test_terminate_skips_none_languages_and_clears():
     """terminate() tolerates None entries and drops every active language."""
     terminal = Terminal(computer=_bare_computer())

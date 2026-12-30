@@ -1138,33 +1138,57 @@ class Terminal:
                     if removed_claim:
                         self._initialization_condition.notify_all()
                     self._live_run_tokens.discard(run_token)
-                    reachable = set()
-                    for live_token in self._live_run_tokens:
-                        token = live_token
-                        while (
-                            token is not None
-                            and token not in reachable
-                        ):
-                            reachable.add(token)
-                            entry = self._run_predecessors.get(token)
-                            token = entry[0] if entry is not None else None
-                    for token in list(self._run_predecessors):
-                        if token not in reachable:
-                            self._run_predecessors.pop(token, None)
-                    pending_tokens = {
-                        token
-                        for pending in self._pending_run_tokens.values()
-                        for token in pending
-                    }
-                    for token in list(self._run_token_runtimes):
-                        if (
-                            token not in reachable
-                            and token not in self._live_run_tokens
-                            and token not in pending_tokens
-                        ):
-                            self._run_token_runtimes.pop(token, None)
+                    self._prune_run_token_graph_locked()
 
         return _PreparedRun(consume(), discard_pending)
+
+    def _prune_run_token_graph_locked(self):
+        """Drop run-token links no live or teardown-owned stream can reach."""
+        roots = set(self._live_run_tokens)
+        roots.update(self._teardown_run_tokens)
+        reachable = set()
+        for live_token in roots:
+            token = live_token
+            while (
+                token is not None
+                and token not in reachable
+            ):
+                reachable.add(token)
+                entry = self._run_predecessors.get(token)
+                token = entry[0] if entry is not None else None
+        for token in list(self._run_predecessors):
+            if token not in reachable:
+                self._run_predecessors.pop(token, None)
+        pending_tokens = {
+            token
+            for pending in self._pending_run_tokens.values()
+            for token in pending
+        }
+        for token in list(self._run_token_runtimes):
+            if (
+                token not in reachable
+                and token not in self._live_run_tokens
+                and token not in pending_tokens
+            ):
+                self._run_token_runtimes.pop(token, None)
+
+    def _nearest_live_run_token_locked(self, run_token, language):
+        """Return ``run_token`` or its nearest live predecessor on ``language``."""
+        if run_token in self._live_run_tokens:
+            return run_token
+        previous, previous_runtime = self._run_predecessors.get(
+            run_token, (None, None)
+        )
+        while previous is not None:
+            if (
+                previous in self._live_run_tokens
+                and previous_runtime is language
+            ):
+                return previous
+            previous, previous_runtime = self._run_predecessors.get(
+                previous, (None, None)
+            )
+        return None
 
     def _retain_detached_language_locked(self, language_name, runtime):
         if not any(item[1] is runtime for item in self._detached_languages):
@@ -1241,6 +1265,7 @@ class Terminal:
         for run_token in claimed_tokens:
             self._teardown_run_tokens.pop(run_token, None)
             self._closed_during_teardown_run_tokens.discard(run_token)
+        self._prune_run_token_graph_locked()
 
     def _terminate_claimed_runtimes(self, claims):
         """Invoke teardown for runtimes claimed under the launch lock."""
@@ -1296,7 +1321,17 @@ class Terminal:
                                 self.computer._has_imported_skills,
                             ) = setup_flags
                         if run_token is not None and not closed_while_tearing_down:
-                            self._active_run_tokens[language_name] = run_token
+                            restored_token = self._nearest_live_run_token_locked(
+                                run_token, language
+                            )
+                            if restored_token is not None:
+                                self._active_run_tokens[language_name] = (
+                                    restored_token
+                                )
+                            else:
+                                self._active_run_tokens.pop(
+                                    language_name, None
+                                )
                     else:
                         # A successor occupied the slot while the hook ran.
                         # Keep that mapping, but retain the displaced runtime so
