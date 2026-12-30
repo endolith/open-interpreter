@@ -630,6 +630,44 @@ def test_effective_launcher_classpath_expands_argument_files_in_order(
     assert _effective_launcher_classpath() == "fallback.jar"
 
 
+def test_effective_launcher_classpath_decodes_escaped_at_argument_token(
+    monkeypatch, tmp_path
+):
+    """A doubled leading @ is a literal escaped option, not an argument file."""
+    # Even a file whose name matches the decoded literal must not be expanded.
+    (tmp_path / "@nested.jar").write_text("wrong.jar\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CLASSPATH", "fallback.jar")
+    monkeypatch.delenv("JAVA_TOOL_OPTIONS", raising=False)
+    monkeypatch.setenv("JDK_JAVA_OPTIONS", "-cp @@nested.jar")
+    assert _effective_launcher_classpath() == "@nested.jar"
+
+
+def test_effective_launcher_classpath_does_not_expand_nested_argument_files(
+    monkeypatch, tmp_path
+):
+    """Argument-file tokens stay literal instead of expanding recursively."""
+    (tmp_path / "nested.jar").write_text("wrong.jar\n", encoding="utf-8")
+    outer = tmp_path / "outer.args"
+    outer.write_text("-cp @nested.jar\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("CLASSPATH", raising=False)
+    monkeypatch.delenv("JAVA_TOOL_OPTIONS", raising=False)
+    monkeypatch.setenv("JDK_JAVA_OPTIONS", _argfile_option(outer))
+    assert _effective_launcher_classpath() == "@nested.jar"
+
+
+def test_effective_launcher_classpath_preserves_empty_classpath_entry(monkeypatch):
+    """An explicitly empty CLASSPATH keeps the current-directory entry."""
+    monkeypatch.delenv("JDK_JAVA_OPTIONS", raising=False)
+    monkeypatch.setenv("CLASSPATH", "")
+    monkeypatch.setenv("JAVA_TOOL_OPTIONS", "-Djava.class.path=tool.jar")
+    assert _effective_launcher_classpath() == ""
+    assert _launcher_classpath_with_staging("/stage") == os.pathsep.join(
+        ["/stage", ""]
+    )
+
+
 def test_java_argument_files_decode_quoted_escapes_only(tmp_path, monkeypatch):
     """@argfiles decode quoted backslash escapes; JDK_JAVA_OPTIONS keeps them literal."""
     from interpreter.core.computer.terminal.languages.java import (

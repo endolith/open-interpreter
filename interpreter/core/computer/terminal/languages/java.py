@@ -137,19 +137,19 @@ def _split_java_options(text, *, argfile=False):
     return tokens
 
 
-def _expand_java_argument_files(tokens, *, depth=0, seen=None):
-    """Inline readable ``@argument-file`` entries in option order."""
-    if depth >= 8:
-        return tokens
-    if seen is None:
-        seen = set()
+def _expand_java_argument_files(tokens):
+    """Inline readable top-level ``@argument-file`` entries once in option order."""
     expanded = []
     for token in tokens:
+        if token.startswith("@@"):
+            # The launcher uses a doubled leading @ to spell a literal option
+            # that begins with @, without treating it as an argument file.
+            expanded.append(token[1:])
+            continue
         if token.startswith("@") and len(token) > 1:
             path = token[1:]
             try:
-                identity = os.path.realpath(path)
-                if identity in seen or not os.path.isfile(path):
+                if not os.path.isfile(path):
                     expanded.append(token)
                     continue
                 with open(path, "r", encoding="utf-8", errors="replace") as file:
@@ -157,15 +157,9 @@ def _expand_java_argument_files(tokens, *, depth=0, seen=None):
             except OSError:
                 expanded.append(token)
                 continue
-            seen.add(identity)
-            try:
-                expanded.extend(
-                    _expand_java_argument_files(
-                        file_tokens, depth=depth + 1, seen=seen
-                    )
-                )
-            finally:
-                seen.remove(identity)
+            # The Java launcher does not recursively expand @tokens read from
+            # an argument file; they remain literal option values.
+            expanded.extend(file_tokens)
         else:
             expanded.append(token)
     return expanded
@@ -254,15 +248,17 @@ def _java_options_classpath(options):
 def _effective_launcher_classpath_spec():
     """Return the launcher classpath and whether it came from a Java property."""
     # JDK_JAVA_OPTIONS takes precedence over both CLASSPATH and
-    # JAVA_TOOL_OPTIONS; CLASSPATH in turn wins over the JAVA_TOOL_OPTIONS
-    # property when the former is nonempty.
+    # JAVA_TOOL_OPTIONS; an explicitly set CLASSPATH (including an empty value
+    # meaning the current directory) also wins over JAVA_TOOL_OPTIONS.
     options = os.environ.get("JDK_JAVA_OPTIONS")
     if options:
         override, from_property = _java_options_classpath_spec(options)
         if override is not None:
             return override, from_property
     classpath = os.environ.get("CLASSPATH")
-    if classpath:
+    if classpath is not None:
+        # An explicitly empty CLASSPATH means the current directory; it still
+        # takes precedence over a JAVA_TOOL_OPTIONS classpath property.
         return classpath, False
     options = os.environ.get("JAVA_TOOL_OPTIONS")
     if options:
