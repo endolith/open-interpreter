@@ -33,6 +33,20 @@ def _interpreter(**kwargs):
     return SimpleNamespace(**base)
 
 
+def _export_stub(**overrides):
+    """Build a save-message stub with the reservation and adoption hooks it probes."""
+    base = {
+        "messages": [{"role": "user", "type": "message", "content": "saved"}],
+        "display_message": mock.Mock(),
+        "_conversation_lock": threading.RLock(),
+        "_reservation_file_content": lambda _path: None,
+        "_reserve_conversation_path": lambda path: f"{path}.reserve",
+        "_adopt_exported_conversation_identity": mock.Mock(),
+    }
+    base.update(overrides)
+    return SimpleNamespace(**base)
+
+
 def test_handle_undo_removes_messages_after_last_user():
     """%undo drops the last user turn and every message after it."""
     interpreter = _interpreter(
@@ -3479,3 +3493,842 @@ def test_save_message_refuses_efs_enabled_after_initial_check(tmp_path, monkeypa
         "EFS-encrypted" in call.args[0]
         for call in interpreter.display_message.call_args_list
     )
+
+
+def test_preserve_staged_ownership_windows_requires_existing_path(monkeypatch):
+    """Windows ownership transfer needs the destination path to read its owner."""
+    temp = SimpleNamespace(st_uid=1, st_gid=1)
+    monkeypatch.setattr(magic_commands.os, "name", "nt")
+    monkeypatch.setattr(magic_commands.os, "stat", lambda _path: temp)
+
+    with pytest.raises(OSError, match="cannot be checked without its path") as exc_info:
+        magic_commands._preserve_staged_ownership(SimpleNamespace(), "staged")
+
+    assert exc_info.value.errno == errno.EPERM
+
+
+def test_preserve_staged_ownership_returns_temp_stat_without_owner_ids(monkeypatch):
+    """An existing stat without POSIX owner ids leaves the staged inode unchanged."""
+    temp = SimpleNamespace(st_uid=1, st_gid=2)
+    monkeypatch.setattr(magic_commands.os, "name", "posix")
+    monkeypatch.setattr(magic_commands.os, "stat", lambda _path: temp)
+
+    result = magic_commands._preserve_staged_ownership(
+        SimpleNamespace(st_mode=0o100644), "staged"
+    )
+
+    assert result is temp
+
+
+def test_preserve_staged_ownership_refuses_missing_chown(monkeypatch):
+    """A different owner with no chown primitive aborts before publication."""
+    temp = SimpleNamespace(st_uid=2, st_gid=2)
+    existing = SimpleNamespace(st_uid=1, st_gid=1)
+    monkeypatch.setattr(magic_commands.os, "name", "posix")
+    monkeypatch.setattr(magic_commands.os, "stat", lambda _path: temp)
+    monkeypatch.setattr(magic_commands.os, "chown", None, raising=False)
+
+    with pytest.raises(OSError, match="different file ownership") as exc_info:
+        magic_commands._preserve_staged_ownership(existing, "staged")
+
+    assert exc_info.value.errno == errno.EPERM
+
+
+def test_clear_macos_staged_acl_loaded_without_delete_primitive():
+    """A missing native delete API still verifies that no ACL remains."""
+    libc = SimpleNamespace()
+    acl_get_file = mock.Mock(return_value=None)
+    acl_free = mock.Mock()
+    fake_ctypes = SimpleNamespace(
+        set_errno=mock.Mock(),
+        get_errno=mock.Mock(return_value=errno.ENOENT),
+    )
+
+    magic_commands._clear_macos_staged_acl_loaded(
+        fake_ctypes, libc, acl_get_file, acl_free, 0x00000100, "staged"
+    )
+
+    acl_get_file.assert_called_once_with(b"staged", 0x00000100)
+    acl_free.assert_not_called()
+
+
+def test_clear_macos_staged_acl_loaded_rejects_unexpected_verification_error():
+    """An unexpected read-back errno is reported instead of assuming no ACL."""
+    libc = SimpleNamespace()
+    acl_get_file = mock.Mock(return_value=None)
+    fake_ctypes = SimpleNamespace(
+        set_errno=mock.Mock(),
+        get_errno=mock.Mock(return_value=errno.EACCES),
+    )
+
+    with pytest.raises(
+        OSError, match="Cannot verify inherited macOS export ACL removal"
+    ) as exc_info:
+        magic_commands._clear_macos_staged_acl_loaded(
+            fake_ctypes,
+            libc,
+            acl_get_file,
+            mock.Mock(),
+            0x00000100,
+            "staged",
+        )
+
+    assert exc_info.value.errno == errno.EACCES
+
+
+def test_macos_export_acl_snapshot_returns_empty_off_darwin(monkeypatch):
+    """Non-macOS hosts contribute no native ACL snapshot entry."""
+    monkeypatch.setattr(magic_commands.sys, "platform", "linux")
+
+    assert magic_commands._macos_export_acl_snapshot("export.json") == b""
+
+
+def test_windows_export_dacl_snapshot_returns_empty_off_windows(monkeypatch):
+    """Non-Windows hosts contribute no SDDL snapshot entry."""
+    monkeypatch.setattr(magic_commands.os, "name", "posix")
+
+    assert magic_commands._windows_export_dacl_snapshot("export.json") == ""
+
+
+def test_windows_file_attributes_handles_missing_and_win32_errors(monkeypatch):
+    """Missing Windows paths read as None while other attribute failures raise."""
+    import ctypes
+
+    kernel32 = mock.MagicMock()
+    kernel32.GetFileAttributesW.return_value = 0xFFFFFFFF
+    monkeypatch.setattr(magic_commands.os, "name", "nt")
+    monkeypatch.setattr(
+        ctypes, "WinDLL", lambda *args, **kwargs: kernel32, raising=False
+    )
+    monkeypatch.setattr(
+        ctypes, "WinError", lambda code: OSError(f"win32 {code}"), raising=False
+    )
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: 2, raising=False)
+
+    assert magic_commands._windows_file_attributes("missing") is None
+
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: 5, raising=False)
+    with pytest.raises(OSError, match="win32 5"):
+        magic_commands._windows_file_attributes("denied")
+
+    kernel32.GetFileAttributesW.return_value = 0x4000
+    assert magic_commands._windows_file_attributes("encrypted") == 0x4000
+
+    monkeypatch.setattr(magic_commands.os, "name", "posix")
+    assert magic_commands._windows_file_attributes("other") is None
+
+
+def test_export_security_snapshot_supports_legacy_getxattr_and_skips_missing(
+    monkeypatch,
+):
+    """Legacy positional xattr reads and vanishing ACL entries are handled."""
+    calls = []
+    monkeypatch.setattr(magic_commands.sys, "platform", "linux")
+    monkeypatch.setattr(magic_commands.os, "name", "posix")
+    monkeypatch.setattr(
+        magic_commands,
+        "_export_acl_names",
+        lambda _path: ["a.legacy", "b.gone", "c.current"],
+    )
+
+    def getxattr(path, name, **kwargs):
+        calls.append((name, kwargs))
+        if name == "a.legacy":
+            if kwargs:
+                raise TypeError("follow_symlinks unsupported")
+            return b"legacy"
+        if name == "b.gone":
+            raise OSError(errno.ENODATA, "gone")
+        return b"current"
+
+    monkeypatch.setattr(magic_commands.os, "getxattr", getxattr, raising=False)
+
+    assert magic_commands._export_security_snapshot("export.json") == (
+        ("posix", (("a.legacy", b"legacy"), ("c.current", b"current"))),
+    )
+    assert calls[:2] == [
+        ("a.legacy", {"follow_symlinks": False}),
+        ("a.legacy", {}),
+    ]
+
+
+def test_export_security_snapshot_propagates_unexpected_getxattr_error(monkeypatch):
+    """Unexpected ACL read failures abort snapshot capture."""
+    monkeypatch.setattr(magic_commands.sys, "platform", "linux")
+    monkeypatch.setattr(magic_commands.os, "name", "posix")
+    monkeypatch.setattr(
+        magic_commands, "_export_acl_names", lambda _path: ["system.posix_acl_access"]
+    )
+
+    def getxattr(_path, _name, **_kwargs):
+        raise OSError(errno.EACCES, "denied")
+
+    monkeypatch.setattr(magic_commands.os, "getxattr", getxattr, raising=False)
+
+    with pytest.raises(OSError) as exc_info:
+        magic_commands._export_security_snapshot("export.json")
+
+    assert exc_info.value.errno == errno.EACCES
+
+
+def test_new_export_creation_probe_retries_existing_probe_path(
+    monkeypatch, tmp_path
+):
+    """A colliding probe name is retried with a fresh token."""
+    real_open = os.open
+    tokens = iter(["first", "second"])
+    seen = []
+
+    def open_probe(path, flags, mode):
+        seen.append(path)
+        if len(seen) == 1:
+            raise FileExistsError("probe collision")
+        return real_open(path, flags, mode)
+
+    monkeypatch.setattr(magic_commands.os, "open", open_probe)
+    monkeypatch.setattr(magic_commands.secrets, "token_hex", lambda _size: next(tokens))
+
+    probe, mode = magic_commands._new_export_creation_probe(str(tmp_path))
+    try:
+        assert seen[0].endswith(".oi-mode-first")
+        assert probe.endswith(".oi-mode-second")
+        assert os.path.exists(probe)
+        assert isinstance(mode, int)
+    finally:
+        os.unlink(probe)
+
+
+def test_new_export_creation_probe_removes_failed_probe(monkeypatch):
+    """A failure after probe creation unlinks it even when cleanup also fails."""
+    close = mock.Mock()
+    unlink = mock.Mock(side_effect=OSError("unlink denied"))
+    fake_os = SimpleNamespace(
+        O_WRONLY=os.O_WRONLY,
+        O_CREAT=os.O_CREAT,
+        O_EXCL=os.O_EXCL,
+        O_BINARY=getattr(os, "O_BINARY", 0),
+        open=mock.Mock(return_value=77),
+        fstat=mock.Mock(side_effect=RuntimeError("fstat failed")),
+        close=close,
+        unlink=unlink,
+        path=os.path,
+    )
+    monkeypatch.setattr(magic_commands, "os", fake_os)
+
+    with pytest.raises(RuntimeError, match="fstat failed"):
+        magic_commands._new_export_creation_probe("/tmp/fake-export")
+
+    fake_os.open.assert_called_once()
+    close.assert_called_once_with(77)
+    unlink.assert_called_once()
+
+
+def test_new_export_creation_probe_exhausts_attempts(monkeypatch):
+    """Repeated probe collisions fail with an EEXIST after bounded retries."""
+    open_probe = mock.Mock(side_effect=FileExistsError("collision"))
+    monkeypatch.setattr(magic_commands.os, "open", open_probe)
+
+    with pytest.raises(OSError, match="Could not create a permission probe") as exc_info:
+        magic_commands._new_export_creation_probe("/tmp/fake-export")
+
+    assert exc_info.value.errno == errno.EEXIST
+    assert open_probe.call_count == 100
+
+
+def test_new_export_creation_mode_returns_mode_and_cleans_probe(tmp_path):
+    """A successful mode probe removes its temporary file."""
+    mode = magic_commands._new_export_creation_mode(str(tmp_path))
+
+    assert isinstance(mode, int)
+    assert list(tmp_path.glob(".oi-mode-*")) == []
+
+
+def test_new_export_creation_mode_ignores_unlink_failure(monkeypatch):
+    """A probe cleanup failure does not hide the probed creation mode."""
+    monkeypatch.setattr(
+        magic_commands,
+        "_new_export_creation_probe",
+        lambda _dir: ("/tmp/probe-not-real", 0o640),
+    )
+    unlink = mock.Mock(side_effect=OSError("cannot remove probe"))
+    monkeypatch.setattr(magic_commands.os, "unlink", unlink)
+
+    assert magic_commands._new_export_creation_mode("ignored") == 0o640
+    unlink.assert_called_once_with("/tmp/probe-not-real")
+
+
+def test_preserve_windows_staged_owner_returns_immediately_off_windows(monkeypatch):
+    """Windows owner transfer is a no-op when the running platform is not Windows."""
+    import ctypes
+
+    monkeypatch.setattr(magic_commands.os, "name", "posix")
+    monkeypatch.setattr(
+        ctypes,
+        "WinDLL",
+        mock.Mock(side_effect=AssertionError("must not load Win32 libraries")),
+        raising=False,
+    )
+
+    assert magic_commands._preserve_windows_staged_owner("existing", "staged") is None
+
+
+def test_preserve_windows_staged_owner_reports_owner_lookup_failure(monkeypatch):
+    """A Win32 owner lookup failure aborts before staging ownership is touched."""
+    import ctypes
+
+    advapi32 = mock.MagicMock()
+    kernel32 = mock.MagicMock()
+    advapi32.GetNamedSecurityInfoW.return_value = 5
+    monkeypatch.setattr(magic_commands.os, "name", "nt")
+    monkeypatch.setattr(
+        ctypes,
+        "WinDLL",
+        lambda *args, **kwargs: advapi32 if "advapi" in args[0] else kernel32,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        ctypes, "WinError", lambda code: OSError(f"win32 {code}"), raising=False
+    )
+
+    with pytest.raises(OSError, match="win32 5"):
+        magic_commands._preserve_windows_staged_owner("existing", "staged")
+
+    advapi32.SetNamedSecurityInfoW.assert_not_called()
+    kernel32.LocalFree.assert_not_called()
+
+
+def test_preserve_windows_staged_owner_rejects_unverified_transfer(monkeypatch):
+    """A successful Win32 owner-set call is still verified by reading it back."""
+    import ctypes
+
+    advapi32 = mock.MagicMock()
+    kernel32 = mock.MagicMock()
+    temp_owners = iter([22, 33])
+
+    def security_info(
+        path, _kind, _info, owner_ref, _group, _dacl, _sacl, descriptor_ref
+    ):
+        owner_ref._obj.value = 11 if path == "existing" else next(temp_owners)
+        descriptor_ref._obj.value = 100
+        return 0
+
+    advapi32.GetNamedSecurityInfoW.side_effect = security_info
+    advapi32.SetNamedSecurityInfoW.return_value = 0
+    advapi32.EqualSid.side_effect = lambda left, right: left.value == right.value
+    monkeypatch.setattr(magic_commands.os, "name", "nt")
+    monkeypatch.setattr(
+        ctypes,
+        "WinDLL",
+        lambda *args, **kwargs: advapi32 if "advapi" in args[0] else kernel32,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        ctypes, "WinError", lambda code: OSError(f"win32 {code}"), raising=False
+    )
+
+    with pytest.raises(OSError, match="did not preserve its ownership") as exc_info:
+        magic_commands._preserve_windows_staged_owner("existing", "staged")
+
+    assert exc_info.value.errno == errno.EPERM
+    advapi32.SetNamedSecurityInfoW.assert_called_once()
+    assert kernel32.LocalFree.call_count == 3
+
+
+@pytest.mark.parametrize(
+    "failure_stage",
+    ["convert", "query", "missing_present", "missing_dacl", "set"],
+)
+def test_restrict_windows_export_dacl_reports_win32_failures(
+    monkeypatch, failure_stage
+):
+    """Each Win32 failure while restricting a staged export aborts and frees handles."""
+    import ctypes
+
+    advapi32 = mock.MagicMock()
+    kernel32 = mock.MagicMock()
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.return_value = (
+        0 if failure_stage == "convert" else 1
+    )
+
+    def get_dacl(descriptor, present_ref, dacl_ref, defaulted_ref):
+        if failure_stage == "query":
+            return 0
+        present_ref._obj.value = failure_stage != "missing_present"
+        dacl_ref._obj.value = None if failure_stage == "missing_dacl" else 1234
+        defaulted_ref._obj.value = False
+        return 1
+
+    advapi32.GetSecurityDescriptorDacl.side_effect = get_dacl
+    advapi32.SetNamedSecurityInfoW.return_value = (
+        5 if failure_stage == "set" else 0
+    )
+    monkeypatch.setattr(magic_commands.os, "name", "nt")
+    monkeypatch.setattr(
+        ctypes,
+        "WinDLL",
+        lambda *args, **kwargs: advapi32 if "advapi" in args[0] else kernel32,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        ctypes, "WinError", lambda code: OSError(f"win32 {code}"), raising=False
+    )
+    monkeypatch.setattr(
+        ctypes,
+        "get_last_error",
+        lambda: {"convert": 11, "query": 12}.get(failure_stage, 0),
+        raising=False,
+    )
+
+    with pytest.raises(OSError) as exc_info:
+        magic_commands._restrict_windows_export_dacl("staged")
+
+    if failure_stage in ("missing_present", "missing_dacl"):
+        assert "no DACL" in str(exc_info.value)
+        kernel32.LocalFree.assert_called_once()
+    elif failure_stage == "convert":
+        assert "win32 11" in str(exc_info.value)
+        kernel32.LocalFree.assert_not_called()
+    elif failure_stage == "query":
+        assert "win32 12" in str(exc_info.value)
+        kernel32.LocalFree.assert_called_once()
+    else:
+        assert "win32 5" in str(exc_info.value)
+        kernel32.LocalFree.assert_called_once()
+
+
+def test_save_message_reports_acl_setup_failure_before_serializing(tmp_path):
+    """A staged ACL setup failure is reported before transcript bytes are written."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    path = tmp_path / "export.json"
+    dump = mock.Mock()
+
+    with mock.patch.object(
+        magic_commands, "_remove_export_acl", side_effect=OSError("acl failure")
+    ), mock.patch.object(magic_commands.json, "dump", dump):
+        magic_commands.handle_save_message(interpreter, str(path))
+
+    dump.assert_not_called()
+    assert not path.exists()
+    assert list(tmp_path.glob(".tmp-*")) == []
+    assert list(tmp_path.glob("*.reserve")) == []
+    assert any(
+        "permissions or ACL could not be preserved" in call.args[0]
+        and "acl failure" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
+
+
+def test_save_message_refuses_target_when_security_recheck_errors(tmp_path):
+    """An OSError while rechecking the destination policy blocks publication."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    path = tmp_path / "export.json"
+    path.write_text("old", encoding="utf-8")
+    calls = []
+
+    def snapshot(_path):
+        calls.append(_path)
+        if len(calls) == 1:
+            return (("baseline",),)
+        raise OSError("snapshot failed")
+
+    with mock.patch.object(
+        magic_commands, "_export_security_snapshot", side_effect=snapshot
+    ), mock.patch.object(magic_commands.os, "replace") as replace:
+        magic_commands.handle_save_message(interpreter, str(path))
+
+    replace.assert_not_called()
+    assert len(calls) == 2
+    assert path.read_text(encoding="utf-8") == "old"
+    assert list(tmp_path.glob(".tmp-*")) == []
+    assert list(tmp_path.glob("*.reserve")) == []
+    assert any(
+        "permissions changed during export" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
+
+
+def test_save_message_reports_new_export_probe_failure(tmp_path):
+    """Failure to create the new-destination probe refuses the export."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    path = tmp_path / "export.json"
+
+    with mock.patch.object(
+        magic_commands,
+        "_new_export_creation_probe",
+        side_effect=OSError("probe denied"),
+    ), mock.patch.object(magic_commands.os, "replace") as replace:
+        magic_commands.handle_save_message(interpreter, str(path))
+
+    replace.assert_not_called()
+    assert not path.exists()
+    assert list(tmp_path.glob(".tmp-*")) == []
+    assert list(tmp_path.glob("*.reserve")) == []
+    assert any(
+        "permissions or ACL could not be set" in call.args[0]
+        and "probe denied" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
+
+
+def test_save_message_adopts_without_content_version_when_hook_missing(tmp_path):
+    """Adoption still works when the interpreter lacks a version hook."""
+    interpreter = _export_stub()
+    adopt = interpreter._adopt_exported_conversation_identity
+    path = tmp_path / "export.json"
+
+    magic_commands.handle_save_message(interpreter, str(path))
+
+    assert json.loads(path.read_text(encoding="utf-8")) == interpreter.messages
+    adopt.assert_called_once()
+    args, kwargs = adopt.call_args
+    assert args[0] == str(path)
+    assert args[1] is None
+    assert isinstance(args[2], tuple) and len(args[2]) == 2
+    assert kwargs == {"expected_lifecycle": None}
+
+
+def test_save_message_adopts_after_rollback_cannot_identify_new_export(tmp_path):
+    """A published export with a replaced inode is adopted instead of rolled back."""
+    interpreter = _export_stub()
+    adopt = interpreter._adopt_exported_conversation_identity
+    path = tmp_path / "export.json"
+    real_chmod = os.chmod
+    real_replace = os.replace
+
+    def chmod_replacing_target(target, mode):
+        if os.path.abspath(str(target)) == os.path.abspath(str(path)):
+            foreign = tmp_path / "foreign.json"
+            foreign.write_text("foreign", encoding="utf-8")
+            real_replace(str(foreign), str(path))
+            raise OSError("chmod failed")
+        return real_chmod(target, mode)
+
+    with mock.patch.object(
+        magic_commands.os, "chmod", side_effect=chmod_replacing_target
+    ):
+        magic_commands.handle_save_message(interpreter, str(path))
+
+    assert path.read_text(encoding="utf-8") == "foreign"
+    adopt.assert_called_once()
+    assert list(tmp_path.glob(".tmp-*")) == []
+    assert list(tmp_path.glob(".oi-mode-*")) == []
+    assert any(
+        "permissions or ACL could not be set" in call.args[0]
+        and "chmod failed" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
+
+
+def test_save_message_rolls_back_read_only_windows_export_after_policy_failure(
+    tmp_path, monkeypatch
+):
+    """Rolling back a failed new Windows export clears read-only mode before unlink."""
+    interpreter = _export_stub()
+    path = tmp_path / "export.json"
+    real_chmod = os.chmod
+
+    class WindowsChmodOS:
+        name = "nt"
+
+        def __init__(self, export_path):
+            self.export_path = os.path.abspath(export_path)
+            self.injected = False
+
+        def __getattr__(self, name):
+            return getattr(os, name)
+
+        def chmod(self, target, mode):
+            if (
+                os.path.abspath(str(target)) == self.export_path
+                and not self.injected
+            ):
+                self.injected = True
+                real_chmod(target, 0o444)
+                raise OSError("mode failed")
+            return real_chmod(target, mode)
+
+    fake_os = WindowsChmodOS(str(path))
+    monkeypatch.setattr(magic_commands, "os", fake_os)
+    monkeypatch.setattr(
+        magic_commands, "_restrict_windows_export_dacl", lambda _temp: None
+    )
+
+    magic_commands.handle_save_message(interpreter, str(path))
+
+    assert fake_os.injected
+    assert not path.exists()
+    assert list(tmp_path.glob(".tmp-*")) == []
+    assert list(tmp_path.glob(".oi-mode-*")) == []
+    assert any(
+        "permissions or ACL could not be set" in call.args[0]
+        and "mode failed" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
+
+
+def test_save_message_skips_creation_policy_when_published_stat_fails(
+    tmp_path, monkeypatch
+):
+    """A stat failure after publication skips creation-policy transfer."""
+    interpreter = _export_stub()
+    adopt = interpreter._adopt_exported_conversation_identity
+    path = tmp_path / "export.json"
+    real_stat = os.stat
+    real_replace = os.replace
+    state = {"replaced": False}
+
+    class StatFailOS:
+        name = os.name
+
+        def __getattr__(self, name):
+            return getattr(os, name)
+
+        def stat(self, target, *args, **kwargs):
+            if state["replaced"] and os.path.abspath(str(target)) == str(path):
+                raise OSError("stat failed")
+            return real_stat(target, *args, **kwargs)
+
+        def replace(self, source, destination):
+            result = real_replace(source, destination)
+            state["replaced"] = True
+            return result
+
+    copy_windows = mock.Mock()
+    monkeypatch.setattr(magic_commands, "os", StatFailOS())
+    monkeypatch.setattr(magic_commands, "_copy_windows_export_dacl", copy_windows)
+
+    magic_commands.handle_save_message(interpreter, str(path))
+
+    assert state["replaced"]
+    assert json.loads(path.read_text(encoding="utf-8")) == interpreter.messages
+    copy_windows.assert_not_called()
+    adopt.assert_called_once()
+    messages = [call.args[0] for call in interpreter.display_message.call_args_list]
+    assert not any("permissions or ACL could not be set" in msg for msg in messages)
+    assert any("messages json export to" in msg for msg in messages)
+
+
+def test_save_message_skips_creation_policy_when_published_inode_differs(
+    tmp_path, monkeypatch
+):
+    """A destination replaced by another inode after publication skips policy copy."""
+    interpreter = _export_stub()
+    adopt = interpreter._adopt_exported_conversation_identity
+    path = tmp_path / "export.json"
+    real_replace = os.replace
+
+    def replace_then_swap(source, destination):
+        result = real_replace(source, destination)
+        foreign = tmp_path / "foreign.json"
+        foreign.write_text("foreign", encoding="utf-8")
+        real_replace(str(foreign), destination)
+        return result
+
+    copy_windows = mock.Mock()
+    monkeypatch.setattr(magic_commands, "_copy_windows_export_dacl", copy_windows)
+    with mock.patch.object(
+        magic_commands.os, "replace", side_effect=replace_then_swap
+    ):
+        magic_commands.handle_save_message(interpreter, str(path))
+
+    assert path.read_text(encoding="utf-8") == "foreign"
+    copy_windows.assert_not_called()
+    adopt.assert_called_once()
+
+
+def test_save_message_completes_policy_when_rollback_cannot_remove_new_export(
+    tmp_path, monkeypatch
+):
+    """An interrupt after replace still applies policy if rollback unlink fails."""
+    interpreter = _export_stub()
+    adopt = interpreter._adopt_exported_conversation_identity
+    path = tmp_path / "export.json"
+    real_replace = os.replace
+    real_unlink = os.unlink
+
+    def replace_then_interrupt(source, destination):
+        real_replace(source, destination)
+        raise KeyboardInterrupt
+
+    def fail_target_unlink(target):
+        if os.path.abspath(str(target)) == os.path.abspath(str(path)):
+            raise OSError("unlink denied")
+        return real_unlink(target)
+
+    monkeypatch.setattr(magic_commands.os, "replace", replace_then_interrupt)
+    monkeypatch.setattr(magic_commands.os, "unlink", fail_target_unlink)
+
+    with pytest.raises(KeyboardInterrupt):
+        magic_commands.handle_save_message(interpreter, str(path))
+
+    assert json.loads(path.read_text(encoding="utf-8")) == interpreter.messages
+    adopt.assert_called_once()
+    assert list(tmp_path.glob(".tmp-*")) == []
+    assert list(tmp_path.glob(".oi-mode-*")) == []
+    messages = [call.args[0] for call in interpreter.display_message.call_args_list]
+    assert any("Could not remove newly exported file" in msg for msg in messages)
+    assert not any("Could not complete or remove" in msg for msg in messages)
+
+
+def test_save_message_reports_policy_failure_when_rollback_cannot_remove_new_export(
+    tmp_path, monkeypatch
+):
+    """A policy failure during interrupt recovery is reported after rollback fails."""
+    interpreter = _export_stub()
+    adopt = interpreter._adopt_exported_conversation_identity
+    path = tmp_path / "export.json"
+    real_replace = os.replace
+    real_unlink = os.unlink
+    real_chmod = os.chmod
+
+    def replace_then_interrupt(source, destination):
+        real_replace(source, destination)
+        raise KeyboardInterrupt
+
+    def fail_target_unlink(target):
+        if os.path.abspath(str(target)) == os.path.abspath(str(path)):
+            raise OSError("unlink denied")
+        return real_unlink(target)
+
+    def fail_policy_chmod(target, mode):
+        if os.path.abspath(str(target)) == os.path.abspath(str(path)):
+            raise OSError("policy failed")
+        return real_chmod(target, mode)
+
+    monkeypatch.setattr(magic_commands.os, "replace", replace_then_interrupt)
+    monkeypatch.setattr(magic_commands.os, "unlink", fail_target_unlink)
+    monkeypatch.setattr(magic_commands.os, "chmod", fail_policy_chmod)
+
+    with pytest.raises(KeyboardInterrupt):
+        magic_commands.handle_save_message(interpreter, str(path))
+
+    assert path.exists()
+    adopt.assert_not_called()
+    messages = [call.args[0] for call in interpreter.display_message.call_args_list]
+    assert any(
+        "Could not complete or remove newly exported file" in msg
+        and "policy failed" in msg
+        for msg in messages
+    )
+
+
+def test_save_message_reports_windows_temp_stat_failure_during_cleanup(
+    tmp_path, monkeypatch
+):
+    """A Windows temp cleanup stat error is reported before unlinking the temp file."""
+    interpreter = _export_stub()
+    path = tmp_path / "export.json"
+    real_stat = os.stat
+
+    class CleanupStatFailOS:
+        name = "nt"
+
+        def __init__(self):
+            self.failed = False
+
+        def __getattr__(self, name):
+            return getattr(os, name)
+
+        def replace(self, source, destination):
+            self.failed = True
+            raise OSError("replace failed")
+
+        def stat(self, target, *args, **kwargs):
+            if self.failed and os.path.basename(str(target)).startswith(".tmp-"):
+                raise OSError("stat failed")
+            return real_stat(target, *args, **kwargs)
+
+    fake_os = CleanupStatFailOS()
+    monkeypatch.setattr(magic_commands, "os", fake_os)
+    monkeypatch.setattr(
+        magic_commands, "_restrict_windows_export_dacl", lambda _temp: None
+    )
+
+    with pytest.raises(OSError, match="replace failed"):
+        magic_commands.handle_save_message(interpreter, str(path))
+
+    assert fake_os.failed
+    assert not path.exists()
+    assert list(tmp_path.glob(".tmp-*")) == []
+    assert list(tmp_path.glob(".oi-mode-*")) == []
+    assert any(
+        "Could not remove temporary export file" in call.args[0]
+        and "stat failed" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
+
+
+@pytest.mark.parametrize(
+    "cleanup_error, expect_report",
+    [
+        (FileNotFoundError("probe vanished"), False),
+        (PermissionError("probe denied"), True),
+    ],
+)
+def test_save_message_ignores_or_reports_probe_cleanup_failures(
+    tmp_path, monkeypatch, cleanup_error, expect_report
+):
+    """A vanished creation probe is ignored while other cleanup failures are shown."""
+    interpreter = _export_stub()
+    path = tmp_path / "export.json"
+    real_unlink = os.unlink
+
+    def fail_probe_unlink(target):
+        if os.path.basename(str(target)).startswith(".oi-mode-"):
+            raise cleanup_error
+        return real_unlink(target)
+
+    monkeypatch.setattr(magic_commands.os, "unlink", fail_probe_unlink)
+
+    magic_commands.handle_save_message(interpreter, str(path))
+
+    assert json.loads(path.read_text(encoding="utf-8")) == interpreter.messages
+    reported = any(
+        "Could not remove temporary permission probe" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
+    assert reported is expect_report
+
+
+def test_save_message_skips_release_when_content_present_but_no_release_hook(
+    tmp_path,
+):
+    """A reservation with content but no release hooks is left to cleanup no-op."""
+    path = tmp_path / "export.json"
+    interpreter = SimpleNamespace(
+        messages=[{"role": "user", "type": "message", "content": "saved"}],
+        display_message=mock.Mock(),
+        _reservation_file_content=lambda _path: "owner",
+        _reserve_conversation_path=lambda _path: str(tmp_path / "fake.reserve"),
+    )
+
+    magic_commands.handle_save_message(interpreter, str(path))
+
+    assert json.loads(path.read_text(encoding="utf-8")) == interpreter.messages
+
+
+def test_handle_load_message_skips_missing_detached_queue_closer(tmp_path):
+    """A detached output queue without a closer hook is simply dropped."""
+    loaded_messages = [{"role": "user", "type": "message", "content": "loaded"}]
+    loaded = tmp_path / "loaded.json"
+    loaded.write_text(json.dumps(loaded_messages), encoding="utf-8")
+    detached = object()
+    interpreter = SimpleNamespace(
+        messages=[],
+        display_message=mock.Mock(),
+        _conversation_lock=threading.RLock(),
+        _conversation_reset_locked=lambda _previous: detached,
+    )
+
+    magic_commands.handle_load_message(interpreter, str(loaded))
+
+    assert interpreter.messages == loaded_messages
+    assert interpreter.conversation_filename is None
+    assert interpreter.responding is False
+    assert not hasattr(interpreter, "_close_detached_output_queue")

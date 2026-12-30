@@ -6,7 +6,6 @@ from types import SimpleNamespace
 from unittest import mock
 
 import pytest
-from unittest import mock
 
 from tests.helpers import ObservingRLock
 
@@ -1050,3 +1049,1007 @@ def test_pending_confirmation_helpers_hold_conversation_lock(method_name):
     caller.join(5)
     holder.join(5)
     assert len(results) == 1
+
+
+class _FakeWebSocket:
+    def __init__(self, on_send=None):
+        from starlette.websockets import WebSocketState
+
+        self.headers = {}
+        self._client_state = WebSocketState.CONNECTED
+        self.on_state_read = None
+        self.sent = []
+        self.accepted = False
+        self._release = asyncio.Event()
+        self._on_send = on_send
+
+    @property
+    def client_state(self):
+        if self.on_state_read is not None:
+            self.on_state_read()
+        return self._client_state
+
+    @client_state.setter
+    def client_state(self, value):
+        self._client_state = value
+
+    async def accept(self):
+        self.accepted = True
+
+    async def receive(self):
+        await self._release.wait()
+        return {"type": "websocket.disconnect"}
+
+    async def send_text(self, text):
+        self.sent.append(text)
+        if self._on_send is not None:
+            await self._on_send(text)
+
+    async def send_bytes(self, data):
+        self.sent.append(data)
+        if self._on_send is not None:
+            await self._on_send(data)
+
+    def disconnect(self):
+        from starlette.websockets import WebSocketState
+
+        self.client_state = WebSocketState.DISCONNECTED
+        self._release.set()
+
+
+def _websocket_endpoint(server):
+    for route in server.router.routes:
+        if (
+            getattr(route, "path", None) == "/"
+            and getattr(route.endpoint, "__name__", None) == "websocket_endpoint"
+        ):
+            return route.endpoint
+    raise AssertionError("websocket endpoint not found")
+
+
+def test_close_detached_output_queue_swallows_wait_closed_error():
+    """A detached queue whose wait_closed raises is still dropped from cleanup tasks."""
+    from interpreter.core import async_core
+
+    async def scenario():
+        class Queue:
+            sync_q = SimpleNamespace(put=mock.Mock())
+
+            def __init__(self):
+                self._loop = asyncio.get_running_loop()
+
+            def shutdown(self, immediate=False):
+                pass
+
+            async def wait_closed(self):
+                raise RuntimeError("wait_closed failed")
+
+        AsyncInterpreter._close_detached_output_queue(Queue())
+        for _ in range(20):
+            await asyncio.sleep(0)
+            if not async_core._DETACHED_QUEUE_CLEANUP_TASKS:
+                break
+        assert async_core._DETACHED_QUEUE_CLEANUP_TASKS == set()
+
+    asyncio.run(scenario())
+
+
+def test_close_detached_output_queue_swallows_loop_lookup_errors():
+    """A detached queue whose _loop lookup raises is closed without propagating."""
+
+    class Queue:
+        sync_q = SimpleNamespace(put=mock.Mock())
+
+        def shutdown(self, immediate=False):
+            pass
+
+        @property
+        def _loop(self):
+            raise RuntimeError("no loop")
+
+    AsyncInterpreter._close_detached_output_queue(Queue())
+
+
+def test_reset_initializes_missing_thread_local_state():
+    """reset() recreates the detached-queue thread local when it is missing."""
+    async_i = AsyncInterpreter(offline=True)
+    async_i._reset_detached_output_queue_local = None
+    async_i.output_queue = None
+    with mock.patch(
+        "interpreter.core.async_core.OpenInterpreter.reset", return_value=None
+    ):
+        async_i.reset()
+    assert async_i._reset_detached_output_queue_local is not None
+    assert async_i._reset_detached_output_queue_local.stack == []
+
+
+class _CountingLock:
+    def __init__(self, trigger_on, callback):
+        self._lock = threading.RLock()
+        self._entries = 0
+        self._trigger_on = trigger_on
+        self._callback = callback
+
+    def __enter__(self):
+        self._lock.acquire()
+        self._entries += 1
+        if self._entries == self._trigger_on:
+            self._callback()
+        return self
+
+    def __exit__(self, *exc):
+        self._lock.release()
+        return False
+
+
+def test_input_end_frame_aborts_when_lifecycle_changes_at_lock():
+    """A rotation of the conversation lifecycle aborts input before starting a thread."""
+    async_i = AsyncInterpreter(offline=True)
+    async_i.output_queue = mock.MagicMock()
+    async_i.messages = [{"role": "user", "type": "message", "content": "hi"}]
+
+    def rotate_lifecycle():
+        async_i._conversation_lifecycle = object()
+
+    async_i._conversation_lock = _CountingLock(2, rotate_lifecycle)
+    with mock.patch("interpreter.core.async_core.threading.Thread") as thread_cls:
+        asyncio.run(async_i.input({"type": "message", "end": True}))
+    thread_cls.assert_not_called()
+
+
+def test_input_end_frame_aborts_when_output_queue_rotates_at_lock():
+    """A new output queue while input is ending aborts before starting a thread."""
+    async_i = AsyncInterpreter(offline=True)
+    async_i.output_queue = mock.MagicMock()
+    async_i.messages = [{"role": "user", "type": "message", "content": "hi"}]
+    replacement = mock.MagicMock()
+
+    async_i._conversation_lock = _CountingLock(
+        2, lambda: setattr(async_i, "output_queue", replacement)
+    )
+    with mock.patch("interpreter.core.async_core.threading.Thread") as thread_cls:
+        asyncio.run(async_i.input({"type": "message", "end": True}))
+    thread_cls.assert_not_called()
+    assert async_i.output_queue is replacement
+
+
+def test_input_end_frame_with_unknown_command_creates_missing_output_queue():
+    """Ending input with an unknown command creates the missing conversation queue."""
+    async_i = AsyncInterpreter(offline=True)
+    async_i.output_queue = None
+    async_i.messages = [{"role": "user", "type": "command", "content": "unknown"}]
+    started = []
+
+    class FakeThread:
+        def __init__(self, target=None, args=()):
+            self.target = target
+            self.args = args
+
+        def start(self):
+            started.append(True)
+
+    with mock.patch("interpreter.core.async_core.threading.Thread", FakeThread):
+        asyncio.run(async_i.input({"type": "message", "end": True}))
+    assert started == [True]
+    assert async_i.output_queue is not None
+    assert async_i.messages == []
+    async_i.output_queue.close()
+
+
+def test_input_end_frame_aborts_when_output_queue_rotates_after_thread_creation():
+    """A new output queue after thread creation aborts before starting the worker."""
+    async_i = AsyncInterpreter(offline=True)
+    async_i.output_queue = mock.MagicMock()
+    async_i.messages = [{"role": "user", "type": "message", "content": "hi"}]
+    replacement = mock.MagicMock()
+    started = []
+
+    class RotatingThread:
+        def __init__(self, target=None, args=()):
+            async_i.output_queue = replacement
+
+        def start(self):
+            started.append(True)
+
+    with mock.patch("interpreter.core.async_core.threading.Thread", RotatingThread):
+        asyncio.run(async_i.input({"type": "message", "end": True}))
+    assert started == []
+    assert async_i.output_queue is replacement
+
+
+def test_output_with_channel_installs_missing_queue_and_delivers():
+    """_output_with_channel lazily creates an output queue and returns its frame."""
+
+    async def scenario():
+        async_i = AsyncInterpreter(offline=True)
+        async_i.output_queue = None
+        task = asyncio.create_task(async_i._output_with_channel())
+        await asyncio.sleep(0)
+        assert async_i.output_queue is not None
+        frame = {"role": "server", "type": "message", "content": "hi"}
+        async_i.output_queue.sync_q.put(frame)
+        output, queue = await asyncio.wait_for(task, 1)
+        assert output is frame
+        assert queue is async_i.output_queue
+        async_i.output_queue.close()
+
+    asyncio.run(scenario())
+
+
+def test_output_with_channel_reraises_shutdown_on_current_queue():
+    """A closed current output queue propagates the shutdown error."""
+    class BrokenAsyncQueue:
+        async def get(self):
+            raise RuntimeError("closed")
+
+    class Queue:
+        async_q = BrokenAsyncQueue()
+
+    async def scenario():
+        async_i = AsyncInterpreter(offline=True)
+        async_i.output_queue = Queue()
+        with pytest.raises(RuntimeError, match="closed"):
+            await async_i._output_with_channel()
+
+    asyncio.run(scenario())
+
+
+def test_direct_respond_accepts_explicit_lifecycle_with_default_queue():
+    """A supplied lifecycle uses the interpreter's existing output queue."""
+    async_i = AsyncInterpreter(offline=True)
+    lifecycle = object()
+    async_i._conversation_lifecycle = lifecycle
+    queue = mock.MagicMock()
+    async_i.output_queue = queue
+    chunk = {"role": "assistant", "type": "message", "content": "ok"}
+    with mock.patch.object(
+        async_i, "_ownerless_respond_and_store", return_value=iter([chunk])
+    ):
+        async_i.respond(conversation_lifecycle=lifecycle)
+    payloads = [call.args[0] for call in queue.sync_q.put.call_args_list]
+    assert payloads == [chunk, complete_message]
+
+
+def test_direct_respond_cancelled_settlement_skips_none_queue():
+    """A stale direct respond with no output queue does not attempt settlement puts."""
+    async_i = AsyncInterpreter(offline=True)
+    async_i._conversation_lifecycle = object()
+    async_i.respond(conversation_lifecycle=object(), output_queue=None)
+
+
+def test_direct_respond_cancelled_settlement_ignores_closed_sync_queue():
+    """Settlement put failures on a closed sync queue are swallowed."""
+    async_i = AsyncInterpreter(offline=True)
+    async_i._conversation_lifecycle = object()
+    queue = SimpleNamespace(
+        sync_q=SimpleNamespace(put=mock.Mock(side_effect=RuntimeError("closed")))
+    )
+    async_i.respond(conversation_lifecycle=object(), output_queue=queue)
+    assert queue.sync_q.put.call_count == 2
+
+
+def test_direct_respond_adopts_ownerless_existing_iterator():
+    """An existing ownerless iterator is adopted by the responding worker."""
+    async_i = AsyncInterpreter(offline=True)
+    lifecycle = object()
+    async_i._conversation_lifecycle = lifecycle
+    chunk = {"role": "assistant", "type": "message", "content": "adopted"}
+    async_i._respond_iterator = iter([chunk])
+    async_i._respond_iterator_owner = None
+    async_i._respond_iterator_lifecycle = None
+    queue = mock.MagicMock()
+    async_i.output_queue = queue
+    with mock.patch.object(
+        async_i,
+        "_ownerless_respond_and_store",
+        side_effect=AssertionError("must not create a provider"),
+    ):
+        async_i.respond()
+    payloads = [call.args[0] for call in queue.sync_q.put.call_args_list]
+    assert payloads == [chunk, complete_message]
+
+
+def test_direct_respond_reuses_same_worker_iterator_across_retries():
+    """The retry loop reuses an iterator already owned by the same worker."""
+    async_i = AsyncInterpreter(offline=True)
+    lifecycle = object()
+    async_i._conversation_lifecycle = lifecycle
+    async_i._respond_iterator = iter(())
+    async_i._respond_iterator_owner = None
+    async_i._respond_iterator_lifecycle = None
+    async_i.output_queue = mock.MagicMock()
+    with (
+        mock.patch.object(async_i, "_reset_respond_iterator"),
+        mock.patch.object(
+            async_i,
+            "_ownerless_respond_and_store",
+            side_effect=AssertionError("must not create a provider"),
+        ),
+        mock.patch("interpreter.core.async_core.time.sleep"),
+    ):
+        with pytest.raises(Exception, match="No chunks sent"):
+            async_i.respond()
+
+
+def test_direct_respond_returns_when_iterator_owned_by_other_worker():
+    """A live iterator owned by a different worker makes respond return without output."""
+    async_i = AsyncInterpreter(offline=True)
+    lifecycle = object()
+    async_i._conversation_lifecycle = lifecycle
+    existing = iter([{"role": "assistant", "type": "message", "content": "x"}])
+    async_i._respond_iterator = existing
+    async_i._respond_iterator_owner = object()
+    async_i._respond_iterator_lifecycle = lifecycle
+    queue = mock.MagicMock()
+    async_i.output_queue = queue
+    with mock.patch.object(
+        async_i,
+        "_ownerless_respond_and_store",
+        side_effect=AssertionError("must not create a provider"),
+    ):
+        async_i.respond()
+    assert async_i._respond_iterator is existing
+    queue.sync_q.put.assert_not_called()
+
+
+def test_direct_respond_publishes_confirmation_after_run_code_grant():
+    """run_code=True downgrades to a normal confirmation chunk when auto_run is off."""
+    async_i = AsyncInterpreter(offline=True)
+    async_i.auto_run = False
+    queue = mock.MagicMock()
+    async_i.output_queue = queue
+    confirmation = {
+        "type": "confirmation",
+        "role": "computer",
+        "content": {"format": "python", "content": "print(1)"},
+    }
+    console = {"type": "console", "format": "output", "content": "1"}
+    with mock.patch.object(
+        async_i,
+        "_ownerless_respond_and_store",
+        return_value=iter([confirmation, console]),
+    ):
+        async_i.respond(run_code=True)
+    payloads = [call.args[0] for call in queue.sync_q.put.call_args_list]
+    assert payloads[0] == confirmation
+    assert payloads[1] == console
+    assert payloads[-1] == complete_message
+    assert async_i.pending_confirmation is None
+
+
+def test_direct_respond_confirmation_prints_and_resumes_after_approval(capsys):
+    """An approved confirmation prints debug output and resumes to completion."""
+    async_i = AsyncInterpreter(offline=True)
+    async_i.auto_run = False
+    async_i.print = True
+    async_i.debug = True
+    queue = mock.MagicMock()
+    async_i.output_queue = queue
+    confirmation = {
+        "type": "confirmation",
+        "role": "computer",
+        "content": {"format": "python", "content": "print(1)"},
+    }
+    with (
+        mock.patch.object(
+            async_i,
+            "_ownerless_respond_and_store",
+            return_value=iter([confirmation]),
+        ),
+        mock.patch.object(
+            async_i._approval_event,
+            "wait",
+            side_effect=lambda: setattr(async_i, "_approval_granted", True),
+        ),
+    ):
+        async_i.respond()
+    out = capsys.readouterr().out
+    assert "Interpreter produced this chunk:" in out
+    assert "\n" in out
+    assert "Server response complete." in out
+    payloads = [call.args[0] for call in queue.sync_q.put.call_args_list]
+    assert payloads[0]["type"] == "confirmation"
+    assert "confirmation_id" in payloads[0]
+    assert payloads[1] == complete_message
+    assert payloads[2] == complete_message
+    assert async_i.pending_confirmation is None
+
+
+def test_direct_respond_confirmation_denied_when_approval_not_granted():
+    """A confirmation whose approval wait returns unset cancels the turn."""
+    async_i = AsyncInterpreter(offline=True)
+    async_i.auto_run = False
+    queue = mock.MagicMock()
+    async_i.output_queue = queue
+    confirmation = {
+        "type": "confirmation",
+        "role": "computer",
+        "content": {"format": "python", "content": "print(1)"},
+    }
+    with (
+        mock.patch.object(
+            async_i,
+            "_ownerless_respond_and_store",
+            return_value=iter([confirmation]),
+        ),
+        mock.patch.object(async_i._approval_event, "wait", return_value=None),
+    ):
+        async_i.respond()
+    payloads = [call.args[0] for call in queue.sync_q.put.call_args_list]
+    assert payloads[0]["type"] == "confirmation"
+    assert payloads[1] == complete_message
+    assert len(payloads) == 2
+    assert async_i.pending_confirmation is None
+
+
+def test_direct_respond_confirmation_cancelled_by_stream_change():
+    """A lifecycle rotation at the confirmation lock cancels and settles the turn."""
+    async_i = AsyncInterpreter(offline=True)
+    async_i.auto_run = False
+    lifecycle = object()
+    async_i._conversation_lifecycle = lifecycle
+    queue = mock.MagicMock()
+    async_i.output_queue = queue
+    state = {"armed": False}
+    confirmation = {
+        "type": "confirmation",
+        "role": "computer",
+        "content": {"format": "python", "content": "print(1)"},
+    }
+
+    def stream():
+        state["armed"] = True
+        yield confirmation
+
+    def flip_lifecycle():
+        if state["armed"]:
+            async_i._conversation_lifecycle = object()
+
+    async_i._conversation_lock = _CountingLock(2, flip_lifecycle)
+    with mock.patch.object(
+        async_i, "_ownerless_respond_and_store", return_value=stream()
+    ):
+        async_i.respond(conversation_lifecycle=lifecycle, output_queue=queue)
+    payloads = [call.args[0] for call in queue.sync_q.put.call_args_list]
+    assert payloads == [cancelled_message, complete_message]
+    assert async_i.pending_confirmation is None
+
+
+def test_direct_respond_prints_chunk_variants_when_print_and_debug_enabled(capsys):
+    """Print/debug rendering handles code start/end, images, and ascii-ignored text."""
+    async_i = AsyncInterpreter(offline=True)
+    async_i.print = True
+    async_i.debug = True
+    queue = mock.MagicMock()
+    async_i.output_queue = queue
+    chunks = [
+        {"type": "code", "format": "python", "start": True, "content": ""},
+        {"type": "code", "format": "python", "end": True, "content": ""},
+        {"type": "console", "format": "base64", "content": "..."},
+        {"type": "message", "content": "héllo"},
+    ]
+    with mock.patch.object(
+        async_i, "_ownerless_respond_and_store", return_value=iter(chunks)
+    ):
+        async_i.respond()
+    out = capsys.readouterr().out
+    assert "```python" in out
+    assert "[An image was produced]" in out
+    assert "hllo" in out
+    assert "Server response complete." in out
+    payloads = [call.args[0] for call in queue.sync_q.put.call_args_list]
+    assert payloads == [*chunks, complete_message]
+
+
+def test_direct_respond_exception_after_reset_settles_cancelled():
+    """A provider exception after a stream reset settles cancelled instead of surfacing."""
+    async_i = AsyncInterpreter(offline=True)
+    lifecycle = object()
+    async_i._conversation_lifecycle = lifecycle
+    queue = mock.MagicMock()
+    async_i.output_queue = queue
+
+    def stale_stream():
+        async_i._conversation_lifecycle = object()
+        raise RuntimeError("stale boom")
+        yield
+
+    with mock.patch.object(
+        async_i, "_ownerless_respond_and_store", return_value=stale_stream()
+    ):
+        async_i.respond()
+    payloads = [call.args[0] for call in queue.sync_q.put.call_args_list]
+    assert payloads == [cancelled_message, complete_message]
+
+
+def test_direct_respond_final_failure_after_reset_settles_cancelled():
+    """Exhausting retries after a silent reset settles cancelled instead of raising."""
+    async_i = AsyncInterpreter(offline=True)
+    lifecycle = object()
+    async_i._conversation_lifecycle = lifecycle
+    queue = mock.MagicMock()
+    async_i.output_queue = queue
+    attempts = {"n": 0}
+    sleeps = {"n": 0}
+
+    def empty_stream(*_args, **_kwargs):
+        attempts["n"] += 1
+        return iter(())
+
+    def flip_on_last_sleep(_seconds):
+        sleeps["n"] += 1
+        if sleeps["n"] == 5:
+            async_i._conversation_lifecycle = object()
+
+    with (
+        mock.patch.object(
+            async_i, "_ownerless_respond_and_store", side_effect=empty_stream
+        ),
+        mock.patch(
+            "interpreter.core.async_core.time.sleep",
+            side_effect=flip_on_last_sleep,
+        ),
+    ):
+        async_i.respond()
+    assert attempts["n"] == 5
+    assert sleeps["n"] == 5
+    payloads = [call.args[0] for call in queue.sync_q.put.call_args_list]
+    assert payloads == [cancelled_message, complete_message]
+
+
+def test_websocket_sends_unsent_then_settles_reset_frames():
+    """A reset during an unsent send makes the endpoint settle reset and emit terminal frames."""
+    import json
+
+    async def scenario():
+        async_i = AsyncInterpreter(offline=True)
+        queued = {"role": "server", "type": "message", "content": "queued"}
+        async_i.unsent_messages.append(queued)
+        payloads = []
+        ws = None
+
+        async def on_send(text):
+            payloads.append(json.loads(text))
+            if len(payloads) == 1:
+                async_i._conversation_reset_serial += 1
+            elif payloads[-1] == complete_message:
+                ws.disconnect()
+
+        ws = _FakeWebSocket(on_send=on_send)
+        endpoint = _websocket_endpoint(async_i.server)
+        await asyncio.wait_for(endpoint(ws), 2)
+        return payloads, ws, list(async_i.unsent_messages)
+
+    with mock.patch.dict(os.environ, {"INTERPRETER_REQUIRE_AUTH": "False"}):
+        payloads, ws, unsent = asyncio.run(scenario())
+    assert ws.accepted is True
+    assert payloads == [{"role": "server", "type": "message", "content": "queued"}, cancelled_message, complete_message]
+    assert unsent == [{"role": "server", "type": "message", "content": "queued"}]
+
+
+def test_websocket_unsent_reset_skips_delivery_when_disconnected():
+    """A reset after the client disconnects skips terminal-frame delivery."""
+    import json
+
+    async def scenario():
+        async_i = AsyncInterpreter(offline=True)
+        queued = {"role": "server", "type": "message", "content": "queued"}
+        async_i.unsent_messages.append(queued)
+        payloads = []
+        ws = None
+
+        async def on_send(text):
+            payloads.append(json.loads(text))
+            async_i._conversation_reset_serial += 1
+            ws.disconnect()
+
+        ws = _FakeWebSocket(on_send=on_send)
+        endpoint = _websocket_endpoint(async_i.server)
+        await asyncio.wait_for(endpoint(ws), 2)
+        return payloads, list(async_i.unsent_messages)
+
+    with mock.patch.dict(os.environ, {"INTERPRETER_REQUIRE_AUTH": "False"}):
+        payloads, unsent = asyncio.run(scenario())
+    assert payloads == [{"role": "server", "type": "message", "content": "queued"}]
+    assert unsent == [{"role": "server", "type": "message", "content": "queued"}]
+
+
+def test_websocket_stale_queue_sentinel_delivers_terminal_frames():
+    """A detached output queue sentinel makes the endpoint deliver reset frames."""
+    import json
+
+    async def scenario():
+        async_i = AsyncInterpreter(offline=True)
+
+        class AsyncQueue:
+            async def get(self):
+                async_i.output_queue = SimpleNamespace()
+                return {"role": "server", "type": "message", "content": "stale"}
+
+        class Queue:
+            async_q = AsyncQueue()
+
+        async_i.output_queue = Queue()
+        payloads = []
+        ws = None
+
+        async def on_send(text):
+            payload = json.loads(text)
+            payloads.append(payload)
+            if payload == complete_message:
+                ws.disconnect()
+
+        ws = _FakeWebSocket(on_send=on_send)
+        endpoint = _websocket_endpoint(async_i.server)
+        await asyncio.wait_for(endpoint(ws), 2)
+        return payloads
+
+    with mock.patch.dict(os.environ, {"INTERPRETER_REQUIRE_AUTH": "False"}):
+        payloads = asyncio.run(scenario())
+    assert payloads == [cancelled_message, complete_message]
+
+
+def test_websocket_reset_replaces_source_queue_during_settlement():
+    """A source queue replaced while settling a reset discards the fetched frame."""
+    import json
+
+    async def scenario():
+        async_i = AsyncInterpreter(offline=True)
+
+        class AsyncQueue:
+            async def get(self):
+                async_i._conversation_reset_serial += 1
+                return {"role": "server", "type": "message", "content": "old"}
+
+        class Queue:
+            async_q = AsyncQueue()
+
+        async_i.output_queue = Queue()
+        payloads = []
+        ws = None
+
+        async def on_send(text):
+            payload = json.loads(text)
+            payloads.append(payload)
+            if payload == complete_message:
+                async_i.output_queue = SimpleNamespace()
+                ws.disconnect()
+
+        ws = _FakeWebSocket(on_send=on_send)
+        endpoint = _websocket_endpoint(async_i.server)
+        await asyncio.wait_for(endpoint(ws), 2)
+        return payloads
+
+    with mock.patch.dict(os.environ, {"INTERPRETER_REQUIRE_AUTH": "False"}):
+        payloads = asyncio.run(scenario())
+    assert payloads == [cancelled_message, complete_message]
+
+
+def test_websocket_inner_exception_parks_error_via_helper():
+    """An inner output exception is parked with the interpreter's park helper."""
+
+    async def scenario():
+        async_i = AsyncInterpreter(offline=True)
+        ws = _FakeWebSocket()
+
+        async def failing_output(**_kwargs):
+            ws.disconnect()
+            raise RuntimeError("output boom")
+
+        async_i._output_with_channel = failing_output
+        endpoint = _websocket_endpoint(async_i.server)
+        await asyncio.wait_for(endpoint(ws), 2)
+        return list(async_i.unsent_messages)
+
+    unsent = asyncio.run(scenario())
+    assert len(unsent) == 2
+    assert "output boom" in unsent[0]["content"]
+    assert unsent[1] == complete_message
+
+
+def test_websocket_inner_exception_parks_error_without_helper():
+    """Without a callable park helper an inner failure still appends unsent messages."""
+
+    async def scenario():
+        async_i = AsyncInterpreter(offline=True)
+        async_i._park_unsent_output = None
+        ws = _FakeWebSocket()
+
+        async def failing_output(**_kwargs):
+            ws.disconnect()
+            raise RuntimeError("fallback boom")
+
+        async_i._output_with_channel = failing_output
+        endpoint = _websocket_endpoint(async_i.server)
+        await asyncio.wait_for(endpoint(ws), 2)
+        return list(async_i.unsent_messages)
+
+    unsent = asyncio.run(scenario())
+    assert len(unsent) == 2
+    assert "fallback boom" in unsent[0]["content"]
+    assert unsent[1] == complete_message
+
+
+def test_websocket_outer_exception_parks_error_via_helper():
+    """An outer endpoint failure parks error and complete messages via the helper."""
+
+    async def scenario():
+        async_i = AsyncInterpreter(offline=True)
+        ws = _FakeWebSocket()
+        endpoint = _websocket_endpoint(async_i.server)
+        with mock.patch(
+            "interpreter.core.async_core.asyncio.wait",
+            side_effect=RuntimeError("wait failed"),
+        ):
+            await asyncio.wait_for(endpoint(ws), 2)
+        return list(async_i.unsent_messages)
+
+    unsent = asyncio.run(scenario())
+    assert len(unsent) == 2
+    assert "wait failed" in unsent[0]["content"]
+    assert unsent[1] == complete_message
+
+
+def test_websocket_outer_exception_parks_error_without_helper():
+    """Without a park helper an outer endpoint failure appends unsent messages directly."""
+
+    async def scenario():
+        async_i = AsyncInterpreter(offline=True)
+        async_i._park_unsent_output = None
+        ws = _FakeWebSocket()
+        endpoint = _websocket_endpoint(async_i.server)
+        with mock.patch(
+            "interpreter.core.async_core.asyncio.wait",
+            side_effect=RuntimeError("outer failed"),
+        ):
+            await asyncio.wait_for(endpoint(ws), 2)
+        return list(async_i.unsent_messages)
+
+    unsent = asyncio.run(scenario())
+    assert len(unsent) == 2
+    assert "outer failed" in unsent[0]["content"]
+    assert unsent[1] == complete_message
+
+
+def test_direct_respond_returns_when_stop_event_set_after_chunk():
+    """A stop requested before processing a chunk cancels the respond iterator."""
+    async_i = AsyncInterpreter(offline=True)
+    queue = mock.MagicMock()
+    async_i.output_queue = queue
+    chunk = {"role": "assistant", "type": "message", "content": "ignored"}
+    async_i.stop_event.set()
+    with mock.patch.object(
+        async_i, "_ownerless_respond_and_store", return_value=iter([chunk])
+    ):
+        async_i.respond()
+    queue.sync_q.put.assert_not_called()
+
+
+def test_websocket_delivers_and_pops_unsent_message():
+    """A successfully delivered unsent message is popped after settlement check."""
+    import json
+
+    async def scenario():
+        async_i = AsyncInterpreter(offline=True)
+        queued = {"role": "server", "type": "message", "content": "queued"}
+        async_i.unsent_messages.append(queued)
+        payloads = []
+        ws = None
+
+        async def on_send(text):
+            payloads.append(json.loads(text))
+            ws.disconnect()
+
+        ws = _FakeWebSocket(on_send=on_send)
+        endpoint = _websocket_endpoint(async_i.server)
+        await asyncio.wait_for(endpoint(ws), 2)
+        return payloads, list(async_i.unsent_messages)
+
+    with mock.patch.dict(os.environ, {"INTERPRETER_REQUIRE_AUTH": "False"}):
+        payloads, unsent = asyncio.run(scenario())
+    assert payloads == [{"role": "server", "type": "message", "content": "queued"}]
+    assert unsent == []
+
+
+def test_websocket_fallback_park_rejects_frame_from_detached_queue():
+    """The non-callable park fallback drops a failed frame whose source queue detached."""
+    import json
+
+    async def no_sleep(_seconds):
+        return None
+
+    async def scenario():
+        async_i = AsyncInterpreter(offline=True)
+        async_i._park_unsent_output = None
+        initial_queue = None
+        replacement_queue = None
+        payloads = []
+        ws = None
+        attempts = {"n": 0}
+
+        class ReplacementAsyncQueue:
+            async def get(self):
+                ws.disconnect()
+                return {"role": "server", "type": "message", "content": "after"}
+
+        class ReplacementQueue:
+            async_q = ReplacementAsyncQueue()
+
+        class InitialAsyncQueue:
+            async def get(self):
+                return {"role": "server", "type": "message", "content": "first"}
+
+        class InitialQueue:
+            async_q = InitialAsyncQueue()
+
+        initial_queue = InitialQueue()
+        replacement_queue = ReplacementQueue()
+        async_i.output_queue = initial_queue
+
+        async def on_send(text):
+            payloads.append(json.loads(text))
+            attempts["n"] += 1
+            if async_i.output_queue is initial_queue:
+                async_i.output_queue = replacement_queue
+            raise RuntimeError("send failed")
+
+        ws = _FakeWebSocket(on_send=on_send)
+        endpoint = _websocket_endpoint(async_i.server)
+        with (
+            mock.patch("interpreter.core.async_core.asyncio.sleep", new=no_sleep),
+            mock.patch("interpreter.core.async_core.traceback.print_exc"),
+            mock.patch("builtins.print"),
+        ):
+            await asyncio.wait_for(endpoint(ws), 2)
+        return payloads, list(async_i.unsent_messages), attempts["n"]
+
+    with mock.patch.dict(os.environ, {"INTERPRETER_REQUIRE_AUTH": "False"}):
+        payloads, unsent, attempts = asyncio.run(scenario())
+    assert attempts == 1
+    assert payloads == [
+        {"role": "server", "type": "message", "content": "first"}
+    ]
+    assert unsent == [{"role": "server", "type": "message", "content": "after"}]
+
+
+def test_websocket_reset_retries_cancelled_frame_after_send_failures():
+    """Failed cancelled-frame deliveries retry until one succeeds before disconnect."""
+    import json
+
+    async def no_sleep(_seconds):
+        return None
+
+    async def scenario():
+        async_i = AsyncInterpreter(offline=True)
+        queued = {"role": "server", "type": "message", "content": "queued"}
+        async_i.unsent_messages.append(queued)
+        payloads = []
+        ws = None
+        cancelled_attempts = {"n": 0}
+
+        async def on_send(text):
+            payload = json.loads(text)
+            payloads.append(payload)
+            if payload == queued:
+                async_i._conversation_reset_serial += 1
+            elif payload == cancelled_message:
+                cancelled_attempts["n"] += 1
+                if cancelled_attempts["n"] < 21:
+                    raise RuntimeError("cancelled send failed")
+                ws.disconnect()
+
+        ws = _FakeWebSocket(on_send=on_send)
+        endpoint = _websocket_endpoint(async_i.server)
+        with (
+            mock.patch("interpreter.core.async_core.asyncio.sleep", new=no_sleep),
+            mock.patch("interpreter.core.async_core.traceback.print_exc"),
+            mock.patch("builtins.print"),
+        ):
+            await asyncio.wait_for(endpoint(ws), 2)
+        return payloads, cancelled_attempts["n"]
+
+    with mock.patch.dict(os.environ, {"INTERPRETER_REQUIRE_AUTH": "False"}):
+        payloads, cancelled_attempts = asyncio.run(scenario())
+    assert cancelled_attempts == 21
+    assert payloads[0] == {"role": "server", "type": "message", "content": "queued"}
+    assert payloads[-1] == cancelled_message
+    assert complete_message not in payloads
+
+
+def test_direct_respond_returns_when_stop_set_during_chunk_copy():
+    """A stop raised while copying a chunk is observed before output is sent."""
+    async_i = AsyncInterpreter(offline=True)
+    queue = mock.MagicMock()
+    async_i.output_queue = queue
+
+    class Chunk(dict):
+        def copy(self):
+            async_i.stop_event.set()
+            return super().copy()
+
+    chunk = Chunk({"role": "assistant", "type": "message", "content": "ignored"})
+    with mock.patch.object(
+        async_i, "_ownerless_respond_and_store", return_value=iter([chunk])
+    ):
+        async_i.respond()
+    queue.sync_q.put.assert_not_called()
+
+
+def test_websocket_top_of_loop_settles_reset_after_continue():
+    """A reset observed at the top of the outer send loop continues and settles frames."""
+    import json
+
+    async def scenario():
+        async_i = AsyncInterpreter(offline=True)
+
+        class AsyncQueue:
+            async def get(self):
+                async_i._conversation_reset_serial += 1
+                return {"role": "server", "type": "message", "content": "old"}
+
+        class Queue:
+            async_q = AsyncQueue()
+
+        async_i.output_queue = Queue()
+        payloads = []
+        rounds = {"n": 0}
+        ws = None
+
+        async def on_send(text):
+            payload = json.loads(text)
+            payloads.append(payload)
+            if payload == complete_message:
+                rounds["n"] += 1
+                if rounds["n"] == 1:
+                    async_i.output_queue = SimpleNamespace()
+
+                    def trigger():
+                        ws.on_state_read = None
+                        async_i._conversation_reset_serial += 1
+
+                    ws.on_state_read = trigger
+                else:
+                    ws.disconnect()
+
+        ws = _FakeWebSocket(on_send=on_send)
+        endpoint = _websocket_endpoint(async_i.server)
+        await asyncio.wait_for(endpoint(ws), 2)
+        return payloads
+
+    with mock.patch.dict(os.environ, {"INTERPRETER_REQUIRE_AUTH": "False"}):
+        payloads = asyncio.run(scenario())
+    assert payloads == [
+        cancelled_message,
+        complete_message,
+        cancelled_message,
+        complete_message,
+    ]
+
+
+def test_websocket_sends_bytes_output():
+    """A bytes output frame is sent over the websocket's bytes channel."""
+    async def scenario():
+        async_i = AsyncInterpreter(offline=True)
+
+        class AsyncQueue:
+            async def get(self):
+                return b"binary"
+
+        class Queue:
+            async_q = AsyncQueue()
+
+        async_i.output_queue = Queue()
+        ws = None
+
+        async def on_send(data):
+            if isinstance(data, bytes):
+                ws.disconnect()
+
+        ws = _FakeWebSocket(on_send=on_send)
+        endpoint = _websocket_endpoint(async_i.server)
+        await asyncio.wait_for(endpoint(ws), 2)
+        return ws.sent
+
+    with mock.patch.dict(os.environ, {"INTERPRETER_REQUIRE_AUTH": "False"}):
+        sent = asyncio.run(scenario())
+    assert sent == [b"binary"]
