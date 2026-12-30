@@ -9,6 +9,7 @@ from unittest import mock
 
 import pytest
 
+from interpreter import OpenInterpreter
 from interpreter.terminal_interface.conversation_navigator import (
     conversation_navigator,
     open_folder,
@@ -1530,3 +1531,62 @@ def test_conversation_navigator_rejects_replaced_file_during_render(tmp_path):
         for call in interpreter.display_message.call_args_list
     )
     interpreter.chat.assert_not_called()
+
+
+def test_conversation_navigator_restores_state_when_windows_dacl_read_fails(
+    tmp_path, monkeypatch
+):
+    """Failed adoption restores messages, selectors, and lifecycle before propagating."""
+    conv_dir = tmp_path / "conversations"
+    conv_dir.mkdir()
+    (conv_dir / "new__2024.json").write_text(
+        json.dumps([{"role": "user", "type": "message", "content": "new"}]),
+        encoding="utf-8",
+    )
+    old_dir = conv_dir
+    old_path = old_dir / "old.json"
+    old_path.write_text("[]", encoding="utf-8")
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    previous_messages = [
+        {"role": "user", "type": "message", "content": "old"}
+    ]
+    interpreter.messages = previous_messages
+    interpreter.conversation_history_path = str(old_dir)
+    interpreter._conversation_filename = old_path.name
+    old_identity = interpreter._conversation_file_identity_at(str(old_path))
+    interpreter._conversation_file_identity = old_identity
+    interpreter._conversation_source_efs_encrypted = False
+    interpreter._conversation_source_windows_dacl = "old-dacl"
+    owner = object()
+    lifecycle = object()
+    interpreter._conversation_owner = owner
+    interpreter._conversation_lifecycle = lifecycle
+    interpreter.responding = True
+
+    def reject_snapshot(_path):
+        raise OSError("dacl denied")
+
+    monkeypatch.setattr(
+        "interpreter.core.core._windows_export_dacl_snapshot", reject_snapshot
+    )
+    with mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.get_storage_path",
+        return_value=str(conv_dir),
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.inquirer.prompt",
+        return_value={"name": "new... (2024)"},
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.render_past_conversation"
+    ):
+        with pytest.raises(OSError, match="dacl denied"):
+            conversation_navigator(interpreter)
+
+    assert interpreter.messages is previous_messages
+    assert interpreter.conversation_history_path == str(old_dir)
+    assert interpreter.conversation_filename == old_path.name
+    assert interpreter._conversation_file_identity == old_identity
+    assert interpreter._conversation_source_windows_dacl == "old-dacl"
+    assert interpreter._conversation_source_efs_encrypted is False
+    assert interpreter._conversation_owner is owner
+    assert interpreter._conversation_lifecycle is lifecycle
+    assert interpreter.responding is True

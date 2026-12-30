@@ -4112,7 +4112,7 @@ def test_streaming_save_transfers_acl_before_mode_and_windows_dacl(tmp_path):
         ),
     ), mock.patch(
         "interpreter.core.core._copy_macos_export_acl",
-        side_effect=lambda existing, temp: events.append(
+        side_effect=lambda existing, temp, *args, **kwargs: events.append(
             ("macos_acl", existing, temp)
         ),
     ), mock.patch(
@@ -8740,3 +8740,112 @@ def test_reservation_reader_caps_regular_file_and_handles_read_errors(tmp_path):
         "interpreter.core.core.os.read", side_effect=OSError("read failed")
     ):
         assert oi._reservation_file_content(str(path)) is None
+
+
+def test_detached_deferred_replay_discards_snapshot_after_committed_replace(
+    tmp_path, monkeypatch
+):
+    """Interrupt after detached replay publishes cannot leave a duplicate snapshot queued."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = mock.Mock()
+    path = tmp_path / "chat.json"
+    path.write_text(json.dumps([]), encoding="utf-8")
+    lifecycle = oi._conversation_lifecycle
+    oi.conversation_filename = path.name
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(path))
+    messages = [{"role": "user", "type": "message", "content": "queued"}]
+    oi.messages = messages
+    key = oi._deferred_conversation_save_key(str(path))
+    assert oi._queue_deferred_conversation_save(
+        str(path),
+        path.name,
+        list(messages),
+        completed=True,
+        lifecycle=lifecycle,
+    )
+    oi._conversation_lifecycle = object()
+    real_replace = os.replace
+
+    def replace_then_interrupt(source, destination):
+        real_replace(source, destination)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("interpreter.core.core.os.replace", replace_then_interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        oi._flush_deferred_conversation_save(key)
+
+    assert key not in oi._deferred_conversation_saves
+    assert json.loads(path.read_text(encoding="utf-8")) == messages
+
+
+def test_begin_stream_rollback_releases_reservation_when_filename_restore_fails(
+    tmp_path, monkeypatch
+):
+    """Windows filename-restore failure still releases the stream's reservation and owner."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi._conversation_filename = None
+    oi._conversation_file_identity = None
+    sentinel = str(tmp_path / "chat.json.reserve")
+    allocated = str(tmp_path / "chat.json")
+    monkeypatch.setattr(
+        oi,
+        "_allocate_conversation_filename",
+        lambda: (sentinel, b"owner", allocated, "chat.json", allocated),
+    )
+    released = []
+    monkeypatch.setattr(
+        oi,
+        "_release_owned_conversation_reservation_retrying",
+        lambda path, content: released.append((path, content)),
+    )
+
+    def fail_mark():
+        raise RuntimeError("setup failed")
+
+    def fail_setter(*args, **kwargs):
+        raise OSError("filename restore denied")
+
+    monkeypatch.setattr(oi, "_mark_pending_chat_accepted", fail_mark)
+    monkeypatch.setattr(oi, "_set_conversation_filename", fail_setter)
+    owner = object()
+    message = {}
+    with pytest.raises(OSError, match="filename restore denied"):
+        oi._begin_conversation_stream(message, owner)
+
+    assert released == [(sentinel, b"owner")]
+    assert oi._conversation_owner is None
+    assert oi.responding is False
+    assert oi.messages == []
+    assert "role" not in message
+
+
+def test_set_conversation_filename_failure_keeps_previous_state(tmp_path, monkeypatch):
+    """A failed macOS/Windows security read leaves the selectors and identity unchanged."""
+    oi = OpenInterpreter(conversation_history=False, offline=True)
+    old_path = tmp_path / "old.json"
+    old_path.write_text("[]", encoding="utf-8")
+    new_path = tmp_path / "new.json"
+    new_path.write_text("[]", encoding="utf-8")
+    oi.conversation_history_path = str(tmp_path)
+    oi._conversation_filename = old_path.name
+    old_identity = oi._conversation_file_identity_at(str(old_path))
+    oi._conversation_file_identity = old_identity
+    oi._conversation_source_efs_encrypted = False
+    oi._conversation_source_windows_dacl = "old-dacl"
+
+    def reject_snapshot(_path):
+        raise OSError("dacl denied")
+
+    monkeypatch.setattr(
+        "interpreter.core.core._windows_export_dacl_snapshot", reject_snapshot
+    )
+    with pytest.raises(OSError, match="dacl denied"):
+        oi._set_conversation_filename(new_path.name, directory=str(tmp_path))
+
+    assert oi.conversation_filename == old_path.name
+    assert oi.conversation_history_path == str(tmp_path)
+    assert oi._conversation_file_identity == old_identity
+    assert oi._conversation_source_windows_dacl == "old-dacl"
+    assert oi._conversation_source_efs_encrypted is False

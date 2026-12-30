@@ -171,7 +171,7 @@ def _preserve_conversation_permissions(
     )
     if _export_acl_names(existing_path):
         _copy_export_acl(existing_path, temp_path)
-    _copy_macos_export_acl(existing_path, temp_path)
+    _copy_macos_export_acl(existing_path, temp_path, temp_fd=temp_fd)
     try:
         _apply_staged_mode(
             temp_path,
@@ -884,26 +884,32 @@ class OpenInterpreter:
         to when it differs from the live history-path setting.
         """
         with self._conversation_lock:
-            self._conversation_filename = value
-            if directory is not None:
-                self.conversation_history_path = directory
-            path = getattr(self, "conversation_history_path", None)
+            path = (
+                directory
+                if directory is not None
+                else getattr(self, "conversation_history_path", None)
+            )
             active_path = os.path.join(path, value) if value and path else None
             if identity is not _CONVERSATION_IDENTITY_UNSET:
-                self._conversation_file_identity = identity
+                new_identity = identity
             else:
-                self._conversation_file_identity = None
+                new_identity = None
                 if active_path is not None:
-                    self._conversation_file_identity = (
-                        self._conversation_file_identity_at(active_path)
-                    )
-            self._conversation_source_efs_encrypted = bool(
+                    new_identity = self._conversation_file_identity_at(active_path)
+            source_efs = bool(
                 active_path
                 and _conversation_source_is_windows_efs_encrypted(active_path)
             )
             source_dacl = None
             if active_path and os.path.lexists(active_path):
                 source_dacl = _windows_export_dacl_snapshot(active_path)
+            # Only publish the selectors and security metadata after every read
+            # succeeds, so a setter failure cannot leave a mixed old/new state.
+            self._conversation_filename = value
+            if directory is not None:
+                self.conversation_history_path = directory
+            self._conversation_file_identity = new_identity
+            self._conversation_source_efs_encrypted = source_efs
             self._conversation_source_windows_dacl = source_dacl
 
     def _conversation_commit_selectors(self, filename, committed_path):
@@ -2292,7 +2298,7 @@ class OpenInterpreter:
                     # grants are copied only after the destination policy is
                     # revalidated so a refused replacement cannot expose them.
                     _remove_export_acl(tmp_path)
-                    _clear_macos_staged_acl(tmp_path)
+                    _clear_macos_staged_acl(tmp_path, temp_fd=staged_fd)
                     if existing_stat is not None:
                         # Windows inherits the parent DACL at creation, before
                         # json.dump writes transcript bytes. Restrict it first
@@ -2361,24 +2367,25 @@ class OpenInterpreter:
                 except BaseException:
                     # Ctrl-C can land after replace published but before
                     # selector adoption. Reconcile while the reservation is
-                    # still held so later autosaves keep the canonical path.
-                    if attached and (
+                    # still held so the queued snapshot cannot replay over a
+                    # later writer; only an attached launch adopts selectors.
+                    if (
                         self._conversation_file_identity_at(final_path)
                         == new_identity
                     ):
-                        # The replacement committed before the interruption, so
-                        # the queued snapshot must not remain eligible to replay
-                        # over a later export on this path.
                         self._discard_deferred_conversation_save(key)
-                        (
-                            committed_filename,
-                            committed_directory,
-                        ) = self._conversation_commit_selectors(filename, final_path)
-                        self._set_conversation_filename(
-                            committed_filename,
-                            new_identity,
-                            directory=committed_directory,
-                        )
+                        if attached:
+                            (
+                                committed_filename,
+                                committed_directory,
+                            ) = self._conversation_commit_selectors(
+                                filename, final_path
+                            )
+                            self._set_conversation_filename(
+                                committed_filename,
+                                new_identity,
+                                directory=committed_directory,
+                            )
                     raise
             finally:
                 if staged_fd is not None:
@@ -3083,14 +3090,18 @@ class OpenInterpreter:
                 ):
                     self.messages.pop()
                 self.last_messages_count = previous_last_messages_count
-                self._set_conversation_filename(previous_filename, previous_identity)
-                if dict_role_added and isinstance(message, dict):
-                    message.pop("role", None)
                 try:
-                    if reservation_path is not None:
-                        self._release_owned_conversation_reservation_retrying(
-                            reservation_path, reservation_content
+                    try:
+                        self._set_conversation_filename(
+                            previous_filename, previous_identity
                         )
+                    finally:
+                        if dict_role_added and isinstance(message, dict):
+                            message.pop("role", None)
+                        if reservation_path is not None:
+                            self._release_owned_conversation_reservation_retrying(
+                                reservation_path, reservation_content
+                            )
                 finally:
                     if self._conversation_owner is stream_owner:
                         self._conversation_owner = None
@@ -3604,7 +3615,9 @@ class OpenInterpreter:
                                             # until the destination policy is
                                             # revalidated before publication.
                                             _remove_export_acl(tmp_path)
-                                            _clear_macos_staged_acl(tmp_path)
+                                            _clear_macos_staged_acl(
+                                                tmp_path, temp_fd=staged_fd
+                                            )
                                             if existing_stat is not None:
                                                 # Windows inherits the
                                                 # directory DACL when mkstemp

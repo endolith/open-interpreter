@@ -307,28 +307,98 @@ def _macos_acl_has_entries(ctypes, libc, acl, temp_path):
     )
 
 
+def _macos_acl_read_fd(ctypes, libc, temp_fd, temp_path):
+    """Read the staged inode's ACL through its open descriptor."""
+    acl_get_fd = getattr(libc, "acl_get_fd", None)
+    if acl_get_fd is None:
+        raise OSError(
+            errno.EPERM,
+            "macOS descriptor ACL reading is unavailable for staged export",
+            temp_path,
+        )
+    acl_get_fd.argtypes = [ctypes.c_int]
+    acl_get_fd.restype = ctypes.c_void_p
+    ctypes.set_errno(0)
+    return acl_get_fd(temp_fd)
+
+
+def _macos_acl_write_fd(ctypes, libc, temp_fd, acl, temp_path):
+    """Write the staged inode's ACL through its open descriptor."""
+    acl_set_fd = getattr(libc, "acl_set_fd", None)
+    if acl_set_fd is None:
+        raise OSError(
+            errno.EPERM,
+            "macOS descriptor ACL writing is unavailable for staged export",
+            temp_path,
+        )
+    acl_set_fd.argtypes = [ctypes.c_int, ctypes.c_void_p]
+    acl_set_fd.restype = ctypes.c_int
+    ctypes.set_errno(0)
+    if acl_set_fd(temp_fd, acl) != 0:
+        raise OSError(
+            ctypes.get_errno() or errno.EIO,
+            "Cannot transfer macOS export ACL",
+            temp_path,
+        )
+
+
+def _macos_acl_delete_fd(ctypes, libc, temp_fd, acl_type):
+    """Return the descriptor-based ACL delete primitive when available."""
+    delete_acl = getattr(libc, "acl_delete_fd_np", None)
+    if delete_acl is not None:
+        delete_acl.argtypes = [ctypes.c_int, ctypes.c_uint]
+        delete_acl.restype = ctypes.c_int
+        return lambda: delete_acl(temp_fd, acl_type)
+    delete_acl = getattr(libc, "acl_delete_fd", None)
+    if delete_acl is not None:
+        delete_acl.argtypes = [ctypes.c_int]
+        delete_acl.restype = ctypes.c_int
+        return lambda: delete_acl(temp_fd)
+    return None
+
+
 def _clear_macos_staged_acl_loaded(
-    ctypes, libc, acl_get_file, acl_free, acl_type, temp_path
+    ctypes,
+    libc,
+    acl_get_file,
+    acl_free,
+    acl_type,
+    temp_path,
+    temp_fd=None,
 ):
     """Remove and verify an inherited macOS extended ACL on a staged inode."""
     encoded_path = os.fsencode(temp_path)
 
     def read_staged_acl():
         ctypes.set_errno(0)
-        acl = acl_get_file(encoded_path, acl_type)
+        if temp_fd is not None:
+            acl = _macos_acl_read_fd(ctypes, libc, temp_fd, temp_path)
+        else:
+            acl = acl_get_file(encoded_path, acl_type)
         error = ctypes.get_errno()
         return acl, error
 
-    delete_acl = getattr(
-        libc,
-        "acl_delete_file_np",
-        getattr(libc, "acl_delete_file", None),
-    )
-    if delete_acl is not None:
-        delete_acl.argtypes = [ctypes.c_char_p, ctypes.c_uint]
-        delete_acl.restype = ctypes.c_int
+    if temp_fd is not None:
+        delete_acl_call = _macos_acl_delete_fd(
+            ctypes, libc, temp_fd, acl_type
+        )
+    else:
+        delete_acl = getattr(
+            libc,
+            "acl_delete_file_np",
+            getattr(libc, "acl_delete_file", None),
+        )
+        delete_acl_call = None
+        if delete_acl is not None:
+            delete_acl.argtypes = [ctypes.c_char_p, ctypes.c_uint]
+            delete_acl.restype = ctypes.c_int
+
+            def delete_acl_call():
+                return delete_acl(encoded_path, acl_type)
+
+    if delete_acl_call is not None:
         ctypes.set_errno(0)
-        if delete_acl(encoded_path, acl_type) != 0:
+        if delete_acl_call() != 0:
             remove_error = ctypes.get_errno()
             if remove_error not in (
                 0,
@@ -361,7 +431,9 @@ def _clear_macos_staged_acl_loaded(
             # path before concluding the inherited ACL cannot be removed.
             acl_init = getattr(libc, "acl_init", None)
             acl_set_file = getattr(libc, "acl_set_file", None)
-            if acl_init is None or acl_set_file is None:
+            if acl_init is None or (
+                temp_fd is None and acl_set_file is None
+            ):
                 raise OSError(
                     errno.EPERM,
                     "Inherited macOS export ACL remains on staged file",
@@ -377,14 +449,19 @@ def _clear_macos_staged_acl_loaded(
                     temp_path,
                 )
             try:
-                ctypes.set_errno(0)
-                if acl_set_file(encoded_path, acl_type, empty_acl) != 0:
-                    clear_error = ctypes.get_errno()
-                    raise OSError(
-                        clear_error or errno.EPERM,
-                        "Cannot clear inherited macOS export ACL",
-                        temp_path,
+                if temp_fd is not None:
+                    _macos_acl_write_fd(
+                        ctypes, libc, temp_fd, empty_acl, temp_path
                     )
+                else:
+                    ctypes.set_errno(0)
+                    if acl_set_file(encoded_path, acl_type, empty_acl) != 0:
+                        clear_error = ctypes.get_errno()
+                        raise OSError(
+                            clear_error or errno.EPERM,
+                            "Cannot clear inherited macOS export ACL",
+                            temp_path,
+                        )
             finally:
                 acl_free(empty_acl)
         staged_acl, staged_error = read_staged_acl()
@@ -415,18 +492,24 @@ def _clear_macos_staged_acl_loaded(
         )
 
 
-def _clear_macos_staged_acl(temp_path):
+def _clear_macos_staged_acl(temp_path, temp_fd=None):
     """Clear inherited native ACLs before serializing private staged bytes."""
     api = _macos_acl_api()
     if api is None:
         return
     ctypes, libc, acl_get_file, _acl_set_file, acl_free, acl_type = api
     _clear_macos_staged_acl_loaded(
-        ctypes, libc, acl_get_file, acl_free, acl_type, temp_path
+        ctypes,
+        libc,
+        acl_get_file,
+        acl_free,
+        acl_type,
+        temp_path,
+        temp_fd=temp_fd,
     )
 
 
-def _copy_macos_export_acl(existing_path, temp_path):
+def _copy_macos_export_acl(existing_path, temp_path, temp_fd=None):
     """Transfer a macOS native extended ACL onto the staged export file."""
     api = _macos_acl_api()
     if api is None:
@@ -444,12 +527,15 @@ def _copy_macos_export_acl(existing_path, temp_path):
                 acl_free,
                 ACL_TYPE_EXTENDED,
                 temp_path,
+                temp_fd=temp_fd,
             )
             return
         raise OSError(error, "Cannot read macOS export ACL", existing_path)
     try:
         existing_stat = os.stat(existing_path)
-        temp_stat = os.stat(temp_path)
+        temp_stat = (
+            os.fstat(temp_fd) if temp_fd is not None else os.stat(temp_path)
+        )
         if (
             getattr(existing_stat, "st_uid", None)
             != getattr(temp_stat, "st_uid", None)
@@ -460,15 +546,20 @@ def _copy_macos_export_acl(existing_path, temp_path):
                 "Export target ACL belongs to different file ownership; cannot "
                 "transfer it to the staged file"
             )
-        ctypes.set_errno(0)
-        if acl_set_file(
-            os.fsencode(temp_path), ACL_TYPE_EXTENDED, acl
-        ) != 0:
-            raise OSError(
-                ctypes.get_errno() or errno.EIO,
-                "Cannot transfer macOS export ACL",
-                temp_path,
+        if temp_fd is not None:
+            _macos_acl_write_fd(
+                ctypes, libc, temp_fd, acl, temp_path
             )
+        else:
+            ctypes.set_errno(0)
+            if acl_set_file(
+                os.fsencode(temp_path), ACL_TYPE_EXTENDED, acl
+            ) != 0:
+                raise OSError(
+                    ctypes.get_errno() or errno.EIO,
+                    "Cannot transfer macOS export ACL",
+                    temp_path,
+                )
     finally:
         acl_free(acl)
 
@@ -1380,7 +1471,7 @@ def handle_save_message(self, json_path):
             # passes, so a refused replacement cannot expose them.
             try:
                 _remove_export_acl(temp_path)
-                _clear_macos_staged_acl(temp_path)
+                _clear_macos_staged_acl(temp_path, temp_fd=fd_owned)
                 if existing_stat is not None:
                     # Windows inherits the directory DACL when mkstemp
                     # creates the file. Restrict it before json.dump writes
@@ -1484,7 +1575,9 @@ def handle_save_message(self, json_path):
                         # The temp inode was cleared before serialization;
                         # there is no ACL to remove again when the target has
                         # none either.
-                        _copy_macos_export_acl(export_path, temp_path)
+                        _copy_macos_export_acl(
+                            export_path, temp_path, temp_fd=fd_owned
+                        )
                         _apply_staged_mode(
                             temp_path,
                             replacement_file_mode(existing_stat, temp_stat),
@@ -1508,7 +1601,9 @@ def handle_save_message(self, json_path):
                         creation_acl_names = _export_acl_names(creation_probe)
                         if creation_acl_names:
                             _copy_export_acl(creation_probe, temp_path)
-                        _copy_macos_export_acl(creation_probe, temp_path)
+                        _copy_macos_export_acl(
+                            creation_probe, temp_path, temp_fd=fd_owned
+                        )
                         _apply_staged_mode(
                             temp_path, creation_mode, temp_fd=fd_owned
                         )

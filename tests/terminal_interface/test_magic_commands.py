@@ -2974,21 +2974,32 @@ def test_save_message_refuses_replacing_another_owners_acl_free_file(tmp_path):
     interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
     path = tmp_path / "export.json"
     path.write_text("old", encoding="utf-8")
-    real_stat = magic_commands.os.stat
     real_fstat = magic_commands.os.fstat
+    seen = {"temp": False}
 
     def is_temp_fd(fd):
-        for root in ("/proc/self/fd", "/dev/fd"):
+        try:
+            info = real_fstat(fd)
+        except OSError:
+            return False
+        for entry in tmp_path.iterdir():
+            if not entry.name.startswith(".tmp-"):
+                continue
             try:
-                name = os.path.basename(os.readlink(f"{root}/{fd}"))
+                entry_stat = entry.stat()
             except OSError:
                 continue
-            return name.startswith(".tmp-")
+            if (entry_stat.st_dev, entry_stat.st_ino) == (
+                info.st_dev,
+                info.st_ino,
+            ):
+                return True
         return False
 
     def changed_temp_owner(fd):
         info = real_fstat(fd)
         if is_temp_fd(fd):
+            seen["temp"] = True
             return SimpleNamespace(
                 st_mode=info.st_mode,
                 st_uid=getattr(info, "st_uid", 0) + 1,
@@ -2997,6 +3008,12 @@ def test_save_message_refuses_replacing_another_owners_acl_free_file(tmp_path):
                 st_ino=info.st_ino,
             )
         return info
+
+    ordinary_fd = os.open(path, os.O_RDONLY)
+    try:
+        assert is_temp_fd(ordinary_fd) is False
+    finally:
+        os.close(ordinary_fd)
 
     with mock.patch.object(
         magic_commands.os, "fstat", side_effect=changed_temp_owner
@@ -3008,6 +3025,7 @@ def test_save_message_refuses_replacing_another_owners_acl_free_file(tmp_path):
     ):
         magic_commands.handle_save_message(interpreter, str(path))
     assert path.read_text(encoding="utf-8") == "old"
+    assert seen["temp"] is True
     assert any(
         "ownership" in call.args[0] and "not overwriting" in call.args[0]
         for call in interpreter.display_message.call_args_list
@@ -3267,19 +3285,35 @@ def test_save_message_uses_refreshed_owner_stat_for_replacement_mode(tmp_path):
     path.write_text("old", encoding="utf-8")
     os.chmod(path, 0o660)
     existing = os.stat(path)
-    real_stat = magic_commands.os.stat
+    real_fstat = magic_commands.os.fstat
     state = {
         "uid": existing.st_uid + 1,
         "gid": existing.st_gid + 1,
+        "restored": [],
     }
 
-    def fake_chown(target, uid, gid):
-        state["uid"] = uid
-        state["gid"] = gid
+    def is_temp_fd(fd):
+        try:
+            info = real_fstat(fd)
+        except OSError:
+            return False
+        for entry in tmp_path.iterdir():
+            if not entry.name.startswith(".tmp-"):
+                continue
+            try:
+                entry_stat = entry.stat()
+            except OSError:
+                continue
+            if (entry_stat.st_dev, entry_stat.st_ino) == (
+                info.st_dev,
+                info.st_ino,
+            ):
+                return True
+        return False
 
-    def fake_stat(target, *args, **kwargs):
-        info = real_stat(target, *args, **kwargs)
-        if os.path.basename(str(target)).startswith(".tmp-"):
+    def fake_fstat(fd):
+        info = real_fstat(fd)
+        if is_temp_fd(fd):
             return SimpleNamespace(
                 st_mode=info.st_mode,
                 st_uid=state["uid"],
@@ -3289,12 +3323,18 @@ def test_save_message_uses_refreshed_owner_stat_for_replacement_mode(tmp_path):
             )
         return info
 
+    def fake_fchown(fd, uid, gid):
+        state["uid"] = uid
+        state["gid"] = gid
+        state["restored"].append((uid, gid))
+
     with mock.patch.object(
-        magic_commands.os, "stat", side_effect=fake_stat
+        magic_commands.os, "fstat", side_effect=fake_fstat
     ), mock.patch.object(
-        magic_commands.os, "chown", side_effect=fake_chown
+        magic_commands.os, "fchown", side_effect=fake_fchown, create=True
     ):
         magic_commands.handle_save_message(interpreter, str(path))
+    assert state["restored"] == [(existing.st_uid, existing.st_gid)]
     assert stat.S_IMODE(os.stat(path).st_mode) == 0o660
     assert not any(
         "not overwriting" in call.args[0] or "could not be preserved" in call.args[0]
@@ -3483,8 +3523,9 @@ def test_save_message_transfers_new_export_creation_acl_before_publication(
         check_target(source, temp)
         events.append(("copy_acl", source, temp))
 
-    def copy_macos(source, temp):
+    def copy_macos(source, temp, temp_fd=None):
         check_target(source, temp)
+        assert temp_fd is not None
         events.append(("copy_macos", source, temp))
 
     def copy_windows(source, temp):
@@ -3577,7 +3618,9 @@ def test_save_message_applies_new_export_policy_before_failed_replace(tmp_path):
     ), mock.patch.object(
         magic_commands,
         "_copy_macos_export_acl",
-        side_effect=lambda source, target: copied.append(("macos", target)),
+        side_effect=lambda source, target, *args, **kwargs: copied.append(
+            ("macos", target)
+        ),
     ), mock.patch.object(
         magic_commands,
         "_copy_windows_export_dacl",
@@ -4483,3 +4526,59 @@ def test_handle_load_message_skips_missing_detached_queue_closer(tmp_path):
     assert interpreter.conversation_filename is None
     assert interpreter.responding is False
     assert not hasattr(interpreter, "_close_detached_output_queue")
+
+
+def test_copy_macos_export_acl_uses_staged_descriptor(monkeypatch, tmp_path):
+    """A retained staged descriptor keeps native ACL transfer on the opened inode."""
+    import ctypes
+
+    existing = tmp_path / "existing.json"
+    staged = tmp_path / "staged.json"
+    existing.write_text("old", encoding="utf-8")
+    staged.write_text("new", encoding="utf-8")
+    libc = mock.MagicMock()
+    libc.acl_get_file.return_value = 123
+    libc.acl_set_fd.return_value = 0
+    libc.acl_free.return_value = 0
+    monkeypatch.setattr(magic_commands.sys, "platform", "darwin")
+    monkeypatch.setattr(ctypes, "CDLL", lambda *args, **kwargs: libc)
+    monkeypatch.setattr(ctypes, "set_errno", lambda _value: None)
+    monkeypatch.setattr(ctypes, "get_errno", lambda: 0)
+    fd = os.open(staged, os.O_RDWR)
+    try:
+        magic_commands._copy_macos_export_acl(
+            str(existing), str(staged), temp_fd=fd
+        )
+    finally:
+        os.close(fd)
+
+    libc.acl_set_fd.assert_called_once_with(fd, 123)
+    libc.acl_set_file.assert_not_called()
+    libc.acl_free.assert_called_once_with(123)
+
+
+def test_clear_macos_staged_acl_uses_staged_descriptor(monkeypatch, tmp_path):
+    """Clearing an inherited ACL through a descriptor avoids path swaps."""
+    import ctypes
+
+    staged = tmp_path / "staged.json"
+    staged.write_text("new", encoding="utf-8")
+    libc = mock.MagicMock()
+    libc.acl_get_fd.return_value = None
+    libc.acl_delete_fd_np.return_value = 0
+    monkeypatch.setattr(magic_commands.sys, "platform", "darwin")
+    monkeypatch.setattr(ctypes, "CDLL", lambda *args, **kwargs: libc)
+    monkeypatch.setattr(ctypes, "set_errno", lambda _value: None)
+    monkeypatch.setattr(ctypes, "get_errno", lambda: errno.ENODATA)
+    fd = os.open(staged, os.O_RDWR)
+    try:
+        magic_commands._clear_macos_staged_acl(str(staged), temp_fd=fd)
+    finally:
+        os.close(fd)
+
+    libc.acl_get_fd.assert_called_with(fd)
+    libc.acl_delete_fd_np.assert_called_once_with(fd, 0x100)
+    libc.acl_get_file.assert_not_called()
+    libc.acl_delete_file_np.assert_not_called()
+    libc.acl_delete_file.assert_not_called()
+    libc.acl_set_file.assert_not_called()

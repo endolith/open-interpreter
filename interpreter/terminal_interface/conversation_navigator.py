@@ -300,17 +300,65 @@ def conversation_navigator(interpreter):
                         # so the resumed session cannot adopt the older read.
                         stale_reason = selected_entry_stale_reason()
                     if stale_reason is None:
-                        if callable(invalidate):
-                            invalidate()
+                        previous_messages = interpreter.messages
+                        previous_history_path = getattr(
+                            interpreter, "conversation_history_path", None
+                        )
                         previous_lifecycle = getattr(
                             interpreter, "_conversation_lifecycle", None
                         )
-                        interpreter.messages = messages
-                        interpreter.conversation_history_path = conversations_dir
-                        interpreter.conversation_filename = selected_filename
-                        interpreter._conversation_owner = None
-                        interpreter._conversation_lifecycle = object()
-                        interpreter.responding = False
+                        previous_state = (
+                            getattr(interpreter, "_conversation_filename", None),
+                            getattr(
+                                interpreter, "_conversation_file_identity", None
+                            ),
+                            getattr(
+                                interpreter,
+                                "_conversation_source_efs_encrypted",
+                                None,
+                            ),
+                            getattr(
+                                interpreter,
+                                "_conversation_source_windows_dacl",
+                                None,
+                            ),
+                            getattr(interpreter, "_conversation_owner", None),
+                            previous_lifecycle,
+                            getattr(interpreter, "responding", False),
+                        )
+                        try:
+                            if callable(invalidate):
+                                invalidate()
+                            interpreter.messages = messages
+                            interpreter.conversation_history_path = (
+                                conversations_dir
+                            )
+                            interpreter.conversation_filename = selected_filename
+                            interpreter._conversation_owner = None
+                            interpreter._conversation_lifecycle = object()
+                            interpreter.responding = False
+                            interpreter._conversation_file_identity = (
+                                selected_stat.st_dev,
+                                selected_stat.st_ino,
+                            )
+                        except BaseException:
+                            # Adoption must be all-or-nothing: a failed setter
+                            # cannot leave the new transcript under the old
+                            # conversation's owner and lifecycle.
+                            interpreter.messages = previous_messages
+                            interpreter.conversation_history_path = (
+                                previous_history_path
+                            )
+                            (
+                                interpreter._conversation_filename,
+                                interpreter._conversation_file_identity,
+                                interpreter._conversation_source_efs_encrypted,
+                                interpreter._conversation_source_windows_dacl,
+                                interpreter._conversation_owner,
+                                interpreter._conversation_lifecycle,
+                                interpreter.responding,
+                            ) = previous_state
+                            raise
                         reset_lifecycle = getattr(
                             interpreter, "_conversation_reset_locked", None
                         )
@@ -320,10 +368,6 @@ def conversation_navigator(interpreter):
                             else None
                         )
                         detached_queue = detached_queue or None
-                        interpreter._conversation_file_identity = (
-                            selected_stat.st_dev,
-                            selected_stat.st_ino,
-                        )
                 if detached_queue is not None:
                     close_queue = getattr(
                         interpreter, "_close_detached_output_queue", None
