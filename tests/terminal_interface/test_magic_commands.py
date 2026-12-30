@@ -3064,8 +3064,19 @@ def test_copy_macos_export_acl_accepts_empty_acl_object_after_clearing(monkeypat
         state["errno"] = 0
         return 123 if state["reads"] == 1 else 789
 
+    entries = {"calls": 0}
+
+    def get_entry(acl, first, entry_ptr):
+        entries["calls"] += 1
+        if entries["calls"] == 1:
+            entry_ptr._obj.value = 1
+            state["errno"] = 0
+            return 0
+        state["errno"] = errno.EINVAL
+        return -1
+
     libc.acl_get_file.side_effect = get_acl
-    libc.acl_get_entry.side_effect = [1, 0]
+    libc.acl_get_entry.side_effect = get_entry
     libc.acl_delete_file_np.side_effect = lambda path, kind: (
         state.__setitem__("errno", errno.ENOTSUP) or -1
     )
@@ -4208,10 +4219,10 @@ def test_save_message_rolls_back_read_only_windows_export_after_policy_failure(
     )
 
 
-def test_save_message_skips_creation_policy_when_published_stat_fails(
+def test_save_message_warns_when_published_stat_fails(
     tmp_path, monkeypatch
 ):
-    """A stat failure after publication skips creation-policy transfer."""
+    """A stat failure after publication reports the incomplete creation policy."""
     interpreter = _export_stub()
     adopt = interpreter._adopt_exported_conversation_identity
     path = tmp_path / "export.json"
@@ -4246,8 +4257,8 @@ def test_save_message_skips_creation_policy_when_published_stat_fails(
     copy_windows.assert_not_called()
     adopt.assert_called_once()
     messages = [call.args[0] for call in interpreter.display_message.call_args_list]
-    assert not any("permissions or ACL could not be set" in msg for msg in messages)
-    assert any("messages json export to" in msg for msg in messages)
+    assert any("permissions or ACL could not be set" in msg for msg in messages)
+    assert not any("messages json export to" in msg for msg in messages)
 
 
 def test_save_message_skips_creation_policy_when_published_inode_differs(

@@ -203,16 +203,26 @@ def _macos_acl_has_entries(ctypes, libc, acl, temp_path):
     entry = ctypes.c_void_p()
     ctypes.set_errno(0)
     result = acl_get_entry(acl, 0, ctypes.byref(entry))  # ACL_FIRST_ENTRY
-    if result == 1:
-        return True
     if result == 0:
-        return False
-    if not isinstance(result, int):
+        # Darwin returns 0 and fills entry when the first entry exists.
         return True
-    error = ctypes.get_errno()
+    if not isinstance(result, int):
+        # A mocked/legacy iterator result is not evidence that grants vanished.
+        return True
+    if result == -1:
+        error = ctypes.get_errno()
+        if error == errno.EINVAL:
+            # Darwin reports an empty ACL as -1/EINVAL, including a non-null
+            # handle returned after clearing a file's extended ACL.
+            return False
+        raise OSError(
+            error or errno.EIO,
+            "Cannot inspect inherited macOS export ACL",
+            temp_path,
+        )
     raise OSError(
-        error or errno.EIO,
-        "Cannot inspect inherited macOS export ACL",
+        errno.EIO,
+        "Unexpected macOS ACL entry iterator result",
         temp_path,
     )
 
@@ -1468,15 +1478,11 @@ def handle_save_message(self, json_path):
 
                 def complete_creation_policy():
                     nonlocal creation_policy_pending
-                    try:
-                        published_stat = os.stat(export_path)
-                    except OSError:
-                        published_stat = None
+                    published_stat = os.stat(export_path)
                     if (
-                        published_stat is not None
-                        and (published_stat.st_dev, published_stat.st_ino)
-                        == staged_identity
-                    ):
+                        published_stat.st_dev,
+                        published_stat.st_ino,
+                    ) == staged_identity:
                         if creation_acl_names:
                             _copy_export_acl(creation_probe, export_path)
                         _copy_macos_export_acl(creation_probe, export_path)
@@ -1496,6 +1502,7 @@ def handle_save_message(self, json_path):
                                 export_committed = False
                             else:
                                 adopt_exported(file_identity)
+                                export_committed = False
                             self.display_message(
                                 "> Export target permissions or ACL could "
                                 f"not be set; not overwriting it: {exc}"
