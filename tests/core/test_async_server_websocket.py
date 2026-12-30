@@ -609,6 +609,89 @@ def test_parked_output_retry_does_not_send_after_lifecycle_change(ws_pair, monke
     assert stale not in interp.unsent_messages
 
 
+def test_reset_interrupts_pending_output_override_before_successor(ws_pair):
+    """A reset settles terminal frames while a subclass override waits on the old queue."""
+    client, interp, _ = ws_pair
+    delattr(interp, "output")
+
+    class SubclassOutputInterpreter(AsyncInterpreter):
+        async def output(self):
+            return await super().output()
+
+    interp.__class__ = SubclassOutputInterpreter
+    with client.websocket_connect("/") as ws:
+        _handshake(ws)
+        deadline = time.time() + 5
+        while interp.output_queue is None and time.time() < deadline:
+            time.sleep(0.01)
+        assert interp.output_queue is not None
+
+        interp.reset()
+        first = ws.receive_json()
+        second = ws.receive_json()
+        assert [first, second] == [
+            {"role": "server", "type": "status", "content": "cancelled"},
+            {"role": "server", "type": "status", "content": "complete"},
+        ]
+
+        fresh = {
+            "role": "assistant",
+            "type": "message",
+            "content": "fresh successor",
+        }
+        interp.output_queue.sync_q.put(fresh)
+        assert ws.receive_json() == fresh
+
+
+def test_reset_after_output_override_retrieval_drops_stale_frame(ws_pair):
+    """A frame retrieved by an override before reset is discarded after it."""
+    client, interp, _ = ws_pair
+    delattr(interp, "output")
+    obtained = threading.Event()
+    calls = 0
+
+    class SubclassOutputInterpreter(AsyncInterpreter):
+        async def output(self):
+            nonlocal calls
+            calls += 1
+            frame = await super().output()
+            if calls == 1:
+                obtained.set()
+                await asyncio.sleep(0.5)
+            return frame
+
+    interp.__class__ = SubclassOutputInterpreter
+    with client.websocket_connect("/") as ws:
+        _handshake(ws)
+        deadline = time.time() + 5
+        while interp.output_queue is None and time.time() < deadline:
+            time.sleep(0.01)
+        assert interp.output_queue is not None
+        stale = {
+            "role": "assistant",
+            "type": "message",
+            "content": "stale predecessor",
+        }
+        interp.output_queue.sync_q.put(stale)
+        assert obtained.wait(5)
+
+        interp.reset()
+        first = ws.receive_json()
+        second = ws.receive_json()
+        assert [first, second] == [
+            {"role": "server", "type": "status", "content": "cancelled"},
+            {"role": "server", "type": "status", "content": "complete"},
+        ]
+
+        fresh = {
+            "role": "assistant",
+            "type": "message",
+            "content": "fresh successor",
+        }
+        interp.output_queue.sync_q.put(fresh)
+        assert ws.receive_json() == fresh
+
+
 def test_reset_notifies_client_and_drops_blocked_provider_output(ws_pair):
     """A reset during blocked provider work tells the client and excludes stale output."""
     client, interp, _ = ws_pair

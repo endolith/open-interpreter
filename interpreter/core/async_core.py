@@ -1182,6 +1182,63 @@ def create_router(async_interpreter):
                         if delivered:
                             return True
 
+                def retire_output_task(task):
+                    """Cancel an obsolete override read without blocking reset."""
+                    task.cancel()
+
+                    def consume(done):
+                        if done.cancelled():
+                            return
+                        try:
+                            done.exception()
+                        except BaseException:
+                            pass
+
+                    task.add_done_callback(consume)
+
+                async def await_override_output():
+                    """Await an output() override while remaining reset-aware.
+
+                    A custom override may be blocked on the old queue, so poll
+                    the reset serial and cancel the revoked read instead of
+                    holding reset frames behind it until the replacement turn
+                    provides output. A frame that arrives after the serial or
+                    queue changed belongs to the revoked lifecycle and is
+                    dropped.
+                    """
+                    start_serial = getattr(
+                        async_interpreter, "_conversation_reset_serial", 0
+                    )
+                    start_queue = getattr(async_interpreter, "output_queue", None)
+                    task = asyncio.ensure_future(async_interpreter.output())
+                    try:
+                        while not task.done():
+                            current_serial = getattr(
+                                async_interpreter,
+                                "_conversation_reset_serial",
+                                0,
+                            )
+                            if current_serial != start_serial:
+                                retire_output_task(task)
+                                return _OUTPUT_QUEUE_RESET, None
+                            await asyncio.wait({task}, timeout=0.05)
+                        output = task.result()
+                    except asyncio.CancelledError:
+                        if not task.done():
+                            retire_output_task(task)
+                        raise
+                    current_serial = getattr(
+                        async_interpreter, "_conversation_reset_serial", 0
+                    )
+                    source_queue = getattr(
+                        async_interpreter, "output_queue", None
+                    )
+                    if current_serial != start_serial or (
+                        start_queue is not None and source_queue is not start_queue
+                    ):
+                        return _OUTPUT_QUEUE_RESET, None
+                    return output, source_queue
+
                 async def settle_reset():
                     """Settle a reset that happened while delivery was in flight.
 
@@ -1291,8 +1348,7 @@ def create_router(async_interpreter):
                                     )
                                 )
                             else:
-                                output = await async_interpreter.output()
-                                source_queue = async_interpreter.output_queue
+                                output, source_queue = await await_override_output()
                             if output is _OUTPUT_QUEUE_RESET:
                                 # The old turn's queue detached during reset.
                                 # Settle it for this client before consuming
