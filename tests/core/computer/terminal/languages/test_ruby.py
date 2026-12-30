@@ -657,3 +657,71 @@ def test_ruby_windows_stop_protects_irb_chain_and_kills_current_children(monkeyp
     assert ruby_child.killed is False
     assert earlier.killed is False
     assert earlier_nested.killed is False
+
+
+def test_ruby_windows_signal_skips_completed_block(monkeypatch):
+    """A completed block must not have remaining Windows children killed."""
+    import threading
+
+    killed = []
+
+    class FakeChild:
+        pid = 30
+
+        def kill(self):
+            killed.append(self.pid)
+
+    monkeypatch.setattr(
+        psutil,
+        "Process",
+        lambda pid: SimpleNamespace(
+            children=lambda recursive=True: [FakeChild()]
+        ),
+    )
+    monkeypatch.setattr("interpreter.core.terminal.languages.ruby.os.name", "nt")
+    ruby = Ruby()
+    ruby._launched_through_cmd = True
+    ruby.process = SimpleNamespace(pid=4321, poll=lambda: None)
+    token = object()
+    ruby._active_run = True
+    ruby._active_run_token = token
+    done = threading.Event()
+    done.set()
+
+    ok, targets = ruby._signal_block_descendants_once(
+        {20: 2.0}, ruby.process, token, done=done
+    )
+
+    assert ok is True
+    assert targets == []
+    assert killed == []
+
+
+def test_ruby_posix_interrupt_passes_completion_event_to_descendant_signal(
+    monkeypatch,
+):
+    """Ruby's POSIX interrupt must let the descendant helper see completion."""
+    import threading
+
+    captured = []
+    done = threading.Event()
+
+    def fake_signal(preserve_pids, proc, run_token, done=None):
+        captured.append(done)
+        done.set()
+        return True, []
+
+    monkeypatch.setattr("interpreter.core.terminal.languages.ruby.os.name", "posix")
+    monkeypatch.setattr(
+        "interpreter.core.terminal.languages.ruby.os.kill", lambda pid, sig: None
+    )
+    ruby = Ruby()
+    proc = SimpleNamespace(pid=4321, poll=lambda: None)
+    token = object()
+    ruby.process = proc
+    ruby._active_run = True
+    ruby._active_run_token = token
+    monkeypatch.setattr(ruby, "_signal_block_descendants_once", fake_signal)
+
+    assert ruby._interrupt_block(proc, token, None, done) is True
+    assert captured == [done]
