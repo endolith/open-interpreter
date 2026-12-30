@@ -20,7 +20,12 @@ while (1) {
     last unless @lines;
 
     my $code = join "", @lines;
-    eval $code;
+    {
+        # stop() sends SIGINT to the root REPL; turn it into an eval error so
+        # the interpreter loop survives and the block still reports completion.
+        local $SIG{INT} = sub { die "Interrupted\n"; };
+        eval $code;
+    }
     if ($@) {
         chomp $@;
         print "##execution_error##\n$@\n";
