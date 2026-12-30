@@ -709,6 +709,64 @@ def test_wait_ignores_nonblocking_thread_that_failed_to_start():
     assert interpreter.wait() == []
 
 
+def test_interrupted_nonblocking_chat_start_cancels_worker_before_handoff(
+    monkeypatch,
+):
+    """A start interrupt after OS launch cannot leave an untracked chat worker."""
+    from types import SimpleNamespace
+
+    from interpreter.core import core as core_module
+
+    oi = OpenInterpreter(conversation_history=False, offline=True)
+    calls = []
+    created = []
+    real_thread = threading.Thread
+
+    class InterruptingThread:
+        def __init__(self, target=None, args=(), daemon=None):
+            self._thread = real_thread(target=target, args=args, daemon=daemon)
+            created.append(self)
+
+        def start(self):
+            self._thread.start()
+            raise KeyboardInterrupt
+
+        def join(self, *args, **kwargs):
+            return self._thread.join(*args, **kwargs)
+
+        def is_alive(self):
+            return self._thread.is_alive()
+
+    monkeypatch.setattr(
+        core_module,
+        "threading",
+        SimpleNamespace(
+            Thread=InterruptingThread,
+            Event=threading.Event,
+            Lock=threading.Lock,
+            RLock=threading.RLock,
+            current_thread=threading.current_thread,
+            local=threading.local,
+        ),
+    )
+
+    def fake_respond(_interpreter, stream_owner=None):
+        calls.append("respond")
+        yield {"role": "assistant", "type": "message", "content": "reply"}
+
+    with mock.patch.object(core_module, "respond", fake_respond):
+        with pytest.raises(KeyboardInterrupt):
+            oi.chat(message="hello", display=False, blocking=False)
+
+    assert len(created) == 1
+    created[0].join(2)
+    assert not created[0].is_alive()
+    assert calls == []
+    assert oi._pending_chat_workers == []
+    assert oi._pending_chat_thread is None
+    assert not oi._pending_chat_accepted_outcomes
+
+
 def test_wait_reraises_rejected_nonblocking_worker_instead_of_polling_successor():
     """A rejected worker error reaches wait() without polling another stream."""
     interpreter = OpenInterpreter(conversation_history=False, offline=True)

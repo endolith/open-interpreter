@@ -2634,6 +2634,8 @@ class OpenInterpreter:
 
             if not blocking:
                 pending_record = {}
+                startup_gate = threading.Event()
+                cancelled = threading.Event()
                 pending_entry = {
                     "thread": None,
                     "record": pending_record,
@@ -2641,6 +2643,9 @@ class OpenInterpreter:
                 }
 
                 def run_chat():
+                    startup_gate.wait()
+                    if cancelled.is_set():
+                        return
                     try:
                         pending_record["result"] = self.chat(
                             message, display, stream, True
@@ -2657,17 +2662,21 @@ class OpenInterpreter:
 
                 chat_thread = threading.Thread(target=run_chat)
                 pending_entry["thread"] = chat_thread
-                with self._pending_chat_lock:
-                    self._pending_chat_sequence += 1
-                    pending_entry["sequence"] = self._pending_chat_sequence
-                    self._pending_chat_workers.append(pending_entry)
-                    try:
-                        chat_thread.start()
-                    except BaseException:
-                        if pending_entry in self._pending_chat_workers:
-                            self._pending_chat_workers.remove(pending_entry)
-                        self._refresh_pending_chat_fields_locked()
-                        raise
+                try:
+                    with self._pending_chat_lock:
+                        self._pending_chat_sequence += 1
+                        pending_entry["sequence"] = self._pending_chat_sequence
+                        self._pending_chat_workers.append(pending_entry)
+                        try:
+                            chat_thread.start()
+                        except BaseException:
+                            cancelled.set()
+                            if pending_entry in self._pending_chat_workers:
+                                self._pending_chat_workers.remove(pending_entry)
+                            self._refresh_pending_chat_fields_locked()
+                            raise
+                finally:
+                    startup_gate.set()
                 return
 
             if stream:
