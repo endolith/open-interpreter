@@ -273,48 +273,57 @@ def conversation_navigator(interpreter):
                     # Rendering happens outside the lock, so another session could
                     # have renamed or replaced the file since the post-read check.
                     # Revalidate the selected pathname immediately before adopting it.
-                    try:
-                        adoption_stat = os.lstat(selected_path)
-                    except FileNotFoundError:
-                        stale_reason = "moved"
-                    else:
+                    def selected_entry_stale_reason():
+                        try:
+                            adoption_stat = os.lstat(selected_path)
+                        except FileNotFoundError:
+                            return "moved"
                         if stat.S_ISLNK(adoption_stat.st_mode):
-                            stale_reason = "symlink"
-                        elif (
+                            return "symlink"
+                        if (
                             not stat.S_ISREG(adoption_stat.st_mode)
                             or (adoption_stat.st_dev, adoption_stat.st_ino)
                             != opened_identity
                         ):
-                            stale_reason = "changed"
-                        elif _conversation_is_reserved(
-                            interpreter, selected_path
-                        ):
-                            stale_reason = "reserved"
-                        else:
-                            if callable(invalidate):
-                                invalidate()
-                            previous_lifecycle = getattr(
-                                interpreter, "_conversation_lifecycle", None
-                            )
-                            interpreter.messages = messages
-                            interpreter.conversation_history_path = conversations_dir
-                            interpreter.conversation_filename = selected_filename
-                            interpreter._conversation_owner = None
-                            interpreter._conversation_lifecycle = object()
-                            interpreter.responding = False
-                            reset_lifecycle = getattr(
-                                interpreter, "_conversation_reset_locked", None
-                            )
-                            detached_queue = (
-                                reset_lifecycle(previous_lifecycle)
-                                if callable(reset_lifecycle)
-                                else None
-                            )
-                            detached_queue = detached_queue or None
-                            interpreter._conversation_file_identity = (
-                                selected_stat.st_dev,
-                                selected_stat.st_ino,
-                            )
+                            return "changed"
+                        return None
+
+                    stale_reason = selected_entry_stale_reason()
+                    if (
+                        stale_reason is None
+                        and _conversation_is_reserved(interpreter, selected_path)
+                    ):
+                        stale_reason = "reserved"
+                    if stale_reason is None:
+                        # Stale-reservation cleanup can unlink a sentinel while a
+                        # writer publishes a replacement. Recheck after it returns
+                        # so the resumed session cannot adopt the older read.
+                        stale_reason = selected_entry_stale_reason()
+                    if stale_reason is None:
+                        if callable(invalidate):
+                            invalidate()
+                        previous_lifecycle = getattr(
+                            interpreter, "_conversation_lifecycle", None
+                        )
+                        interpreter.messages = messages
+                        interpreter.conversation_history_path = conversations_dir
+                        interpreter.conversation_filename = selected_filename
+                        interpreter._conversation_owner = None
+                        interpreter._conversation_lifecycle = object()
+                        interpreter.responding = False
+                        reset_lifecycle = getattr(
+                            interpreter, "_conversation_reset_locked", None
+                        )
+                        detached_queue = (
+                            reset_lifecycle(previous_lifecycle)
+                            if callable(reset_lifecycle)
+                            else None
+                        )
+                        detached_queue = detached_queue or None
+                        interpreter._conversation_file_identity = (
+                            selected_stat.st_dev,
+                            selected_stat.st_ino,
+                        )
                 if detached_queue is not None:
                     close_queue = getattr(
                         interpreter, "_close_detached_output_queue", None
