@@ -1244,6 +1244,28 @@ def create_router(async_interpreter):
                                 0,
                             )
                             if current_serial != start_serial:
+                                recorded_queue = getattr(
+                                    async_interpreter,
+                                    "_last_output_source_queue",
+                                    no_recorded_queue,
+                                )
+                                with (
+                                    conversation_lock or contextlib.nullcontext()
+                                ):
+                                    current_queue = getattr(
+                                        async_interpreter, "output_queue", None
+                                    )
+                                if (
+                                    recorded_queue is not no_recorded_queue
+                                    and current_queue is not None
+                                    and recorded_queue is current_queue
+                                ):
+                                    # The override already consumed a frame
+                                    # from the replacement channel. Let its
+                                    # post-processing finish so the fresh
+                                    # frame is delivered after reset settles.
+                                    await asyncio.wait({task}, timeout=0.05)
+                                    continue
                                 retire_output_task(task)
                                 return _OUTPUT_QUEUE_RESET, None
                             await asyncio.wait({task}, timeout=0.05)

@@ -676,6 +676,45 @@ def test_reset_during_output_override_read_delivers_fresh_successor(ws_pair):
         assert ws.receive_json() == fresh
 
 
+def test_reset_during_successor_override_processing_delivers_frame(ws_pair):
+    """Reset must not cancel a successor frame already consumed by an override."""
+    client, interp, _ = ws_pair
+    delattr(interp, "output")
+    obtained = threading.Event()
+    fresh = {
+        "role": "assistant",
+        "type": "message",
+        "content": "fresh successor",
+    }
+
+    class SubclassOutputInterpreter(AsyncInterpreter):
+        async def output(self):
+            frame = await super().output()
+            if frame is fresh:
+                obtained.set()
+                await asyncio.sleep(0.2)
+            return frame
+
+    interp.__class__ = SubclassOutputInterpreter
+    with client.websocket_connect("/") as ws:
+        _handshake(ws)
+        deadline = time.time() + 5
+        while interp.output_queue is None and time.time() < deadline:
+            time.sleep(0.01)
+        assert interp.output_queue is not None
+
+        interp.reset()
+        interp.output_queue.sync_q.put(fresh)
+        assert obtained.wait(5)
+        first = ws.receive_json()
+        second = ws.receive_json()
+        assert [first["content"], second["content"]] == [
+            "cancelled",
+            "complete",
+        ]
+        assert ws.receive_json() == fresh
+
+
 def test_override_settles_reset_before_read_captures_baseline(ws_pair):
     """Reset just before an override read still emits the terminal frames."""
     from collections import deque
