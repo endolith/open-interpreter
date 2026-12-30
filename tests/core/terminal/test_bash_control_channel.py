@@ -135,16 +135,125 @@ def test_builtin_printf_survives_a_user_printf_function(bash):
 
 def test_descriptor_is_rebound_when_a_process_restart_changes_it(bash):
     """Retry preprocessing uses the replacement shell's current control fd."""
-    code = bash.preprocess_code("echo retry")
-    assert f">&{bash._control_fd}" in code
-    original_fd = bash._control_fd
-    bash._control_fd = original_fd + 1
+    language = Bash()
+    language._control_channel_active = True
+    language._control_fd = 123
+    code = language.preprocess_code("echo retry")
+    assert f">&{language._control_fd}" in code
+    popen_kwargs = {}
+    language._prepare_popen({}, popen_kwargs)
     try:
-        rebound = bash._rebind_processed_code(code)
+        language._finish_popen_setup()
+        replacement_fd = language._control_fd
+        assert replacement_fd != 123
+        rebound = language._rebind_processed_code(code)
     finally:
-        bash._control_fd = original_fd
-    assert f">&{original_fd + 1}" in rebound
-    assert f">&{original_fd}" not in rebound
+        language._cleanup_popen_setup()
+    assert f">&{replacement_fd}" in rebound
+    assert f">&123" not in rebound
+
+
+def test_prepare_falls_back_to_marker_channel_when_fd_reservation_fails(
+    monkeypatch, bash
+):
+    """A low descriptor limit uses the marker channel instead of failing to start."""
+    import fcntl
+
+    import interpreter.core.terminal.languages.bash as bash_module
+
+    def fail(*args, **kwargs):
+        raise OSError("descriptor limit")
+
+    monkeypatch.setattr(fcntl, "fcntl", fail)
+    language = Bash()
+    popen_kwargs = {}
+    language._prepare_popen({}, popen_kwargs)
+
+    assert language._control_channel_active is False
+    assert language.binary_stdio is False
+    assert "pass_fds" not in popen_kwargs
+    assert "##end_of_execution##" in language.preprocess_code("echo hi")
+
+
+def test_completion_record_survives_disabled_printf_and_builtin(bash):
+    """Disabling Bash's printf and builtin builtins cannot suppress completion."""
+    out = _output(
+        list(
+            bash.run(
+                "enable -n printf\nenable -n builtin\necho after-disabled"
+            )
+        )
+    )
+
+    assert out == "after-disabled\n"
+    assert bash._last_exit_status == 0
+
+
+def test_posix_output_normalizes_crlf_and_lone_cr(bash):
+    """POSIX Bash output translates CRLF and lone CR like universal newlines."""
+    out = _output(list(bash.run("printf 'a\\r\\nb\\rc\\n'")))
+
+    assert out == "a\nb\nc\n"
+
+
+def test_trailing_cr_waits_for_the_next_chunk(bash):
+    """A trailing CR held across reads combines with the following LF."""
+    out = _output(list(bash.run("printf 'a\\r'; sleep 0.3; printf '\\nb\\r'")))
+
+    assert out == "a\nb\n"
+
+
+def test_selector_setup_failure_ends_the_block(monkeypatch, bash):
+    """A selector setup failure reports the error and releases the waiting run."""
+    import interpreter.core.terminal.languages.bash as bash_module
+
+    class BrokenSelector:
+        def __init__(self):
+            raise RuntimeError("selector setup failed")
+
+    monkeypatch.setattr(
+        bash_module.selectors, "DefaultSelector", BrokenSelector
+    )
+    language = Bash()
+    language.start_process()
+    try:
+        started = time.monotonic()
+        chunks = list(language.run("echo hi"))
+        elapsed = time.monotonic() - started
+    finally:
+        language.terminate()
+    text = "".join(
+        chunk.get("content", "") for chunk in chunks if isinstance(chunk.get("content"), str)
+    )
+    assert elapsed < 3
+    assert "selector setup failed" in text
+
+
+def test_selector_failure_before_run_does_not_hang(monkeypatch, bash):
+    """A monitor failure that lands before run() clears done still releases it."""
+    import interpreter.core.terminal.languages.bash as bash_module
+
+    class BrokenSelector:
+        def __init__(self):
+            raise RuntimeError("selector setup failed")
+
+    monkeypatch.setattr(
+        bash_module.selectors, "DefaultSelector", BrokenSelector
+    )
+    language = Bash()
+    language.start_process()
+    try:
+        assert language.done.wait(2), "monitor did not report the selector failure"
+        started = time.monotonic()
+        chunks = list(language.run("echo hi"))
+        elapsed = time.monotonic() - started
+    finally:
+        language.terminate()
+    text = "".join(
+        chunk.get("content", "") for chunk in chunks if isinstance(chunk.get("content"), str)
+    )
+    assert elapsed < 3
+    assert "selector setup failed" in text
 
 
 def test_background_writer_does_not_block_block_completion(bash):
