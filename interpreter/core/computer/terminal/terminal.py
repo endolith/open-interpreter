@@ -997,11 +997,12 @@ class Terminal:
                         )
 
                 for chunk in runtime_iterator:
-                    # A backend can reject a revoked launch before yielding.
-                    # Wait for the first accepted chunk, or for an admitted
-                    # launch that finishes without output, before reporting
-                    # submission.
-                    acknowledge_submission()
+                    # A backend can reject a revoked launch or fail before
+                    # accepting it, and both cases arrive as diagnostic chunks.
+                    # Only report submission after the backend actually
+                    # accepted this launch.
+                    if admission is None or admission.was_dispatched():
+                        acknowledge_submission()
                     yielded_output = True
                     # self.format_to_recipient can format some messages as having a certain recipient.
                     # Here we add that to the LMC messages:

@@ -2908,6 +2908,44 @@ def test_on_submit_waits_for_backend_acceptance():
     assert chunks[0]["content"].startswith("Could not submit code:")
 
 
+def test_on_submit_ignores_failure_diagnostic_before_backend_acceptance():
+    """A diagnostic chunk from an unaccepted launch does not report submission."""
+    terminal = Terminal(computer=_bare_computer())
+    submitted = []
+
+    class Runtime:
+        def begin_run(self, code, admission):
+            yield {
+                "role": "computer",
+                "type": "console",
+                "format": "output",
+                "content": "backend rejected launch",
+            }
+
+        def stop(self):
+            pass
+
+    terminal._active_languages["custom"] = Runtime()
+    chunks = list(
+        terminal._streaming_run(
+            "custom",
+            "x",
+            display=False,
+            on_submit=lambda: submitted.append(True),
+        )
+    )
+
+    assert submitted == []
+    assert chunks == [
+        {
+            "role": "computer",
+            "type": "console",
+            "format": "output",
+            "content": "backend rejected launch",
+        }
+    ]
+
+
 def test_on_submit_acknowledges_silent_custom_run_generator():
     """A silent custom run() generator still reports submission once."""
     terminal = Terminal(computer=_bare_computer())
