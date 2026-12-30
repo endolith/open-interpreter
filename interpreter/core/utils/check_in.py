@@ -437,6 +437,8 @@ def format_check_in_status(
         outcome = f"check-in failed ({error}); waiting"
     elif decision == "kill":
         outcome = "kill"
+    elif next_interval == 0:
+        outcome = "wait; further check-ins disabled"
     else:
         outcome = f"wait; next in {next_interval:.0f}s"
     return f"[check-in after {elapsed:.0f}s ({silent:.0f}s silent), {output_part}; {format_metrics(metrics)}] {outcome}"
@@ -458,6 +460,8 @@ def format_check_in_log_entry(
         outcome = f"failed ({error}), waited"
     elif decision == "kill":
         outcome = "kill"
+    elif next_interval == 0:
+        outcome = "wait (further check-ins disabled)"
     else:
         outcome = f"wait (next {next_interval:.0f}s)"
     entry = f"- at {elapsed:.0f}s ({silent:.0f}s silent, {output_part}; {format_metrics(metrics)}): {outcome}"
