@@ -3271,3 +3271,622 @@ def test_ollama_metadata_endpoint_reservation_only_for_title_requests():
         llm.context_window = None
         assert llm.load(auxiliary_title_request=True, announce=False) is True
         assert endpoint_keys == [endpoint, endpoint]
+
+
+def test_trim_title_messages_handles_tiny_non_string_and_short_content():
+    """Title trimming skips non-text messages and handles exact-length excerpts."""
+    encoding = _LOCAL_TITLE_ENCODING
+    assert _trim_auxiliary_title_messages([123], max_tokens=1, encoding=encoding) == []
+    assert (
+        _trim_auxiliary_title_messages(
+            [{"role": "user", "content": ["not", "text"]}],
+            max_tokens=1,
+            encoding=encoding,
+        )
+        == []
+    )
+    assert (
+        _trim_auxiliary_title_messages(
+            [{"role": "user", "content": "ab"}],
+            max_tokens=1,
+            encoding=encoding,
+        )
+        == []
+    )
+
+
+def test_metadata_deadline_without_timeout_reserves_and_releases_endpoint():
+    """A deadline-free endpoint callback reserves its endpoint and rejects overlap."""
+    endpoint = "http://no-timeout-metadata:11434"
+    assert (
+        llm_module._run_with_metadata_deadline(
+            lambda: "ok", timeout=None, endpoint_key=endpoint
+        )
+        == "ok"
+    )
+    assert endpoint not in llm_module._OLLAMA_METADATA_IN_FLIGHT
+
+    with llm_module._OLLAMA_METADATA_IN_FLIGHT_LOCK:
+        llm_module._OLLAMA_METADATA_IN_FLIGHT.add(endpoint)
+    try:
+        with pytest.raises(requests.Timeout, match="still unresolved"):
+            llm_module._run_with_metadata_deadline(
+                lambda: "overlap", timeout=None, endpoint_key=endpoint
+            )
+    finally:
+        with llm_module._OLLAMA_METADATA_IN_FLIGHT_LOCK:
+            llm_module._OLLAMA_METADATA_IN_FLIGHT.discard(endpoint)
+
+
+@pytest.mark.parametrize(
+    ("entry", "expected"),
+    [
+        (None, None),
+        ({"architecture": {"input_modalities": ["text", "image"]}}, True),
+        ({"architecture": {"input_modalities": ["text"]}}, False),
+        ("catalog-error", None),
+    ],
+    ids=["missing", "vision", "text-only", "catalog-error"],
+)
+def test_supports_vision_falls_back_to_openrouter_catalog(entry, expected):
+    """OpenRouter slugs use the catalog modality or return unknown on catalog failure."""
+    with mock.patch(
+        "interpreter.core.llm.llm.litellm.supports_vision", return_value=False
+    ):
+        if entry == "catalog-error":
+            with mock.patch(
+                "interpreter.core.llm.llm.openrouter_model_entry",
+                side_effect=llm_module.OpenRouterCatalogError("offline"),
+            ):
+                assert llm_module._supports_vision("openrouter/foo") is expected
+        else:
+            with mock.patch(
+                "interpreter.core.llm.llm.openrouter_model_entry",
+                return_value=entry,
+            ):
+                assert llm_module._supports_vision("openrouter/foo") is expected
+
+
+def test_callable_accepts_keyword_defaults_true_when_uninspectable():
+    """An uninspectable callback is assumed to accept the lifecycle keyword."""
+    with mock.patch(
+        "interpreter.core.llm.llm.inspect.signature",
+        side_effect=ValueError("no signature"),
+    ):
+        assert (
+            llm_module._callable_accepts_keyword(
+                lambda value: value, "conversation_lifecycle"
+            )
+            is True
+        )
+
+
+def test_run_raises_when_openrouter_vision_support_is_unknown():
+    """An unlisted OpenRouter model aborts before sending instead of dropping images."""
+    interp = _interp()
+    llm = Llm(interp)
+    llm.model = "openrouter/unlisted-model"
+    llm.supports_functions = False
+    llm._is_loaded = True
+
+    with mock.patch(
+        "interpreter.core.llm.llm.litellm.supports_vision", return_value=False
+    ), mock.patch(
+        "interpreter.core.llm.llm.openrouter_model_entry", return_value=None
+    ):
+        with pytest.raises(
+            llm_module.OpenRouterCatalogError, match="Could not determine"
+        ):
+            _run_capture(llm, _MESSAGES)
+
+    assert llm.supports_vision is None
+
+
+def test_run_os_mode_single_and_multiple_images_respects_verbose():
+    """OS image trimming keeps a single image and skips removal logs when quiet."""
+    interp = _interp(os=True, verbose=False)
+    llm = Llm(interp)
+    llm._is_loaded = True
+    llm.supports_functions = True
+    llm.supports_vision = True
+    single = [
+        {"role": "system", "type": "message", "content": "s"},
+        {"role": "user", "type": "image", "content": "only"},
+    ]
+    _run_capture(llm, single)
+    assert [m["content"] for m in single if m["type"] == "image"] == ["only"]
+
+    multiple = [
+        {"role": "system", "type": "message", "content": "s"},
+        {"role": "user", "type": "image", "content": "0"},
+        {"role": "user", "type": "image", "content": "1"},
+        {"role": "user", "type": "image", "content": "2"},
+    ]
+    _run_capture(llm, multiple)
+    assert [m["content"] for m in multiple if m["type"] == "image"] == ["1", "2"]
+
+
+def test_run_non_vision_image_description_skips_renderer_and_missing_renderer():
+    """Description images skip rendering; absent renderer skips conversion entirely."""
+    interp = _interp()
+    llm = Llm(interp)
+    llm._is_loaded = True
+    llm.supports_functions = True
+    llm.supports_vision = False
+    llm.vision_renderer = mock.Mock()
+    described = {
+        "role": "user",
+        "type": "image",
+        "format": "description",
+        "content": "already described",
+    }
+    messages = [
+        {"role": "system", "type": "message", "content": "s"},
+        described,
+    ]
+    _run_capture(llm, messages)
+    llm.vision_renderer.assert_not_called()
+    assert described["content"] == "already described"
+
+    llm.vision_renderer = None
+    rendered = {
+        "role": "user",
+        "type": "image",
+        "format": "path",
+        "content": "/tmp/x.png",
+    }
+    messages = [
+        {"role": "system", "type": "message", "content": "s"},
+        rendered,
+    ]
+    _run_capture(llm, messages)
+    assert rendered["format"] == "path"
+    assert rendered["content"] == "/tmp/x.png"
+
+
+def test_run_keeps_existing_system_role_when_system_message_is_empty():
+    """An empty system message does not prepend a duplicate when one is already present."""
+    interp = _interp()
+    llm = Llm(interp)
+    llm._is_loaded = True
+    llm.supports_functions = False
+    llm.supports_vision = False
+    captured = {}
+    converted = [
+        {"role": "system", "content": ""},
+        {"role": "system", "content": "existing"},
+        {"role": "user", "content": "hi"},
+    ]
+
+    def fake_run(_llm, params):
+        captured["params"] = params
+        return iter(())
+
+    with mock.patch(
+        "interpreter.core.llm.llm.run_text_llm", side_effect=fake_run
+    ), mock.patch(
+        "interpreter.core.llm.llm.convert_to_openai_messages",
+        return_value=converted,
+    ), mock.patch(
+        "interpreter.core.llm.llm.tt.trim",
+        side_effect=lambda msgs, **kwargs: msgs,
+    ):
+        list(llm.run(_MESSAGES))
+
+    assert captured["params"]["messages"][0] == {
+        "role": "system",
+        "content": "existing",
+    }
+
+
+def test_load_ollama_aux_title_non_ok_response_closes_stream():
+    """An HTTP error response for title tags is closed and treated as missing."""
+    interp = _interp()
+    interp.computer.ai = SimpleNamespace(_warm_up_ollama=mock.Mock())
+    llm = Llm(interp)
+    llm.model = "ollama/llama3"
+    llm.api_base = "http://ollama:11434"
+    response = requests.Response()
+    response.status_code = 500
+    response.close = mock.Mock()
+
+    with mock.patch(
+        "interpreter.core.llm.llm._run_with_metadata_deadline",
+        side_effect=lambda callback, *args, **kwargs: callback(),
+    ), mock.patch(
+        "interpreter.core.llm.llm.requests.get", return_value=response
+    ):
+        assert llm.load(auxiliary_title_request=True, announce=False) is False
+
+    response.close.assert_called_once()
+    assert llm._is_loaded is False
+
+
+def test_load_ollama_non_aux_metadata_contention_returns_false():
+    """Ordinary Ollama startup treats unresolved title metadata as transient contention."""
+    interp = _interp()
+    interp.computer.ai = SimpleNamespace(_warm_up_ollama=mock.Mock())
+    llm = Llm(interp)
+    llm.model = "ollama/llama3"
+    llm.api_base = "http://ollama:11434"
+
+    with mock.patch(
+        "interpreter.core.llm.llm._run_with_metadata_deadline",
+        side_effect=llm_module._OllamaMetadataContention("busy"),
+    ), mock.patch("builtins.exit", side_effect=AssertionError("must not exit")):
+        assert llm.load(announce=False) is False
+
+    assert llm._is_loaded is False
+    interp.computer.ai._warm_up_ollama.assert_not_called()
+
+
+def test_load_ollama_downloads_quietly_without_announcement():
+    """announce=False pulls a missing model without printing the download message."""
+    interp = _interp()
+    interp.computer.ai = SimpleNamespace(_warm_up_ollama=mock.Mock())
+    llm = Llm(interp)
+    llm.model = "ollama/llama3"
+    llm.api_base = "http://ollama:11434"
+    tags_response = mock.Mock()
+    tags_response.ok = True
+    tags_response.json.return_value = {"models": []}
+    show_response = mock.Mock()
+    show_response.json.return_value = {
+        "model_info": {"llama3.context_length": 8192}
+    }
+
+    with mock.patch(
+        "interpreter.core.llm.llm.requests.get", return_value=tags_response
+    ), mock.patch(
+        "interpreter.core.llm.llm.requests.post",
+        side_effect=[mock.Mock(), show_response],
+    ) as post:
+        assert llm.load(announce=False) is True
+
+    post.assert_any_call(
+        "http://ollama:11434/api/pull", json={"name": "llama3:latest"}
+    )
+    assert all(
+        "Downloading" not in call.args[0]
+        for call in interp.display_message.call_args_list
+    )
+
+
+def test_load_ollama_finds_context_length_after_non_context_key():
+    """Context discovery skips unrelated model_info keys before the context key."""
+    interp = _interp()
+    interp.computer.ai = SimpleNamespace(_warm_up_ollama=mock.Mock())
+    llm = Llm(interp)
+    llm.model = "ollama/llama3"
+    llm.api_base = "http://ollama:11434"
+    tags_response = mock.Mock()
+    tags_response.ok = True
+    tags_response.json.return_value = {"models": [{"name": "llama3:latest"}]}
+    show_response = mock.Mock()
+    show_response.json.return_value = {
+        "model_info": {
+            "general.architecture": "llama",
+            "llama3.context_length": 4096,
+        }
+    }
+
+    with mock.patch(
+        "interpreter.core.llm.llm.requests.get", return_value=tags_response
+    ), mock.patch(
+        "interpreter.core.llm.llm.requests.post", return_value=show_response
+    ):
+        assert llm.load(announce=False) is True
+
+    assert llm.context_window == 4096
+
+
+def test_load_ollama_falls_back_to_litellm_when_show_has_no_context_key():
+    """A show response without context length defers to litellm model info."""
+    interp = _interp()
+    interp.computer.ai = SimpleNamespace(_warm_up_ollama=mock.Mock())
+    llm = Llm(interp)
+    llm.model = "ollama/llama3"
+    llm.api_base = "http://ollama:11434"
+    tags_response = mock.Mock()
+    tags_response.ok = True
+    tags_response.json.return_value = {"models": [{"name": "llama3:latest"}]}
+    show_response = mock.Mock()
+    show_response.json.return_value = {"model_info": {"general.architecture": "llama"}}
+
+    with mock.patch(
+        "interpreter.core.llm.llm.requests.get", return_value=tags_response
+    ), mock.patch(
+        "interpreter.core.llm.llm.requests.post", return_value=show_response
+    ), mock.patch(
+        "interpreter.core.llm.llm.litellm.get_model_info",
+        return_value={"max_input_tokens": 2048, "max_output_tokens": 409},
+    ):
+        assert llm.load(announce=False) is True
+
+    assert llm.context_window == 2048
+    assert llm.max_tokens == 409
+
+
+def test_load_ollama_warmup_error_after_model_change_propagates():
+    """A warm-up error after selecting another model preserves the new selection."""
+    interp = _interp()
+
+    def warm_then_fail(*args, **kwargs):
+        llm.model = "ollama/other"
+        raise RuntimeError("ping failed after switch")
+
+    interp.computer.ai = SimpleNamespace(
+        _warm_up_ollama=mock.Mock(side_effect=warm_then_fail)
+    )
+    llm = Llm(interp)
+    llm.model = "ollama/llama3"
+    llm.api_base = "http://ollama:11434"
+    tags_response = mock.Mock()
+    tags_response.ok = True
+    tags_response.json.return_value = {"models": [{"name": "llama3:latest"}]}
+    show_response = mock.Mock()
+    show_response.json.return_value = {
+        "model_info": {"llama3.context_length": 8192}
+    }
+
+    with mock.patch(
+        "interpreter.core.llm.llm.requests.get", return_value=tags_response
+    ), mock.patch(
+        "interpreter.core.llm.llm.requests.post", return_value=show_response
+    ):
+        with pytest.raises(RuntimeError, match="ping failed after switch"):
+            llm.load(announce=False)
+
+    assert llm.model == "ollama/other"
+
+
+def test_load_ollama_outer_error_after_model_change_propagates():
+    """An outer startup error after a model switch does not clear the new model's state."""
+    interp = _interp()
+    interp.computer.ai = SimpleNamespace(_warm_up_ollama=mock.Mock())
+    llm = Llm(interp)
+    llm.model = "ollama/llama3"
+    llm.api_base = "http://ollama:11434"
+
+    tags_response = mock.Mock()
+    tags_response.ok = True
+    tags_response.json.return_value = {"models": [{"name": "llama3:latest"}]}
+
+    def switch_and_fail(*args, **kwargs):
+        llm.model = "ollama/other"
+        raise RuntimeError("show failed after switch")
+
+    with mock.patch(
+        "interpreter.core.llm.llm.requests.get", return_value=tags_response
+    ), mock.patch(
+        "interpreter.core.llm.llm.requests.post", side_effect=switch_and_fail
+    ):
+        with pytest.raises(RuntimeError, match="show failed after switch"):
+            llm.load(announce=False)
+
+    assert llm.model == "ollama/other"
+
+
+def test_load_ollama_preset_max_tokens_survives_context_discovery():
+    """A user-configured max_tokens is not overwritten after context fallback discovery."""
+    interp = _interp()
+    interp.computer.ai = SimpleNamespace(_warm_up_ollama=mock.Mock())
+    llm = Llm(interp)
+    llm.model = "ollama/llama3"
+    llm.api_base = "http://ollama:11434"
+    llm.max_tokens = 500
+    tags_response = mock.Mock()
+    tags_response.ok = True
+    tags_response.json.return_value = {"models": [{"name": "llama3:latest"}]}
+    show_response = mock.Mock()
+    show_response.json.return_value = {"model_info": {"general.architecture": "llama"}}
+
+    with mock.patch(
+        "interpreter.core.llm.llm.requests.get", return_value=tags_response
+    ), mock.patch(
+        "interpreter.core.llm.llm.requests.post", return_value=show_response
+    ), mock.patch(
+        "interpreter.core.llm.llm.litellm.get_model_info",
+        return_value={"max_input_tokens": 2048, "max_output_tokens": 409},
+    ):
+        assert llm.load(announce=False) is True
+
+    assert llm.context_window == 2048
+    assert llm.max_tokens == 500
+
+
+def test_fill_reasoning_content_normalizes_assistant_history():
+    """Reasoning normalization fills placeholders, preserves real reasoning, and resets on user."""
+    tool_call = [{"id": "call", "type": "function", "function": {"name": "f"}}]
+    params = {
+        "model": "deepseek-chat",
+        "tools": [{"type": "function"}],
+        "messages": [
+            {"role": "system", "content": "s"},
+            {
+                "role": "assistant",
+                "reasoning_content": ["non", "string"],
+                "tool_calls": tool_call,
+            },
+            {
+                "role": "assistant",
+                "reasoning_content": ".",
+                "tool_calls": tool_call,
+            },
+            {"role": "assistant", "reasoning_content": "Executing the requested command."},
+            {
+                "role": "assistant",
+                "reasoning_content": "actual reasoning",
+                "tool_calls": tool_call,
+            },
+            {"role": "assistant", "tool_calls": tool_call},
+            {"role": "user", "content": "next"},
+            {"role": "assistant", "tool_calls": tool_call},
+            {"role": "assistant", "content": "plain"},
+        ],
+    }
+
+    llm_module._fill_reasoning_content(params)
+
+    messages = params["messages"]
+    assert messages[1]["reasoning_content"] == "."
+    assert messages[2]["reasoning_content"] == "."
+    assert messages[3]["reasoning_content"] == ""
+    assert messages[4]["reasoning_content"] == "actual reasoning"
+    assert messages[5]["reasoning_content"] == "actual reasoning"
+    assert messages[7]["reasoning_content"] == "."
+    assert messages[8]["reasoning_content"] == ""
+
+
+def test_fill_reasoning_content_ignores_non_dict_extra_body():
+    """A non-dict extra_body is treated as absent instead of crashing normalization."""
+    params = {"model": "deepseek-chat", "extra_body": ["not", "a", "dict"], "messages": []}
+    llm_module._fill_reasoning_content(params)
+    assert params["extra_body"] == ["not", "a", "dict"]
+
+
+def test_fixed_litellm_completions_yields_chunks_and_returns():
+    """A successful completion stream yields every chunk and exits without retry."""
+    from interpreter.core.llm.llm import fixed_litellm_completions
+
+    chunks = [{"chunk": 1}, {"chunk": 2}]
+    with mock.patch(
+        "interpreter.core.llm.llm.litellm.completion",
+        return_value=iter(chunks),
+    ) as completion:
+        assert list(fixed_litellm_completions(model="gpt-4o", messages=[])) == chunks
+
+    completion.assert_called_once()
+
+
+def test_fixed_litellm_completions_does_not_retry_after_streaming_chunk():
+    """A mid-stream exception after yielding a chunk is surfaced without replay."""
+    from interpreter.core.llm.llm import fixed_litellm_completions
+
+    def failing_stream(**params):
+        yield {"chunk": 1}
+        raise RuntimeError("midstream failure")
+
+    with mock.patch(
+        "interpreter.core.llm.llm.litellm.completion",
+        side_effect=failing_stream,
+    ) as completion:
+        stream = fixed_litellm_completions(model="gpt-4o", messages=[])
+        assert next(stream) == {"chunk": 1}
+        with pytest.raises(RuntimeError, match="midstream failure"):
+            list(stream)
+
+    completion.assert_called_once()
+
+
+def test_run_fallback_trim_error_on_multiple_messages_retries_with_budget():
+    """A model-info trim failure with several messages skips the warning and retries."""
+    interp = _interp()
+    llm = Llm(interp)
+    llm.model = TEST_LLM_MODEL
+    llm._is_loaded = True
+    llm.supports_functions = False
+    llm.supports_vision = False
+    llm.context_window = None
+    llm.max_tokens = None
+    messages = [
+        {"role": "system", "type": "message", "content": "system"},
+        {"role": "user", "type": "message", "content": "one"},
+        {"role": "user", "type": "message", "content": "two"},
+    ]
+    trimmed = [{"role": "user", "content": "trimmed"}]
+    captured = {}
+
+    def fake_run(_llm, params):
+        captured["params"] = params
+        return iter(())
+
+    with mock.patch(
+        "interpreter.core.llm.llm.run_text_llm", side_effect=fake_run
+    ), mock.patch(
+        "interpreter.core.llm.llm.tt.trim",
+        side_effect=[RuntimeError("model unknown"), trimmed],
+    ) as trim, mock.patch(
+        "interpreter.core.llm.llm.convert_to_openai_messages",
+        return_value=[
+            {"role": "system", "content": "system"},
+            {"role": "user", "content": "one"},
+            {"role": "user", "content": "two"},
+        ],
+    ), mock.patch(
+        "interpreter.core.llm.llm._fill_reasoning_content"
+    ):
+        list(llm.run(messages))
+
+    assert trim.call_count == 2
+    assert trim.call_args_list[1].kwargs["max_tokens"] == 8000
+    assert captured["params"]["messages"] == trimmed
+
+
+def test_load_ollama_non_response_error_tags_skip_close_and_treat_as_missing():
+    """A non-Response tag error object without .ok is treated as no models."""
+    interp = _interp()
+    interp.computer.ai = SimpleNamespace(_warm_up_ollama=mock.Mock())
+    llm = Llm(interp)
+    llm.model = "ollama/llama3"
+    llm.api_base = "http://ollama:11434"
+    response = mock.Mock()
+    response.ok = False
+
+    with mock.patch(
+        "interpreter.core.llm.llm._run_with_metadata_deadline",
+        side_effect=lambda callback, *args, **kwargs: callback(),
+    ), mock.patch(
+        "interpreter.core.llm.llm.requests.get", return_value=response
+    ):
+        assert llm.load(auxiliary_title_request=True, announce=False) is False
+
+    response.json.assert_not_called()
+    response.close.assert_not_called()
+
+
+def test_load_ollama_aux_tag_error_after_model_switch_propagates():
+    """An auxiliary tag failure after switching models propagates without touching new state."""
+    interp = _interp()
+    interp.computer.ai = SimpleNamespace(_warm_up_ollama=mock.Mock())
+    llm = Llm(interp)
+    llm.model = "ollama/llama3"
+    llm.api_base = "http://ollama:11434"
+
+    def switch_and_fail(*args, **kwargs):
+        llm.model = "ollama/other"
+        raise RuntimeError("tag lookup failed after switch")
+
+    with mock.patch(
+        "interpreter.core.llm.llm.requests.get", side_effect=switch_and_fail
+    ):
+        with pytest.raises(RuntimeError, match="tag lookup failed after switch"):
+            llm.load(auxiliary_title_request=True, announce=False)
+
+    assert llm.model == "ollama/other"
+    interp.computer.ai._warm_up_ollama.assert_not_called()
+
+
+def test_load_ollama_aux_missing_model_after_switch_skips_state_cleanup():
+    """A title request whose model was switched during tags returns before model setup."""
+    interp = _interp()
+    interp.computer.ai = SimpleNamespace(_warm_up_ollama=mock.Mock())
+    llm = Llm(interp)
+    llm.model = "ollama/llama3"
+    llm.api_base = "http://ollama:11434"
+    tags_response = mock.Mock()
+    tags_response.ok = True
+
+    def switch_in_json():
+        llm.model = "ollama/other"
+        return {"models": []}
+
+    tags_response.json.side_effect = switch_in_json
+
+    with mock.patch(
+        "interpreter.core.llm.llm.requests.get", return_value=tags_response
+    ):
+        assert llm.load(auxiliary_title_request=True, announce=False) is False
+
+    assert llm.model == "ollama/other"
+    interp.computer.ai._warm_up_ollama.assert_not_called()

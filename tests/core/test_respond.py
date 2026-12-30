@@ -2559,3 +2559,698 @@ def test_chat_result_survives_other_response_rollback():
         message.get("content") != "async partial"
         for message in interpreter.messages
     )
+
+
+def test_response_write_tracker_undo_skips_non_string_and_unknown_operations():
+    """Undo ignores non-string append targets and unknown operation records."""
+    tracker = ResponseWriteTracker()
+    message = {"role": "assistant", "type": "message", "content": "baseX"}
+    tracker.message_appended(message, "content", 4, "X")
+    message["content"] = None
+    tracker._operations.append(("unknown", message, "content", "old", "new"))
+    transcript = [message]
+
+    tracker.undo(transcript)
+
+    assert message["content"] is None
+    assert transcript == [message]
+
+
+def test_snapshot_without_uncommitted_writes_copies_when_nothing_excluded():
+    """Snapshot returns a fresh list copy when only the kept tracker is supplied."""
+    tracker = ResponseWriteTracker()
+    message = {"role": "assistant", "type": "message", "content": "hello"}
+    transcript = [message]
+
+    projected = snapshot_without_uncommitted_writes(
+        transcript, tracker, [tracker]
+    )
+
+    assert projected == transcript
+    assert projected is not transcript
+    assert projected[0] is message
+
+
+def test_respond_stale_owner_without_cancel_flag_does_not_crash():
+    """A stale owner lacking response_cancelled still stops cleanly on interrupt."""
+    interpreter = _code_interpreter(code="1+1")
+    owner = SimpleNamespace()
+    interpreter._conversation_owner = owner
+
+    def run(lang, code_to_run, **run_kwargs):
+        raise KeyboardInterrupt
+
+    interpreter.computer.run = run
+    generator = respond(interpreter)
+    assert next(generator)["type"] == "confirmation"
+    assert list(generator) == []
+    assert not hasattr(owner, "response_cancelled")
+
+
+def test_respond_owner_without_failed_flag_does_not_crash():
+    """A stream owner lacking response_failed is tolerated during budget failure."""
+    import litellm
+
+    interpreter = _message_interpreter()
+    interpreter.llm.max_budget = 5
+    owner = SimpleNamespace()
+    interpreter._conversation_owner = owner
+
+    def run(_messages):
+        raise litellm.exceptions.BudgetExceededError(current_cost=0, max_budget=5)
+
+    interpreter.llm.run = run
+    assert list(respond(interpreter)) == []
+    assert not hasattr(owner, "response_failed")
+
+
+def test_respond_accepts_uninspectable_computer_run():
+    """An inspectable-signature failure treats computer.run as accepting lifecycle."""
+    interpreter = _code_interpreter(code="1+1")
+    lifecycle = object()
+    interpreter._conversation_lifecycle = lifecycle
+    calls = []
+
+    def run(lang, code, **kwargs):
+        calls.append((lang, code, kwargs))
+        return iter([{"type": "console", "format": "output", "content": "42"}])
+
+    interpreter.computer.run = run
+    with mock.patch(
+        "interpreter.core.respond.inspect.signature",
+        side_effect=ValueError("no signature"),
+    ):
+        chunks = list(itertools.islice(respond(interpreter), 3))
+
+    assert calls and calls[0][2]["conversation_lifecycle"] is lifecycle
+    assert any(chunk.get("content") == "42" for chunk in chunks)
+
+
+def test_post_execution_sync_consumes_active_lines_and_merges_output():
+    """Sync consumption skips active_line chunks and merges matching output chunks."""
+    interpreter = _code_interpreter(code="1+1")
+    interpreter.sync_computer = True
+    interpreter.computer.to_dict = lambda: {}
+    loaded = []
+    interpreter.computer.load_dict = loaded.append
+
+    def run(lang, code, **run_kwargs):
+        if "computer_dict = computer.to_dict()" in code:
+            return iter(
+                [
+                    {
+                        "type": "console",
+                        "format": "active_line",
+                        "content": 1,
+                    },
+                    {"type": "console", "format": "output", "content": '{"a":'},
+                    {"type": "console", "format": "output", "content": "1}"},
+                ]
+            )
+        if "computer.load_dict" in code:
+            return iter(())
+        return iter([{"type": "console", "format": "output", "content": "42"}])
+
+    interpreter.computer.run = run
+    chunks = list(itertools.islice(respond(interpreter), 3))
+
+    assert loaded == [{"a": 1}]
+    assert any(chunk.get("content") == "42" for chunk in chunks)
+
+
+def test_post_execution_sync_close_failure_is_swallowed(capsys):
+    """A failing close on an incomplete sync stream is swallowed before continuing."""
+    interpreter = _code_interpreter(code="1+1")
+    interpreter.sync_computer = True
+    interpreter.computer.to_dict = lambda: {}
+    loaded = []
+    interpreter.computer.load_dict = loaded.append
+
+    class FailingStream:
+        def __init__(self):
+            self.step = 0
+            self.closed = 0
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            if self.step == 0:
+                self.step += 1
+                return {
+                    "type": "console",
+                    "format": "output",
+                    "content": "partial",
+                }
+            raise RuntimeError("sync stream failed")
+
+        def close(self):
+            self.closed += 1
+            raise OSError("close failed")
+
+    stream = FailingStream()
+
+    def run(lang, code, **run_kwargs):
+        if "computer_dict = computer.to_dict()" in code:
+            return stream
+        if "computer.load_dict" in code:
+            return iter(())
+        return iter([{"type": "console", "format": "output", "content": "42"}])
+
+    interpreter.computer.run = run
+    chunks = list(itertools.islice(respond(interpreter), 3))
+
+    assert stream.closed == 1
+    assert loaded == []
+    assert "Failed to sync your Computer with iComputer" in capsys.readouterr().out
+    assert any(chunk.get("content") == "42" for chunk in chunks)
+
+
+def test_post_execution_sync_stream_without_close_continues(capsys):
+    """An incomplete sync stream without close still surfaces to the sync error handler."""
+    interpreter = _code_interpreter(code="1+1")
+    interpreter.sync_computer = True
+    interpreter.computer.to_dict = lambda: {}
+    interpreter.computer.load_dict = mock.Mock()
+
+    class FailingStream:
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            raise RuntimeError("no close sync failed")
+
+    def run(lang, code, **run_kwargs):
+        if "computer_dict = computer.to_dict()" in code:
+            return FailingStream()
+        if "computer.load_dict" in code:
+            return iter(())
+        return iter([{"type": "console", "format": "output", "content": "42"}])
+
+    interpreter.computer.run = run
+    list(itertools.islice(respond(interpreter), 3))
+
+    interpreter.computer.load_dict.assert_not_called()
+    assert "no close sync failed" in capsys.readouterr().out
+
+
+def test_post_execution_sync_exits_when_transcript_replaced_during_consume():
+    """A transcript replacement on stream completion aborts sync application."""
+    interpreter = _code_interpreter(code="1+1")
+    interpreter.sync_computer = True
+    interpreter.computer.to_dict = lambda: {}
+    replacement = [{"role": "user", "type": "message", "content": "replacement"}]
+
+    class ReplaceOnEndStream:
+        def __init__(self):
+            self.done = False
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            if not self.done:
+                self.done = True
+                return {
+                    "type": "console",
+                    "format": "output",
+                    "content": '{"a": 1}',
+                }
+            interpreter.messages = replacement
+            raise StopIteration
+
+    def run(lang, code, **run_kwargs):
+        if "computer_dict = computer.to_dict()" in code:
+            return ReplaceOnEndStream()
+        if "computer.load_dict" in code:
+            return iter(())
+        return iter([{"type": "console", "format": "output", "content": "42"}])
+
+    interpreter.computer.run = run
+    chunks = list(respond(interpreter))
+
+    assert interpreter.messages is replacement
+    assert not any(chunk.get("format") == "active_line" for chunk in chunks)
+
+
+def test_provider_failure_rolls_back_assistant_after_user_message():
+    """Rollback scans past a leading user message to restore the assistant reply."""
+    interpreter = _message_interpreter()
+    user = {"role": "user", "type": "message", "content": "hi"}
+    previous = {
+        "role": "assistant",
+        "type": "message",
+        "content": "previous reply",
+    }
+    interpreter.messages = [user, previous]
+
+    def run(messages):
+        messages[-1]["content"] = "mutated"
+        raise RuntimeError("provider failed")
+
+    interpreter.llm.run = run
+    with pytest.raises(RuntimeError, match="provider failed"):
+        list(respond(interpreter))
+
+    assert interpreter.messages == [user, previous]
+    assert previous["content"] == "previous reply"
+
+
+def test_provider_failure_handles_removed_previous_assistant():
+    """Rollback exits its scan cleanly when the previous assistant entry was removed."""
+    interpreter = _message_interpreter()
+    user = {"role": "user", "type": "message", "content": "hi"}
+    previous = {
+        "role": "assistant",
+        "type": "message",
+        "content": "previous reply",
+    }
+    interpreter.messages = [user, previous]
+
+    def run(_messages):
+        interpreter.messages.remove(previous)
+        raise RuntimeError("failed after removal")
+
+    interpreter.llm.run = run
+    with pytest.raises(RuntimeError, match="failed after removal"):
+        list(respond(interpreter))
+
+    assert interpreter.messages == [user]
+
+
+def test_respond_loop_stops_before_separator_when_owner_changes():
+    """Ownership lost before the loop separator exits without yielding whitespace."""
+    interpreter = _message_interpreter()
+    owner_a = SimpleNamespace(response_cancelled=False, response_failed=False)
+    owner_b = SimpleNamespace(response_cancelled=False, response_failed=False)
+    interpreter._conversation_owner = owner_a
+    interpreter.loop = True
+    interpreter.loop_message = "continue"
+    interpreter.loop_breakers = ["stop"]
+    accesses = {"count": 0}
+    calls = {"run": 0}
+
+    class TriggerInterpreter(SimpleNamespace):
+        def __getattribute__(self, name):
+            if name == "custom_instructions":
+                accesses["count"] += 1
+                if accesses["count"] == 2:
+                    object.__setattr__(
+                        self, "_conversation_owner", owner_b
+                    )
+            return super().__getattribute__(name)
+
+    trigger = TriggerInterpreter(**interpreter.__dict__)
+
+    def run(_messages):
+        calls["run"] += 1
+        trigger.messages.append(
+            {"role": "assistant", "type": "message", "content": "partial"}
+        )
+        return iter(())
+
+    trigger.llm.run = run
+    assert list(respond(trigger)) == []
+    assert calls["run"] == 1
+    assert trigger._conversation_owner is owner_b
+
+
+def test_respond_loop_stops_before_llm_capture_when_owner_changes_under_lock():
+    """Ownership lost while acquiring the conversation lock stops before messages are captured."""
+    interpreter = _message_interpreter()
+    owner_a = SimpleNamespace(response_cancelled=False, response_failed=False)
+    owner_b = SimpleNamespace(response_cancelled=False, response_failed=False)
+    interpreter._conversation_owner = owner_a
+    interpreter.loop = True
+    interpreter.loop_message = "continue"
+    interpreter.loop_breakers = ["stop"]
+    calls = {"run": 0}
+
+    class SwitchingLock:
+        def __init__(self):
+            self._lock = threading.RLock()
+            self.armed = False
+            self.entries = 0
+
+        def __enter__(self):
+            self._lock.acquire()
+            if self.armed:
+                self.entries += 1
+                if self.entries == 2:
+                    interpreter._conversation_owner = owner_b
+            return self
+
+        def __exit__(self, *exc_info):
+            self._lock.release()
+
+    lock = SwitchingLock()
+    interpreter._conversation_lock = lock
+
+    def run(_messages):
+        calls["run"] += 1
+        interpreter.messages.append(
+            {"role": "assistant", "type": "message", "content": "partial"}
+        )
+        return iter(())
+
+    interpreter.llm.run = run
+    generator = respond(interpreter)
+    assert next(generator)["content"] == "\n\n"
+    lock.armed = True
+    assert list(generator) == []
+    assert calls["run"] == 1
+    assert interpreter._conversation_owner is owner_b
+
+
+def test_hosted_recovery_success_clears_recovery_pending():
+    """A successful hosted retry with stored progress clears the pending recovery flag."""
+    interpreter = _message_interpreter()
+    interpreter.offline = False
+    interpreter.llm.model = "gpt-4o"
+    interpreter.loop = True
+    interpreter.loop_breakers = ["done"]
+    interpreter.messages = [
+        {"role": "assistant", "type": "message", "content": "working"}
+    ]
+    calls = {"n": 0}
+
+    def run(_messages):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise Exception("You do not have access to this model")
+        interpreter.loop = False
+        interpreter.messages.append(
+            {"role": "assistant", "type": "message", "content": "recovered"}
+        )
+        yield {"type": "message", "content": "recovered"}
+
+    interpreter.llm.run = run
+    with mock.patch("builtins.input", return_value="y"):
+        chunks = list(respond(interpreter))
+
+    assert calls["n"] == 2
+    assert chunks[-1]["content"] == "recovered"
+    assert not getattr(interpreter, "_response_failed", False)
+    assert not getattr(interpreter, "_response_incomplete", False)
+
+
+def test_respond_exits_when_transcript_replaced_after_llm_request():
+    """A transcript replacement after the provider request prevents pending code lookup."""
+    interpreter = _message_interpreter()
+    replacement = [{"role": "user", "type": "message", "content": "replacement"}]
+    interpreter.llm.run = lambda _msgs: iter(())
+
+    class SwitchingTracker:
+        def __init__(self):
+            self.calls = 0
+
+        def commit_request(self):
+            self.calls += 1
+            if self.calls == 2:
+                interpreter.messages = replacement
+
+    chunks = list(respond(interpreter, write_tracker=SwitchingTracker()))
+
+    assert chunks == []
+    assert interpreter.messages is replacement
+
+
+def test_respond_ignores_unassignable_executeexecute_update():
+    """A failure to record the stripped code is swallowed before execution."""
+    interpreter = _code_interpreter(code="print(1)executeexecute")
+    original = interpreter.messages[0]
+
+    class FrozenContentMessage(dict):
+        def __setitem__(self, key, value):
+            if key == "content":
+                raise TypeError("content is read-only")
+            super().__setitem__(key, value)
+
+    frozen = FrozenContentMessage(original)
+    interpreter.messages = [frozen]
+
+    chunk = next(respond(interpreter))
+
+    assert chunk["type"] == "confirmation"
+    assert chunk["content"]["content"] == "print(1)"
+    assert frozen["content"] == "print(1)executeexecute"
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        '{"language": "python", "code": "6*7", "extra": true}',
+        '{language: "python", code: "6*7", "extra": true}',
+    ],
+    ids=["json", "bare"],
+)
+def test_respond_ignores_wrapped_json_dicts_with_extra_keys(code):
+    """Wrapped language/code dicts with extra keys are not treated as parsed code."""
+    interpreter = _code_interpreter(code=code)
+
+    chunk = next(respond(interpreter))
+
+    assert chunk["type"] == "confirmation"
+    assert "6*7" in chunk["content"]["content"]
+
+
+@pytest.mark.parametrize(
+    ("language", "code"),
+    [("brainfuck", "++"), ("python", "")],
+    ids=["unsupported", "empty"],
+)
+def test_respond_early_action_returns_when_owner_lost(language, code):
+    """Ownership loss while classifying code suppresses the early console message."""
+    interpreter = _code_interpreter(language=language, code=code)
+    owner_a = SimpleNamespace(response_cancelled=False, response_failed=False)
+    owner_b = SimpleNamespace(response_cancelled=False, response_failed=False)
+    interpreter._conversation_owner = owner_a
+
+    def get_language(lang):
+        interpreter._conversation_owner = owner_b
+        return None if language == "brainfuck" else FakeLanguage()
+
+    interpreter.computer.terminal.get_language = get_language
+    assert list(respond(interpreter)) == []
+    assert interpreter._conversation_owner is owner_b
+
+
+def test_post_execution_sync_returns_when_owner_lost_after_consuming_sync():
+    """Ownership lost while reading the sync result prevents load_dict from running."""
+    interpreter = _code_interpreter(code="1+1")
+    interpreter.sync_computer = True
+    owner_a = SimpleNamespace(response_cancelled=False, response_failed=False)
+    owner_b = SimpleNamespace(response_cancelled=False, response_failed=False)
+    interpreter._conversation_owner = owner_a
+    interpreter.computer.to_dict = lambda: {}
+    interpreter.computer.load_dict = mock.Mock()
+
+    class SwitchingChunk(dict):
+        def __getitem__(self, key):
+            if key == "content":
+                interpreter._conversation_owner = owner_b
+            return super().__getitem__(key)
+
+    def run(lang, code, **run_kwargs):
+        if "computer_dict = computer.to_dict()" in code:
+            return iter(
+                [
+                    SwitchingChunk(
+                        {
+                            "type": "console",
+                            "format": "output",
+                            "content": '{"x": 1}',
+                        }
+                    )
+                ]
+            )
+        if "computer.load_dict" in code:
+            return iter(())
+        return iter([{"type": "console", "format": "output", "content": "42"}])
+
+    interpreter.computer.run = run
+    chunks = list(respond(interpreter))
+
+    interpreter.computer.load_dict.assert_not_called()
+    assert interpreter._conversation_owner is owner_b
+    assert not any(chunk.get("format") == "active_line" for chunk in chunks)
+
+
+def test_post_execution_sync_debug_reraises_failure():
+    """Debug mode re-raises an error while applying the post-execution sync."""
+    interpreter = _code_interpreter(code="1+1")
+    interpreter.sync_computer = True
+    interpreter.debug = True
+    interpreter.computer.to_dict = lambda: {}
+    interpreter.computer.load_dict = mock.Mock()
+
+    def run(lang, code, **run_kwargs):
+        if "computer_dict = computer.to_dict()" in code:
+            return iter(
+                [{"type": "console", "format": "output", "content": "not json"}]
+            )
+        if "computer.load_dict" in code:
+            return iter(())
+        return iter([{"type": "console", "format": "output", "content": "42"}])
+
+    interpreter.computer.run = run
+    chunks = list(itertools.islice(respond(interpreter), 3))
+
+    assert chunks[0]["type"] == "confirmation"
+    assert chunks[1]["content"] == "42"
+    assert chunks[2]["format"] == "output"
+    assert "JSONDecodeError" in chunks[2]["content"]
+
+
+def test_post_execution_sync_stops_when_load_changes_owner():
+    """Ownership lost inside load_dict suppresses the final active_line marker."""
+    interpreter = _code_interpreter(code="1+1")
+    interpreter.sync_computer = True
+    owner_a = SimpleNamespace(response_cancelled=False, response_failed=False)
+    owner_b = SimpleNamespace(response_cancelled=False, response_failed=False)
+    interpreter._conversation_owner = owner_a
+    interpreter.computer.to_dict = lambda: {}
+    loaded = []
+
+    def load_dict(data):
+        loaded.append(data)
+        interpreter._conversation_owner = owner_b
+
+    interpreter.computer.load_dict = load_dict
+
+    def run(lang, code, **run_kwargs):
+        if "computer_dict = computer.to_dict()" in code:
+            return iter(
+                [{"type": "console", "format": "output", "content": '{"x": 1}'}]
+            )
+        if "computer.load_dict" in code:
+            return iter(())
+        return iter([{"type": "console", "format": "output", "content": "42"}])
+
+    interpreter.computer.run = run
+    chunks = list(respond(interpreter))
+
+    assert loaded == [{"x": 1}]
+    assert interpreter._conversation_owner is owner_b
+    assert not any(
+        chunk.get("role") == "computer"
+        and chunk.get("format") == "active_line"
+        and chunk.get("content") is None
+        for chunk in chunks
+    )
+
+
+@pytest.mark.parametrize(
+    ("error", "expected_message"),
+    [
+        (
+            "You do not have access because the invalid model does not exist",
+            "does not exist or is invalid",
+        ),
+        (
+            "You do not have access through groq",
+            "Please check with Groq for more details",
+        ),
+    ],
+    ids=["invalid-model", "groq"],
+)
+def test_respond_access_prompt_special_cases_provider_message(
+    error, expected_message, capsys
+):
+    """Provider-specific access errors print the matching model-access explanation."""
+    interpreter = _message_interpreter()
+    interpreter.offline = False
+    interpreter.llm.model = "gpt-4o"
+
+    def run(msgs):
+        raise Exception(error)
+
+    interpreter.llm.run = run
+    with mock.patch("builtins.input", return_value="n"):
+        with pytest.raises(Exception, match="have access"):
+            list(respond(interpreter))
+
+    assert expected_message in capsys.readouterr().out
+
+
+def test_respond_appends_pass_after_screenshot_code():
+    """Screenshot-ending python code gets a trailing pass to avoid duplicate output."""
+    interpreter = _code_interpreter(code="computer.screenshot()")
+    interpreter.computer.import_computer_api = True
+    executed = []
+
+    def run(lang, code, **run_kwargs):
+        executed.append(code)
+        return iter([{"type": "console", "format": "output", "content": "42"}])
+
+    interpreter.computer.run = run
+    list(itertools.islice(respond(interpreter), 4))
+
+    assert executed
+    assert executed[-1].endswith("computer.screenshot()\npass")
+
+
+def test_respond_pre_sync_removes_internal_keys():
+    """The pre-execution sync drops internal _hashes and system_message fields."""
+    interpreter = _code_interpreter(code="1+1")
+    interpreter.sync_computer = True
+    interpreter.computer.to_dict = lambda: {
+        "_hashes": {"x": 1},
+        "system_message": "internal",
+        "answer": 42,
+    }
+    loaded = []
+    interpreter.computer.load_dict = loaded.append
+
+    def run(lang, code, **run_kwargs):
+        if "computer.load_dict" in code or "computer_dict = computer.to_dict()" in code:
+            return iter(
+                [{"type": "console", "format": "output", "content": '{"answer": 42}'}]
+            )
+        return iter([{"type": "console", "format": "output", "content": "42"}])
+
+    interpreter.computer.run = run
+    list(itertools.islice(respond(interpreter), 5))
+
+    assert loaded
+    assert all(item == {"answer": 42} for item in loaded)
+
+
+def test_respond_pre_sync_failure_is_printed_and_execution_continues(capsys):
+    """A non-debug pre-sync failure prints diagnostics and still runs the code block."""
+    interpreter = _code_interpreter(code="1+1")
+    interpreter.sync_computer = True
+    interpreter.computer.to_dict = mock.Mock(side_effect=RuntimeError("pre-sync exploded"))
+    executed = []
+
+    def run(lang, code, **run_kwargs):
+        executed.append((lang, code))
+        return iter([{"type": "console", "format": "output", "content": "42"}])
+
+    interpreter.computer.run = run
+    chunks = list(itertools.islice(respond(interpreter), 4))
+
+    output = capsys.readouterr().out
+    assert "pre-sync exploded" in output
+    assert "Failed to sync iComputer with your Computer. Continuing..." in output
+    assert executed
+    assert any(chunk.get("content") == "42" for chunk in chunks)
+
+
+def test_respond_pre_sync_debug_reraises_failure():
+    """Debug mode surfaces a pre-sync failure as a traceback instead of continuing."""
+    interpreter = _code_interpreter(code="1+1")
+    interpreter.sync_computer = True
+    interpreter.debug = True
+    interpreter.computer.to_dict = mock.Mock(side_effect=RuntimeError("pre-sync debug failed"))
+    executed = []
+
+    def run(lang, code, **run_kwargs):
+        executed.append((lang, code))
+        return iter([{"type": "console", "format": "output", "content": "42"}])
+
+    interpreter.computer.run = run
+    chunks = list(itertools.islice(respond(interpreter), 4))
+
+    assert executed == []
+    assert any("pre-sync debug failed" in chunk.get("content", "") for chunk in chunks)

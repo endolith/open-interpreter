@@ -2088,3 +2088,1120 @@ def test_windows_blocking_writer_cleanup_failure_keeps_original_interrupt(
     while lang._has_unfinished_stdin_writer() and time.monotonic() < deadline:
         time.sleep(0.01)
     assert not lang._has_unfinished_stdin_writer()
+
+
+def test_begin_run_skips_start_when_process_appears_inside_dispatch():
+    """A process installed during admission dispatch is not spawned a second time."""
+    lang = _language()
+    existing = SimpleNamespace(stdin=mock.Mock(), stdout=None, stderr=None)
+
+    class Admission:
+        def run_if_current(self, callback):
+            lang.process = existing
+            callback()
+            return True
+
+    lang._stream_processed_code = mock.Mock(return_value=iter(()))
+
+    assert list(lang.begin_run("echo hi", Admission())) == []
+    lang.start_process.assert_not_called()
+    assert lang.process is existing
+
+
+def test_discard_inflight_submission_falls_back_to_run_if_active():
+    """In-flight revocation without a callable hook falls back to the active-token hook."""
+    lang = _language()
+    started = []
+
+    class Admission:
+        def run_if_active(self, callback):
+            callback()
+            return True
+
+    assert lang._discard_partially_written_submission(
+        Admission(), in_flight=True
+    ) is True
+    lang.start_process.assert_called_once_with()
+
+
+def test_blocking_fallback_success_runs_hooks_and_polls_current_admission(monkeypatch):
+    """A successful blocking write arms hooks and polls a still-current admission."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    _module, proxy = _use_os_proxy(monkeypatch, name="nt")
+    monkeypatch.delattr(proxy, "set_blocking")
+    lang = _language()
+    lang.done.set()
+    started = threading.Event()
+    release = threading.Event()
+    hooks = {"started": 0, "aborted": 0}
+
+    class BlockingStdin:
+        encoding = "utf-8"
+        errors = "replace"
+
+        def write(self, data):
+            started.set()
+            assert release.wait(2)
+
+        def flush(self):
+            pass
+
+        def fileno(self):
+            return 7
+
+    stdin = BlockingStdin()
+    lang.process = SimpleNamespace(stdin=stdin)
+    main_thread = threading.current_thread()
+
+    class Admission:
+        def __init__(self):
+            self.main_checks = 0
+
+        def _is_current_locked(self):
+            if threading.current_thread() is main_thread:
+                self.main_checks += 1
+                release.set()
+            return True
+
+    admission = Admission()
+
+    def note_started():
+        hooks["started"] += 1
+        assert not lang.done.is_set()
+
+    def note_aborted():
+        hooks["aborted"] += 1
+
+    assert lang._write_blocking_submission(
+        "echo hi",
+        admission,
+        stdin,
+        clear_done=True,
+        on_write_started=note_started,
+        on_write_aborted=note_aborted,
+    ) is True
+    assert started.is_set()
+    assert hooks == {"started": 1, "aborted": 0}
+    assert admission.main_checks >= 1
+    assert not lang.done.is_set()
+
+
+def test_blocking_fallback_hook_failure_skips_done_restore_without_previous_done(
+    monkeypatch,
+):
+    """A hook failure with clear_done disabled propagates without restoring done."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    _module, proxy = _use_os_proxy(monkeypatch, name="nt")
+    monkeypatch.delattr(proxy, "set_blocking")
+    lang = _language()
+    lang.done.clear()
+    stdin = _Stdin()
+    lang.process = SimpleNamespace(stdin=stdin)
+
+    class Admission:
+        def _is_current_locked(self):
+            return True
+
+    def fail_started():
+        raise OSError("hook failed")
+
+    with pytest.raises(OSError, match="hook failed"):
+        lang._write_blocking_submission(
+            "echo hi",
+            Admission(),
+            stdin,
+            clear_done=False,
+            on_write_started=fail_started,
+        )
+
+    assert not lang.done.is_set()
+    assert stdin.writes == []
+
+
+def test_blocking_fallback_aborts_filter_and_restores_done_on_write_error(
+    monkeypatch,
+):
+    """A blocking write error rolls back an installed echo filter and restores done."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    _module, proxy = _use_os_proxy(monkeypatch, name="nt")
+    monkeypatch.delattr(proxy, "set_blocking")
+    lang = _language()
+    lang.done.set()
+    stdin = _Stdin()
+    stdin.write = mock.Mock(side_effect=OSError("stdin boom"))
+    lang.process = SimpleNamespace(stdin=stdin)
+    started = []
+    aborted = []
+
+    class Admission:
+        def _is_current_locked(self):
+            return True
+
+    def fail_abort():
+        aborted.append(True)
+        raise RuntimeError("abort failed")
+
+    with pytest.raises(OSError, match="stdin boom"):
+        lang._write_blocking_submission(
+            "echo hi",
+            Admission(),
+            stdin,
+            clear_done=True,
+            on_write_started=lambda: started.append(True),
+            on_write_aborted=fail_abort,
+        )
+
+    assert started == [True]
+    assert aborted == [True]
+    assert lang.done.is_set()
+    assert stdin.writes == []
+
+
+def test_blocking_cancel_wait_error_restores_done_and_quarantines_writer(
+    monkeypatch,
+):
+    """A cleanup wait failure propagates after restoring done and fencing the writer."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    _module, proxy = _use_os_proxy(monkeypatch, name="nt")
+    monkeypatch.delattr(proxy, "set_blocking")
+    monkeypatch.setattr(subprocess_language, "_WRITER_CLEANUP_TIMEOUT", 0.123)
+
+    class RaisingWaitEvent(threading.Event):
+        def wait(self, timeout=None):
+            if timeout == 0.123:
+                raise OSError("cleanup wait failed")
+            return super().wait(timeout)
+
+    monkeypatch.setattr(
+        subprocess_language,
+        "threading",
+        SimpleNamespace(
+            Event=RaisingWaitEvent,
+            Thread=threading.Thread,
+            Lock=threading.Lock,
+        ),
+    )
+    lang = _language()
+    lang.done.set()
+    started = threading.Event()
+    release = threading.Event()
+
+    class BlockingStdin:
+        encoding = "utf-8"
+        errors = "replace"
+
+        def write(self, data):
+            started.set()
+            assert release.wait(2)
+
+        def flush(self):
+            pass
+
+        def fileno(self):
+            return 7
+
+    stdin = BlockingStdin()
+    lang.process = SimpleNamespace(stdin=stdin)
+
+    class Admission:
+        def __init__(self):
+            self.revoked = False
+
+        def _is_current_locked(self):
+            return not self.revoked
+
+        def run_if_inflight_submission(self, callback):
+            return False
+
+    admission = Admission()
+
+    def write_and_revoke(data):
+        admission.revoked = True
+        started.set()
+        assert release.wait(5)
+
+    stdin.write = write_and_revoke
+    try:
+        with pytest.raises(OSError, match="cleanup wait failed"):
+            lang._write_blocking_submission(
+                "echo blocked",
+                admission,
+                stdin,
+                clear_done=True,
+            )
+        assert lang.done.is_set()
+        assert lang._has_unfinished_stdin_writer()
+    finally:
+        release.set()
+
+    deadline = time.monotonic() + 2
+    while lang._has_unfinished_stdin_writer() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert not lang._has_unfinished_stdin_writer()
+
+
+def test_blocking_writer_start_failure_restores_done_after_prepare(monkeypatch):
+    """A thread start failure after preparing a cleared done event restores it."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    _module, proxy = _use_os_proxy(monkeypatch, name="nt")
+    monkeypatch.delattr(proxy, "set_blocking")
+
+    class ImmediateEvent(threading.Event):
+        def wait(self, timeout=None):
+            if timeout is None:
+                return True
+            return super().wait(timeout)
+
+    class FailingThread:
+        def __init__(self, target=None, daemon=None):
+            self._target = target
+
+        def start(self):
+            self._target()
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(
+        subprocess_language,
+        "threading",
+        SimpleNamespace(
+            Event=ImmediateEvent,
+            Thread=FailingThread,
+            Lock=threading.Lock,
+        ),
+    )
+    lang = _language()
+    lang.done.set()
+    stdin = _Stdin()
+    lang.process = SimpleNamespace(stdin=stdin)
+
+    class Admission:
+        def _is_current_locked(self):
+            return True
+
+    with pytest.raises(KeyboardInterrupt):
+        lang._write_blocking_submission(
+            "echo hi", Admission(), stdin, clear_done=True
+        )
+
+    assert lang.done.is_set()
+    assert stdin.writes == ["echo hi"]
+
+
+@pytest.mark.parametrize(
+    "second_result",
+    [False, RuntimeError("activation exploded")],
+    ids=["revoked", "error"],
+)
+def test_blocking_activation_failure_cancels_submission(monkeypatch, second_result):
+    """Revocation or an error during activation cancels the accepted blocking write."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    _module, proxy = _use_os_proxy(monkeypatch, name="nt")
+    monkeypatch.delattr(proxy, "set_blocking")
+
+    class ImmediateEvent(threading.Event):
+        def wait(self, timeout=None):
+            if timeout is None:
+                return True
+            return super().wait(timeout)
+
+    class SyncThread:
+        def __init__(self, target=None, daemon=None):
+            self._target = target
+
+        def start(self):
+            self._target()
+
+    monkeypatch.setattr(
+        subprocess_language,
+        "threading",
+        SimpleNamespace(
+            Event=ImmediateEvent,
+            Thread=SyncThread,
+            Lock=threading.Lock,
+        ),
+    )
+    lang = _language()
+    stdin = _Stdin()
+    lang.process = SimpleNamespace(stdin=stdin)
+
+    class Admission:
+        def __init__(self):
+            self.calls = 0
+            self.discard_checks = 0
+
+        def _is_current_locked(self):
+            self.calls += 1
+            if self.calls == 1:
+                return True
+            if isinstance(second_result, BaseException):
+                raise second_result
+            return second_result
+
+        def run_if_inflight_submission(self, callback):
+            self.discard_checks += 1
+            return False
+
+    admission = Admission()
+    if isinstance(second_result, BaseException):
+        with pytest.raises(RuntimeError, match="activation exploded"):
+            lang._write_blocking_submission("echo hi", admission, stdin)
+    else:
+        assert lang._write_blocking_submission("echo hi", admission, stdin) is False
+
+    assert stdin.writes == ["echo hi"]
+    assert admission.discard_checks == 1
+
+
+def test_blocking_cancel_during_hook_prevents_state_commit(monkeypatch):
+    """Cancellation observed before state commit rejects the write without bytes."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    _module, proxy = _use_os_proxy(monkeypatch, name="nt")
+    monkeypatch.delattr(proxy, "set_blocking")
+    recorded_events = []
+
+    class RecordingEvent(threading.Event):
+        def __init__(self):
+            super().__init__()
+            recorded_events.append(self)
+
+    monkeypatch.setattr(
+        subprocess_language,
+        "threading",
+        SimpleNamespace(
+            Event=RecordingEvent,
+            Thread=threading.Thread,
+            Lock=threading.Lock,
+        ),
+    )
+    lang = _language()
+    stdin = _Stdin()
+    lang.process = SimpleNamespace(stdin=stdin)
+
+    class Admission:
+        revoked = False
+
+        def _is_current_locked(self):
+            return not self.revoked
+
+        def run_if_inflight_submission(self, callback):
+            return False
+
+    admission = Admission()
+    hook_steps = []
+
+    def on_started():
+        hook_steps.append("started")
+        admission.revoked = True
+        cancel_event = recorded_events[1]
+        assert cancel_event.wait(2)
+        hook_steps.append("cancelled")
+
+    assert lang._write_blocking_submission(
+        "echo hi",
+        admission,
+        stdin,
+        on_write_started=on_started,
+    ) is False
+    assert hook_steps == ["started", "cancelled"]
+    assert stdin.writes == []
+    assert recorded_events[1].is_set()
+
+
+def test_write_submission_unfinished_writer_guards_lock_wait_and_entry():
+    """An unfinished writer fences later submissions while waiting for or holding the lock."""
+    lang = _language()
+    lang.process = SimpleNamespace(stdin=_Stdin())
+    admission = SimpleNamespace(is_current=lambda: True)
+
+    lock = mock.Mock()
+    lock.acquire.return_value = False
+    lang._stdin_write_lock = lock
+    checks = iter([False, True])
+    lang._has_unfinished_stdin_writer = lambda: next(checks)
+    assert lang._write_submission("code", admission) is False
+    lock.acquire.assert_called_once_with(timeout=0.05)
+    lock.release.assert_not_called()
+
+    lock = mock.Mock()
+    lock.acquire.return_value = True
+    lang._stdin_write_lock = lock
+    checks = iter([False, True])
+    lang._has_unfinished_stdin_writer = lambda: next(checks)
+    assert lang._write_submission("code", admission) is False
+    lock.acquire.assert_called_once_with(timeout=0.05)
+    lock.release.assert_called_once_with()
+
+
+def test_legacy_buffered_submission_runs_hooks_and_checks_owner(monkeypatch):
+    """Legacy buffered admission checks ownership and rolls back installed hooks on error."""
+    lang = _language()
+    stdin = _Stdin()
+    lang.process = SimpleNamespace(stdin=stdin)
+    monkeypatch.setattr(
+        lang, "_admitted_locked", lambda admission, callback: (None, None)
+    )
+    started = []
+    aborted = []
+
+    assert lang._write_submission(
+        "code",
+        SimpleNamespace(is_current=lambda: False),
+        on_write_started=lambda: started.append(True),
+        on_write_aborted=lambda: aborted.append(True),
+    ) is False
+    assert stdin.writes == []
+    assert started == []
+    assert aborted == []
+
+    assert lang._write_submission(
+        "code",
+        SimpleNamespace(is_current=lambda: True),
+        on_write_started=lambda: started.append(True),
+        on_write_aborted=lambda: aborted.append(True),
+    ) is True
+    assert stdin.writes == ["code\n"]
+    assert stdin.flush_count == 1
+    assert started == [True]
+    assert aborted == []
+
+    failing_stdin = _Stdin()
+    failing_stdin.write = mock.Mock(side_effect=OSError("buffered write failed"))
+    lang.process = SimpleNamespace(stdin=failing_stdin)
+    failed_started = []
+    failed_aborted = []
+    with pytest.raises(OSError, match="buffered write failed"):
+        lang._write_submission(
+            "code",
+            SimpleNamespace(is_current=lambda: True),
+            on_write_started=lambda: failed_started.append(True),
+            on_write_aborted=lambda: failed_aborted.append(True),
+        )
+    assert failed_started == [True]
+    assert failed_aborted == [True]
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [KeyboardInterrupt(), 0],
+    ids=["interrupt", "zero-progress"],
+)
+def test_nonblocking_write_failure_invokes_abort_hook_and_restores_done(
+    monkeypatch, outcome
+):
+    """Nonblocking write interruption or zero progress rolls back the echo hook."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    subprocess_language, proxy = _use_os_proxy(monkeypatch, name="posix")
+    lang = _language()
+    lang.done.set()
+    stdin = _Stdin()
+    lang.process = SimpleNamespace(stdin=stdin)
+
+    def write(fd, data):
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    proxy.write = write
+    started = []
+    aborted = []
+
+    class Admission:
+        def _is_current_locked(self):
+            return True
+
+    expected_error = (
+        KeyboardInterrupt if isinstance(outcome, BaseException) else OSError
+    )
+    with pytest.raises(expected_error):
+        lang._write_submission(
+            "echo hi",
+            Admission(),
+            clear_done=True,
+            on_write_started=lambda: started.append(True),
+            on_write_aborted=lambda: aborted.append(True),
+        )
+
+    assert started == [True]
+    assert aborted == [True]
+    assert lang.done.is_set()
+
+
+def test_windows_zero_byte_write_aborts_only_installed_filter(monkeypatch):
+    """A Windows zero-byte write rolls back the installed filter before retrying."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    subprocess_language, proxy = _use_os_proxy(monkeypatch, name="nt")
+    lang = _language()
+    stdin = _Stdin()
+    lang.process = SimpleNamespace(stdin=stdin)
+    payload = b"code\n"
+    outcomes = iter([0, len(payload)])
+    started = []
+    aborted = []
+    waits = []
+
+    def write(fd, data):
+        return next(outcomes)
+
+    proxy.write = write
+    monkeypatch.setattr(
+        lang, "_wait_writable", lambda fd, timeout: waits.append((fd, timeout))
+    )
+
+    class Admission:
+        def _is_current_locked(self):
+            return True
+
+    assert lang._write_submission(
+        "code",
+        Admission(),
+        on_write_started=lambda: started.append(True),
+        on_write_aborted=lambda: aborted.append(True),
+    ) is True
+    assert len(started) == 2
+    assert aborted == [True]
+    assert waits == [(7, 0.05)]
+
+
+def test_write_submission_revocation_before_first_write_skips_discard(monkeypatch):
+    """Revocation before the first write returns false without discarding the process."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    subprocess_language, _proxy = _use_os_proxy(monkeypatch, name="posix")
+    lang = _language()
+    stdin = _Stdin()
+    lang.process = SimpleNamespace(stdin=stdin)
+    lang.start_process = mock.Mock()
+
+    class Admission:
+        def __init__(self):
+            self.checks = 0
+
+        def _is_current_locked(self):
+            self.checks += 1
+            return self.checks == 1
+
+    admission = Admission()
+    assert lang._write_submission("echo hi", admission) is False
+    assert admission.checks == 2
+    lang.start_process.assert_not_called()
+    assert stdin.writes == []
+
+
+@pytest.mark.parametrize(
+    "error",
+    [ValueError("bad stream"), RuntimeError("stream failure")],
+    ids=["value-error", "runtime-error"],
+)
+@pytest.mark.parametrize("current", [True, False], ids=["current", "retired"])
+def test_stream_reader_exceptions_respect_generation(error, current):
+    """Reader exceptions abort only when the reader still owns the process generation."""
+    lang = _language()
+    lang._process_generation = 3
+    generation = 3 if current else 2
+    lang._abort_stream = mock.Mock()
+    stream = SimpleNamespace(readline=mock.Mock(side_effect=error))
+
+    lang.handle_stream_output(stream, False, generation=generation)
+
+    if current:
+        lang._abort_stream.assert_called_once_with(error)
+    else:
+        lang._abort_stream.assert_not_called()
+
+
+def test_base_subprocess_language_init_hooks_and_echo_counts():
+    """Base defaults and echo-count consumption cover the generic runtime hooks."""
+    from collections import deque
+
+    lang = SubprocessLanguage()
+
+    assert lang.start_cmd == []
+    assert lang.process is None
+    assert lang.verbose is False
+    assert lang._stream_error is None
+    assert lang.stream_threads == []
+    assert lang._process_generation == 0
+    assert lang.detect_active_line("x") is None
+    assert lang.detect_end_of_execution("x") is None
+    assert lang.line_postprocessor("x") == "x"
+    assert lang.preprocess_code("x") == "x"
+    assert lang.echoed_input_line_count("x") is None
+
+    lang._echoed_input_counts = deque([2, 1])
+    lang._echoed_input_lock = threading.RLock()
+    assert lang._consume_echoed_input_line() is True
+    assert list(lang._echoed_input_counts) == [1, 1]
+    assert lang._consume_echoed_input_line() is True
+    assert list(lang._echoed_input_counts) == [1]
+    assert lang._consume_echoed_input_line() is True
+    assert list(lang._echoed_input_counts) == []
+    assert lang._consume_echoed_input_line() is False
+
+    lang.process = None
+    lang.terminate()
+
+
+def test_prepare_submission_selects_derived_prepare_code_hook():
+    """A prepare_code override wins over the base preprocess_code hook."""
+    class PrepareSubclass(SubprocessLanguage):
+        def prepare_code(self, code):
+            return f"prepared:{code}", 4
+
+    class PreprocessSubclass(SubprocessLanguage):
+        def preprocess_code(self, code):
+            return f"preprocessed:{code}"
+
+    assert PrepareSubclass()._prepare_submission("x") == ("prepared:x", 4)
+    assert PreprocessSubclass()._prepare_submission("x") == (
+        "preprocessed:x",
+        None,
+    )
+
+
+def test_start_process_terminates_existing_process_before_spawning(monkeypatch):
+    """Replacing a running process calls terminate on the previous child first."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    lang = SubprocessLanguage()
+    lang.start_cmd = ["fake"]
+    old_process = SimpleNamespace(
+        terminate=mock.Mock(),
+        stdin=mock.Mock(),
+        stdout=mock.Mock(),
+    )
+    new_process = SimpleNamespace(
+        terminate=mock.Mock(),
+        stdin=mock.Mock(),
+        stdout=mock.Mock(),
+        stderr=mock.Mock(),
+    )
+
+    class FakeThread:
+        def __init__(self, **kwargs):
+            self.started = False
+
+        def start(self):
+            self.started = True
+
+    monkeypatch.setattr(
+        subprocess_language,
+        "subprocess",
+        SimpleNamespace(Popen=mock.Mock(return_value=new_process), PIPE=None),
+    )
+    monkeypatch.setattr(
+        subprocess_language, "threading", SimpleNamespace(Thread=FakeThread)
+    )
+    lang.process = old_process
+
+    lang.start_process()
+
+    old_process.terminate.assert_called_once_with()
+    old_process.stdin.close.assert_called_once_with()
+    old_process.stdout.close.assert_called_once_with()
+    assert lang.process is new_process
+    assert len(lang.stream_threads) == 2
+    assert all(thread.started for thread in lang.stream_threads)
+
+
+def test_blocking_activation_failure_ignores_cleanup_failure(monkeypatch):
+    """A cleanup failure during activation rollback is swallowed before re-raising."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    _module, proxy = _use_os_proxy(monkeypatch, name="nt")
+    monkeypatch.delattr(proxy, "set_blocking")
+
+    class ImmediateEvent(threading.Event):
+        def wait(self, timeout=None):
+            if timeout is None:
+                return True
+            return super().wait(timeout)
+
+    class SyncThread:
+        def __init__(self, target=None, daemon=None):
+            self._target = target
+
+        def start(self):
+            self._target()
+
+    monkeypatch.setattr(
+        subprocess_language,
+        "threading",
+        SimpleNamespace(
+            Event=ImmediateEvent,
+            Thread=SyncThread,
+            Lock=threading.Lock,
+        ),
+    )
+    lang = _language()
+    stdin = _Stdin()
+    lang.process = SimpleNamespace(stdin=stdin)
+
+    class Admission:
+        def __init__(self):
+            self.checks = 0
+
+        def _is_current_locked(self):
+            self.checks += 1
+            if self.checks == 1:
+                return True
+            raise RuntimeError("activation failed")
+
+        def run_if_inflight_submission(self, callback):
+            raise RuntimeError("cleanup discard failed")
+
+    with pytest.raises(RuntimeError, match="activation failed"):
+        lang._write_blocking_submission("echo hi", Admission(), stdin)
+
+    assert stdin.writes == ["echo hi"]
+
+
+def test_stream_processed_code_yields_after_successful_admitted_write(monkeypatch):
+    """A successful admitted write breaks into the output stream without an error."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    _module, proxy = _use_os_proxy(monkeypatch, name="posix")
+    lang = _language()
+    stdin = _Stdin()
+    lang.process = SimpleNamespace(stdin=stdin)
+    writes = []
+
+    def write_and_finish(fd, data):
+        writes.append((fd, data))
+        lang.output_queue.put(
+            {"type": "console", "format": "output", "content": "accepted"}
+        )
+        lang.done.set()
+        return len(data)
+
+    proxy.write = write_and_finish
+
+    class Admission:
+        def _is_current_locked(self):
+            return True
+
+    stream = lang._stream_processed_code("echo hi", Admission())
+    assert next(stream) == {
+        "type": "console",
+        "format": "output",
+        "content": "accepted",
+    }
+    stream.close()
+    assert writes == [(7, b"echo hi\n")]
+
+
+def test_stream_processed_code_drains_output_arriving_after_done(monkeypatch):
+    """The post-done drain loop yields output that arrives during the final wait."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    lang = _language()
+    stdin = _Stdin()
+    stdin.write = lambda data: lang.done.set()
+    lang.process = SimpleNamespace(stdin=stdin)
+    monkeypatch.setattr(subprocess_language.time, "sleep", lambda _seconds: None)
+
+    class LateDrainQueue:
+        def __init__(self):
+            self.empty_calls = 0
+
+        def empty(self):
+            self.empty_calls += 1
+            return self.empty_calls != 2
+
+        def put(self, item):
+            pass
+
+        def get(self, timeout=None):
+            if timeout is not None:
+                raise queue.Empty
+            return {
+                "type": "console",
+                "format": "output",
+                "content": "late output",
+            }
+
+    lang.output_queue = LateDrainQueue()
+    stream = lang._stream_processed_code("echo hi", None)
+    assert next(stream) == {
+        "type": "console",
+        "format": "output",
+        "content": "late output",
+    }
+    stream.close()
+
+
+def test_stream_processed_code_reports_process_exit_and_live_reader(monkeypatch):
+    """A process that exits before the marker reports missing output and clears itself."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    lang = _language()
+    lang.name = "bash"
+    stdin = _Stdin()
+    stdin.close = mock.Mock()
+    process = SimpleNamespace(
+        stdin=stdin,
+        stdout=mock.Mock(),
+        terminate=mock.Mock(),
+        poll=mock.Mock(return_value=1),
+    )
+    lang.process = process
+    lang.output_queue = queue.Queue()
+    reader = SimpleNamespace(
+        join=mock.Mock(),
+        is_alive=mock.Mock(return_value=True),
+    )
+    lang.stream_threads = [reader]
+    monkeypatch.setattr(subprocess_language.time, "sleep", lambda _seconds: None)
+
+    chunks = list(lang._stream_processed_code("echo hi", None))
+
+    process.terminate.assert_called_once_with()
+    reader.join.assert_called_once_with(timeout=5)
+    assert lang.process is None
+    contents = [chunk.get("content", "") for chunk in chunks]
+    assert any("output reader was still running" in text for text in contents)
+    assert any("exited with code 1" in text for text in contents)
+
+
+def test_poll_process_handles_missing_and_live_handle():
+    """Process polling treats a cleared handle as unresolved and returns real exit codes."""
+    lang = _language()
+    lang.process = None
+    assert lang._poll_process() is None
+
+    lang.process = SimpleNamespace(poll=mock.Mock(return_value=3))
+    assert lang._poll_process() == 3
+
+
+def test_handle_stream_output_processes_all_normal_chunk_variants(capsys):
+    """Normal reader output handles discard, active, end, interrupt, and plain lines."""
+    lang = _language()
+    lang.verbose = True
+    lang.line_postprocessor = lambda line: None if "DROP" in line else line
+
+    def detect_active(line):
+        if "BADLINE" in line:
+            raise ValueError("bad active")
+        if "ACTIVE" in line or "active_line" in line:
+            return 7
+        return None
+
+    lang.detect_active_line = detect_active
+    lang.detect_end_of_execution = lambda line: (
+        "END" in line or "end_of_execution" in line
+    )
+    lines = [
+        "DROP\n",
+        "BADLINE\n",
+        "ACTIVE extra\n",
+        "##active_line7##",
+        "END extra\n",
+        "##end_of_execution##",
+        "KeyboardInterrupt\n",
+        "plain\n",
+        "",
+    ]
+    stream = SimpleNamespace(
+        readline=mock.Mock(side_effect=lines)
+    )
+
+    lang.handle_stream_output(stream, True, generation=None)
+
+    queued = []
+    while not lang.output_queue.empty():
+        queued.append(lang.output_queue.get())
+    assert lang.done.is_set()
+    assert any(
+        item.get("format") == "active_line" and item.get("content") == 7
+        for item in queued
+    )
+    contents = [str(item.get("content")) for item in queued]
+    assert any("ACTIVE extra" in content for content in contents)
+    assert any("END extra" in content for content in contents)
+    assert "KeyboardInterrupt" in contents
+    assert "plain\n" in contents
+    assert "bad active" not in "".join(contents)
+    assert "Received output line" in capsys.readouterr().out
+
+
+def test_handle_stream_output_empty_stream_exits_without_output():
+    """An immediate EOF ends the reader without queueing or raising."""
+    lang = _language()
+    lang.done.clear()
+    lang.line_postprocessor = lambda line: line
+    lang.detect_active_line = lambda line: None
+    lang.detect_end_of_execution = lambda line: False
+    stream = SimpleNamespace(readline=mock.Mock(return_value=""))
+
+    lang.handle_stream_output(stream, False, generation=None)
+
+    assert lang.output_queue.empty()
+    assert not lang.done.is_set()
+
+
+def test_handle_stream_output_closed_file_error_is_ignored_verbosely(capsys):
+    """A closed-file ValueError is treated as normal shutdown, not a reader failure."""
+    lang = _language()
+    lang.verbose = True
+    stream = SimpleNamespace(
+        readline=mock.Mock(side_effect=ValueError("operation on closed file"))
+    )
+
+    lang.handle_stream_output(stream, False, generation=None)
+
+    assert lang.output_queue.empty()
+    assert "Stream closed while reading." in capsys.readouterr().out
+
+    quiet = _language()
+    quiet.verbose = False
+    quiet_stream = SimpleNamespace(
+        readline=mock.Mock(side_effect=ValueError("operation on closed file"))
+    )
+    quiet.handle_stream_output(quiet_stream, False, generation=None)
+    assert quiet.output_queue.empty()
+    assert getattr(quiet, "_stream_error", None) is None
+    assert capsys.readouterr().out == ""
+
+
+def test_abort_stream_reports_error_terminates_process_and_clears_handle():
+    """Reader failure reports diagnostics, terminates a process, and clears the handle."""
+    lang = _language()
+    error = RuntimeError("reader exploded")
+    process = SimpleNamespace(terminate=mock.Mock(side_effect=OSError("too late")))
+    lang.process = process
+    lang.done.clear()
+
+    lang._abort_stream(error)
+
+    assert lang._stream_error is error
+    assert lang.process is None
+    assert lang.done.is_set()
+    chunk = lang.output_queue.get_nowait()
+    assert "output stream stopped unexpectedly" in chunk["content"]
+    assert "reader exploded" in chunk["content"]
+    process.terminate.assert_called_once_with()
+
+    lang._abort_stream(ValueError("second failure"))
+    assert lang._stream_error.args == ("second failure",)
+
+
+def test_handle_stream_output_quiet_plain_line(capsys):
+    """Non-verbose reader processing queues plain output without diagnostic prints."""
+    lang = _language()
+    lang.verbose = False
+    lang.line_postprocessor = lambda line: line
+    lang.detect_active_line = lambda line: None
+    lang.detect_end_of_execution = lambda line: False
+    stream = SimpleNamespace(
+        readline=mock.Mock(side_effect=["hello\n", ""])
+    )
+
+    lang.handle_stream_output(stream, False, generation=None)
+
+    assert lang.output_queue.get_nowait() == {
+        "type": "console",
+        "format": "output",
+        "content": "hello\n",
+    }
+    assert capsys.readouterr().out == ""
+
+
+def test_stream_processed_code_polls_live_process_then_exits(monkeypatch):
+    """A live poll retries the loop, then a later exit reports and clears the process."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    lang = _language()
+    lang.name = "bash"
+    stdin = _Stdin()
+    stdin.close = mock.Mock()
+    process = SimpleNamespace(
+        stdin=stdin,
+        stdout=mock.Mock(),
+        terminate=mock.Mock(),
+        poll=mock.Mock(side_effect=[None, 1]),
+    )
+    lang.process = process
+    lang.stream_threads = []
+    lang.output_queue = queue.Queue()
+    monkeypatch.setattr(subprocess_language.time, "sleep", lambda _seconds: None)
+
+    chunks = list(lang._stream_processed_code("echo hi", None))
+
+    assert process.poll.call_count == 2
+    assert process.terminate.call_count == 1
+    assert lang.process is None
+    assert any("exited with code 1" in chunk.get("content", "") for chunk in chunks)
+
+
+def test_stream_processed_code_exit_drains_remaining_output_and_skips_warnings(monkeypatch):
+    """An exited process drains queued output and suppresses warnings once done is set."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    class ExitQueue:
+        def __init__(self, lang):
+            self.lang = lang
+            self.empty_calls = 0
+            self.item = {
+                "type": "console",
+                "format": "output",
+                "content": "late process output",
+            }
+
+        def empty(self):
+            self.empty_calls += 1
+            if self.empty_calls == 1:
+                return True
+            if self.empty_calls == 2:
+                return False
+            return True
+
+        def put(self, item):
+            pass
+
+        def get(self, timeout=None):
+            if timeout is not None:
+                raise queue.Empty
+            return self.item
+
+    lang = _language()
+    lang.name = "bash"
+    stdin = _Stdin()
+    stdin.close = mock.Mock()
+    process = SimpleNamespace(
+        stdin=stdin,
+        stdout=mock.Mock(),
+        terminate=mock.Mock(),
+        poll=mock.Mock(return_value=1),
+    )
+    lang.process = process
+    lang.output_queue = ExitQueue(lang)
+
+    class DoneSetOnJoin:
+        def join(self, timeout=None):
+            lang.done.set()
+
+        def is_alive(self):
+            return False
+
+    lang.stream_threads = [DoneSetOnJoin()]
+    monkeypatch.setattr(subprocess_language.time, "sleep", lambda _seconds: None)
+
+    chunks = list(lang._stream_processed_code("echo hi", None))
+
+    assert chunks == [
+        {
+            "type": "console",
+            "format": "output",
+            "content": "late process output",
+        }
+    ]
+    process.terminate.assert_called_once_with()
+    assert lang.process is None
