@@ -126,7 +126,9 @@ end
         # not exact markers (they read `puts "##end_of_execution##\n"`), so
         # this exemption cannot mistake an echo for the real marker.
         stripped = line.strip()
-        if self.code_line_count > 0 and _IRB_BANNER_RE.fullmatch(stripped):
+        if getattr(self, "code_line_count", 0) > 0 and _IRB_BANNER_RE.fullmatch(
+            stripped
+        ):
             # One-time session banner: consume it without spending a source line,
             # or the echoed block's last line would leak as output.
             return None

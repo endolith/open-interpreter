@@ -2,6 +2,8 @@ import array
 import codecs
 import os
 import selectors
+import shlex
+import shutil
 import threading
 import time
 
@@ -43,13 +45,14 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
         self._control_read_fd = None
         self._control_write_fd = None
         self._control_fd = None
+        self._control_printf = "builtin printf"
         self._monitor_stop = None
         self._last_preprocessed_body = None
 
     def _prepare_popen(self, env, popen_kwargs):
         self._control_channel_active = False
         self._control_fd = None
-        self._last_preprocessed_body = None
+        self.binary_stdio = False
         if os.name != "posix":
             return
         read_fd, write_fd = os.pipe()
@@ -60,14 +63,22 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
                 write_fd, fcntl.F_DUPFD_CLOEXEC, _CONTROL_FD_MIN
             )
         except Exception:
+            # A descriptor limit below _CONTROL_FD_MIN should not prevent Bash
+            # from starting; fall back to the in-band marker path instead.
             os.close(read_fd)
             os.close(write_fd)
-            raise
+            return
         os.close(write_fd)
         write_fd = reserved_fd
         self._control_read_fd = read_fd
         self._control_write_fd = write_fd
         self._control_fd = write_fd
+        # Resolve an absolute binary so disabling or shadowing Bash's printf
+        # and builtin builtins cannot suppress the completion record.
+        printf_path = shutil.which("printf")
+        self._control_printf = (
+            shlex.quote(printf_path) if printf_path else "builtin printf"
+        )
         self.binary_stdio = True
         popen_kwargs["pass_fds"] = (write_fd,)
 
@@ -93,10 +104,11 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
         self._control_channel_active = False
 
     def _control_status_echo(self):
-        # `builtin printf` bypasses a user-defined printf function; user calls
-        # to printf are unaffected.
+        # An absolute external printf bypasses user functions and disabled
+        # builtins; user calls to printf are unaffected.
         return (
-            f'builtin printf \'end\\t%s\\t%s\\0\' "$?" "$PWD" >&{self._control_fd}'
+            f'{self._control_printf} '
+            f'\'end\\t%s\\t%s\\000\' "$?" "$PWD" >&{self._control_fd}'
         )
 
     def preprocess_code(self, code):
@@ -132,7 +144,10 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
         current = threading.current_thread()
         for thread in list(getattr(self, "stream_threads", [])):
             if thread is not current:
-                thread.join(timeout=1)
+                # The monitor polls stop_event every 0.1s. Wait until it has
+                # exited before closing descriptors so a late read or close
+                # cannot touch a replacement process that reused the fd.
+                thread.join()
         super().terminate()
         read_fd = getattr(self, "_control_read_fd", None)
         if read_fd is not None:
@@ -214,11 +229,13 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
                 "is_error": False,
                 "decoder": codecs.getincrementaldecoder("utf-8")("replace"),
                 "fragments": [],
+                "pending_cr": False,
             },
             stderr_fd: {
                 "is_error": True,
                 "decoder": codecs.getincrementaldecoder("utf-8")("replace"),
                 "fragments": [],
+                "pending_cr": False,
             },
         }
         open_fds = {stdout_fd, stderr_fd, control_fd}
@@ -226,16 +243,15 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
         completed = False
         control_eof_at = None
         control_closed = False
-        selector = selectors.DefaultSelector()
-        for fd in open_fds:
-            selector.register(fd, selectors.EVENT_READ)
+        selector = None
 
         def unregister(fd):
             open_fds.discard(fd)
-            try:
-                selector.unregister(fd)
-            except (KeyError, OSError, ValueError):
-                pass
+            if selector is not None:
+                try:
+                    selector.unregister(fd)
+                except (KeyError, OSError, ValueError):
+                    pass
 
         def close_control():
             nonlocal control_closed
@@ -250,18 +266,22 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
             if getattr(self, "_control_read_fd", None) == control_fd:
                 self._control_read_fd = None
 
-        def finalize_stream(fd):
-            state = streams[fd]
-            tail = state["decoder"].decode(b"", final=True)
-            if tail:
-                state["fragments"].append(tail)
-            self._flush_output_pending(state, output_queue, done)
-            state["decoder"] = codecs.getincrementaldecoder("utf-8")("replace")
-
         def consume_text(fd, text):
             if not text:
                 return
             state = streams[fd]
+            if state["pending_cr"]:
+                text = "\r" + text
+                state["pending_cr"] = False
+            if text.endswith("\r"):
+                # Hold a trailing CR until the next chunk tells us whether it
+                # is part of CRLF or a lone CR.
+                state["pending_cr"] = True
+                text = text[:-1]
+            if "\r" in text:
+                text = text.replace("\r\n", "\n").replace("\r", "\n")
+            if not text:
+                return
             fragments = state["fragments"]
             if "\n" not in text:
                 fragments.append(text)
@@ -281,6 +301,20 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
                 )
             if pieces[-1]:
                 state["fragments"] = [pieces[-1]]
+
+        def finalize_stream(fd):
+            state = streams[fd]
+            tail = state["decoder"].decode(b"", final=True)
+            if tail:
+                if state["pending_cr"]:
+                    tail = "\r" + tail
+                    state["pending_cr"] = False
+                consume_text(fd, tail)
+            if state["pending_cr"]:
+                state["pending_cr"] = False
+                consume_text(fd, "\n")
+            self._flush_output_pending(state, output_queue, done)
+            state["decoder"] = codecs.getincrementaldecoder("utf-8")("replace")
 
         def read_output_fd(fd):
             try:
@@ -322,6 +356,9 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
                     consume_text(fd, streams[fd]["decoder"].decode(data))
 
         try:
+            selector = selectors.DefaultSelector()
+            for fd in open_fds:
+                selector.register(fd, selectors.EVENT_READ)
             while open_fds:
                 if stop_event.is_set():
                     break
@@ -390,10 +427,11 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
             if getattr(process, "poll", lambda: None)() is None:
                 self._abort_stream(error)
         finally:
-            try:
-                selector.close()
-            except Exception:
-                pass
+            if selector is not None:
+                try:
+                    selector.close()
+                except Exception:
+                    pass
             close_control()
             done.set()
 

@@ -23,6 +23,12 @@ def test_ruby_line_postprocessor_skips_echoed_code():
     assert ruby.line_postprocessor("ignored") is None
 
 
+def test_ruby_line_postprocessor_before_preprocess_keeps_banner_output():
+    """Early reader output does not fail before Ruby has set code_line_count."""
+    ruby = Ruby()
+    assert ruby.line_postprocessor("banner\n") == "banner\n"
+
+
 def test_ruby_line_postprocessor_filters_nil():
     """Ruby line_postprocessor drops => nil result lines from output."""
     ruby = Ruby()
