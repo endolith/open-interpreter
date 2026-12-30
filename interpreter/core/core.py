@@ -4303,7 +4303,16 @@ class OpenInterpreter:
                 and "terminate" not in vars(computer)
             )
             if not default_terminate:
-                computer.terminate()
+                terminate_guard = getattr(
+                    terminal, "_delegated_terminate_guard", None
+                )
+                guard = (
+                    terminate_guard()
+                    if callable(terminate_guard)
+                    else contextlib.nullcontext()
+                )
+                with guard:
+                    computer.terminate()
         else:
             computer.terminate()
         return reset_result

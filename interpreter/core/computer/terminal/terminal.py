@@ -368,6 +368,9 @@ _NESTED_RUN_GUARD = contextvars.ContextVar(
 _NESTED_RUN_LIFECYCLE = contextvars.ContextVar(
     "open_interpreter_nested_run_lifecycle", default=_RUN_LIFECYCLE_UNSET
 )
+_DELEGATED_TERMINATE_TERMINALS = contextvars.ContextVar(
+    "open_interpreter_delegated_terminate_terminals", default=frozenset()
+)
 
 
 def _enter_nested_run_context(guard, conversation_lifecycle):
@@ -1311,7 +1314,19 @@ class Terminal:
         with self._run_lock:
             self._finish_teardown_run_tokens_locked(claimed_tokens)
 
+    @contextlib.contextmanager
+    def _delegated_terminate_guard(self):
+        """Stop a custom Computer hook's delegation rescinding successor runtimes."""
+        terminals = _DELEGATED_TERMINATE_TERMINALS.get()
+        token = _DELEGATED_TERMINATE_TERMINALS.set(terminals | {id(self)})
+        try:
+            yield
+        finally:
+            _DELEGATED_TERMINATE_TERMINALS.reset(token)
+
     def terminate(self):
+        if id(self) in _DELEGATED_TERMINATE_TERMINALS.get():
+            return
         with self._run_lock:
             claims = self._claim_runtimes_for_terminate_locked()
         self._terminate_claimed_runtimes(claims)

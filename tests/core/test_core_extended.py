@@ -15,6 +15,7 @@ from unittest import mock
 import pytest
 
 from interpreter import OpenInterpreter
+from interpreter.core.computer.computer import Computer
 from interpreter.core.core import _PENDING_CHAT_COMPLETED_OUTCOMES
 
 
@@ -432,6 +433,65 @@ def test_reset_preserves_successor_runtime_installed_during_teardown():
     assert terminal._active_languages["custom"] is successor_runtime
     successor.close()
     terminal.terminate()
+
+
+def test_reset_custom_computer_super_terminate_preserves_successor_runtime():
+    """A custom terminate hook calling super cannot rescan successor runtimes."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    computer = interpreter.computer
+    terminal = computer.terminal
+    terminated = []
+    outcome = {}
+
+    class SuccessorRuntime:
+        name = "Other"
+
+        def __init__(self):
+            pass
+
+        def run(self, code):
+            yield {"type": "console", "format": "output", "content": code}
+
+        def stop(self):
+            pass
+
+        def terminate(self):
+            terminated.append("successor")
+
+    class OldRuntime:
+        name = "Custom"
+
+        def __init__(self):
+            pass
+
+        def run(self, code):
+            yield {"type": "console", "format": "output", "content": code}
+
+        def stop(self):
+            pass
+
+        def terminate(self):
+            terminated.append("old")
+            successor = terminal._streaming_run("other", "new", display=False)
+            assert next(successor)["content"] == "new"
+            outcome["successor_stream"] = successor
+            outcome["successor_runtime"] = terminal._active_languages["other"]
+
+    terminal.get_language = (
+        lambda language: SuccessorRuntime if language == "other" else OldRuntime
+    )
+    terminal._active_languages["custom"] = OldRuntime()
+    computer.terminate = lambda: Computer.terminate(computer)
+
+    interpreter.reset()
+
+    successor = outcome["successor_stream"]
+    try:
+        assert terminal._active_languages["other"] is outcome["successor_runtime"]
+        assert terminated == ["old"]
+    finally:
+        successor.close()
+        terminal.terminate()
 
 
 def test_reset_preserves_successor_python_flags_after_teardown_hook():
