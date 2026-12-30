@@ -169,10 +169,15 @@ class AsyncInterpreter(OpenInterpreter):
         stack = getattr(local_state, "stack", None) if local_state is not None else None
         if stack:
             stack[-1][0] = previous_queue
+        # Wake a sender parked on the detached channel before base reset starts
+        # blocking runtime teardown. The sender can then settle the old turn and
+        # read successor output from the replacement queue while teardown runs;
+        # the finalizer below still closes the channel if reset fails early.
+        self._wake_detached_output_queue(previous_queue)
         return previous_queue
 
     @staticmethod
-    def _close_detached_output_queue(queue):
+    def _wake_detached_output_queue(queue):
         if queue is None:
             return
         try:
@@ -182,6 +187,12 @@ class AsyncInterpreter(OpenInterpreter):
             queue.sync_q.put(_OUTPUT_QUEUE_RESET)
         except Exception:
             pass
+
+    @staticmethod
+    def _close_detached_output_queue(queue):
+        if queue is None:
+            return
+        AsyncInterpreter._wake_detached_output_queue(queue)
         try:
             # Janus 2's close() is shutdown(immediate=True), which drains the
             # sentinel before a parked getter can read it. A non-immediate

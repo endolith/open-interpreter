@@ -868,6 +868,49 @@ def test_reset_notifies_client_and_drops_blocked_provider_output(ws_pair):
             assert ws.receive_json() == fresh
 
 
+def test_reset_wakes_detached_queue_before_blocking_teardown(ws_pair):
+    """Successor output reaches the sender while runtime teardown is blocked."""
+    client, interp, _ = ws_pair
+    delattr(interp, "output")
+    teardown_started = threading.Event()
+    release_teardown = threading.Event()
+
+    def blocked_terminate():
+        teardown_started.set()
+        assert release_teardown.wait(5)
+
+    interp.computer.terminate = mock.Mock(side_effect=blocked_terminate)
+    with client.websocket_connect("/") as ws:
+        _handshake(ws)
+        deadline = time.time() + 5
+        while interp.output_queue is None and time.time() < deadline:
+            time.sleep(0.01)
+        assert interp.output_queue is not None
+
+        reset_thread = threading.Thread(target=interp.reset)
+        reset_thread.start()
+        try:
+            assert teardown_started.wait(5)
+            first = ws.receive_json()
+            second = ws.receive_json()
+            assert [first, second] == [
+                {"role": "server", "type": "status", "content": "cancelled"},
+                {"role": "server", "type": "status", "content": "complete"},
+            ]
+            fresh = {
+                "role": "assistant",
+                "type": "message",
+                "content": "fresh while teardown blocked",
+            }
+            interp.output_queue.sync_q.put(fresh)
+            assert ws.receive_json() == fresh
+            assert reset_thread.is_alive()
+        finally:
+            release_teardown.set()
+            reset_thread.join(5)
+        assert not reset_thread.is_alive()
+
+
 def test_reset_during_ack_wait_settles_before_successor_output(ws_pair, monkeypatch):
     """Reset observed after an acknowledgement wait still settles the old turn."""
     import asyncio as asyncio_mod
