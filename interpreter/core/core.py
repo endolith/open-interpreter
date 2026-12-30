@@ -34,6 +34,7 @@ from ..terminal_interface.magic_commands import (
     _reject_windows_encrypted_replacement,
     _reject_windows_encrypted_snapshot,
     _remove_export_acl,
+    _windows_efs_replacement_error,
 )
 from ..terminal_interface.local_setup import local_setup
 from ..terminal_interface.terminal_interface import terminal_interface
@@ -69,6 +70,15 @@ _PENDING_CHAT_COMPLETED_OUTCOMES = 16
 def _conversation_replacement_mode(existing_stat, replacement_stat):
     """Backward-compatible wrapper around the shared replacement mode helper."""
     return replacement_file_mode(existing_stat, replacement_stat)
+
+
+def _conversation_source_is_windows_efs_encrypted(path):
+    """Return whether the source transcript at path is individually EFS-encrypted."""
+    try:
+        _reject_windows_encrypted_replacement(path)
+    except OSError:
+        return True
+    return False
 
 
 def _conversation_policy_matches(
@@ -1814,6 +1824,8 @@ class OpenInterpreter:
                 candidate = existing[:7]
                 if len(existing) > 8:
                     candidate = candidate + (existing[8],)
+                if len(existing) > 9:
+                    candidate = candidate + (existing[9],)
             else:
                 candidate = existing[7] if len(existing) > 7 else None
             if isinstance(candidate, tuple) and len(candidate) >= 4:
@@ -1821,6 +1833,8 @@ class OpenInterpreter:
                     checkpoint = candidate[:7]
                     if len(candidate) > 7:
                         checkpoint = checkpoint + (candidate[7],)
+                    if len(candidate) > 8:
+                        checkpoint = checkpoint + (candidate[8],)
         pending[key] = (
             path,
             filename,
@@ -1831,6 +1845,7 @@ class OpenInterpreter:
             getattr(self, "_conversation_file_identity", None),
             checkpoint,
             self._conversation_file_version_at(path),
+            _conversation_source_is_windows_efs_encrypted(path),
         )
         return True
 
@@ -1853,6 +1868,7 @@ class OpenInterpreter:
         path, filename, messages, completed, lifecycle, generation = item[:6]
         expected_identity = item[6] if len(item) > 6 else None
         expected_version = item[8] if len(item) > 8 else None
+        source_efs_encrypted = item[9] if len(item) > 9 else False
         old_generation = self._conversation_save_generation(old_key)
         if old_generation != generation:
             # A newer committed save already superseded this snapshot.  Re-keying
@@ -1878,6 +1894,9 @@ class OpenInterpreter:
             cp_expected_version = (
                 item[7][7] if len(item[7]) > 7 else expected_version
             )
+            cp_efs_encrypted = (
+                item[7][8] if len(item[7]) > 8 else False
+            )
             if cp_completed and cp_generation == old_generation:
                 checkpoint = (
                     new_path,
@@ -1888,6 +1907,7 @@ class OpenInterpreter:
                     new_generation,
                     cp_expected_identity,
                     cp_expected_version,
+                    cp_efs_encrypted,
                 )
         pending[new_key] = (
             new_path,
@@ -1899,6 +1919,7 @@ class OpenInterpreter:
             expected_identity,
             checkpoint,
             expected_version,
+            source_efs_encrypted,
         )
         # Install the destination copy before removing the old key: an
         # interrupt between these dict operations must leave a retryable
@@ -1984,6 +2005,7 @@ class OpenInterpreter:
             else getattr(self, "_conversation_file_identity", None)
         )
         expected_version = item[8] if len(item) > 8 else None
+        source_efs_encrypted = item[9] if len(item) > 9 else False
         if self._conversation_owner is not None:
             return
         if self._conversation_save_generation(key) != generation:
@@ -2024,9 +2046,12 @@ class OpenInterpreter:
                 else getattr(self, "_conversation_file_identity", None)
             )
             promoted_version = checkpoint[7] if len(checkpoint) > 7 else None
-            # Promote an eight-field retained checkpoint into the standard
-            # nine-field pending layout, so a failed replay retains the
-            # version at index 8 for its next retry.
+            promoted_efs_encrypted = (
+                checkpoint[8] if len(checkpoint) > 8 else False
+            )
+            # Promote a retained checkpoint into the standard pending layout,
+            # so a failed replay keeps the destination metadata for its next
+            # retry.
             promoted = (
                 checkpoint_path,
                 checkpoint_filename,
@@ -2037,12 +2062,14 @@ class OpenInterpreter:
                 promoted_identity,
                 None,
                 promoted_version,
+                promoted_efs_encrypted,
             )
             pending[key] = promoted
             item = promoted
             path, filename, messages, completed, lifecycle, generation = item[:6]
             expected_identity = promoted_identity
             expected_version = promoted_version
+            source_efs_encrypted = promoted_efs_encrypted
             if (
                 not completed
                 or self._conversation_save_generation(key) != generation
@@ -2064,6 +2091,13 @@ class OpenInterpreter:
             self.display_message(
                 "> Could not save the latest conversation turn: destination "
                 "became a symlink."
+            )
+            return
+        if source_efs_encrypted:
+            self._discard_deferred_conversation_save(key)
+            self.display_message(
+                "> Could not save the latest conversation turn: "
+                f"{_windows_efs_replacement_error(final_path)}"
             )
             return
         reservation_path = self._reserve_conversation_path(final_path)

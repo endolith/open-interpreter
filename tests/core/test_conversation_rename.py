@@ -5829,9 +5829,10 @@ def test_promoted_checkpoint_keeps_version_after_failed_replay_and_retry(tmp_pat
         oi._flush_deferred_conversation_save(key)
 
     promoted = oi._deferred_conversation_saves[key]
-    assert len(promoted) == 9
+    assert len(promoted) == 10
     assert promoted[7] is None
     assert promoted[8] == expected_version
+    assert promoted[9] is False
     assert json.loads(path.read_text(encoding="utf-8")) == older_messages
 
     oi._flush_deferred_conversation_save(key)
@@ -6232,9 +6233,11 @@ def test_deferred_migration_preserves_checkpoint_content_version(tmp_path):
     old_checkpoint = oi._deferred_conversation_saves.get(old_key)
     assert old_checkpoint is None
     assert migrated[7] is not None
-    assert len(migrated[7]) == 8
+    assert len(migrated[7]) == 9
     assert migrated[7][6] is None
     assert migrated[7][7] == migrated[8]
+    assert migrated[7][8] is False
+    assert migrated[9] is False
 
 
 def test_deferred_flush_reconciles_interrupt_after_replace(tmp_path):
@@ -7896,6 +7899,55 @@ def test_deferred_replay_refuses_efs_encrypted_conversation_target(
     assert key not in oi._deferred_conversation_saves
     assert json.loads(path.read_text(encoding="utf-8")) == old_messages
     assert list(tmp_path.glob("*.tmp")) == []
+    assert any(
+        "EFS-encrypted" in call.args[0]
+        for call in oi.display_message.call_args_list
+    )
+
+
+def test_deferred_replay_refuses_moved_efs_source_without_plaintext_sibling(
+    tmp_path, monkeypatch
+):
+    """Queued EFS source cannot replay as a plaintext sibling after it moved."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = mock.Mock()
+    name = "chat__2025.json"
+    path = tmp_path / name
+    old_messages = [{"role": "user", "type": "message", "content": "old"}]
+    path.write_text(json.dumps(old_messages), encoding="utf-8")
+    oi.conversation_filename = name
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(path))
+    monkeypatch.setattr(
+        "interpreter.terminal_interface.magic_commands._windows_file_attributes",
+        lambda _path: 0x4000,
+    )
+    export_reservation = oi._reserve_export_path(str(path))
+    assert export_reservation is not None
+    key = oi._deferred_conversation_save_key(str(path))
+    assert oi._queue_deferred_conversation_save(
+        str(path),
+        name,
+        [{"role": "user", "type": "message", "content": "queued"}],
+        completed=True,
+        lifecycle=oi._conversation_lifecycle,
+    )
+
+    moved = tmp_path / "moved-encrypted.json"
+    os.replace(path, moved)
+    oi.reset()
+    content = getattr(export_reservation, "content", None)
+    if content is not None:
+        assert oi._release_owned_conversation_reservation(
+            export_reservation, content
+        )
+    else:
+        assert oi._release_conversation_reservation(export_reservation) is None
+
+    assert key not in oi._deferred_conversation_saves
+    assert not path.exists()
+    assert json.loads(moved.read_text(encoding="utf-8")) == old_messages
+    assert [entry.name for entry in tmp_path.iterdir()] == ["moved-encrypted.json"]
     assert any(
         "EFS-encrypted" in call.args[0]
         for call in oi.display_message.call_args_list
