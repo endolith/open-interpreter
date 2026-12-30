@@ -3018,3 +3018,49 @@ def test_on_submit_acknowledges_accepted_empty_backend_start():
 
     assert chunks == []
     assert submitted == [True]
+
+
+def test_terminate_interrupt_restores_python_runtime_setup_flags():
+    """Interrupted terminate restores the old Python runtime's imported setup flags."""
+    computer = _bare_computer()
+    computer._has_imported_computer_api = True
+    computer._has_imported_skills = True
+    terminal = Terminal(computer=computer)
+    runtime = SimpleNamespace(
+        terminate=mock.Mock(side_effect=KeyboardInterrupt)
+    )
+    terminal._active_languages["python"] = runtime
+
+    with pytest.raises(KeyboardInterrupt):
+        terminal.terminate()
+
+    assert terminal._active_languages["python"] is runtime
+    assert computer._has_imported_computer_api is True
+    assert computer._has_imported_skills is True
+
+
+def test_terminate_interrupt_keeps_replacement_python_setup_flags():
+    """Restoring an interrupted claim cannot overwrite a newer runtime's flags."""
+    computer = _bare_computer()
+    computer._has_imported_computer_api = True
+    computer._has_imported_skills = True
+    terminal = Terminal(computer=computer)
+    replacement = SimpleNamespace(terminate=mock.Mock())
+
+    def replace_during_teardown():
+        terminal._active_languages["python"] = replacement
+        computer._has_imported_computer_api = False
+        computer._has_imported_skills = False
+        raise KeyboardInterrupt
+
+    runtime = SimpleNamespace(
+        terminate=mock.Mock(side_effect=replace_during_teardown)
+    )
+    terminal._active_languages["python"] = runtime
+
+    with pytest.raises(KeyboardInterrupt):
+        terminal.terminate()
+
+    assert terminal._active_languages["python"] is replacement
+    assert computer._has_imported_computer_api is False
+    assert computer._has_imported_skills is False

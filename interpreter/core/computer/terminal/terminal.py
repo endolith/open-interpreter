@@ -1204,12 +1204,20 @@ class Terminal:
             language = self._active_languages.pop(language_name)
             run_token = self._active_run_tokens.pop(language_name, None)
             if language is not None:
-                claims.append((language_name, language, run_token, False))
+                setup_flags = None
+                if language_name == "python":
+                    setup_flags = (
+                        self.computer._has_imported_computer_api,
+                        self.computer._has_imported_skills,
+                    )
+                claims.append(
+                    (language_name, language, run_token, False, setup_flags)
+                )
         detached = list(self._detached_languages)
         self._detached_languages.clear()
         for language_name, language in detached:
             if all(claim[1] is not language for claim in claims):
-                claims.append((language_name, language, None, True))
+                claims.append((language_name, language, None, True, None))
         self._initialization_condition.notify_all()
         return claims
 
@@ -1218,7 +1226,13 @@ class Terminal:
         pending = list(claims)
         try:
             while pending:
-                language_name, language, run_token, detached = pending[0]
+                (
+                    language_name,
+                    language,
+                    run_token,
+                    detached,
+                    setup_flags,
+                ) = pending[0]
                 # Invoke teardown outside the lock: a custom hook may wait for
                 # a cleanup worker that calls computer.run() and needs this
                 # terminal's launch lock.
@@ -1228,13 +1242,24 @@ class Terminal:
             # Keep an interrupted terminate's runtime stoppable by its stream,
             # unless a successor runtime already replaced the mapping.
             with self._run_lock:
-                for language_name, language, run_token, detached in pending:
+                for (
+                    language_name,
+                    language,
+                    run_token,
+                    detached,
+                    setup_flags,
+                ) in pending:
                     if detached:
                         self._retain_detached_language_locked(
                             language_name, language
                         )
                     elif language_name not in self._active_languages:
                         self._active_languages[language_name] = language
+                        if setup_flags is not None:
+                            (
+                                self.computer._has_imported_computer_api,
+                                self.computer._has_imported_skills,
+                            ) = setup_flags
                         if run_token is not None:
                             self._active_run_tokens[language_name] = run_token
                     else:
