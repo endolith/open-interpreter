@@ -23,6 +23,7 @@ _CONTINUATION_TAIL_RE = re.compile(r">> ?\s*$")
 class PowerShell(CwdTrackingMixin, SubprocessLanguage):
     file_extension = "ps1"
     name = "powershell"
+    root_interrupt = True
     execute_tool_hint = "PowerShell — $var = value; cmdlet syntax. Requires pwsh on Linux/Mac. One command per line for readability."
     cd_commands = ("cd", "Set-Location", "sl")
     cd_ignore_case = True
