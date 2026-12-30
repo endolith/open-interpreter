@@ -1213,6 +1213,7 @@ def test_pre_execution_sync_consumption_does_not_block_reset():
     reset_thread.start()
     assert reset_done.wait(2)
     assert interpreter._conversation_owner is None
+    assert not closed.is_set()
     release.set()
     worker.join(2)
     reset_thread.join(2)
