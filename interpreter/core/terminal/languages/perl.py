@@ -7,6 +7,7 @@ class Perl(SubprocessLanguage):
     binary_stdio = True
     file_extension = "pl"
     name = "perl"
+    root_interrupt = True
     execute_tool_hint = (
         "full Perl per block (separate eval). Use our $var for cross-block state (not my). "
         "Bare $x = 1 also persists. Subs and file I/O persist. "

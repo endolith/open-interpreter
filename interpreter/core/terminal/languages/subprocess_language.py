@@ -35,6 +35,9 @@ class SubprocessLanguage(BaseLanguage):
     # Perl REPL uses a custom __OI_END__ block marker; text=True on Windows turns
     # \n into \r\n and the REPL waits forever. Subclasses set True for byte pipes.
     binary_stdio = False
+    # REPLs that evaluate a block inside the root process (rather than a child)
+    # must interrupt the root itself to stop a tight loop.
+    root_interrupt = False
 
     def __init__(self):
         self.start_cmd = []
@@ -567,9 +570,53 @@ class SubprocessLanguage(BaseLanguage):
 
     def _interrupt_block(self, proc, run_token, preserve_pids, done):
         """Interrupt the active block while preserving protected earlier jobs."""
+        if self.root_interrupt:
+            return self._interrupt_root_block(
+                proc, run_token, preserve_pids, done
+            )
         return self._kill_block_descendants(
             preserve_pids, done, proc=proc, run_token=run_token
         )
+
+    def _interrupt_root_block(self, proc, run_token, preserve_pids, done):
+        """Interrupt work evaluated in the REPL process itself.
+
+        REPLs that evaluate blocks in their root process have no current-block
+        descendant to signal for a tight loop. Send the platform's interrupt
+        signal to the root while still killing only current-block descendants,
+        so earlier background jobs survive. A process that chooses to exit
+        confirms completion through EOF/done and is restarted by the next run.
+        """
+        if proc is None:
+            return False
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            if done is not None and done.is_set():
+                return True
+            if proc.poll() is not None:
+                return True
+            ownership_ok, _targets = self._signal_block_descendants_once(
+                preserve_pids, proc, run_token, done=done
+            )
+            if not ownership_ok:
+                return False
+            with self._state_lock:
+                if done is not None and done.is_set():
+                    return True
+                if not self._owns_active_run(proc, run_token):
+                    return False
+                try:
+                    if os.name == "posix":
+                        os.kill(proc.pid, signal.SIGINT)
+                    else:
+                        proc.send_signal(signal.CTRL_BREAK_EVENT)
+                except ProcessLookupError:
+                    return True
+                except (OSError, ValueError):
+                    return False
+            if done is not None and done.wait(timeout=0.1):
+                return True
+        return proc.poll() is not None or (done is not None and done.is_set())
 
     def stop(self, run_token=None):
         """Halt running code without terminating the persistent session."""
