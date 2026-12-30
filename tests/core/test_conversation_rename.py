@@ -199,6 +199,80 @@ def test_manual_rename_does_not_overwrite_another_conversation(
         assert "keep me" in f.read()
 
 
+def test_manual_rename_allows_case_only_title_change_on_case_insensitive_fs(
+    interpreter_with_conversation_file,
+):
+    """A case-only rename reuses the source reservation and changes the spelling."""
+    oi = interpreter_with_conversation_file
+    source_filename = oi.conversation_filename
+    target_filename = "Untitled" + source_filename[len("untitled"):]
+    old_path = os.path.join(oi.conversation_history_path, source_filename)
+    new_path = os.path.join(oi.conversation_history_path, target_filename)
+    real_lstat = os.lstat
+    real_lexists = os.path.lexists
+    real_replace = os.replace
+    reserved = []
+    real_reserve = oi._reserve_conversation_path
+
+    def tracked_reserve(path):
+        reservation = real_reserve(path)
+        reserved.append(path)
+        return reservation
+
+    def exists_without_alias(path):
+        try:
+            real_lstat(path)
+        except OSError:
+            return False
+        return True
+
+    def aliased_path(path):
+        path = os.fspath(path)
+        if (
+            os.path.abspath(path) == os.path.abspath(new_path)
+            and not exists_without_alias(new_path)
+            and exists_without_alias(old_path)
+        ):
+            return old_path
+        return path
+
+    def fake_lexists(path):
+        return exists_without_alias(aliased_path(path))
+
+    def fake_lstat(path, *args, **kwargs):
+        return real_lstat(aliased_path(path), *args, **kwargs)
+
+    def case_only_replace(source, destination):
+        if (
+            os.path.abspath(os.fspath(source)) == os.path.abspath(old_path)
+            and os.path.abspath(os.fspath(destination))
+            == os.path.abspath(new_path)
+        ):
+            intermediate = old_path + ".case-only-rename"
+            os.rename(source, intermediate)
+            os.rename(intermediate, destination)
+            return
+        return real_replace(source, destination)
+
+    with mock.patch.object(
+        oi, "_reserve_conversation_path", side_effect=tracked_reserve
+    ), mock.patch("os.path.lexists", side_effect=fake_lexists), mock.patch(
+        "os.lstat", side_effect=fake_lstat
+    ), mock.patch(
+        "interpreter.core.core.os.replace", side_effect=case_only_replace
+    ):
+        assert oi.rename_conversation_file_from_llm_title(manual_title="Untitled")
+
+    assert reserved == [old_path]
+    assert oi.conversation_filename == target_filename
+    assert os.path.isfile(new_path)
+    # A case-insensitive filesystem still resolves old_path to the renamed
+    # entry, so inspect exact directory entries instead of exists(old_path).
+    entries = os.listdir(oi.conversation_history_path)
+    assert target_filename in entries
+    assert source_filename not in entries
+
+
 def test_manual_rename_rejects_a_reserved_destination(
     interpreter_with_conversation_file,
 ):
