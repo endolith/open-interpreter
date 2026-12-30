@@ -113,18 +113,24 @@ class SubprocessLanguage(BaseLanguage):
 
     def _begin_active_stdin_write(self, stdin):
         active, _deferred, lock = self._stdin_writer_lifecycle_state()
+        token = object()
         with lock:
-            active.append(stdin)
+            active.append((stdin, token))
+        return token
 
-    def _finish_active_stdin_write(self, stdin):
+    def _finish_active_stdin_write(self, stdin, token):
         active, deferred, lock = self._stdin_writer_lifecycle_state()
         close_deferred = False
         with lock:
+            removed = False
             for index, entry in enumerate(active):
-                if entry is stdin:
+                if entry[0] is stdin and entry[1] is token:
                     del active[index]
+                    removed = True
                     break
-            if all(entry is not stdin for entry in active):
+            if not removed:
+                return
+            if all(entry[0] is not stdin for entry in active):
                 matching = [entry for entry in deferred if entry is stdin]
                 if matching:
                     deferred[:] = [
@@ -142,7 +148,7 @@ class SubprocessLanguage(BaseLanguage):
             return
         active, deferred, lock = self._stdin_writer_lifecycle_state()
         with lock:
-            if any(entry is stdin for entry in active):
+            if any(entry[0] is stdin for entry in active):
                 if all(entry is not stdin for entry in deferred):
                     deferred.append(stdin)
                 return
@@ -553,6 +559,8 @@ class SubprocessLanguage(BaseLanguage):
 
         startup_gate = threading.Event()
 
+        stdin_write_token = None
+
         def writer():
             startup_gate.wait()
             try:
@@ -568,7 +576,7 @@ class SubprocessLanguage(BaseLanguage):
             except BaseException as exc:
                 outcome["error"] = exc
             finally:
-                self._finish_active_stdin_write(stdin)
+                self._finish_active_stdin_write(stdin, stdin_write_token)
                 finished.set()
 
         def abort_filter_locked():
@@ -621,11 +629,11 @@ class SubprocessLanguage(BaseLanguage):
                 raise cleanup_error
 
         writer_thread = threading.Thread(target=writer, daemon=True)
-        self._begin_active_stdin_write(stdin)
+        stdin_write_token = self._begin_active_stdin_write(stdin)
         try:
             writer_thread.start()
         except BaseException:
-            self._finish_active_stdin_write(stdin)
+            self._finish_active_stdin_write(stdin, stdin_write_token)
             # Thread.start() can raise after creating the worker. Keep the
             # worker behind the gate until cancellation is recorded so an
             # interrupted startup cannot later write the cancelled command.

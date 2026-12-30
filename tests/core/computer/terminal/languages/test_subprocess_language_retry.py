@@ -1964,6 +1964,26 @@ def test_windows_blocking_writer_startup_interrupt_does_not_write(monkeypatch):
     assert not lang._has_unfinished_stdin_writer()
 
 
+def test_stdin_writer_registration_release_is_idempotent():
+    """A stale writer cleanup token cannot release a successor's pipe registration."""
+    lang = _language()
+    closed = []
+
+    class Stdin:
+        def close(self):
+            closed.append("close")
+
+    stdin = Stdin()
+    old_token = lang._begin_active_stdin_write(stdin)
+    lang._finish_active_stdin_write(stdin, old_token)
+    new_token = lang._begin_active_stdin_write(stdin)
+    lang._finish_active_stdin_write(stdin, old_token)
+    lang._close_stdin_when_writer_idle(stdin)
+    assert closed == []
+    lang._finish_active_stdin_write(stdin, new_token)
+    assert closed == ["close"]
+
+
 def test_terminate_clears_residual_echo_counts_for_partial_submission():
     """Killing a process discards echo counts left by a partially accepted block."""
     lang = _language()
