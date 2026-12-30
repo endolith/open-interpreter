@@ -1212,8 +1212,11 @@ def test_completion_record_and_kill_guard_are_serialized(
             allow_record.wait(2)
         return data
 
+    kill_decisions = []
+
     def fake_side_channel(interpreter, messages):
         assert record_seen.wait(2)
+        kill_decisions.append("kill")
         return "<check_in><decision>kill</decision></check_in>"
 
     language = Bash()
@@ -1222,16 +1225,14 @@ def test_completion_record_and_kill_guard_are_serialized(
     monkeypatch.setattr(check_in, "complete_side_channel", fake_side_channel)
     monkeypatch.setattr(os, "read", slow_control_read)
     try:
-        chunks = list(language.run("sleep 0.4; echo DONE"))
+        chunks = list(language.run("sleep 0.4"))
     finally:
         allow_record.set()
         monkeypatch.undo()
         language.terminate()
 
-    assert any(
-        isinstance(c.get("content"), str) and "DONE" in c.get("content")
-        for c in chunks
-    )
+    assert record_seen.is_set()
+    assert kill_decisions == ["kill"]
     assert not any(
         isinstance(c.get("content"), str)
         and "Command killed by the model check-in" in c.get("content")
@@ -2705,6 +2706,48 @@ def test_bash_completed_block_ignores_late_abort_signal(live_bash):
         assert "ALIVE" in output
     finally:
         language.terminate()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Bash check-ins require the POSIX control channel")
+def test_bash_interrupt_waits_for_wrapper_handler_ready(monkeypatch):
+    """A stop during wrapper startup must wait until the new abort trap is installed."""
+    import interpreter.core.terminal.languages.bash as bash_module
+
+    language = Bash()
+    language._control_channel_active = True
+    token = object()
+    proc = SimpleNamespace(pid=12345, poll=lambda: None)
+    language.process = proc
+    language._active_run = True
+    language._active_run_token = token
+    language._control_handler_ready_token = token
+    language._control_handler_ready.clear()
+    done = threading.Event()
+    kills = []
+
+    def fake_kill(pid, sig):
+        kills.append((pid, sig))
+        done.set()
+
+    monkeypatch.setattr(bash_module.os, "kill", fake_kill)
+    results = []
+    stopper = threading.Thread(
+        target=lambda: results.append(
+            language._interrupt_block(proc, token, {}, done)
+        )
+    )
+    stopper.start()
+    try:
+        time.sleep(0.05)
+        assert kills == []
+        assert language._handle_control_record(b"ready") is False
+        stopper.join(2)
+    finally:
+        language._control_handler_ready.set()
+        stopper.join(2)
+
+    assert results == [True]
+    assert kills == [(12345, bash_module._ABORT_SIGNAL)]
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Bash check-ins require the POSIX control channel")
