@@ -471,6 +471,46 @@ def test_keyboard_interrupt_during_respond_releases_owned_iterator():
     assert async_i._respond_iterator_owner is None
 
 
+def test_keyboard_interrupt_during_approval_releases_owned_iterator():
+    """Ctrl-C while awaiting approval clears the direct caller's worker state."""
+    async_i = AsyncInterpreter(offline=True)
+    async_i.auto_run = False
+    queue = mock.MagicMock()
+    async_i.output_queue = queue
+    confirmation = {
+        "type": "confirmation",
+        "role": "computer",
+        "content": {"format": "python", "content": "print(1)"},
+    }
+    replies = iter([
+        iter([confirmation]),
+        iter([{"role": "assistant", "type": "message", "content": "recovered"}]),
+    ])
+    with mock.patch.object(
+        async_i,
+        "_ownerless_respond_and_store",
+        side_effect=lambda *_args, **_kwargs: next(replies),
+    ):
+        with mock.patch.object(
+            async_i._approval_event, "wait", side_effect=KeyboardInterrupt
+        ):
+            with pytest.raises(KeyboardInterrupt):
+                async_i.respond()
+        assert async_i._respond_iterator is None
+        assert async_i._respond_iterator_owner is None
+        assert async_i._approval_owner is None
+        assert async_i.pending_confirmation is None
+        async_i.respond()
+
+    assert async_i._respond_iterator is None
+    assert async_i._respond_iterator_owner is None
+    payloads = [call.args[0] for call in queue.sync_q.put.call_args_list]
+    assert payloads[-2:] == [
+        {"role": "assistant", "type": "message", "content": "recovered"},
+        complete_message,
+    ]
+
+
 def test_reset_rotates_queue_when_a_worker_is_cancelled():
     """A cancelled worker settles into its old queue, not the successor's."""
     async_i = AsyncInterpreter(offline=True)
