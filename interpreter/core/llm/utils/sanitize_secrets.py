@@ -10,6 +10,7 @@ to reliably redact env-style NAME=VALUE lines whose names end in _KEY, _SECRET, 
 """
 
 import re
+import threading
 
 # The library's full default set includes:
 #
@@ -35,6 +36,10 @@ PLUGINS_EXCLUDED_FOR_SANITIZE = frozenset({
 _FINE_GRAINED_GITHUB_TOKEN_RE = re.compile(
     r"github_pat_[A-Za-z0-9]{22}_[A-Za-z0-9]{59}"
 )
+# detect_secrets.transient_settings mutates process-global detector
+# configuration; serialize scans so a check-in redaction cannot swap plugins
+# underneath the chat sanitizer (or vice versa).
+_REDACT_LOCK = threading.Lock()
 
 
 def _get_sanitize_plugins_config():
@@ -89,17 +94,18 @@ def redact_text(text: str, announce: bool = True) -> str:
     from .env_secret_detector import EnvSecretDetector
     _env_detector = EnvSecretDetector()
 
-    config = {"plugins_used": _get_sanitize_plugins_config()}
     secrets_found = set(_FINE_GRAINED_GITHUB_TOKEN_RE.findall(text))
-    with transient_settings(config):
-        from detect_secrets.core.plugins import util as _plugins_util
-        _plugins_util.get_mapping_from_secret_type_to_class.cache_clear()
-        for line in text.split("\n"):
-            for secret in scan_line(line):
-                if getattr(secret, "secret_value", None):
-                    secrets_found.add(secret.secret_value)
-            for value in _env_detector.analyze_string(line):
-                secrets_found.add(value)
+    with _REDACT_LOCK:
+        config = {"plugins_used": _get_sanitize_plugins_config()}
+        with transient_settings(config):
+            from detect_secrets.core.plugins import util as _plugins_util
+            _plugins_util.get_mapping_from_secret_type_to_class.cache_clear()
+            for line in text.split("\n"):
+                for secret in scan_line(line):
+                    if getattr(secret, "secret_value", None):
+                        secrets_found.add(secret.secret_value)
+                for value in _env_detector.analyze_string(line):
+                    secrets_found.add(value)
 
     if not secrets_found:
         return text
