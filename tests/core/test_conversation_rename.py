@@ -8907,10 +8907,10 @@ def test_detached_deferred_replay_discards_snapshot_after_committed_replace(
     assert json.loads(path.read_text(encoding="utf-8")) == messages
 
 
-def test_begin_stream_rollback_releases_reservation_when_filename_restore_fails(
+def test_begin_stream_rollback_releases_reservation_when_setup_fails(
     tmp_path, monkeypatch
 ):
-    """Windows filename-restore failure still releases the stream's reservation and owner."""
+    """Failed stream setup restores selectors directly and releases its reservation."""
     oi = OpenInterpreter(conversation_history=True, offline=True)
     oi.conversation_history_path = str(tmp_path)
     oi._conversation_filename = None
@@ -8928,25 +8928,67 @@ def test_begin_stream_rollback_releases_reservation_when_filename_restore_fails(
         "_release_owned_conversation_reservation_retrying",
         lambda path, content: released.append((path, content)),
     )
+    monkeypatch.setattr(
+        oi,
+        "_set_conversation_filename",
+        mock.Mock(side_effect=AssertionError("must not recompute the old path")),
+    )
 
     def fail_mark():
         raise RuntimeError("setup failed")
 
-    def fail_setter(*args, **kwargs):
-        raise OSError("filename restore denied")
-
     monkeypatch.setattr(oi, "_mark_pending_chat_accepted", fail_mark)
-    monkeypatch.setattr(oi, "_set_conversation_filename", fail_setter)
     owner = object()
     message = {}
-    with pytest.raises(OSError, match="filename restore denied"):
+    with pytest.raises(RuntimeError, match="setup failed"):
         oi._begin_conversation_stream(message, owner)
 
     assert released == [(sentinel, b"owner")]
+    assert oi._conversation_filename is None
+    assert oi._conversation_file_identity is None
     assert oi._conversation_owner is None
     assert oi.responding is False
     assert oi.messages == []
     assert "role" not in message
+
+
+def test_begin_stream_rollback_keeps_cached_security_for_moved_source(
+    tmp_path, monkeypatch
+):
+    """Rollback preserves captured EFS/DACL policy without rereading a moved path."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    source = tmp_path / "chat.json"
+    source.write_text("[]", encoding="utf-8")
+    captured_dacl = "O:BAG:SYD:PAI(A;;FA;;;OW)"
+    monkeypatch.setattr(
+        "interpreter.core.core._conversation_source_is_windows_efs_encrypted",
+        lambda candidate: os.path.abspath(os.fspath(candidate)) == str(source),
+    )
+    monkeypatch.setattr(
+        "interpreter.core.core._windows_export_dacl_snapshot",
+        lambda candidate: (
+            captured_dacl
+            if os.path.abspath(os.fspath(candidate)) == str(source)
+            else None
+        ),
+    )
+    oi.conversation_filename = source.name
+    assert oi._conversation_source_efs_encrypted is True
+    assert oi._conversation_source_windows_dacl == captured_dacl
+    moved = tmp_path / "moved.json"
+    os.replace(source, moved)
+
+    def fail_mark():
+        raise RuntimeError("setup failed")
+
+    monkeypatch.setattr(oi, "_mark_pending_chat_accepted", fail_mark)
+    with pytest.raises(RuntimeError, match="setup failed"):
+        oi._begin_conversation_stream({}, object())
+
+    assert oi._conversation_filename == source.name
+    assert oi._conversation_source_efs_encrypted is True
+    assert oi._conversation_source_windows_dacl == captured_dacl
 
 
 def test_set_conversation_filename_failure_keeps_previous_state(tmp_path, monkeypatch):

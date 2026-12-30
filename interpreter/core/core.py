@@ -3032,6 +3032,8 @@ class OpenInterpreter:
             previous_last_messages_count = self.last_messages_count
             previous_filename = self._conversation_filename
             previous_identity = self._conversation_file_identity
+            previous_source_efs = self._conversation_source_efs_encrypted
+            previous_source_dacl = self._conversation_source_windows_dacl
             appended_message = None
             dict_role_added = False
             try:
@@ -3136,8 +3138,14 @@ class OpenInterpreter:
                 self.last_messages_count = previous_last_messages_count
                 try:
                     try:
-                        self._set_conversation_filename(
-                            previous_filename, previous_identity
+                        # Restore cached policy directly: the source may have
+                        # moved during setup, and recomputing from the old
+                        # pathname would drop its retained EFS/DACL metadata.
+                        self._conversation_filename = previous_filename
+                        self._conversation_file_identity = previous_identity
+                        self._conversation_source_efs_encrypted = previous_source_efs
+                        self._conversation_source_windows_dacl = (
+                            previous_source_dacl
                         )
                     finally:
                         if dict_role_added and isinstance(message, dict):
