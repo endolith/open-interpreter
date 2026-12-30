@@ -2530,11 +2530,20 @@ def test_ollama_metadata_deadline_covers_a_stalled_response_body():
     def monotonic():
         return 100.0 if entered.is_set() else 0.0
 
+    class EntrySynchronizedEvent(threading.Event):
+        def wait(self, timeout=None):
+            assert entered.wait(2)
+            return super().wait(timeout)
+
     try:
         with mock.patch.object(
             llm_module, "OLLAMA_TITLE_METADATA_TIMEOUT", 0.05
         ), mock.patch.object(
             llm_module, "time", SimpleNamespace(monotonic=monotonic)
+        ), mock.patch.object(
+            llm_module,
+            "threading",
+            SimpleNamespace(Event=EntrySynchronizedEvent, Thread=threading.Thread),
         ), mock.patch(
             "interpreter.core.llm.llm.requests.get", return_value=response
         ):
