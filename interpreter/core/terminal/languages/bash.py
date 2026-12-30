@@ -263,15 +263,18 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
             'case $- in *T*) __oi_prev_functrace=1;; *) __oi_prev_functrace=0;; esac\n'
             f'trap "$__oi_abort_handler" {sig}\n'
             f'__oi_installed_sig_trap="$(trap -p {sig})"\n'
-            f"{self._control_printf} 'ready\\000' >&{self._control_fd}\n"
             "__oi_payload=$'"
             # The completion flag keeps signals ignored through wrapper setup
             # after the previous block; the sourced payload clears it before
-            # running the user's code. The suffix emits the completion record
-            # before cleanup, with a fallback around source for an early
-            # return/exit from the payload.
+            # running the user's code. Readiness is emitted from inside the
+            # sourced payload, after source entry makes BASH_SOURCE non-empty,
+            # so a stop that follows the record can interrupt the block rather
+            # than taking the top-level no-op trap path. The suffix emits the
+            # completion record before cleanup, with a fallback around source
+            # for an early return/exit from the payload.
             + self._ansi_c_quote(
                 "unset __oi_block_completed __oi_completion_emitted\n"
+                f"{self._control_printf} 'ready\\000' >&{self._control_fd}\n"
                 + body
                 + suffix
             )
