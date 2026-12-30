@@ -1852,13 +1852,13 @@ def test_windows_blocking_writer_startup_interrupt_does_not_write(monkeypatch):
             on_write_aborted=lambda: aborted.append(True),
         )
 
+    assert len(created) == 1
+    created[0].join(2)
+    assert not created[0].is_alive()
     assert writes == []
     assert started == []
     assert aborted == []
     assert lang.done.is_set()
-    assert len(created) == 1
-    created[0].join(2)
-    assert not created[0].is_alive()
     assert not lang._has_unfinished_stdin_writer()
 
 
