@@ -7,6 +7,7 @@ from .subprocess_language import SubprocessLanguage
 class R(SubprocessLanguage):
     file_extension = "r"
     name = "R"
+    root_interrupt = True
 
     def __init__(self):
         super().__init__()
