@@ -1536,7 +1536,7 @@ def test_conversation_navigator_rejects_replaced_file_during_render(tmp_path):
 def test_conversation_navigator_restores_state_when_windows_dacl_read_fails(
     tmp_path, monkeypatch
 ):
-    """Failed adoption restores messages, selectors, and lifecycle before propagating."""
+    """Failed adoption restores state and preserves prepared runs before propagating."""
     conv_dir = tmp_path / "conversations"
     conv_dir.mkdir()
     (conv_dir / "new__2024.json").write_text(
@@ -1569,6 +1569,13 @@ def test_conversation_navigator_restores_state_when_windows_dacl_read_fails(
     monkeypatch.setattr(
         "interpreter.core.core._windows_export_dacl_snapshot", reject_snapshot
     )
+    invalidate = mock.Mock()
+    monkeypatch.setattr(
+        interpreter.computer.terminal,
+        "invalidate_conversation_runs",
+        invalidate,
+        raising=False,
+    )
     with mock.patch(
         "interpreter.terminal_interface.conversation_navigator.get_storage_path",
         return_value=str(conv_dir),
@@ -1590,3 +1597,4 @@ def test_conversation_navigator_restores_state_when_windows_dacl_read_fails(
     assert interpreter._conversation_owner is owner
     assert interpreter._conversation_lifecycle is lifecycle
     assert interpreter.responding is True
+    invalidate.assert_not_called()
