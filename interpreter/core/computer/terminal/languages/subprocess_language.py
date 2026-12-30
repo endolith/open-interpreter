@@ -85,7 +85,7 @@ class SubprocessLanguage(BaseLanguage):
         with lock:
             entries.append((thread, finished, stdin))
 
-    def _has_unfinished_stdin_writer(self):
+    def _has_unfinished_stdin_writer(self, stdin=None):
         entries, lock = self._unfinished_writer_state()
         with lock:
             live = [
@@ -94,7 +94,9 @@ class SubprocessLanguage(BaseLanguage):
                 if not entry[1].is_set() and entry[0].is_alive()
             ]
             entries[:] = live
-            return bool(live)
+            if stdin is None:
+                return bool(live)
+            return any(entry[2] is stdin for entry in live)
 
     def _stdin_writer_lifecycle_state(self):
         lock = getattr(self, "_stdin_writer_lifecycle_lock", None)
@@ -697,7 +699,7 @@ class SubprocessLanguage(BaseLanguage):
     ):
         """Write a block without holding the launch lock on a full stdin pipe."""
         data = code + "\n"
-        if self._has_unfinished_stdin_writer():
+        if self._has_unfinished_stdin_writer(getattr(self.process, "stdin", None)):
             return False
         if admission is None:
             if clear_done:
@@ -710,13 +712,17 @@ class SubprocessLanguage(BaseLanguage):
             write_lock = threading.Lock()
             self._stdin_write_lock = write_lock
         while not write_lock.acquire(timeout=0.05):
-            if self._has_unfinished_stdin_writer():
+            if self._has_unfinished_stdin_writer(
+                getattr(self.process, "stdin", None)
+            ):
                 return False
             admitted, _ = self._admitted_locked(admission, lambda: True)
             if admitted is False:
                 return False
         try:
-            if self._has_unfinished_stdin_writer():
+            if self._has_unfinished_stdin_writer(
+                getattr(self.process, "stdin", None)
+            ):
                 return False
             holder = {}
             owned_fd = None

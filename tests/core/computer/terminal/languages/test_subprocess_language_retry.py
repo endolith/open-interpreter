@@ -1986,7 +1986,7 @@ def test_terminate_clears_residual_echo_counts_for_partial_submission():
 def test_windows_blocking_fallback_quarantines_stuck_writer_after_bounded_wait(
     monkeypatch,
 ):
-    """A writer that outlives cancellation blocks later submissions until it exits."""
+    """A stuck writer fences its old pipe while a replacement pipe accepts work."""
     from interpreter.core.computer.terminal.languages import subprocess_language
 
     _module, proxy = _use_os_proxy(monkeypatch, name="nt")
@@ -2014,7 +2014,8 @@ def test_windows_blocking_fallback_quarantines_stuck_writer_after_bounded_wait(
         def fileno(self):
             return 7
 
-    lang.process = SimpleNamespace(stdin=BlockingStdin())
+    old_stdin = BlockingStdin()
+    lang.process = SimpleNamespace(stdin=old_stdin)
     state = {"current": True}
 
     class Admission:
@@ -2045,14 +2046,21 @@ def test_windows_blocking_fallback_quarantines_stuck_writer_after_bounded_wait(
         assert not worker.is_alive()
         assert outcome == [False]
         assert lang._has_unfinished_stdin_writer()
+        assert lang._has_unfinished_stdin_writer(old_stdin)
+
+        lang.process = SimpleNamespace(stdin=old_stdin)
+        started_at = time.monotonic()
+        assert lang._write_submission("echo old", CurrentAdmission()) is False
+        assert time.monotonic() - started_at < 0.2
 
         next_stdin = _Stdin()
+        assert not lang._has_unfinished_stdin_writer(next_stdin)
         lang.process = SimpleNamespace(stdin=next_stdin)
         started_at = time.monotonic()
-        assert lang._write_submission("echo next", CurrentAdmission()) is False
+        assert lang._write_submission("echo next", CurrentAdmission()) is True
         assert time.monotonic() - started_at < 0.2
-        assert next_stdin.writes == []
-        assert next_stdin.flush_count == 0
+        assert next_stdin.writes == ["echo next\n"]
+        assert next_stdin.flush_count == 1
     finally:
         release.set()
         writer_done.wait(2)
@@ -2626,7 +2634,7 @@ def test_write_submission_unfinished_writer_guards_lock_wait_and_entry():
     lock.acquire.return_value = False
     lang._stdin_write_lock = lock
     checks = iter([False, True])
-    lang._has_unfinished_stdin_writer = lambda: next(checks)
+    lang._has_unfinished_stdin_writer = lambda *_: next(checks)
     assert lang._write_submission("code", admission) is False
     lock.acquire.assert_called_once_with(timeout=0.05)
     lock.release.assert_not_called()
@@ -2635,7 +2643,7 @@ def test_write_submission_unfinished_writer_guards_lock_wait_and_entry():
     lock.acquire.return_value = True
     lang._stdin_write_lock = lock
     checks = iter([False, True])
-    lang._has_unfinished_stdin_writer = lambda: next(checks)
+    lang._has_unfinished_stdin_writer = lambda *_: next(checks)
     assert lang._write_submission("code", admission) is False
     lock.acquire.assert_called_once_with(timeout=0.05)
     lock.release.assert_called_once_with()
