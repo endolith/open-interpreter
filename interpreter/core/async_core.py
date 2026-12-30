@@ -523,6 +523,10 @@ class AsyncInterpreter(OpenInterpreter):
             output, _queue = await self._output_with_channel()
             if output is _OUTPUT_QUEUE_RESET:
                 continue
+            # Remember which channel produced this frame so websocket overrides
+            # can distinguish a revoked predecessor frame from replacement-turn
+            # output after a reset.
+            self._last_output_source_queue = _queue
             return output
 
     def _ownerless_respond_and_store(self, conversation_lifecycle=None):
@@ -1202,14 +1206,35 @@ def create_router(async_interpreter):
                     A custom override may be blocked on the old queue, so poll
                     the reset serial and cancel the revoked read instead of
                     holding reset frames behind it until the replacement turn
-                    provides output. A frame that arrives after the serial or
-                    queue changed belongs to the revoked lifecycle and is
-                    dropped.
+                    provides output. A frame whose recorded source queue is the
+                    replacement channel is successor output and must survive;
+                    frames from a detached queue belong to the revoked
+                    lifecycle and are dropped.
                     """
-                    start_serial = getattr(
-                        async_interpreter, "_conversation_reset_serial", 0
+                    no_recorded_queue = object()
+                    conversation_lock = getattr(
+                        async_interpreter, "_conversation_lock", None
                     )
-                    start_queue = getattr(async_interpreter, "output_queue", None)
+                    with conversation_lock or contextlib.nullcontext():
+                        start_serial = getattr(
+                            async_interpreter, "_conversation_reset_serial", 0
+                        )
+                        start_queue = getattr(
+                            async_interpreter, "output_queue", None
+                        )
+                        pending_reset = start_serial != settled_reset_serial
+                        if not pending_reset:
+                            try:
+                                async_interpreter._last_output_source_queue = (
+                                    no_recorded_queue
+                                )
+                            except AttributeError:
+                                pass
+                    if pending_reset:
+                        # Reset landed after the previous settle point but
+                        # before this read captured its baseline. Surface it so
+                        # terminal reset frames are not skipped.
+                        return _OUTPUT_QUEUE_RESET, None
                     task = asyncio.ensure_future(async_interpreter.output())
                     try:
                         while not task.done():
@@ -1227,17 +1252,30 @@ def create_router(async_interpreter):
                         if not task.done():
                             retire_output_task(task)
                         raise
-                    current_serial = getattr(
-                        async_interpreter, "_conversation_reset_serial", 0
+                    recorded_queue = getattr(
+                        async_interpreter,
+                        "_last_output_source_queue",
+                        no_recorded_queue,
                     )
-                    source_queue = getattr(
-                        async_interpreter, "output_queue", None
-                    )
-                    if current_serial != start_serial or (
-                        start_queue is not None and source_queue is not start_queue
-                    ):
-                        return _OUTPUT_QUEUE_RESET, None
-                    return output, source_queue
+                    with conversation_lock or contextlib.nullcontext():
+                        current_serial = getattr(
+                            async_interpreter, "_conversation_reset_serial", 0
+                        )
+                        current_queue = getattr(
+                            async_interpreter, "output_queue", None
+                        )
+                    if recorded_queue is no_recorded_queue:
+                        if current_serial != start_serial or (
+                            start_queue is not None
+                            and current_queue is not start_queue
+                        ):
+                            return _OUTPUT_QUEUE_RESET, None
+                        return output, current_queue
+                    if current_queue is not None and recorded_queue is current_queue:
+                        # Replacement queue output is fresh even when a reset
+                        # changed the serial during the read.
+                        return output, recorded_queue
+                    return _OUTPUT_QUEUE_RESET, None
 
                 async def settle_reset():
                     """Settle a reset that happened while delivery was in flight.

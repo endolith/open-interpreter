@@ -643,6 +643,88 @@ def test_reset_interrupts_pending_output_override_before_successor(ws_pair):
         assert ws.receive_json() == fresh
 
 
+def test_reset_during_output_override_read_delivers_fresh_successor(ws_pair):
+    """A successor frame retrieved by an override during reset is delivered."""
+    client, interp, _ = ws_pair
+    delattr(interp, "output")
+
+    class SubclassOutputInterpreter(AsyncInterpreter):
+        async def output(self):
+            return await super().output()
+
+    interp.__class__ = SubclassOutputInterpreter
+    with client.websocket_connect("/") as ws:
+        _handshake(ws)
+        deadline = time.time() + 5
+        while interp.output_queue is None and time.time() < deadline:
+            time.sleep(0.01)
+        assert interp.output_queue is not None
+
+        interp.reset()
+        fresh = {
+            "role": "assistant",
+            "type": "message",
+            "content": "fresh successor",
+        }
+        interp.output_queue.sync_q.put(fresh)
+        first = ws.receive_json()
+        second = ws.receive_json()
+        assert [first["content"], second["content"]] == [
+            "cancelled",
+            "complete",
+        ]
+        assert ws.receive_json() == fresh
+
+
+def test_override_settles_reset_before_read_captures_baseline(ws_pair):
+    """Reset just before an override read still emits the terminal frames."""
+    from collections import deque
+
+    client, interp, _ = ws_pair
+    delattr(interp, "output")
+    interp.computer.terminate = mock.Mock()
+
+    class SubclassOutputInterpreter(AsyncInterpreter):
+        async def output(self):
+            return await super().output()
+
+    interp.__class__ = SubclassOutputInterpreter
+    triggered = threading.Event()
+
+    class ResetOnCheckDeque(deque):
+        def __len__(self):
+            if (
+                not triggered.is_set()
+                and getattr(interp, "_conversation_reset_serial", 0) >= 1
+            ):
+                triggered.set()
+                interp.reset()
+            return super().__len__()
+
+    interp.unsent_messages = ResetOnCheckDeque()
+    with client.websocket_connect("/") as ws:
+        _handshake(ws)
+        deadline = time.time() + 5
+        while interp.output_queue is None and time.time() < deadline:
+            time.sleep(0.01)
+        assert interp.output_queue is not None
+
+        interp.reset()
+        first = ws.receive_json()
+        second = ws.receive_json()
+        assert [first["content"], second["content"]] == [
+            "cancelled",
+            "complete",
+        ]
+        assert triggered.wait(5)
+        third = ws.receive_json()
+        fourth = ws.receive_json()
+        assert [third["content"], fourth["content"]] == [
+            "cancelled",
+            "complete",
+        ]
+
+
 def test_reset_after_output_override_retrieval_drops_stale_frame(ws_pair):
     """A frame retrieved by an override before reset is discarded after it."""
     client, interp, _ = ws_pair
