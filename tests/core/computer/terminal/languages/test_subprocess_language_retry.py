@@ -2869,6 +2869,41 @@ def test_prepare_submission_selects_derived_prepare_code_hook():
     )
 
 
+def test_terminate_defers_stdout_close_while_reader_active():
+    """Terminating waits to close stdout until its blocked reader releases it."""
+    lang = SubprocessLanguage()
+    stream = mock.Mock()
+    process = SimpleNamespace(
+        terminate=mock.Mock(), stdin=mock.Mock(), stdout=stream
+    )
+    lang.process = process
+    lang._begin_active_output_read(stream)
+
+    lang.terminate()
+
+    stream.close.assert_not_called()
+    lang._finish_active_output_read(stream)
+    stream.close.assert_called_once_with()
+
+
+def test_handle_stream_output_closes_stream_deferred_by_terminate():
+    """A reader that finishes after terminate releases and closes its stream."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    lang = SubprocessLanguage()
+    stream = mock.Mock()
+    stream.readline.return_value = ""
+    lang._begin_active_output_read(stream)
+    lang._close_output_stream_when_reader_idle(stream)
+    stream.close.assert_not_called()
+
+    lang.handle_stream_output(stream, False, generation=0)
+
+    stream.close.assert_called_once_with()
+    assert lang._active_output_reader_streams == []
+    assert lang._deferred_output_stream_closes == []
+
+
 def test_start_process_terminates_existing_process_before_spawning(monkeypatch):
     """Replacing a running process calls terminate on the previous child first."""
     from interpreter.core.computer.terminal.languages import subprocess_language

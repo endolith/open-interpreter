@@ -46,12 +46,19 @@ class SubprocessLanguage(BaseLanguage):
         self._unfinished_stdin_writers = []
         self._unfinished_stdin_writers_lock = threading.Lock()
         # A blocking writer can still be inside stdin.write() when a restart
-        # terminates the old process. Closing that stdout/stderr/stdin from
-        # another thread can wait on the writer on Windows, so track active
-        # blocking writers and defer stdin.close until the writer exits.
+        # terminates the old process. Closing stdin from another thread can
+        # wait on the writer on Windows, so track active writers and defer
+        # stdin.close until the writer exits.
         self._active_stdin_writer_pipes = []
         self._deferred_stdin_closes = []
         self._stdin_writer_lifecycle_lock = threading.Lock()
+        # A reader thread can still own a stream's buffer lock while a
+        # descendant keeps the output pipe open. Closing stdout/stderr from
+        # terminate() then waits for the descendant, so defer that close until
+        # the reader releases the stream.
+        self._active_output_reader_streams = []
+        self._deferred_output_stream_closes = []
+        self._output_stream_lifecycle_lock = threading.Lock()
         # Echoed-input line counts for accepted blocks, oldest first. The
         # reader consumes these in order so a rejected submission cannot
         # replace a running block's filter.
@@ -138,6 +145,61 @@ class SubprocessLanguage(BaseLanguage):
                     deferred.append(stdin)
                 return
         stdin.close()
+
+    def _output_stream_lifecycle_state(self):
+        lock = getattr(self, "_output_stream_lifecycle_lock", None)
+        active = getattr(self, "_active_output_reader_streams", None)
+        deferred = getattr(self, "_deferred_output_stream_closes", None)
+        if lock is None or active is None or deferred is None:
+            lock = threading.Lock()
+            active = []
+            deferred = []
+            self._output_stream_lifecycle_lock = lock
+            self._active_output_reader_streams = active
+            self._deferred_output_stream_closes = deferred
+        return active, deferred, lock
+
+    def _begin_active_output_read(self, stream):
+        if stream is None:
+            return
+        active, _deferred, lock = self._output_stream_lifecycle_state()
+        with lock:
+            if all(entry is not stream for entry in active):
+                active.append(stream)
+
+    def _finish_active_output_read(self, stream):
+        if stream is None:
+            return
+        active, deferred, lock = self._output_stream_lifecycle_state()
+        close_deferred = False
+        with lock:
+            for index, entry in enumerate(active):
+                if entry is stream:
+                    del active[index]
+                    break
+            if all(entry is not stream for entry in active):
+                matching = [entry for entry in deferred if entry is stream]
+                if matching:
+                    deferred[:] = [
+                        entry for entry in deferred if entry is not stream
+                    ]
+                    close_deferred = True
+        if close_deferred:
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+    def _close_output_stream_when_reader_idle(self, stream):
+        if stream is None:
+            return
+        active, deferred, lock = self._output_stream_lifecycle_state()
+        with lock:
+            if any(entry is stream for entry in active):
+                if all(entry is not stream for entry in deferred):
+                    deferred.append(stream)
+                return
+        stream.close()
 
     def detect_active_line(self, line):
         return None
@@ -270,7 +332,11 @@ class SubprocessLanguage(BaseLanguage):
             self._close_stdin_when_writer_idle(
                 getattr(self.process, "stdin", None)
             )
-            self.process.stdout.close()
+            # A reader blocked on a descendant-held output pipe owns its
+            # buffer lock; close the stream only after that reader returns.
+            self._close_output_stream_when_reader_idle(
+                getattr(self.process, "stdout", None)
+            )
 
     def start_process(self):
         if self.process:
@@ -1063,6 +1129,7 @@ class SubprocessLanguage(BaseLanguage):
         return self.process.poll()
 
     def handle_stream_output(self, stream, is_error_stream, generation=None):
+        self._begin_active_output_read(stream)
         reader_local = getattr(self, "_reader_local", None)
         if reader_local is not None and generation is not None:
             reader_local.generation = generation
@@ -1135,6 +1202,8 @@ class SubprocessLanguage(BaseLanguage):
         except Exception as e:
             if self._reader_is_current(generation):
                 self._abort_stream(e)
+        finally:
+            self._finish_active_output_read(stream)
 
     def _abort_stream(self, error):
         """End the turn after an unexpected reader failure, and report it.
