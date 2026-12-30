@@ -508,6 +508,69 @@ def test_load_fetches_context_window_from_litellm():
     assert llm.max_tokens == 1600
 
 
+def test_load_fallback_defers_context_publication_when_context_changes():
+    """A concurrent context change is not overwritten by litellm fallback info."""
+    interp = _interp()
+    llm = Llm(interp)
+    llm.model = "unknown-model"
+    llm.context_window = None
+    llm.max_tokens = None
+
+    def lookup(**_kwargs):
+        llm.context_window = 4000
+        return {"max_input_tokens": 128000, "max_output_tokens": 8192}
+
+    with mock.patch(
+        "interpreter.core.llm.llm.litellm.get_model_info", side_effect=lookup
+    ):
+        assert llm.load() is True
+
+    assert llm.context_window == 4000
+    assert llm.max_tokens == 800
+
+
+def test_load_fallback_does_not_publish_after_model_change():
+    """Fallback limits are discarded if another caller switches models during lookup."""
+    interp = _interp()
+    llm = Llm(interp)
+    llm.model = "unknown-model"
+    llm.context_window = None
+    llm.max_tokens = None
+
+    def lookup(**_kwargs):
+        llm.model = "other-model"
+        return {"max_input_tokens": 128000, "max_output_tokens": 8192}
+
+    with mock.patch(
+        "interpreter.core.llm.llm.litellm.get_model_info", side_effect=lookup
+    ):
+        assert llm.load() is False
+
+    assert llm.context_window is None
+    assert llm.max_tokens is None
+
+
+def test_load_fallback_keeps_concurrently_configured_max_tokens():
+    """Fallback lookup does not overwrite a max_tokens value set during the read."""
+    interp = _interp()
+    llm = Llm(interp)
+    llm.model = "unknown-model"
+    llm.context_window = None
+    llm.max_tokens = None
+
+    def lookup(**_kwargs):
+        llm.max_tokens = 77
+        return {"max_input_tokens": 128000, "max_output_tokens": 8192}
+
+    with mock.patch(
+        "interpreter.core.llm.llm.litellm.get_model_info", side_effect=lookup
+    ):
+        assert llm.load() is True
+
+    assert llm.context_window == 128000
+    assert llm.max_tokens == 77
+
+
 def test_load_ollama_downloads_and_pings_model():
     """llm.load for an ollama model pulls it if missing, reads its context
     window, and pings it to force a load."""

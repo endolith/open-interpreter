@@ -1071,6 +1071,8 @@ Continuing...
         previous_max_tokens = self.max_tokens
         discovered_context_window = None
         discovered_max_tokens = None
+        fallback_context_window = None
+        fallback_max_output_tokens = None
 
         try:
             if self.model.startswith("ollama/"):
@@ -1259,12 +1261,11 @@ Continuing...
             ):
                 try:
                     model_info = litellm.get_model_info(model=self.model)
-                    self.context_window = model_info["max_input_tokens"]
+                    fallback_context_window = model_info["max_input_tokens"]
                     if self.max_tokens == None:
-                        self.max_tokens = min(
-                            int(self.context_window * 0.2),
-                            model_info["max_output_tokens"],
-                        )
+                        fallback_max_output_tokens = model_info[
+                            "max_output_tokens"
+                        ]
                 except Exception:
                     pass
         except BaseException:
@@ -1279,6 +1280,11 @@ Continuing...
         ):
             self.context_window = discovered_context_window
         if (
+            fallback_context_window is not None
+            and self.context_window is previous_context_window
+        ):
+            self.context_window = fallback_context_window
+        if (
             discovered_max_tokens is not None
             and self.max_tokens is previous_max_tokens
         ):
@@ -1289,6 +1295,20 @@ Continuing...
             )
             if effective_context_window is not None:
                 self.max_tokens = int(effective_context_window * 0.2)
+        if (
+            fallback_max_output_tokens is not None
+            and self.max_tokens is previous_max_tokens
+        ):
+            effective_context_window = (
+                self.context_window
+                if self.context_window is not None
+                else fallback_context_window
+            )
+            if effective_context_window is not None:
+                self.max_tokens = min(
+                    int(effective_context_window * 0.2),
+                    fallback_max_output_tokens,
+                )
         return True
 
 
