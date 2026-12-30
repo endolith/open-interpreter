@@ -217,11 +217,13 @@ class Ruby(SubprocessLanguage):
             preserve_pids=preserve_pids, abort_if=abort_if
         )
 
-    def _signal_block_descendants_once(self, preserve_pids, proc, run_token):
+    def _signal_block_descendants_once(
+        self, preserve_pids, proc, run_token, done=None
+    ):
         """Signal only current-block children, never the cmd-wrapped irb chain."""
         if not (self._launched_through_cmd and os.name == "nt"):
             return super()._signal_block_descendants_once(
-                preserve_pids, proc, run_token
+                preserve_pids, proc, run_token, done=done
             )
         if preserve_pids is None or proc is None:
             return False, []
@@ -232,6 +234,8 @@ class Ruby(SubprocessLanguage):
         with self._state_lock:
             if not self._owns_active_run(proc, run_token):
                 return False, []
+            if done is not None and done.is_set():
+                return True, []
             if proc.poll() is not None:
                 return True, []
             try:
@@ -287,7 +291,7 @@ class Ruby(SubprocessLanguage):
                 except OSError:
                     return False
             ownership_ok, _targets = self._signal_block_descendants_once(
-                preserve_pids, proc, run_token
+                preserve_pids, proc, run_token, done=done
             )
             if not ownership_ok:
                 return False
