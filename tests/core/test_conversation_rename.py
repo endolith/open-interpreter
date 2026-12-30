@@ -4137,7 +4137,7 @@ def test_streaming_save_transfers_acl_before_mode_and_windows_dacl(tmp_path):
     assert events[0][1] == str(path)
     assert events[0][2] == events[2][2]
     if mode_event == "chmod":
-        assert events[4][1] == str(path)
+        assert events[4][1] == events[2][2]
     else:
         assert isinstance(events[4][1], int)
 

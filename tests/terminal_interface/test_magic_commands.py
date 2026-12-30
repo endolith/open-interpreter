@@ -4262,10 +4262,27 @@ def test_save_message_refuses_unprotected_writable_directory(tmp_path):
     )
 
 
+def test_verify_staged_file_rejects_replaced_pathname(tmp_path):
+    """Inode verification rejects a staged pathname replaced by another file."""
+    path = tmp_path / "staged"
+    path.write_text("first", encoding="utf-8")
+    original = os.stat(path)
+    foreign = tmp_path / "foreign"
+    foreign.write_text("foreign", encoding="utf-8")
+    os.replace(foreign, path)
+
+    with pytest.raises(OSError, match="Staged file was replaced"):
+        magic_commands._verify_staged_file(
+            str(path), (original.st_dev, original.st_ino)
+        )
+
+
 def test_save_message_refuses_replaced_staging_inode_before_publish(
     tmp_path,
 ):
     """A staged pathname swapped before publication is never published."""
+    if os.name == "nt":
+        pytest.skip("Windows denies replacing a file that is open")
     interpreter = _export_stub()
     adopt = interpreter._adopt_exported_conversation_identity
     path = tmp_path / "export.json"
