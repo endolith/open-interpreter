@@ -541,21 +541,21 @@ def test_ruby_stop_interrupts_root_loop_and_keeps_session(monkeypatch):
     list(ruby.run("saved_value = 42", check_in_interval=0))
     chunks = []
     errors = []
+    ready = threading.Event()
 
     def consume():
         try:
-            for chunk in ruby.run("loop {}", check_in_interval=0):
+            for chunk in ruby.run('puts "RUBY_READY"\nloop {}', check_in_interval=0):
                 chunks.append(chunk)
+                if "RUBY_READY" in str(chunk.get("content", "")):
+                    ready.set()
         except BaseException as exc:
             errors.append(exc)
 
     thread = threading.Thread(target=consume)
     thread.start()
     try:
-        deadline = time.monotonic() + 3
-        while not ruby._active_run and time.monotonic() < deadline:
-            time.sleep(0.01)
-        time.sleep(0.4)
+        assert ready.wait(3), "the Ruby loop never reported readiness"
         assert ruby.stop() is True
         thread.join(3)
         assert not thread.is_alive()
