@@ -275,6 +275,60 @@ def test_java_staging_directory_avoids_classpath_separator(monkeypatch, tmp_path
         directory.cleanup()
 
 
+def test_java_staging_uses_ascii_fallback_for_unrepresentable_locale_path(
+    tmp_path, monkeypatch
+):
+    """A C-locale Java launcher cannot receive a non-ASCII staging classpath."""
+    from interpreter.core.computer.terminal.languages import java as java_module
+
+    nonascii = tmp_path / "café"
+    nonascii.mkdir()
+    monkeypatch.setenv("LC_ALL", "C")
+    monkeypatch.setenv("TMPDIR", str(nonascii))
+    monkeypatch.delenv("TEMP", raising=False)
+    monkeypatch.delenv("TMP", raising=False)
+    monkeypatch.setattr(java_module.tempfile, "gettempdir", lambda: str(nonascii))
+
+    directory = java_module._create_java_staging_directory()
+    try:
+        absolute = os.path.abspath(directory.name)
+        absolute.encode("ascii")
+        assert os.pathsep not in absolute
+    finally:
+        directory.cleanup()
+
+
+def test_java_staging_rejects_unrepresentable_final_fallback(monkeypatch, tmp_path):
+    """The implicit TemporaryDirectory fallback is checked for launcher encoding too."""
+    from types import SimpleNamespace as NS
+
+    from interpreter.core.computer.terminal.languages import java as java_module
+
+    nonascii = str(tmp_path / "café")
+    proxy = NS(
+        name="posix",
+        pathsep=os.pathsep,
+        environ={"TMPDIR": nonascii, "LC_ALL": "C"},
+        getcwd=lambda: nonascii,
+        path=os.path,
+    )
+    cleaned = []
+
+    def temporary(*_args, **_kwargs):
+        return NS(name=os.path.join(nonascii, "oi-java-fallback"), cleanup=lambda: cleaned.append(True))
+
+    monkeypatch.setattr(java_module, "os", proxy)
+    monkeypatch.setattr(
+        java_module,
+        "tempfile",
+        NS(gettempdir=lambda: nonascii, TemporaryDirectory=temporary),
+    )
+
+    with pytest.raises(RuntimeError, match="single classpath entry"):
+        java_module._create_java_staging_directory()
+    assert len(cleaned) == 2
+
+
 def test_effective_launcher_classpath_prefers_jdk_java_options(monkeypatch):
     """JDK_JAVA_OPTIONS classpath forms override CLASSPATH like the launcher."""
     monkeypatch.setenv(

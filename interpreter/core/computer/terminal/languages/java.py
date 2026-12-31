@@ -1,7 +1,10 @@
+import codecs
+import locale
 import os
 import queue
 import re
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -10,6 +13,49 @@ from .subprocess_language import SubprocessLanguage
 
 # The launcher splits on C isspace() bytes, not Unicode whitespace.
 _JAVA_WHITESPACE = " \t\n\r\f\v"
+
+
+def _java_launcher_path_encoding():
+    """Return the encoding the Java launcher uses for native path arguments."""
+    if os.name == "nt":
+        return sys.getfilesystemencoding() or "utf-8"
+    locale_name = ""
+    for name in ("LC_ALL", "LC_CTYPE", "LANG"):
+        value = os.environ.get(name)
+        if value:
+            locale_name = value
+            break
+    if locale_name in ("C", "POSIX"):
+        return "ascii"
+    lowered = locale_name.lower()
+    if "utf-8" in lowered or "utf8" in lowered:
+        return "utf-8"
+    if "." in locale_name:
+        codec = locale_name.split(".", 1)[1].split("@", 1)[0]
+        try:
+            codecs.lookup(codec)
+            return codec
+        except LookupError:
+            pass
+    try:
+        return locale.getpreferredencoding(False) or "ascii"
+    except Exception:
+        return "ascii"
+
+
+def _java_staging_path_is_valid(path):
+    """Return whether a staging path is one native-encoding classpath entry."""
+    try:
+        absolute = os.path.abspath(path)
+    except OSError:
+        return False
+    if os.pathsep in absolute:
+        return False
+    try:
+        absolute.encode(_java_launcher_path_encoding())
+    except (UnicodeEncodeError, LookupError):
+        return False
+    return True
 
 
 def _create_java_staging_directory():
@@ -37,7 +83,7 @@ def _create_java_staging_directory():
             absolute = os.path.abspath(candidate)
         except OSError:
             continue
-        if absolute in seen or os.pathsep in absolute:
+        if absolute in seen or not _java_staging_path_is_valid(absolute):
             continue
         seen.add(absolute)
         try:
@@ -47,7 +93,7 @@ def _create_java_staging_directory():
         except OSError as error:
             last_error = error
             continue
-        if os.pathsep not in os.path.abspath(directory.name):
+        if _java_staging_path_is_valid(directory.name):
             return directory
         directory.cleanup()
     # Preserve the legacy TemporaryDirectory error/fallback path when none of
@@ -55,7 +101,7 @@ def _create_java_staging_directory():
     if last_error is not None:
         raise last_error
     directory = tempfile.TemporaryDirectory(prefix="oi-java-")
-    if os.pathsep not in os.path.abspath(directory.name):
+    if _java_staging_path_is_valid(directory.name):
         return directory
     directory.cleanup()
     raise RuntimeError(
