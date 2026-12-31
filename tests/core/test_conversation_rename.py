@@ -6350,9 +6350,17 @@ def test_renamed_transcript_sibling_skips_captured_windows_dacl(
         "interpreter.core.core._apply_windows_export_dacl_snapshot",
         record_apply,
     )
+    from interpreter.core import core as core_module
+
+    real_restrict = core_module._restrict_windows_export_dacl
+
+    def record_restrict(temp):
+        real_restrict(temp)
+        events.append(("restrict", None, os.stat(temp).st_ino))
+
     monkeypatch.setattr(
         "interpreter.core.core._restrict_windows_export_dacl",
-        lambda temp: events.append(("restrict", None, os.stat(temp).st_ino)),
+        record_restrict,
     )
     with mock.patch(
         "interpreter.core.core.json.dump", side_effect=record_dump
@@ -9870,9 +9878,17 @@ def test_streaming_save_skips_stale_windows_label_when_source_moved(
         "interpreter.core.core._apply_windows_integrity_label_snapshot",
         record_label,
     )
+    from interpreter.core import core as core_module
+
+    real_restrict = core_module._restrict_windows_export_dacl
+
+    def record_restrict(temp):
+        real_restrict(temp)
+        events.append(("restrict", None, os.stat(temp).st_ino))
+
     monkeypatch.setattr(
         "interpreter.core.core._restrict_windows_export_dacl",
-        lambda temp: events.append(("restrict", None, os.stat(temp).st_ino)),
+        record_restrict,
     )
     with mock.patch(
         "interpreter.core.core.json.dump", side_effect=record_dump
