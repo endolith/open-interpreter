@@ -273,7 +273,7 @@ Im interaktiven Modus können Sie die folgenden Befehle nutzen, um Ihre Erfahrun
 - `%auto_run [true/false]`: Schaltet um, ob Code ohne Bestätigung ausgeführt wird. Ohne Argumente oder mit `true` wird der auto_run-Modus aktiviert. Mit `false` wird er deaktiviert.
 - `%reset`: Setzt die Konversation der aktuellen Sitzung zurück.
 - `%undo`: Entfernt die vorherige Benutzernachricht und die KI-Antwort aus dem Nachrichtenverlauf.
-- `%save_message [Pfad]`: Speichert Nachrichten in einem angegebenen JSON-Pfad. Wenn kein Pfad angegeben ist, wird standardmäßig 'messages.json' verwendet.
+- `%save_message [Pfad]`: Speichert Nachrichten in einem angegebenen JSON-Pfad. Wenn kein Pfad angegeben ist, wird standardmäßig 'messages.json' verwendet. Unter POSIX-Systemen wird das Speichern in einem Verzeichnis verweigert, das für Gruppe oder andere schreibbar ist, sofern das Sticky-Bit nicht gesetzt ist; wählen Sie ein privates Verzeichnis oder aktivieren Sie den Sticky-Bit-Schutz.
 - `%load_message [Pfad]`: Lädt Nachrichten aus einem angegebenen JSON-Pfad. Wenn kein Pfad angegeben ist, wird standardmäßig 'messages.json' verwendet.
 - `%tokens [Prompt]`: (_Experimentell_) Berechnet die Tokens, die mit dem nächsten Prompt als Kontext gesendet werden, und schätzt deren Kosten. Optional werden Tokens und geschätzte Kosten eines `Prompt` berechnet, wenn einer angegeben ist. Stützt sich auf [LiteLLMs `cost_per_token()`-Methode](https://docs.litellm.ai/docs/completion/token_usage#2-cost_per_token) für geschätzte Kosten.
 - `%jupyter`: Exportiert die Konversation in eine Jupyter-Notebook-Datei.

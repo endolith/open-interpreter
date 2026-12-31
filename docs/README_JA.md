@@ -273,7 +273,7 @@ $ interpreter
 - `%auto_run [true/false]`: 確認なしでコードを実行するかどうかの切り替え。引数なしまたは `true` で auto_run モードに入り、`false` で終了します。
 - `%reset`: 現在のセッションの会話をリセットします。
 - `%undo`: メッセージ履歴から前のユーザーメッセージと AI の応答を削除します。
-- `%save_message [path]`: メッセージを指定した JSON パスに保存します。パスが指定されていない場合、デフォルトは `messages.json` です。
+- `%save_message [path]`: メッセージを指定した JSON パスに保存します。パスが指定されていない場合、デフォルトは `messages.json` です。 POSIX システムでは、グループまたは他のユーザーが書き込めるディレクトリ（スティッキービット未設定）への保存を拒否します。プライベートなディレクトリを選ぶか、スティッキービット保護を有効にしてください。
 - `%load_message [path]`: 指定した JSON パスからメッセージを読み込みます。パスが指定されていない場合、デフォルトは `messages.json` です。
 - `%tokens [prompt]`: （_実験的_）次のプロンプトのコンテキストとして送信されるトークンを計算し、コストを見積もります。`prompt` が指定された場合は、そのトークン数と見積もりコストも計算します。見積もりコストは [LiteLLM の `cost_per_token()` メソッド](https://docs.litellm.ai/docs/completion/token_usage#2-cost_per_token)に依存します。
 - `%jupyter`: 会話を Jupyter ノートブックファイルにエクスポートします。

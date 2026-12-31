@@ -1568,7 +1568,7 @@ def handle_help(self, arguments):
         "%auto_run [true/false]": "Toggle whether code runs without confirmation. Without arguments or with 'true', it enters auto_run mode. With 'false', it exits auto_run mode.",
         "%reset": "Resets the current session.",
         "%undo": "Remove previous messages and its response from the message history.",
-        "%save_message [path]": "Saves messages to a specified JSON path. If no path is provided, it defaults to 'messages.json'.",
+        "%save_message [path]": "Saves messages to a specified JSON path. If no path is provided, it defaults to 'messages.json'. On POSIX systems, refuses to save into a directory writable by group or others unless the sticky bit is set; choose a private directory or enable sticky-bit protection.",
         "%load_message [path]": "Loads messages from a specified JSON path. If no path is provided, it defaults to 'messages.json'.",
         "%tokens [prompt]": "EXPERIMENTAL: Calculate the tokens used by the next request based on the current conversation's messages and estimate the cost of that request; optionally provide a prompt to also calculate the tokens used by that prompt and the total amount of tokens that will be sent with the next request",
         "%help": "Show this help message.",
