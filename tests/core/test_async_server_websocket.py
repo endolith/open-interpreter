@@ -1063,6 +1063,36 @@ def test_reset_wakes_detached_queue_before_blocking_teardown(ws_pair):
         assert not reset_thread.is_alive()
 
 
+def test_reset_wakes_all_detached_queue_waiters_before_blocking_teardown():
+    """Every async getter parked on a detached queue receives a reset sentinel."""
+    from interpreter.core.async_core import _OUTPUT_QUEUE_RESET
+
+    async def scenario():
+        detached = janus.Queue()
+
+        async def wait_for_output():
+            return await detached.async_q.get()
+
+        waiters = [asyncio.create_task(wait_for_output()) for _ in range(2)]
+        deadline = time.monotonic() + 5
+        while (
+            getattr(detached, "_async_not_empty_waiting", 0) < 2
+            and time.monotonic() < deadline
+        ):
+            await asyncio.sleep(0.01)
+        assert detached._async_not_empty_waiting == 2
+
+        AsyncInterpreter._wake_detached_output_queue(detached)
+        assert await asyncio.wait_for(asyncio.gather(*waiters), 2) == [
+            _OUTPUT_QUEUE_RESET,
+            _OUTPUT_QUEUE_RESET,
+        ]
+        detached.close()
+        await detached.wait_closed()
+
+    asyncio.run(scenario())
+
+
 def test_reset_during_ack_wait_settles_before_successor_output(ws_pair, monkeypatch):
     """Reset observed after an acknowledgement wait still settles the old turn."""
     import asyncio as asyncio_mod

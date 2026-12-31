@@ -183,10 +183,22 @@ class AsyncInterpreter(OpenInterpreter):
         if queue is None:
             return
         try:
-            # Janus close() does not wake a getter parked on async_q.get(),
-            # so hand that waiter a sentinel before closing the detached
-            # queue; output() then reconnects to the replacement queue.
-            queue.sync_q.put(_OUTPUT_QUEUE_RESET)
+            # Janus close() does not wake getters parked on async_q.get(),
+            # so hand each waiter a sentinel before closing the detached
+            # queue; output() then reconnects to the replacement queue. A
+            # single put notifies only one condition waiter, leaving other
+            # connected clients parked until close().
+            waiter_counts = []
+            for attribute in (
+                "_async_not_empty_waiting",
+                "_sync_not_empty_waiting",
+            ):
+                count = getattr(queue, attribute, 0)
+                if isinstance(count, int) and count > 0:
+                    waiter_counts.append(count)
+            wake_count = max(waiter_counts, default=1)
+            for _ in range(wake_count):
+                queue.sync_q.put(_OUTPUT_QUEUE_RESET)
         except Exception:
             pass
 
