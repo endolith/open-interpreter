@@ -1788,6 +1788,87 @@ def test_conversation_navigator_completes_cleanup_when_interrupted_after_commit(
     assert closed_queues == [detached_queue]
 
 
+@pytest.mark.parametrize("failing_steps", ["invalidate", "reset", "both"])
+def test_conversation_navigator_bounds_persistent_cleanup_failure(
+    tmp_path, monkeypatch, failing_steps
+):
+    """Persistent cleanup failures retry once, finish remaining steps, and raise the first error."""
+    conv_dir = tmp_path / "conversations"
+    conv_dir.mkdir()
+    messages = [{"role": "user", "type": "message", "content": "new"}]
+    (conv_dir / "new__2024.json").write_text(json.dumps(messages), encoding="utf-8")
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    old_dir = conv_dir
+    old_path = old_dir / "old.json"
+    old_path.write_text("[]", encoding="utf-8")
+    interpreter.messages = [{"role": "user", "type": "message", "content": "old"}]
+    interpreter.conversation_history_path = str(old_dir)
+    interpreter._conversation_filename = old_path.name
+    interpreter._conversation_file_identity = interpreter._conversation_file_identity_at(
+        str(old_path)
+    )
+    previous_lifecycle = object()
+    interpreter._conversation_owner = object()
+    interpreter._conversation_lifecycle = previous_lifecycle
+    interpreter.responding = True
+    interpreter._conversation_lock = ObservingRLock()
+    interpreter.computer.terminal._run_lock = ObservingRLock()
+    invalidate_calls = []
+    reset_calls = []
+    detached_queue = object()
+    closed_queues = []
+    fail_invalidate = failing_steps in ("invalidate", "both")
+    fail_reset = failing_steps in ("reset", "both")
+
+    def invalidate():
+        invalidate_calls.append(True)
+        if fail_invalidate:
+            raise OSError("invalidate failed")
+
+    def reset_lifecycle(previous):
+        reset_calls.append(previous)
+        if fail_reset:
+            raise OSError("reset failed")
+        return detached_queue
+
+    monkeypatch.setattr(
+        interpreter.computer.terminal,
+        "invalidate_conversation_runs",
+        invalidate,
+        raising=False,
+    )
+    monkeypatch.setattr(interpreter, "_conversation_reset_locked", reset_lifecycle)
+    monkeypatch.setattr(
+        interpreter,
+        "_close_detached_output_queue",
+        lambda queue: closed_queues.append(queue),
+        raising=False,
+    )
+
+    expected_error = "invalidate failed" if fail_invalidate else "reset failed"
+    with mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.get_storage_path",
+        return_value=str(conv_dir),
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.inquirer.prompt",
+        return_value={"name": "new... (2024)"},
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.render_past_conversation"
+    ):
+        with pytest.raises(OSError, match=expected_error):
+            conversation_navigator(interpreter)
+
+    assert interpreter.messages == messages
+    assert interpreter.conversation_history_path == str(conv_dir)
+    assert interpreter.conversation_filename == "new__2024.json"
+    assert interpreter._conversation_owner is None
+    assert interpreter._conversation_lifecycle is not previous_lifecycle
+    assert interpreter.responding is False
+    assert len(invalidate_calls) == (2 if fail_invalidate else 1)
+    assert len(reset_calls) == (2 if fail_reset else 1)
+    assert closed_queues == ([] if fail_reset else [detached_queue])
+
+
 def test_conversation_navigator_records_captured_policy_on_adoption(
     tmp_path, monkeypatch
 ):
