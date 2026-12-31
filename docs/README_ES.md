@@ -273,7 +273,7 @@ En el modo interactivo, puede utilizar los siguientes comandos para mejorar su e
 - `%auto_run [true/false]`: Activa o desactiva si el código se ejecuta sin confirmación. Sin parámetros o con `true` entra en modo auto_run. Con `false` sale del modo auto_run.
 - `%reset`: Reinicia la sesión actual de conversación.
 - `%undo`: Elimina el mensaje de usuario previo y la respuesta del AI del historial de mensajes.
-- `%save_message [ruta]`: Guarda mensajes en una ruta JSON especificada. Si no se proporciona ruta, el valor predeterminado es `messages.json`.
+- `%save_message [ruta]`: Guarda mensajes en una ruta JSON especificada. Si no se proporciona ruta, el valor predeterminado es `messages.json`. En sistemas POSIX, se rechaza guardar en un directorio escribible por el grupo u otros a menos que tenga el bit sticky establecido; elija un directorio privado o active la protección del bit sticky.
 - `%load_message [ruta]`: Carga mensajes desde una ruta JSON especificada. Si no se proporciona ruta, el valor predeterminado es `messages.json`.
 - `%tokens [prompt]`: (_Experimental_) Calcula los tokens que se enviarán con el próximo prompt como contexto y estima su costo. Opcionalmente, calcule los tokens y el costo estimado de un `prompt` si se proporciona. Depende del [método `cost_per_token()` de LiteLLM](https://docs.litellm.ai/docs/completion/token_usage#2-cost_per_token) para costos estimados.
 - `%jupyter`: Exporta la conversación a un archivo de cuaderno Jupyter.
