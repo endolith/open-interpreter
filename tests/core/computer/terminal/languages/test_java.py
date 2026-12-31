@@ -6,8 +6,10 @@ from unittest import mock
 from interpreter.core.computer.terminal.languages.java import (
     Java,
     _effective_launcher_classpath,
+    _expand_java_argument_files,
     _java_launch_environment,
     _launcher_classpath_with_staging,
+    _quote_java_env_value,
     _split_java_options,
     preprocess_java,
 )
@@ -999,3 +1001,104 @@ def test_java_argument_files_fold_quoted_line_continuations():
     assert _split_java_options(r'-Dfoo="a\nb"', argfile=True) == [
         "-Dfoo=a\nb"
     ]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows launcher paths use Unicode")
+def test_java_launcher_encoding_explicit_codec_and_fallbacks(monkeypatch):
+    """An explicit locale charset is used directly, with fallbacks on lookup errors."""
+    from interpreter.core.computer.terminal.languages import java as java_module
+
+    monkeypatch.delenv("LC_CTYPE", raising=False)
+    monkeypatch.delenv("LANG", raising=False)
+    monkeypatch.setattr(java_module, "_posix_locale_is_available", lambda _name: True)
+    monkeypatch.setenv("LC_ALL", "en_US.ISO8859-1")
+    assert java_module._java_launcher_path_encoding() == "ISO8859-1"
+
+    monkeypatch.setenv("LC_ALL", "en_US.not-a-real-codec")
+    monkeypatch.setattr(
+        java_module.locale, "getpreferredencoding", lambda *_args, **_kwargs: "cp1252"
+    )
+    assert java_module._java_launcher_path_encoding() == "cp1252"
+
+    def fail_preferred(*_args, **_kwargs):
+        raise RuntimeError("no preferred encoding")
+
+    monkeypatch.setattr(java_module.locale, "getpreferredencoding", fail_preferred)
+    assert java_module._java_launcher_path_encoding() == "ascii"
+
+
+def test_java_staging_path_validation_rejects_bad_paths(monkeypatch):
+    """Staging validation rejects path separators, unreadable paths, and bad codecs."""
+    from interpreter.core.computer.terminal.languages import java as java_module
+
+    assert java_module._java_staging_path_is_valid("a" + os.pathsep + "b") is False
+
+    monkeypatch.setattr(
+        java_module.os.path, "abspath", mock.Mock(side_effect=OSError("gone"))
+    )
+    assert java_module._java_staging_path_is_valid("ignored") is False
+
+    monkeypatch.undo()
+    monkeypatch.setattr(
+        java_module, "_java_launcher_path_encoding", lambda: "ascii"
+    )
+    assert java_module._java_staging_path_is_valid("café") is False
+    monkeypatch.setattr(
+        java_module, "_java_launcher_path_encoding", lambda: "no-such-codec"
+    )
+    assert java_module._java_staging_path_is_valid("plain") is False
+
+
+def test_split_java_options_argfile_escapes_and_comments():
+    """Argument-file tokenization folds continuations, decodes escapes, and skips comments."""
+    assert _split_java_options('"line\\\n   rest"', argfile=True) == ["linerest"]
+    assert _split_java_options('"line\\\r\n\t rest"', argfile=True) == ["linerest"]
+    assert _split_java_options('"esc\\n\\r\\t\\f\\q"', argfile=True) == [
+        "esc\n\r\t\fq"
+    ]
+    assert _split_java_options('"tail\\', argfile=True) == ["tail\\"]
+    assert _split_java_options('"open\nnext', argfile=True) == ["open", "next"]
+    assert _split_java_options("-Dfoo # comment\nbar", argfile=True) == [
+        "-Dfoo",
+        "bar",
+    ]
+
+
+def test_expand_java_argument_files_handles_literals_and_failures(tmp_path):
+    """Argument files expand readable files and preserve literals or unreadable paths."""
+    assert _expand_java_argument_files(["@@literal"]) == ["@literal"]
+    assert _expand_java_argument_files(["@missing"]) == ["@missing"]
+    assert _expand_java_argument_files([f"@{tmp_path}"]) == [f"@{tmp_path}"]
+
+    argfile = tmp_path / "args.txt"
+    argfile.write_text("-cp\nvalue.jar\n", encoding="utf-8")
+    assert _expand_java_argument_files([f"@{argfile}"]) == ["-cp", "value.jar"]
+
+    with mock.patch("builtins.open", side_effect=OSError("denied")):
+        assert _expand_java_argument_files([f"@{argfile}"]) == [f"@{argfile}"]
+
+
+def test_quote_java_env_value_preserves_all_quoting_forms():
+    """Environment quoting handles unquoted, single-quoted, and mixed-quote values."""
+    assert _quote_java_env_value("plain") == "plain"
+    assert _quote_java_env_value("two words") == '"two words"'
+    assert _quote_java_env_value('a"b') == "'a\"b'"
+    mixed = 'a"b\'c'
+    expected = '"a"' + "'\"'" + '"b\'c"'
+    assert _quote_java_env_value(mixed) == expected
+
+
+def test_java_options_classpath_spec_handles_empty_and_attached_forms(monkeypatch):
+    """Classpath parsing covers empty property values, missing operands, and attached options."""
+    from interpreter.core.computer.terminal.languages import java as java_module
+
+    assert java_module._java_options_classpath_spec("-Djava.class.path") == ("", True)
+    assert java_module._java_options_classpath_spec("-cp") == (None, False)
+    assert java_module._java_options_classpath_spec("-cpattached.jar") == (
+        "attached.jar",
+        False,
+    )
+    assert java_module._java_options_classpath_spec("--class-path=attached.jar") == (
+        "attached.jar",
+        False,
+    )
