@@ -1,3 +1,4 @@
+from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest import mock
 
@@ -238,7 +239,16 @@ def test_overlapping_skill_import_and_render_preserve_save_skills(tmp_path):
     )
     skills = Skills(computer)
     skills.path = str(skills_dir)
-    importer = threading.Thread(target=skills.import_skills, daemon=True)
+    import_future = Future()
+
+    def import_in_thread():
+        """Capture importer failures so they cannot disappear in a daemon thread."""
+        try:
+            import_future.set_result(skills.import_skills())
+        except BaseException as exc:
+            import_future.set_exception(exc)
+
+    importer = threading.Thread(target=import_in_thread, daemon=True)
     importer.start()
     try:
         assert import_started.wait(5)
@@ -251,6 +261,7 @@ def test_overlapping_skill_import_and_render_preserve_save_skills(tmp_path):
     finally:
         release_import.set()
         importer.join(5)
+        assert not importer.is_alive()
+        import_future.result(timeout=0)
 
-    assert not importer.is_alive()
     assert computer.save_skills is True
