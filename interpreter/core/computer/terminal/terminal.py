@@ -795,23 +795,34 @@ class Terminal:
                         stale_runtime = runtime
                     runtime = existing
                 elif existing is None:
-                    self._active_languages[language] = runtime
-                    if language == "python":
-                        # A replacement Python runtime has not imported setup
-                        # yet; keeping the predecessor's flags would skip it.
-                        self.computer._has_imported_computer_api = False
-                        self.computer._has_imported_skills = False
-                run_token = object()
-                self._prepared_run_sequence += 1
-                self._pending_run_order[run_token] = self._prepared_run_sequence
-                if conversation_lifecycle is not _RUN_LIFECYCLE_UNSET:
-                    self._pending_run_conversations[run_token] = (
-                        conversation_lifecycle
+                    if not newly_constructed:
+                        # The cached runtime this launch selected was removed
+                        # while waiting for the lock (typically by a concurrent
+                        # terminate). It is no longer owned by this launch;
+                        # reject rather than republishing a torn-down runtime.
+                        runtime = None
+                    else:
+                        self._active_languages[language] = runtime
+                        if language == "python":
+                            # A replacement Python runtime has not imported
+                            # setup yet; keeping the predecessor's flags would
+                            # skip it.
+                            self.computer._has_imported_computer_api = False
+                            self.computer._has_imported_skills = False
+                if runtime is not None:
+                    run_token = object()
+                    self._prepared_run_sequence += 1
+                    self._pending_run_order[run_token] = (
+                        self._prepared_run_sequence
                     )
-                self._pending_run_tokens.setdefault(language, {})[run_token] = (
-                    runtime
-                )
-                self._run_token_runtimes[run_token] = runtime
+                    if conversation_lifecycle is not _RUN_LIFECYCLE_UNSET:
+                        self._pending_run_conversations[run_token] = (
+                            conversation_lifecycle
+                        )
+                    self._pending_run_tokens.setdefault(language, {})[
+                        run_token
+                    ] = runtime
+                    self._run_token_runtimes[run_token] = runtime
 
         if stale_runtime is not None:
             terminate = getattr(stale_runtime, "terminate", None)
@@ -820,8 +831,16 @@ class Terminal:
             if callable(terminate):
                 try:
                     terminate()
-                except Exception:
-                    pass
+                except BaseException as exc:
+                    with self._run_lock:
+                        self._retain_detached_language_locked(
+                            language, stale_runtime
+                        )
+                    if not isinstance(exc, Exception):
+                        raise
+                else:
+                    with self._run_lock:
+                        self._forget_detached_language_locked(stale_runtime)
         if runtime is None:
             return iter(())
 

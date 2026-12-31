@@ -3216,6 +3216,107 @@ def test_terminate_interrupt_retains_detached_runtime():
     assert terminal._detached_languages == [("detached", runtime)]
 
 
+def test_run_rejects_cached_runtime_removed_before_registration():
+    """A cached runtime removed by concurrent terminate is not republished."""
+    terminal = Terminal(computer=_bare_computer())
+    runtime = SimpleNamespace(
+        run=mock.Mock(return_value=iter(())),
+        terminate=mock.Mock(),
+    )
+
+    class RacingActive(dict):
+        def get(self, key, default=None):
+            value = super().get(key, default)
+            if key == "custom" and value is runtime:
+                super().pop(key, None)
+            return value
+
+    terminal._active_languages = RacingActive({"custom": runtime})
+    terminal.get_language = mock.Mock(
+        side_effect=AssertionError("must not construct a replacement runtime")
+    )
+
+    stream = terminal._streaming_run("custom", "x", display=False)
+
+    assert list(stream) == []
+    assert "custom" not in terminal._active_languages
+    terminal.get_language.assert_not_called()
+    runtime.run.assert_not_called()
+    runtime.terminate.assert_not_called()
+
+
+def test_rejected_runtime_cleanup_failure_stays_detached_until_retry():
+    """A rejected runtime whose cleanup fails remains reachable for later teardown."""
+    terminal = Terminal(computer=_bare_computer())
+
+    class Runtime:
+        def __init__(self):
+            self.terminations = 0
+
+        def run(self, code):
+            yield {"type": "console", "format": "output", "content": code}
+
+        def terminate(self):
+            self.terminations += 1
+            if self.terminations == 1:
+                raise RuntimeError("cleanup failed")
+
+    terminal.get_language = lambda language: Runtime
+
+    stream = terminal._streaming_run(
+        "custom",
+        "x",
+        display=False,
+        _launch_is_current=lambda: False,
+    )
+
+    assert list(stream) == []
+    assert len(terminal._detached_languages) == 1
+    _, runtime = terminal._detached_languages[0]
+    assert runtime.terminations == 1
+
+    terminal.terminate()
+
+    assert runtime.terminations == 2
+    assert terminal._detached_languages == []
+
+
+def test_interrupted_rejected_runtime_cleanup_stays_detached():
+    """An interrupted rejected-runtime cleanup stays tracked for a later terminate."""
+    terminal = Terminal(computer=_bare_computer())
+
+    class Runtime:
+        def __init__(self):
+            self.terminations = 0
+
+        def run(self, code):
+            yield {"type": "console", "format": "output", "content": code}
+
+        def terminate(self):
+            self.terminations += 1
+            if self.terminations == 1:
+                raise KeyboardInterrupt
+
+    terminal.get_language = lambda language: Runtime
+
+    with pytest.raises(KeyboardInterrupt):
+        terminal._streaming_run(
+            "custom",
+            "x",
+            display=False,
+            _launch_is_current=lambda: False,
+        )
+
+    assert len(terminal._detached_languages) == 1
+    _, runtime = terminal._detached_languages[0]
+    assert runtime.terminations == 1
+
+    terminal.terminate()
+
+    assert runtime.terminations == 2
+    assert terminal._detached_languages == []
+
+
 def test_run_admission_detached_runtime_marks_rejected_for_teardown():
     """An admission whose runtime is detached records the teardown rejection."""
     terminal = Terminal(computer=_bare_computer())
