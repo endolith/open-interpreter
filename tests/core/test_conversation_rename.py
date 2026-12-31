@@ -9836,10 +9836,10 @@ def test_set_conversation_filename_marks_missing_policy_unknown(tmp_path, monkey
     assert oi._conversation_source_windows_policy_unknown is True
 
 
-def test_streaming_save_skips_stale_windows_label_when_source_moved(
+def test_streaming_save_applies_cached_windows_label_on_recovery(
     tmp_path, monkeypatch
 ):
-    """Recovery does not apply labels captured from a source that has vanished."""
+    """Recovery reapplies the transcript's mandatory label before writing bytes."""
     oi = OpenInterpreter(conversation_history=True, offline=True)
     oi.conversation_history_path = str(tmp_path)
     oi.display_message = lambda _message: None
@@ -9869,7 +9869,7 @@ def test_streaming_save_skips_stale_windows_label_when_source_moved(
         events.append(("dacl", snapshot, temp))
 
     def record_label(snapshot, temp):
-        events.append(("label", snapshot, temp))
+        events.append(("label", snapshot, os.stat(temp).st_ino))
 
     def record_dump(value, handle, *args, **kwargs):
         events.append(("dump", None, os.fstat(handle.fileno()).st_ino))
@@ -9904,8 +9904,8 @@ def test_streaming_save_skips_stale_windows_label_when_source_moved(
 
     sibling = tmp_path / oi.conversation_filename
     assert sibling.is_file()
-    assert [event[0] for event in events] == ["restrict", "dump"]
-    assert events[0][2] == events[1][2]
+    assert [event[0] for event in events] == ["restrict", "label", "dump"]
+    assert events[0][2] == events[1][2] == events[2][2]
 
 
 def test_streaming_save_refuses_unknown_windows_policy_on_recovery(
@@ -9936,10 +9936,10 @@ def test_streaming_save_refuses_unknown_windows_policy_on_recovery(
     assert [entry.name for entry in tmp_path.iterdir()] == [moved.name]
 
 
-def test_streaming_save_does_not_apply_captured_label_on_recovery(
+def test_streaming_save_refuses_recovery_when_label_cannot_be_applied(
     tmp_path, monkeypatch
 ):
-    """Recovery leaves stale cached labels unused when the source has moved."""
+    """Recovery refuses publication when the cached mandatory label cannot be applied."""
     oi = OpenInterpreter(conversation_history=True, offline=True)
     oi.conversation_history_path = str(tmp_path)
     oi.display_message = lambda _message: None
@@ -9970,11 +9970,12 @@ def test_streaming_save_does_not_apply_captured_label_on_recovery(
         reject_label,
     )
     with mock.patch("interpreter.core.core.respond", fake_respond):
-        list(oi._streaming_chat(message="hi", display=False))
+        with pytest.raises(OSError, match="label denied"):
+            list(oi._streaming_chat(message="hi", display=False))
 
-    assert applied_labels == []
+    assert applied_labels == ["captured-label"]
     sibling = tmp_path / oi.conversation_filename
-    assert sibling.is_file()
+    assert not sibling.exists()
     assert json.loads(moved.read_text(encoding="utf-8")) == []
 
 

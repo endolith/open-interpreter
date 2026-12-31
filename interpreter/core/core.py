@@ -3176,6 +3176,14 @@ class OpenInterpreter:
                     cleanup_errors.append(source_error)
                 if source_interrupt is not None:
                     cleanup_interrupt = cleanup_interrupt or source_interrupt
+                if destination_is_source and committed:
+                    # The case-only rename moved the deferred snapshot to the
+                    # new key, while releasing the source sentinel only flushes
+                    # the old key. Persist the migrated snapshot now that the
+                    # source reservation is gone.
+                    self._flush_deferred_conversation_save(
+                        self._deferred_conversation_save_key(new_path)
+                    )
         finally:
             destination_error, destination_interrupt = (
                 self._release_rename_reservation(reservation_path)
@@ -4164,10 +4172,23 @@ class OpenInterpreter:
                                                 # it before transcript bytes are
                                                 # written; never replay the stale
                                                 # cached DACL, which may contain
-                                                # revoked grants.
+                                                # revoked grants. Keep the
+                                                # transcript's mandatory label so
+                                                # a lower-integrity same-account
+                                                # process cannot read the sibling.
                                                 _restrict_windows_export_dacl(
                                                     tmp_path
                                                 )
+                                                cached_windows_label = getattr(
+                                                    self,
+                                                    "_conversation_source_windows_label",
+                                                    None,
+                                                )
+                                                if cached_windows_label:
+                                                    _apply_windows_integrity_label_snapshot(
+                                                        cached_windows_label,
+                                                        tmp_path,
+                                                    )
                                             # When the live source vanished, the
                                             # cached DACL/labels belong to a file
                                             # that may since have lost grants.
