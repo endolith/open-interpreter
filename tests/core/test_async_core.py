@@ -3459,8 +3459,8 @@ def test_respond_thread_start_interrupt_retains_started_worker(monkeypatch):
             interpreter.respond_thread.join(timeout=5)
 
 
-def test_respond_thread_start_interrupt_before_launch_leaves_slot_empty(monkeypatch):
-    """A start failure before the OS thread begins does not register a dead thread."""
+def test_respond_thread_start_interrupt_before_launch_retains_unstarted_handle(monkeypatch):
+    """An interrupted launch keeps its handle without joining a thread that never began."""
     import asyncio
     import interpreter.core.async_core as async_core
 
@@ -3491,4 +3491,44 @@ def test_respond_thread_start_interrupt_before_launch_leaves_slot_empty(monkeypa
             interpreter.input({"role": "user", "type": "message", "end": True})
         )
 
-    assert interpreter.respond_thread is None
+    assert interpreter.respond_thread is not None
+    assert interpreter.respond_thread.ident is None
+    interpreter.messages.append({"role": "user", "type": "command", "content": "stop"})
+    asyncio.run(interpreter.input({"role": "user", "type": "message", "end": True}))
+
+
+def test_respond_thread_is_published_before_worker_body_runs(monkeypatch):
+    """A started worker sees its handle before start() returns to the launcher."""
+    import asyncio
+    import interpreter.core.async_core as async_core
+
+    started = threading.Event()
+    observed = []
+
+    class ObservingInterpreter(AsyncInterpreter):
+        def respond(self, *args):
+            observed.append(self.respond_thread)
+            started.set()
+
+    class WaitingThread(threading.Thread):
+        def start(self):
+            super().start()
+            started.wait(timeout=5)
+
+    class ThreadingProxy:
+        def __getattr__(self, name):
+            return getattr(threading, name)
+
+        def Thread(self, *args, **kwargs):
+            return WaitingThread(*args, **kwargs)
+
+    interpreter = ObservingInterpreter()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "turn"}]
+    interpreter.respond_thread = None
+    monkeypatch.setattr(async_core, "threading", ThreadingProxy())
+
+    asyncio.run(interpreter.input({"role": "user", "type": "message", "end": True}))
+    interpreter.respond_thread.join(timeout=5)
+
+    assert observed == [interpreter.respond_thread]
+    assert not interpreter.respond_thread.is_alive()

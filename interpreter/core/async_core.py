@@ -416,7 +416,7 @@ class AsyncInterpreter(OpenInterpreter):
                     # Any start flag would have stopped it a moment ago, but to be sure:
                     self.stop_event.set()
                     self._cancel_pending_approval()
-                    if self.respond_thread is not None:
+                    if self.respond_thread is not None and self.respond_thread.is_alive():
                         self.respond_thread.join()
                     return
                 if command == "go" or command.startswith("go:"):
@@ -494,19 +494,13 @@ class AsyncInterpreter(OpenInterpreter):
                     return
                 if self.output_queue is not conversation_output_queue:
                     return
-                try:
-                    respond_thread.start()
-                except BaseException:
-                    # An interrupt in Thread.start() can arrive after the OS
-                    # thread exists. Keep that live worker referenced so a
-                    # later turn joins it instead of launching an overlapping
-                    # one; leave genuinely unstarted threads unregistered so
-                    # joins cannot fail on a thread that never began.
-                    if respond_thread.ident is not None or respond_thread.is_alive():
-                        self.respond_thread = respond_thread
-                    raise
-                else:
-                    self.respond_thread = respond_thread
+                # Publish the handle before start(): the worker can run
+                # respond() before start() returns, and restored commands need
+                # to see the same thread to stop or serialise against. Retain
+                # it after an interrupted start too; joins guard against a
+                # thread whose OS launch never happened.
+                self.respond_thread = respond_thread
+                respond_thread.start()
 
     async def _output_with_channel(self, settled_reset_serial=None):
         while True:
