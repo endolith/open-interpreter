@@ -67,8 +67,12 @@ def _get_title_encoding(model=None):
                 raise LookupError(f"no tokenizer for {model}")
         except KeyboardInterrupt:
             raise
-        except Exception:
+        except LookupError:
             _TITLE_ENCODINGS[model] = _TITLE_ENCODING_UNAVAILABLE
+            return None
+        except Exception:
+            # A transient load failure (for example a failed encoding
+            # download) must not disable titles for the rest of the process.
             return None
         _TITLE_ENCODINGS[model] = encoding
         return encoding

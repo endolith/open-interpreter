@@ -2399,6 +2399,28 @@ def test_title_encoding_resolves_selected_model_and_caches_failure(monkeypatch):
     assert lookups == ["gpt-4o", "unknown-model"]
 
 
+def test_title_encoding_transient_failure_is_not_cached(monkeypatch):
+    """A transient tokenizer load failure is retried instead of disabling titles."""
+    monkeypatch.setattr(llm_module, "_TITLE_ENCODINGS", {})
+    encoding = object()
+    calls = []
+
+    def encoding_for_model(model):
+        calls.append(model)
+        if len(calls) == 1:
+            raise RuntimeError("encoding download failed")
+        return encoding
+
+    monkeypatch.setitem(
+        sys.modules,
+        "tiktoken",
+        SimpleNamespace(encoding_for_model=encoding_for_model),
+    )
+    assert _get_title_encoding("gpt-4o") is None
+    assert _get_title_encoding("gpt-4o") is encoding
+    assert calls == ["gpt-4o", "gpt-4o"]
+
+
 def test_title_encoding_propagates_interrupt_and_falls_back_to_none(monkeypatch):
     """Ctrl-C is not cached, while ordinary tokenizer failures are conservative."""
     monkeypatch.setattr(llm_module, "_TITLE_ENCODINGS", {})
