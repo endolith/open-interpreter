@@ -113,6 +113,7 @@ class _RunAdmission:
         self._parent_guard = parent_guard
         self._conversation_lifecycle = conversation_lifecycle
         self._activated = False
+        self._submitted = False
         self._previous_run_token = None
         self._rejected_for_teardown = False
 
@@ -160,6 +161,14 @@ class _RunAdmission:
         """Return whether this launch reached backend dispatch."""
         with self._terminal._run_lock:
             return self._activated
+
+    def _report_submission_locked(self):
+        self._submitted = True
+
+    def was_submitted(self):
+        """Return whether the backend accepted this launch without activating it."""
+        with self._terminal._run_lock:
+            return self._activated or self._submitted
 
     @contextlib.contextmanager
     def nested_run_context(self):
@@ -415,6 +424,11 @@ def _admitted_generator_start(
         finally:
             _reset_nested_run_context(context)
 
+    def report_submission_locked():
+        report = getattr(admission, "_report_submission_locked", None)
+        if callable(report):
+            report()
+
     with lock:
         if not admission._is_current_locked():
             return
@@ -424,8 +438,11 @@ def _admitted_generator_start(
         # A silent generator has already completed its backend startup; if it
         # is still current, promote the launch just as a yielding start would.
         with lock:
-            if activate and admission._is_current_locked():
-                admission._activate_locked()
+            if admission._is_current_locked():
+                if activate:
+                    admission._activate_locked()
+                else:
+                    report_submission_locked()
         return
     with lock:
         if not admission._is_current_locked():
@@ -434,6 +451,8 @@ def _admitted_generator_start(
             revoked = False
             if activate:
                 admission._activate_locked()
+            else:
+                report_submission_locked()
     if revoked:
         close_generator = getattr(generator, "close", None)
         if callable(close_generator):
@@ -466,6 +485,14 @@ def _guard_chain_tokens(guard):
         tokens.add(guard._run_token)
         guard = guard._parent_guard
     return tokens
+
+
+class _TerminateClaims(list):
+    """Runtimes claimed by one reset, tagged with its generation."""
+
+    def __init__(self, items=(), generation=0):
+        super().__init__(items)
+        self.generation = generation
 
 
 class Terminal:
@@ -524,6 +551,13 @@ class Terminal:
         # for the same runtime rather than an older runtime replaced by reset.
         self._run_predecessors = {}
         self._run_token_runtimes = {}
+        # Successful resets advance this serial even when no runtime is mapped,
+        # so a failed overlapping teardown cannot republish a pre-reset runtime.
+        self._terminate_generation = 0
+        # A runtime retained after a failed teardown superseded by a later reset
+        # remains stoppable by the stream that owns this token, but cannot be
+        # selected as the active language again.
+        self._detached_run_tokens = {}
 
     def sudo_install(self, package):
         try:
@@ -599,6 +633,8 @@ class Terminal:
         if language == "shell" and apt_install:
             package = apt_install.group(1)
             if not stream:
+                if _on_submit is not None:
+                    _on_submit()
                 if self.sudo_install(package):
                     return [{"type": "console", "format": "output", "content": f"Package {package} installed successfully."}]
                 else:
@@ -1020,7 +1056,7 @@ class Terminal:
                     # accepting it, and both cases arrive as diagnostic chunks.
                     # Only report submission after the backend actually
                     # accepted this launch.
-                    if admission is None or admission.was_dispatched():
+                    if admission is None or admission.was_submitted():
                         acknowledge_submission()
                     yielded_output = True
                     # self.format_to_recipient can format some messages as having a certain recipient.
@@ -1051,7 +1087,7 @@ class Terminal:
                 if (
                     not submission_acknowledged
                     and admission is not None
-                    and admission.was_dispatched()
+                    and admission.was_submitted()
                 ):
                     # Accepted code can legitimately produce no chunks.
                     acknowledge_submission()
@@ -1075,12 +1111,18 @@ class Terminal:
                         claimed_runtime = self._active_languages.pop(language, None)
                         if claimed_runtime is not None:
                             self._retain_detached_language_locked(
-                                language, claimed_runtime
+                                language, claimed_runtime, run_token
                             )
                     elif (
                         self._teardown_run_tokens.get(run_token) is runtime
                     ):
                         self._closed_during_teardown_run_tokens.add(run_token)
+                    elif self._detached_run_tokens.get(run_token) is runtime:
+                        # A runtime restored after a failed teardown that was
+                        # superseded by a later reset stays detached. Its own
+                        # stream can still stop it, but new runs cannot reuse it.
+                        claimed_runtime = runtime
+                        self._forget_detached_language_locked(runtime)
                 if claimed_runtime is not None:
                     claimed_runtime.stop()
             finally:
@@ -1148,6 +1190,7 @@ class Terminal:
                             removed_claim = True
                     if removed_claim:
                         self._initialization_condition.notify_all()
+                    self._detached_run_tokens.pop(run_token, None)
                     self._live_run_tokens.discard(run_token)
                     self._prune_run_token_graph_locked()
 
@@ -1201,9 +1244,21 @@ class Terminal:
             )
         return None
 
-    def _retain_detached_language_locked(self, language_name, runtime):
+    def _retain_detached_language_locked(
+        self, language_name, runtime, run_token=None
+    ):
         if not any(item[1] is runtime for item in self._detached_languages):
             self._detached_languages.append((language_name, runtime))
+        if run_token is not None:
+            self._detached_run_tokens[run_token] = runtime
+
+    def _forget_detached_language_locked(self, runtime):
+        self._detached_languages[:] = [
+            item for item in self._detached_languages if item[1] is not runtime
+        ]
+        for token, detached_runtime in list(self._detached_run_tokens.items()):
+            if detached_runtime is runtime:
+                self._detached_run_tokens.pop(token, None)
 
     def stop(self):
         with self._run_lock:
@@ -1244,6 +1299,8 @@ class Terminal:
         self._pending_run_tokens.clear()
         self._pending_run_order.clear()
         self._pending_run_conversations.clear()
+        self._terminate_generation += 1
+        claim_generation = self._terminate_generation
         # Claim active runtimes out of the mapping before invoking hooks.
         # A new run therefore constructs a fresh runtime instead of racing
         # a runtime whose teardown is still in progress.
@@ -1265,12 +1322,22 @@ class Terminal:
         self._detached_languages.clear()
         for language_name, language in detached:
             if all(claim[1] is not language for claim in claims):
-                claims.append((language_name, language, None, True, None))
+                run_token = next(
+                    (
+                        token
+                        for token, detached_runtime in self._detached_run_tokens.items()
+                        if detached_runtime is language
+                    ),
+                    None,
+                )
+                if run_token is not None:
+                    self._detached_run_tokens.pop(run_token, None)
+                claims.append((language_name, language, run_token, True, None))
         for _language_name, language, run_token, _detached, _flags in claims:
             if run_token is not None:
                 self._teardown_run_tokens[run_token] = language
         self._initialization_condition.notify_all()
-        return claims
+        return _TerminateClaims(claims, generation=claim_generation)
 
     def _finish_teardown_run_tokens_locked(self, claimed_tokens):
         for run_token in claimed_tokens:
@@ -1281,6 +1348,7 @@ class Terminal:
     def _terminate_claimed_runtimes(self, claims):
         """Invoke teardown for runtimes claimed under the launch lock."""
         pending = list(claims)
+        claim_generation = getattr(claims, "generation", None)
         claimed_tokens = [
             run_token
             for _name, _language, run_token, _detached, _flags in claims
@@ -1309,6 +1377,10 @@ class Terminal:
             deferred_recoveries = []
             try:
                 with self._run_lock:
+                    superseded = (
+                        claim_generation is not None
+                        and claim_generation != self._terminate_generation
+                    )
                     for (
                         language_name,
                         language,
@@ -1322,10 +1394,17 @@ class Terminal:
                             in self._closed_during_teardown_run_tokens
                         )
                         deferred_restore = None
-                        if detached:
+                        drop_detached = None
+                        if detached or superseded:
+                            # A runtime whose teardown failed after a later reset
+                            # succeeded must not become selectable again. Keep it
+                            # detached and bound to its own stream token so that
+                            # stream can still stop it, then drop it.
                             self._retain_detached_language_locked(
-                                language_name, language
+                                language_name, language, run_token
                             )
+                            if closed_while_tearing_down:
+                                drop_detached = language_name
                         elif language_name in self._active_languages:
                             # A successor occupied the slot while the hook ran.
                             # Keep that mapping, but retain the displaced runtime so
@@ -1364,11 +1443,11 @@ class Terminal:
                                     )
                         if closed_while_tearing_down:
                             deferred_recoveries.append(
-                                (language, deferred_restore)
+                                (language, deferred_restore, drop_detached)
                             )
                     self._initialization_condition.notify_all()
                 stop_error = None
-                for language, deferred_restore in deferred_recoveries:
+                for language, deferred_restore, drop_detached in deferred_recoveries:
                     try:
                         language.stop()
                     except BaseException as exc:
@@ -1397,11 +1476,9 @@ class Terminal:
                                         language_name, restore_language
                                     )
                                 else:
-                                    self._detached_languages[:] = [
-                                        item
-                                        for item in self._detached_languages
-                                        if item[1] is not restore_language
-                                    ]
+                                    self._forget_detached_language_locked(
+                                        restore_language
+                                    )
                                     self._active_languages[language_name] = (
                                         restore_language
                                     )
@@ -1425,6 +1502,10 @@ class Terminal:
                                                 language_name, None
                                             )
                                     self._initialization_condition.notify_all()
+                        elif drop_detached is not None:
+                            with self._run_lock:
+                                self._forget_detached_language_locked(language)
+                                self._initialization_condition.notify_all()
                 if stop_error is not None:
                     raise stop_error
                 raise

@@ -3411,3 +3411,77 @@ def test_terminate_interrupt_keeps_replacement_python_setup_flags():
     assert terminal._active_languages["python"] is replacement
     assert computer._has_imported_computer_api is False
     assert computer._has_imported_skills is False
+
+
+def test_sudo_install_streaming_reports_submission_without_activating_runtime():
+    """Installer streaming acknowledges its callback while preserving shell activation."""
+    terminal = Terminal(computer=_bare_computer())
+    submitted = []
+    with mock.patch.object(terminal, "sudo_install", return_value=True):
+        chunks = list(
+            terminal.run(
+                "shell",
+                "apt install cowsay",
+                stream=True,
+                _on_submit=lambda: submitted.append(True),
+            )
+        )
+    assert submitted == [True]
+    assert chunks[0]["content"] == "Package cowsay installed successfully."
+
+
+def test_sudo_install_non_streaming_invokes_submission_callback_once():
+    """The eager installer shortcut reports its accepted submission callback."""
+    terminal = Terminal(computer=_bare_computer())
+    submitted = []
+    with mock.patch.object(terminal, "sudo_install", return_value=True):
+        chunks = terminal.run(
+            "shell",
+            "apt install cowsay",
+            stream=False,
+            _on_submit=lambda: submitted.append(True),
+        )
+    assert submitted == [True]
+    assert chunks[0]["content"] == "Package cowsay installed successfully."
+
+
+def test_superseded_failed_teardown_keeps_old_runtime_detached_and_stoppable():
+    """A later reset prevents a failed teardown from restoring the old runtime active."""
+    terminal = Terminal(computer=_bare_computer())
+    terminate_started = threading.Event()
+    allow_terminate = threading.Event()
+    stops = []
+
+    class Runtime:
+        def __init__(self):
+            pass
+
+        def run(self, code):
+            yield {"type": "console", "format": "output", "content": code}
+
+        def terminate(self):
+            terminate_started.set()
+            assert allow_terminate.wait(2)
+            raise RuntimeError("first teardown failed")
+
+        def stop(self):
+            stops.append("stop")
+
+    terminal.get_language = lambda language: Runtime
+    stream = terminal._streaming_run("custom", "a", display=False)
+    assert next(stream)["content"] == "a"
+    runtime = terminal._active_languages["custom"]
+    worker, outcome = _start_captured_thread(terminal.terminate)
+    assert terminate_started.wait(2)
+
+    # This later reset succeeds while the first teardown is still failing.
+    terminal.terminate()
+    allow_terminate.set()
+    with pytest.raises(RuntimeError, match="first teardown failed"):
+        _join_captured_thread(worker, outcome)
+
+    assert terminal._active_languages.get("custom") is None
+    assert any(item[1] is runtime for item in terminal._detached_languages)
+    stream.close()
+    assert stops == ["stop"]
+    assert not any(item[1] is runtime for item in terminal._detached_languages)

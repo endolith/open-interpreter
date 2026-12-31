@@ -450,7 +450,24 @@ class SubprocessLanguage(BaseLanguage):
                 admission, "run_if_inflight_submission", None
             )
             if callable(run_if_inflight):
-                return run_if_inflight(self.start_process)
+                if run_if_inflight(self.start_process):
+                    return True
+                # The terminal refused the restart because a successor now
+                # owns the language slot. The predecessor is detached, but its
+                # blocked writer could still send this cancelled submission to
+                # the old process after cancellation returns, so stop that
+                # process directly before releasing the write lock.
+                process = getattr(self, "process", None)
+                stop_process = getattr(process, "terminate", None)
+                if callable(stop_process):
+                    stop_process()
+                    wait = getattr(process, "wait", None)
+                    if callable(wait):
+                        try:
+                            wait(timeout=1)
+                        except BaseException:
+                            pass
+                return False
         run_if_active = getattr(admission, "run_if_active", None)
         if run_if_active is not None:
             return run_if_active(self.start_process)
