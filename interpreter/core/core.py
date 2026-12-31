@@ -1080,6 +1080,31 @@ class OpenInterpreter:
             )
         )
 
+    def _prepare_conversation_history_directory(self):
+        """Create the history directory and keep the user-owned default private."""
+        directory = self.conversation_history_path
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        if os.name == "nt":
+            return
+        try:
+            default_directory = get_storage_path("conversations")
+            if not same_filesystem_path(directory, default_directory):
+                return
+            info = os.lstat(directory)
+        except OSError:
+            return
+        if (
+            not stat.S_ISDIR(info.st_mode)
+            or getattr(info, "st_uid", None) != os.getuid()
+            or stat.S_IMODE(info.st_mode) == 0o700
+        ):
+            return
+        # An existing default directory may have been created under a
+        # group-writable umask. Tighten only the user-owned default path;
+        # genuinely shared or custom directories stay subject to the
+        # publication guard's stricter policy.
+        os.chmod(directory, 0o700)
+
     def _adopt_exported_conversation_identity(
         self,
         export_path,
@@ -1104,6 +1129,50 @@ class OpenInterpreter:
                 == new_identity
             ):
                 self._conversation_file_identity = new_identity
+                published_path = (
+                    export_path
+                    if self._conversation_file_identity_at(export_path)
+                    == new_identity
+                    else active_path
+                )
+                try:
+                    if (
+                        self._conversation_file_identity_at(published_path)
+                        != new_identity
+                    ):
+                        raise OSError("Published conversation identity changed")
+                    published_policy = _capture_conversation_security_policy(
+                        published_path
+                    )
+                    if (
+                        self._conversation_file_identity_at(published_path)
+                        != new_identity
+                    ):
+                        raise OSError("Published conversation identity changed")
+                except OSError:
+                    # The export committed, but its current policy could not be
+                    # tied to the new inode; require a live refresh before any
+                    # recovery save so stale grants are never reused.
+                    self._conversation_source_efs_encrypted = False
+                    self._conversation_source_windows_dacl = None
+                    self._conversation_source_windows_label = None
+                    self._conversation_source_selinux_label = None
+                    self._conversation_source_windows_policy_unknown = True
+                else:
+                    (
+                        published_efs,
+                        published_dacl,
+                        published_label,
+                        published_selinux_label,
+                        _published_unknown,
+                    ) = _unpack_conversation_security_policy(published_policy)
+                    self._conversation_source_efs_encrypted = bool(published_efs)
+                    self._conversation_source_windows_dacl = published_dacl
+                    self._conversation_source_windows_label = published_label
+                    self._conversation_source_selinux_label = (
+                        published_selinux_label
+                    )
+                    self._conversation_source_windows_policy_unknown = False
             # A reset can clear the live filename while an export is still
             # pending. Queued no-baseline saves must still recognize the inode
             # this interpreter publishes, or replay would overwrite a later
@@ -1975,16 +2044,37 @@ class OpenInterpreter:
             checkpoint, lifecycle
         )
 
-    def _deferred_conversation_save_has_completed(self, path):
-        """Check for any completed deferred snapshot at a path, including ours."""
+    def _deferred_conversation_save_has_completed(self, path, exclude_path=None):
+        """Check for a completed deferred snapshot at a path, including ours.
+
+        ``exclude_path`` ignores a queued snapshot belonging to that source
+        file. A case-only rename shares the deferred-save key with its source,
+        but the source's own pending turn must not block its rename.
+        """
         pending = getattr(self, "_deferred_conversation_saves", None)
         if not pending:
             return False
         item = pending.get(self._deferred_conversation_save_key(path))
-        if self._completed_deferred_snapshot(item):
+
+        def is_excluded(entry):
+            if exclude_path is None or not isinstance(entry, tuple) or not entry:
+                return False
+            entry_path = entry[0]
+            if not isinstance(entry_path, (str, os.PathLike)):
+                return False
+            try:
+                return canonical_filesystem_path(
+                    entry_path
+                ) == canonical_filesystem_path(exclude_path)
+            except OSError:
+                return False
+
+        if self._completed_deferred_snapshot(item) and not is_excluded(item):
             return True
         checkpoint = item[7] if isinstance(item, tuple) and len(item) > 7 else None
-        return self._completed_deferred_snapshot(checkpoint)
+        return self._completed_deferred_snapshot(checkpoint) and not is_excluded(
+            checkpoint
+        )
 
     def _queue_deferred_conversation_save(
         self, path, filename, messages, *, completed, lifecycle
@@ -3008,7 +3098,10 @@ class OpenInterpreter:
                             "> A conversation with that title already exists."
                         )
                         return False
-                    if self._deferred_conversation_save_has_completed(new_path):
+                    if self._deferred_conversation_save_has_completed(
+                        new_path,
+                        exclude_path=old_path if destination_is_source else None,
+                    ):
                         self.display_message(
                             "> That conversation has an unsaved turn; not "
                             "renaming over it."
@@ -3397,7 +3490,7 @@ class OpenInterpreter:
                 #             )
 
                 if self.conversation_history:
-                    os.makedirs(self.conversation_history_path, exist_ok=True)
+                    self._prepare_conversation_history_directory()
 
                     if not self.conversation_filename:
                         (
@@ -3606,7 +3699,7 @@ class OpenInterpreter:
                             # History was switched on after setup skipped
                             # allocation. Allocate and reserve under the lock so
                             # this turn is both saved and owned by a name.
-                            os.makedirs(self.conversation_history_path, exist_ok=True)
+                            self._prepare_conversation_history_directory()
                             (
                                 reservation_path,
                                 reservation_content,
@@ -4071,30 +4164,12 @@ class OpenInterpreter:
                                                     "not publishing the saved "
                                                     "transcript."
                                                 )
-                                            elif not first_save and (
-                                                self._conversation_source_windows_dacl
-                                                or self._conversation_source_windows_label
-                                                or self._conversation_source_selinux_label
-                                            ):
-                                                # The source may have moved to a
-                                                # rename destination, leaving no
-                                                # live path to copy from; keep
-                                                # the stage private while
-                                                # serializing, then apply the
-                                                # captured DACL and labels.
-                                                _restrict_windows_export_dacl(
-                                                    tmp_path
-                                                )
-                                                if self._conversation_source_windows_label:
-                                                    _apply_windows_integrity_label_snapshot(
-                                                        self._conversation_source_windows_label,
-                                                        tmp_path,
-                                                    )
-                                                if self._conversation_source_selinux_label:
-                                                    _apply_selinux_export_label(
-                                                        self._conversation_source_selinux_label,
-                                                        tmp_path,
-                                                    )
+                                            # When the live source vanished, the
+                                            # cached DACL/labels belong to a file
+                                            # that may since have lost grants.
+                                            # Recovery inherits the directory's
+                                            # current policy instead of replaying
+                                            # that stale cached policy.
                                         except BaseException:
                                             os.close(staged_fd)
                                             staged_fd = None
@@ -4145,19 +4220,6 @@ class OpenInterpreter:
                                                     "changed during save; not "
                                                     "overwriting it."
                                                 )
-                                        elif (
-                                            not first_save
-                                            and self._conversation_source_windows_dacl
-                                        ):
-                                            windows_dacl_protected = (
-                                                _apply_windows_export_dacl_snapshot(
-                                                    self._conversation_source_windows_dacl,
-                                                    tmp_path,
-                                                )
-                                            )
-                                            windows_dacl_baseline = (
-                                                self._conversation_source_windows_dacl
-                                            )
                                         _require_safe_publication_directory(
                                             os.path.realpath(
                                                 os.path.dirname(final_path)

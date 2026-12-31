@@ -1805,9 +1805,9 @@ def test_streaming_chat_handles_concurrent_history_directory_creation(tmp_path):
     oi._respond_and_store = respond
     real_makedirs = os.makedirs
 
-    def racing_makedirs(path, exist_ok=False):
-        real_makedirs(path, exist_ok=True)
-        return real_makedirs(path, exist_ok=exist_ok)
+    def racing_makedirs(path, mode=0o777, exist_ok=False):
+        real_makedirs(path, mode=mode, exist_ok=True)
+        return real_makedirs(path, mode=mode, exist_ok=exist_ok)
 
     with mock.patch(
         "interpreter.core.core.os.makedirs", side_effect=racing_makedirs
@@ -6298,10 +6298,10 @@ def test_sibling_save_preserves_established_windows_dacl_before_dump(tmp_path):
     assert events[-1][:4] == ("windows_restore", str(sibling), False, True)
 
 
-def test_renamed_transcript_sibling_applies_captured_windows_dacl(
+def test_renamed_transcript_sibling_skips_captured_windows_dacl(
     tmp_path, monkeypatch
 ):
-    """A stale session's save after rename keeps its captured Windows DACL."""
+    """A stale session's recovery sibling does not replay a possibly revoked DACL."""
     oi = OpenInterpreter(conversation_history=True, offline=True)
     oi.conversation_history_path = str(tmp_path)
     oi.display_message = lambda _message: None
@@ -6353,12 +6353,7 @@ def test_renamed_transcript_sibling_applies_captured_windows_dacl(
     assert sibling.is_file()
     assert sibling != moved
     assert json.loads(sibling.read_text(encoding="utf-8")) == oi.messages
-    assert [event[0] for event in events[:3]] == ["restrict", "dump", "apply"]
-    assert events[2][1] == captured_dacl
-    assert events[0][2] == events[2][2]
-    apply_events = [event for event in events if event[0] == "apply"]
-    assert apply_events
-    assert all(event[1] == captured_dacl for event in apply_events)
+    assert [event[0] for event in events] == ["dump"]
 
 
 def test_deferred_replay_after_reset_uses_queued_windows_dacl(
@@ -6510,8 +6505,8 @@ def test_deferred_migration_preserves_checkpoint_windows_dacl(
 
 @pytest.mark.windows_ci
 @pytest.mark.skipif(os.name != "nt", reason="Windows ACL APIs required")
-def test_windows_renamed_transcript_sibling_keeps_restrictive_dacl(tmp_path):
-    """A renamed Windows transcript's sibling keeps a DACL excluding ordinary users."""
+def test_windows_renamed_transcript_sibling_does_not_reapply_captured_dacl(tmp_path):
+    """A renamed Windows transcript sibling uses current directory policy, not stale cache."""
     import subprocess
     from interpreter.terminal_interface.magic_commands import (
         _windows_export_dacl_snapshot,
@@ -6558,7 +6553,119 @@ def test_windows_renamed_transcript_sibling_keeps_restrictive_dacl(tmp_path):
     sibling = tmp_path / oi.conversation_filename
     assert sibling.is_file()
     assert sibling != moved
-    assert _windows_export_dacl_snapshot(str(sibling)) == captured_dacl
+    default_file = tmp_path / "default-policy.json"
+    default_file.write_text("[]", encoding="utf-8")
+    assert _windows_export_dacl_snapshot(str(sibling)) == (
+        _windows_export_dacl_snapshot(str(default_file))
+    )
+
+
+@pytest.mark.windows_ci
+@pytest.mark.skipif(os.name != "nt", reason="Windows ACL APIs required")
+def test_windows_renamed_transcript_sibling_does_not_restore_revoked_grant(tmp_path):
+    """A Windows sibling save does not restore a grant revoked after it was cached."""
+    import subprocess
+    from interpreter.terminal_interface.magic_commands import (
+        _windows_export_dacl_snapshot,
+    )
+
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+    name = "untitled__January_01_2025_12-00-00.json"
+    original = tmp_path / name
+    old_messages = [{"role": "user", "type": "message", "content": "ours"}]
+    original.write_text(json.dumps(old_messages), encoding="utf-8")
+    subprocess.run(
+        ["icacls", str(original), "/grant:r", "*S-1-5-32-546:(R)"],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    oi.conversation_filename = name
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(original))
+    oi.messages = list(old_messages)
+    subprocess.run(
+        ["icacls", str(original), "/remove:g", "*S-1-5-32-546"],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    moved = tmp_path / "renamed.json"
+    os.replace(original, moved)
+
+    def fake_respond(_interpreter, stream_owner=None):
+        yield {"role": "assistant", "type": "message", "content": "new"}
+
+    with mock.patch("interpreter.core.core.respond", fake_respond):
+        list(oi._streaming_chat(message="hi", display=False))
+
+    sibling = tmp_path / oi.conversation_filename
+    default_file = tmp_path / "default-policy.json"
+    default_file.write_text("[]", encoding="utf-8")
+    assert sibling.is_file()
+    assert sibling != moved
+    assert _windows_export_dacl_snapshot(str(sibling)) == (
+        _windows_export_dacl_snapshot(str(default_file))
+    )
+
+
+@pytest.mark.windows_ci
+@pytest.mark.skipif(os.name != "nt", reason="Windows ACL APIs required")
+def test_windows_revoked_grant_stays_removed_after_export_and_recovery(tmp_path):
+    """An export followed by recovery does not restore a revoked Windows grant."""
+    import subprocess
+    from interpreter.terminal_interface import magic_commands
+    from interpreter.terminal_interface.magic_commands import (
+        _windows_export_dacl_snapshot,
+    )
+
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+    name = "untitled__January_01_2025_12-00-00.json"
+    original = tmp_path / name
+    old_messages = [{"role": "user", "type": "message", "content": "ours"}]
+    original.write_text(json.dumps(old_messages), encoding="utf-8")
+    subprocess.run(
+        ["icacls", str(original), "/grant:r", "*S-1-5-32-546:(R)"],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    oi.conversation_filename = name
+    oi.messages = list(old_messages)
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(original))
+    subprocess.run(
+        ["icacls", str(original), "/remove:g", "*S-1-5-32-546"],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+    magic_commands.handle_save_message(oi, str(original))
+    assert json.loads(original.read_text(encoding="utf-8")) == old_messages
+    moved = tmp_path / "renamed.json"
+    os.replace(original, moved)
+
+    def fake_respond(_interpreter, stream_owner=None):
+        yield {"role": "assistant", "type": "message", "content": "new"}
+
+    with mock.patch("interpreter.core.core.respond", fake_respond):
+        list(oi._streaming_chat(message="hi", display=False))
+
+    sibling = tmp_path / oi.conversation_filename
+    default_file = tmp_path / "default-policy.json"
+    default_file.write_text("[]", encoding="utf-8")
+    assert sibling.is_file()
+    assert sibling != moved
+    assert _windows_export_dacl_snapshot(str(sibling)) == (
+        _windows_export_dacl_snapshot(str(default_file))
+    )
 
 
 @pytest.mark.windows_ci
@@ -6887,6 +6994,114 @@ def test_deferred_export_identity_adopts_checkpoint_content_version(tmp_path):
     assert item[8] == version
     assert item[7][6] == identity
     assert item[7][7] == version
+
+
+def test_export_adoption_refreshes_cached_security_policy(tmp_path, monkeypatch):
+    """Export adoption stores the published inode's DACL and labels with its identity."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    name = "chat__January_01_2025_12-00-00.json"
+    path = tmp_path / name
+    path.write_text(json.dumps([]), encoding="utf-8")
+    oi.conversation_filename = name
+    old_identity = oi._conversation_file_identity_at(str(path))
+    oi._conversation_file_identity = old_identity
+    oi._conversation_source_windows_dacl = "revoked-grant"
+    oi._conversation_source_windows_label = "old-label"
+    oi._conversation_source_selinux_label = b"old-selinux"
+    staged = tmp_path / ".staged-export.tmp"
+    staged.write_text(
+        json.dumps([{"role": "assistant", "type": "message", "content": "exported"}]),
+        encoding="utf-8",
+    )
+    staged_stat = staged.stat()
+    new_identity = (staged_stat.st_dev, staged_stat.st_ino)
+    os.replace(staged, path)
+    captured_paths = []
+
+    def capture_policy(candidate):
+        captured_paths.append(candidate)
+        return (False, "fresh-dacl", "fresh-label", b"fresh-selinux", False)
+
+    monkeypatch.setattr(
+        "interpreter.core.core._capture_conversation_security_policy", capture_policy
+    )
+
+    oi._adopt_exported_conversation_identity(str(path), old_identity, new_identity)
+
+    assert captured_paths == [str(path)]
+    assert oi._conversation_file_identity == new_identity
+    assert oi._conversation_source_windows_dacl == "fresh-dacl"
+    assert oi._conversation_source_windows_label == "fresh-label"
+    assert oi._conversation_source_selinux_label == b"fresh-selinux"
+    assert oi._conversation_source_windows_policy_unknown is False
+
+
+def test_case_only_rename_excludes_its_own_completed_deferred_snapshot(tmp_path):
+    """A case-only alias ignores the source's own completed queued turn."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    old_path = tmp_path / "Topic__2025.json"
+    new_path = tmp_path / "topic__2025.json"
+    old_path.write_text(json.dumps([]), encoding="utf-8")
+    oi._deferred_conversation_save_key = (
+        lambda path: os.path.abspath(path).casefold()
+    )
+    key = oi._deferred_conversation_save_key(str(old_path))
+    messages = [{"role": "user", "type": "message", "content": "queued"}]
+    oi._deferred_conversation_saves = {
+        key: (str(old_path), old_path.name, messages, True)
+    }
+
+    assert not oi._deferred_conversation_save_has_completed(
+        str(new_path), exclude_path=str(old_path)
+    )
+    oi._deferred_conversation_saves[key] = (
+        str(new_path),
+        new_path.name,
+        messages,
+        True,
+    )
+    assert oi._deferred_conversation_save_has_completed(
+        str(new_path), exclude_path=str(old_path)
+    )
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX umask semantics required")
+def test_default_history_directory_is_private_under_group_writable_umask(
+    tmp_path, monkeypatch
+):
+    """The user-owned default history directory is tightened to 0700 before saving."""
+    import interpreter.core.core as core_module
+
+    default_directory = tmp_path / "conversations"
+    real_get_storage_path = core_module.get_storage_path
+
+    def storage_path(name):
+        if name == "conversations":
+            return str(default_directory)
+        return real_get_storage_path(name)
+
+    monkeypatch.setattr(core_module, "get_storage_path", storage_path)
+    previous_umask = os.umask(0o0002)
+    try:
+        default_directory.mkdir(mode=0o777)
+        assert stat.S_IMODE(default_directory.stat().st_mode) == 0o775
+        oi = OpenInterpreter(conversation_history=True, offline=True)
+        oi.conversation_history_path = str(default_directory)
+        oi.display_message = lambda _message: None
+        oi.messages = []
+
+        def fake_respond(_interpreter, stream_owner=None):
+            yield {"role": "assistant", "type": "message", "content": "new"}
+
+        with mock.patch("interpreter.core.core.respond", fake_respond):
+            list(oi._streaming_chat(message="hi", display=False))
+    finally:
+        os.umask(previous_umask)
+
+    assert stat.S_IMODE(default_directory.stat().st_mode) == 0o700
+    assert list(default_directory.glob("*.json"))
 
 
 def test_deferred_export_identity_uses_captured_content_version(tmp_path):
@@ -9574,8 +9789,10 @@ def test_set_conversation_filename_marks_missing_policy_unknown(tmp_path, monkey
     assert oi._conversation_source_windows_policy_unknown is True
 
 
-def test_streaming_save_retains_windows_label_when_source_moved(tmp_path, monkeypatch):
-    """Recovery serializes privately, then applies captured labels to the sibling."""
+def test_streaming_save_skips_stale_windows_label_when_source_moved(
+    tmp_path, monkeypatch
+):
+    """Recovery does not apply labels captured from a source that has vanished."""
     oi = OpenInterpreter(conversation_history=True, offline=True)
     oi.conversation_history_path = str(tmp_path)
     oi.display_message = lambda _message: None
@@ -9632,15 +9849,7 @@ def test_streaming_save_retains_windows_label_when_source_moved(tmp_path, monkey
 
     sibling = tmp_path / oi.conversation_filename
     assert sibling.is_file()
-    assert [event[0] for event in events[:4]] == [
-        "restrict",
-        "label",
-        "dump",
-        "dacl",
-    ]
-    assert events[1][1] == captured_label
-    assert events[3][1] == captured_dacl
-    assert events[0][2] == events[3][2]
+    assert [event[0] for event in events] == ["dump"]
 
 
 def test_streaming_save_refuses_unknown_windows_policy_on_recovery(
@@ -9671,10 +9880,10 @@ def test_streaming_save_refuses_unknown_windows_policy_on_recovery(
     assert [entry.name for entry in tmp_path.iterdir()] == [moved.name]
 
 
-def test_streaming_save_refuses_when_captured_label_cannot_be_applied(
+def test_streaming_save_does_not_apply_captured_label_on_recovery(
     tmp_path, monkeypatch
 ):
-    """A failed captured-label application aborts recovery before json.dump."""
+    """Recovery leaves stale cached labels unused when the source has moved."""
     oi = OpenInterpreter(conversation_history=True, offline=True)
     oi.conversation_history_path = str(tmp_path)
     oi.display_message = lambda _message: None
@@ -9691,7 +9900,10 @@ def test_streaming_save_refuses_when_captured_label_cannot_be_applied(
     moved = tmp_path / "moved.json"
     os.replace(original, moved)
 
-    def reject_label(_snapshot, _path):
+    applied_labels = []
+
+    def reject_label(snapshot, _path):
+        applied_labels.append(snapshot)
         raise OSError("label denied")
 
     def fake_respond(_interpreter, stream_owner=None):
@@ -9702,11 +9914,12 @@ def test_streaming_save_refuses_when_captured_label_cannot_be_applied(
         reject_label,
     )
     with mock.patch("interpreter.core.core.respond", fake_respond):
-        with pytest.raises(OSError, match="label denied"):
-            list(oi._streaming_chat(message="hi", display=False))
+        list(oi._streaming_chat(message="hi", display=False))
 
+    assert applied_labels == []
+    sibling = tmp_path / oi.conversation_filename
+    assert sibling.is_file()
     assert json.loads(moved.read_text(encoding="utf-8")) == []
-    assert [entry.name for entry in tmp_path.iterdir()] == [moved.name]
 
 
 def test_deferred_replay_retains_windows_label_when_source_moved(
@@ -9830,10 +10043,10 @@ def test_deferred_replay_refuses_unknown_windows_policy_when_source_moved(
     assert any("security policy is unknown" in notice for notice in notices)
 
 
-def test_streaming_save_retains_selinux_label_when_source_moved(
+def test_streaming_save_skips_stale_selinux_label_when_source_moved(
     tmp_path, monkeypatch
 ):
-    """Recovery applies a captured SELinux label before serializing a sibling."""
+    """Recovery does not apply a captured SELinux label after its source vanishes."""
     oi = OpenInterpreter(conversation_history=True, offline=True)
     oi.conversation_history_path = str(tmp_path)
     oi.display_message = lambda _message: None
@@ -9876,16 +10089,14 @@ def test_streaming_save_retains_selinux_label_when_source_moved(
     ), mock.patch("interpreter.core.core.respond", fake_respond):
         list(oi._streaming_chat(message="hi", display=False))
 
-    assert events[0][0] == "selinux"
-    assert events[0][1] == captured_label
-    assert events[1][0] == "dump"
+    assert events == [("dump", None, None)]
     assert any(entry.name != "moved.json" for entry in tmp_path.iterdir())
 
 
-def test_streaming_save_refuses_when_captured_selinux_label_cannot_be_applied(
+def test_streaming_save_does_not_apply_captured_selinux_label_on_recovery(
     tmp_path, monkeypatch
 ):
-    """A failed captured SELinux label application aborts before json.dump."""
+    """Recovery leaves stale captured SELinux labels unused when the source moved."""
     oi = OpenInterpreter(conversation_history=True, offline=True)
     oi.conversation_history_path = str(tmp_path)
     oi.display_message = lambda _message: None
@@ -9907,7 +10118,10 @@ def test_streaming_save_refuses_when_captured_selinux_label_cannot_be_applied(
     moved = tmp_path / "moved.json"
     os.replace(original, moved)
 
-    def reject_label(_label, _path):
+    applied_labels = []
+
+    def reject_label(label, _path):
+        applied_labels.append(label)
         raise OSError("selinux label denied")
 
     def fake_respond(_interpreter, stream_owner=None):
@@ -9917,13 +10131,12 @@ def test_streaming_save_refuses_when_captured_selinux_label_cannot_be_applied(
         "interpreter.core.core._apply_selinux_export_label", reject_label
     )
     with mock.patch("interpreter.core.core.respond", fake_respond):
-        with mock.patch("interpreter.core.core.json.dump") as dump:
-            with pytest.raises(OSError, match="selinux label denied"):
-                list(oi._streaming_chat(message="hi", display=False))
+        list(oi._streaming_chat(message="hi", display=False))
 
-    dump.assert_not_called()
+    assert applied_labels == []
     assert json.loads(moved.read_text(encoding="utf-8")) == []
-    assert [entry.name for entry in tmp_path.iterdir()] == [moved.name]
+    sibling = tmp_path / oi.conversation_filename
+    assert sibling.is_file()
 
 
 def test_deferred_replay_retains_selinux_label_when_source_moved(
