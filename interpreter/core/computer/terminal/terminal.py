@@ -1372,7 +1372,16 @@ class Terminal:
                             setup_flags,
                         ) = deferred_restore
                         with self._run_lock:
-                            if language_name in self._active_languages:
+                            still_detached = any(
+                                item[1] is restore_language
+                                for item in self._detached_languages
+                            )
+                            if not still_detached:
+                                # A competing terminate claimed the runtime from
+                                # detached_languages while deferred stop ran.
+                                # Do not republish or re-retain it under them.
+                                pass
+                            elif language_name in self._active_languages:
                                 self._retain_detached_language_locked(
                                     language_name, restore_language
                                 )

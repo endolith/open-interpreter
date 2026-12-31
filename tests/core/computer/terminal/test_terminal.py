@@ -714,6 +714,63 @@ def test_terminate_failure_keeps_successor_created_during_deferred_stop():
     assert any(item[1] is runtime for item in terminal._detached_languages)
 
 
+def test_terminate_failure_does_not_republish_runtime_claimed_by_competing_terminate():
+    """Deferred-stop recovery leaves a runtime owned by a competing terminate detached."""
+    terminal = Terminal(computer=_bare_computer())
+    first_terminate_started = threading.Event()
+    allow_first_terminate = threading.Event()
+    second_terminate_done = threading.Event()
+    stop_started = threading.Event()
+    allow_stop = threading.Event()
+    terminate_calls = []
+    stop_calls = []
+
+    class Runtime:
+        def __init__(self):
+            pass
+
+        def run(self, code):
+            yield {"type": "console", "format": "output", "content": code}
+
+        def terminate(self):
+            terminate_calls.append(self)
+            if len(terminate_calls) == 1:
+                first_terminate_started.set()
+                assert allow_first_terminate.wait(2)
+                raise RuntimeError("teardown interrupted")
+            second_terminate_done.set()
+
+        def stop(self):
+            stop_calls.append(self)
+            stop_started.set()
+            assert allow_stop.wait(2)
+
+    terminal.get_language = lambda language: Runtime
+    stream = terminal._streaming_run("custom", "a", display=False)
+    assert next(stream)["content"] == "a"
+    runtime = terminal._active_languages["custom"]
+    worker, outcome = _start_captured_thread(terminal.terminate)
+    assert first_terminate_started.wait(2)
+    stream.close()
+    allow_first_terminate.set()
+    assert stop_started.wait(2)
+
+    competing_worker, competing_outcome = _start_captured_thread(terminal.terminate)
+    assert second_terminate_done.wait(2)
+    _join_captured_thread(competing_worker, competing_outcome)
+
+    allow_stop.set()
+    with pytest.raises(RuntimeError, match="teardown interrupted"):
+        _join_captured_thread(worker, outcome)
+
+    assert terminate_calls == [runtime, runtime]
+    assert stop_calls == [runtime]
+    assert terminal._active_languages.get("custom") is not runtime
+    assert not any(
+        item[1] is runtime for item in terminal._detached_languages
+    )
+
+
 def test_terminate_skips_none_languages_and_clears():
     """terminate() tolerates None entries and drops every active language."""
     terminal = Terminal(computer=_bare_computer())
