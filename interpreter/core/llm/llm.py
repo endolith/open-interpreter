@@ -54,6 +54,7 @@ _TITLE_ENCODINGS = {}
 _TITLE_ENCODING_UNAVAILABLE = object()
 _ENCODING_UNSET = object()
 _TITLE_ENCODING_LOOKUPS_IN_FLIGHT = set()
+_TITLE_ENCODING_LOOKUP_OWNERS = {}
 _TITLE_ENCODING_LOOKUP_LOCK = threading.Lock()
 
 
@@ -65,34 +66,61 @@ def _run_title_encoding_lookup(endpoint_key, callback):
     duplicate lookups for that tokenizer while it is still in flight so retries
     cannot accumulate blocked threads.
     """
-    with _TITLE_ENCODING_LOOKUP_LOCK:
-        if endpoint_key in _TITLE_ENCODING_LOOKUPS_IN_FLIGHT:
-            raise TimeoutError("tokenizer lookup already in flight")
-        _TITLE_ENCODING_LOOKUPS_IN_FLIGHT.add(endpoint_key)
+    owner_token = object()
     result = {}
+    state = {"registered": False, "active": False, "cancelled": False}
     done = threading.Event()
+    # Keep the startup gate independent of tests that patch threading.Event
+    # to synchronize callback entry.
+    proceed = _MetadataEvent()
+
+    def release_owned_lookup_locked():
+        if _TITLE_ENCODING_LOOKUP_OWNERS.get(endpoint_key) is owner_token:
+            _TITLE_ENCODING_LOOKUPS_IN_FLIGHT.discard(endpoint_key)
+            _TITLE_ENCODING_LOOKUP_OWNERS.pop(endpoint_key, None)
 
     def target():
+        proceed.wait()
+        with _TITLE_ENCODING_LOOKUP_LOCK:
+            if state["cancelled"]:
+                return
+            state["active"] = True
         try:
             result["value"] = callback()
         except BaseException as exc:
             result["error"] = exc
         finally:
             with _TITLE_ENCODING_LOOKUP_LOCK:
-                _TITLE_ENCODING_LOOKUPS_IN_FLIGHT.discard(endpoint_key)
+                state["active"] = False
+                state["registered"] = False
+                release_owned_lookup_locked()
             done.set()
 
     try:
-        threading.Thread(target=target, daemon=True).start()
+        with _TITLE_ENCODING_LOOKUP_LOCK:
+            if endpoint_key in _TITLE_ENCODING_LOOKUPS_IN_FLIGHT:
+                raise TimeoutError("tokenizer lookup already in flight")
+            threading.Thread(target=target, daemon=True).start()
+            # Register ownership only after start() returns. An interrupt during
+            # start() cancels the waiting worker instead of releasing a live
+            # lookup that may still be active in its callback.
+            state["registered"] = True
+            _TITLE_ENCODING_LOOKUP_OWNERS[endpoint_key] = owner_token
+            _TITLE_ENCODING_LOOKUPS_IN_FLIGHT.add(endpoint_key)
+        proceed.set()
+        if not done.wait(TITLE_ENCODING_LOOKUP_TIMEOUT):
+            raise TimeoutError("tokenizer lookup deadline exceeded")
+        if "error" in result:
+            raise result["error"]
+        return result["value"]
     except BaseException:
         with _TITLE_ENCODING_LOOKUP_LOCK:
-            _TITLE_ENCODING_LOOKUPS_IN_FLIGHT.discard(endpoint_key)
+            state["cancelled"] = True
+            if not state["active"] and state["registered"]:
+                state["registered"] = False
+                release_owned_lookup_locked()
+        proceed.set()
         raise
-    if not done.wait(TITLE_ENCODING_LOOKUP_TIMEOUT):
-        raise TimeoutError("tokenizer lookup deadline exceeded")
-    if "error" in result:
-        raise result["error"]
-    return result["value"]
 
 
 def _get_title_encoding(model=None):
