@@ -449,6 +449,7 @@ def _admitted_generator_start(
     lock,
     conversation_lifecycle=_RUN_LIFECYCLE_UNSET,
     activate=True,
+    accept_once_started=False,
 ):
     """Start a lazy custom run hook before taking over cancellation ownership.
 
@@ -459,7 +460,9 @@ def _admitted_generator_start(
     as their nested-run guard, so a custom run that calls same-language
     ``computer.run()`` for setup cannot revoke its own launch. ``activate=False``
     keeps a shortcut pending when it must not take ownership of a persistent
-    runtime it never dispatches to.
+    runtime it never dispatches to. ``accept_once_started`` treats a shortcut
+    that has begun its side-effecting startup as accepted even if a later
+    launch supersedes its pending token while it is blocked.
     """
 
     def advance():
@@ -474,30 +477,34 @@ def _admitted_generator_start(
         if callable(report):
             report()
 
+    started = False
+
+    def finish_start_locked():
+        if admission._is_current_locked():
+            if activate:
+                admission._activate_locked()
+            else:
+                report_submission_locked()
+            return False
+        if accept_once_started and started and not activate:
+            report_submission_locked()
+            return False
+        return True
+
     with lock:
         if not admission._is_current_locked():
             return
+    started = True
     try:
         first = advance()
     except StopIteration:
         # A silent generator has already completed its backend startup; if it
         # is still current, promote the launch just as a yielding start would.
         with lock:
-            if admission._is_current_locked():
-                if activate:
-                    admission._activate_locked()
-                else:
-                    report_submission_locked()
+            finish_start_locked()
         return
     with lock:
-        if not admission._is_current_locked():
-            revoked = True
-        else:
-            revoked = False
-            if activate:
-                admission._activate_locked()
-            else:
-                report_submission_locked()
+        revoked = finish_start_locked()
     if revoked:
         close_generator = getattr(generator, "close", None)
         if callable(close_generator):
@@ -1094,6 +1101,7 @@ class Terminal:
                         self._run_lock,
                         conversation_lifecycle=conversation_lifecycle,
                         activate=False,
+                        accept_once_started=True,
                     )
                 elif _uses_admission_starter(runtime):
                     # begin_run dispatches backend work through the admission,
