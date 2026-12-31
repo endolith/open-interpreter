@@ -72,9 +72,13 @@ def _java_launcher_path_encoding():
         if value:
             locale_name = value
             break
+    if not locale_name:
+        # With no locale variables set the child inherits the POSIX default C
+        # locale. Python's UTF-8 mode is not visible to the Java launcher.
+        return "ascii"
     if locale_name in ("C", "POSIX"):
         return "ascii"
-    if locale_name and not _posix_locale_is_available(locale_name):
+    if not _posix_locale_is_available(locale_name):
         # Java falls back to the C locale when setlocale() cannot install the
         # configured locale, regardless of the name's charset suffix.
         return "ascii"
