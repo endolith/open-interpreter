@@ -299,6 +299,23 @@ def conversation_navigator(interpreter):
                         # writer publishes a replacement. Recheck after it returns
                         # so the resumed session cannot adopt the older read.
                         stale_reason = selected_entry_stale_reason()
+                    adoption_security_policy = None
+                    if stale_reason is None:
+                        # Capture the policy while the source still matches the
+                        # opened file. A missing source must refresh instead of
+                        # being adopted as an unprotected policy.
+                        from ..core import core as core_module
+
+                        try:
+                            adoption_security_policy = (
+                                core_module._capture_conversation_security_policy(
+                                    selected_path
+                                )
+                            )
+                        except FileNotFoundError:
+                            stale_reason = "moved"
+                        else:
+                            stale_reason = selected_entry_stale_reason()
                     if stale_reason is None:
                         previous_messages = interpreter.messages
                         previous_history_path = getattr(
@@ -322,6 +339,16 @@ def conversation_navigator(interpreter):
                                 "_conversation_source_windows_dacl",
                                 None,
                             ),
+                            getattr(
+                                interpreter,
+                                "_conversation_source_windows_label",
+                                None,
+                            ),
+                            getattr(
+                                interpreter,
+                                "_conversation_source_windows_policy_unknown",
+                                False,
+                            ),
                             getattr(interpreter, "_conversation_owner", None),
                             previous_lifecycle,
                             getattr(interpreter, "responding", False),
@@ -331,14 +358,30 @@ def conversation_navigator(interpreter):
                             interpreter.conversation_history_path = (
                                 conversations_dir
                             )
-                            interpreter.conversation_filename = selected_filename
+                            set_filename = getattr(
+                                interpreter, "_set_conversation_filename", None
+                            )
+                            if callable(set_filename):
+                                set_filename(
+                                    selected_filename,
+                                    opened_identity,
+                                    directory=conversations_dir,
+                                    security_policy=adoption_security_policy,
+                                )
+                            else:
+                                interpreter.conversation_filename = selected_filename
+                                interpreter._conversation_file_identity = (
+                                    opened_identity
+                                )
+                                (
+                                    interpreter._conversation_source_efs_encrypted,
+                                    interpreter._conversation_source_windows_dacl,
+                                    interpreter._conversation_source_windows_label,
+                                    interpreter._conversation_source_windows_policy_unknown,
+                                ) = adoption_security_policy
                             interpreter._conversation_owner = None
                             interpreter._conversation_lifecycle = object()
                             interpreter.responding = False
-                            interpreter._conversation_file_identity = (
-                                selected_stat.st_dev,
-                                selected_stat.st_ino,
-                            )
                             # Invalidate only after every fallible assignment,
                             # including the filename setter's security snapshot,
                             # succeeds. Both locks are still held so the old run
@@ -358,6 +401,8 @@ def conversation_navigator(interpreter):
                                 interpreter._conversation_file_identity,
                                 interpreter._conversation_source_efs_encrypted,
                                 interpreter._conversation_source_windows_dacl,
+                                interpreter._conversation_source_windows_label,
+                                interpreter._conversation_source_windows_policy_unknown,
                                 interpreter._conversation_owner,
                                 interpreter._conversation_lifecycle,
                                 interpreter.responding,

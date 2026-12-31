@@ -1598,3 +1598,74 @@ def test_conversation_navigator_restores_state_when_windows_dacl_read_fails(
     assert interpreter._conversation_lifecycle is lifecycle
     assert interpreter.responding is True
     invalidate.assert_not_called()
+
+
+def test_conversation_navigator_records_captured_policy_on_adoption(
+    tmp_path, monkeypatch
+):
+    """Adoption stores the policy captured while the selected source still exists."""
+    conv_dir = tmp_path / "conversations"
+    conv_dir.mkdir()
+    (conv_dir / "chat__2024.json").write_text(
+        json.dumps([{"role": "user", "type": "message", "content": "hi"}])
+    )
+    interpreter = _navigator_interpreter()
+    monkeypatch.setattr(
+        "interpreter.core.core._capture_conversation_security_policy",
+        lambda _path: (False, "navigator-dacl", "navigator-label", False),
+    )
+    with mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.get_storage_path",
+        return_value=str(conv_dir),
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.inquirer.prompt",
+        return_value={"name": "chat... (2024)"},
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.render_past_conversation"
+    ):
+        conversation_navigator(interpreter)
+
+    assert interpreter.conversation_filename == "chat__2024.json"
+    assert interpreter._conversation_source_windows_dacl == "navigator-dacl"
+    assert interpreter._conversation_source_windows_label == "navigator-label"
+    assert interpreter._conversation_source_windows_policy_unknown is False
+
+
+def test_conversation_navigator_refreshes_when_source_vanishes_before_capture(
+    tmp_path, monkeypatch
+):
+    """A source missing at policy capture time refreshes instead of being adopted."""
+    conv_dir = tmp_path / "conversations"
+    conv_dir.mkdir()
+    selected = conv_dir / "chat__2024.json"
+    selected.write_text(
+        json.dumps([{"role": "user", "type": "message", "content": "hi"}])
+    )
+    moved = tmp_path / "moved.json"
+    interpreter = _navigator_interpreter()
+    prompts = iter([{"name": "chat... (2024)"}, None])
+
+    def move_before_capture(path):
+        os.replace(path, moved)
+        raise FileNotFoundError(path)
+
+    monkeypatch.setattr(
+        "interpreter.core.core._capture_conversation_security_policy",
+        move_before_capture,
+    )
+    with mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.get_storage_path",
+        return_value=str(conv_dir),
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.inquirer.prompt",
+        side_effect=lambda _questions: next(prompts),
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.render_past_conversation"
+    ):
+        conversation_navigator(interpreter)
+
+    assert interpreter.conversation_filename is None
+    assert any(
+        "moved or renamed" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )

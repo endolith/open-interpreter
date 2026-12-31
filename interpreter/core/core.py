@@ -26,6 +26,7 @@ import psutil
 from ..terminal_interface.magic_commands import (
     _apply_staged_mode,
     _apply_windows_export_dacl_snapshot,
+    _apply_windows_integrity_label_snapshot,
     _clear_macos_staged_acl,
     _conversation_rename_state,
     _copy_export_acl,
@@ -43,6 +44,7 @@ from ..terminal_interface.magic_commands import (
     _verify_staged_file,
     _windows_efs_replacement_error,
     _windows_export_dacl_snapshot,
+    _windows_export_integrity_label_snapshot,
 )
 from ..terminal_interface.local_setup import local_setup
 from ..terminal_interface.terminal_interface import terminal_interface
@@ -99,6 +101,51 @@ def _windows_dacl_from_security_snapshot(snapshot):
         ):
             return entry[1]
     return None
+
+
+def _windows_integrity_label_from_security_snapshot(snapshot):
+    """Extract a captured Windows mandatory integrity label from a snapshot."""
+    for entry in snapshot or ():
+        if (
+            isinstance(entry, tuple)
+            and len(entry) == 2
+            and entry[0] == "windows_label"
+        ):
+            return entry[1]
+    return None
+
+
+def _windows_security_policy_from_snapshot(snapshot):
+    """Return the cached ``(efs, dacl, label, unknown)`` policy for a snapshot."""
+    encrypted = any(
+        isinstance(entry, tuple)
+        and len(entry) == 2
+        and entry[0] == "windows_efs"
+        and entry[1]
+        for entry in snapshot or ()
+    )
+    return (
+        encrypted,
+        _windows_dacl_from_security_snapshot(snapshot),
+        _windows_integrity_label_from_security_snapshot(snapshot),
+        False,
+    )
+
+
+def _capture_conversation_security_policy(path):
+    """Capture a source file's Windows policy while the path still exists.
+
+    The caller revalidates the source identity after this returns so a file
+    swapped during the capture cannot donate an unrelated file's policy.
+    """
+    if not os.path.lexists(path):
+        raise FileNotFoundError(path)
+    return (
+        bool(_conversation_source_is_windows_efs_encrypted(path)),
+        _windows_export_dacl_snapshot(path),
+        _windows_export_integrity_label_snapshot(path),
+        False,
+    )
 
 
 def _read_regular_file_nonblocking(path, limit=1024):
@@ -204,6 +251,7 @@ _CONVERSATION_TITLE_TRANSCRIPT_OMITTED_MARKER = (
 # the caller observed; distinct from passing None ("no file on disk").
 _CONVERSATION_IDENTITY_UNSET = object()
 _CONVERSATION_LIFECYCLE_UNSET = object()
+_CONVERSATION_SECURITY_POLICY_UNSET = object()
 _RESPOND_LIFECYCLE_UNSET = object()
 _RESPOND_STREAM_OWNER_UNSET = object()
 
@@ -447,6 +495,8 @@ class OpenInterpreter:
         # later recovery save still applies them after the source has moved.
         self._conversation_source_efs_encrypted = False
         self._conversation_source_windows_dacl = None
+        self._conversation_source_windows_label = None
+        self._conversation_source_windows_policy_unknown = False
         # Distinguishes this interpreter's reservations from another
         # interpreter's export in the same process. Only an export this
         # instance owns can notify its deferred autosave queue.
@@ -873,7 +923,11 @@ class OpenInterpreter:
         self._set_conversation_filename(value)
 
     def _set_conversation_filename(
-        self, value, identity=_CONVERSATION_IDENTITY_UNSET, directory=None
+        self,
+        value,
+        identity=_CONVERSATION_IDENTITY_UNSET,
+        directory=None,
+        security_policy=_CONVERSATION_SECURITY_POLICY_UNSET,
     ):
         """Set the conversation file and its recorded identity.
 
@@ -884,6 +938,12 @@ class OpenInterpreter:
         ``identity`` re-stats ``value`` for callers that only assign a name.
         ``directory`` records the directory the file was actually committed
         to when it differs from the live history-path setting.
+
+        Publication and rename callers also pass the ``(efs, dacl, label,
+        unknown)`` policy captured from the file they published or moved, so a
+        replacement between ``os.replace`` and bookkeeping can never donate
+        its DACL. Without a captured policy for an explicit identity the
+        policy is recorded as unknown and recovery refuses to publish.
         """
         with self._conversation_lock:
             path = (
@@ -898,21 +958,48 @@ class OpenInterpreter:
                 new_identity = None
                 if active_path is not None:
                     new_identity = self._conversation_file_identity_at(active_path)
-            source_efs = bool(
-                active_path
-                and _conversation_source_is_windows_efs_encrypted(active_path)
-            )
-            source_dacl = None
-            if active_path and os.path.lexists(active_path):
-                source_dacl = _windows_export_dacl_snapshot(active_path)
+            if security_policy is not _CONVERSATION_SECURITY_POLICY_UNSET:
+                (
+                    source_efs,
+                    source_dacl,
+                    source_label,
+                    source_unknown,
+                ) = security_policy
+            elif identity is not _CONVERSATION_IDENTITY_UNSET:
+                source_efs = False
+                source_dacl = None
+                source_label = None
+                source_unknown = new_identity is not None
+            else:
+                source_efs = bool(
+                    active_path
+                    and _conversation_source_is_windows_efs_encrypted(active_path)
+                )
+                source_dacl = None
+                source_label = None
+                if active_path and os.path.lexists(active_path):
+                    source_dacl = _windows_export_dacl_snapshot(active_path)
+                    source_label = _windows_export_integrity_label_snapshot(
+                        active_path
+                    )
+                source_unknown = (
+                    active_path is not None
+                    and new_identity is not None
+                    and self._conversation_file_identity_at(active_path)
+                    != new_identity
+                )
             # Only publish the selectors and security metadata after every read
             # succeeds, so a setter failure cannot leave a mixed old/new state.
             self._conversation_filename = value
             if directory is not None:
                 self.conversation_history_path = directory
             self._conversation_file_identity = new_identity
-            self._conversation_source_efs_encrypted = source_efs
+            self._conversation_source_efs_encrypted = bool(source_efs)
             self._conversation_source_windows_dacl = source_dacl
+            self._conversation_source_windows_label = source_label
+            self._conversation_source_windows_policy_unknown = bool(
+                source_unknown
+            )
 
     def _conversation_commit_selectors(self, filename, committed_path):
         """Choose selectors that resolve to the committed file without duplication.
@@ -1879,6 +1966,10 @@ class OpenInterpreter:
                     candidate = candidate + (existing[9],)
                 if len(existing) > 10:
                     candidate = candidate + (existing[10],)
+                if len(existing) > 11:
+                    candidate = candidate + (existing[11],)
+                if len(existing) > 12:
+                    candidate = candidate + (existing[12],)
             else:
                 candidate = existing[7] if len(existing) > 7 else None
             if isinstance(candidate, tuple) and len(candidate) >= 4:
@@ -1890,12 +1981,25 @@ class OpenInterpreter:
                         checkpoint = checkpoint + (candidate[8],)
                     if len(candidate) > 9:
                         checkpoint = checkpoint + (candidate[9],)
+                    if len(candidate) > 10:
+                        checkpoint = checkpoint + (candidate[10],)
+                    if len(candidate) > 11:
+                        checkpoint = checkpoint + (candidate[11],)
         source_windows_dacl = None
+        source_windows_label = None
+        source_windows_policy_unknown = False
         if path and os.path.lexists(path):
             source_windows_dacl = _windows_export_dacl_snapshot(path)
+            source_windows_label = _windows_export_integrity_label_snapshot(path)
         else:
             source_windows_dacl = getattr(
                 self, "_conversation_source_windows_dacl", None
+            )
+            source_windows_label = getattr(
+                self, "_conversation_source_windows_label", None
+            )
+            source_windows_policy_unknown = getattr(
+                self, "_conversation_source_windows_policy_unknown", False
             )
         pending[key] = (
             path,
@@ -1909,6 +2013,8 @@ class OpenInterpreter:
             self._conversation_file_version_at(path),
             _conversation_source_is_windows_efs_encrypted(path),
             source_windows_dacl,
+            source_windows_label,
+            source_windows_policy_unknown,
         )
         return True
 
@@ -1933,6 +2039,8 @@ class OpenInterpreter:
         expected_version = item[8] if len(item) > 8 else None
         source_efs_encrypted = item[9] if len(item) > 9 else False
         source_windows_dacl = item[10] if len(item) > 10 else None
+        source_windows_label = item[11] if len(item) > 11 else None
+        source_windows_policy_unknown = item[12] if len(item) > 12 else False
         old_generation = self._conversation_save_generation(old_key)
         if old_generation != generation:
             # A newer committed save already superseded this snapshot.  Re-keying
@@ -1962,6 +2070,14 @@ class OpenInterpreter:
                 item[7][8] if len(item[7]) > 8 else False
             )
             cp_windows_dacl = item[7][9] if len(item[7]) > 9 else None
+            cp_windows_label = (
+                item[7][10] if len(item[7]) > 10 else source_windows_label
+            )
+            cp_windows_policy_unknown = (
+                item[7][11]
+                if len(item[7]) > 11
+                else source_windows_policy_unknown
+            )
             if cp_completed and cp_generation == old_generation:
                 checkpoint = (
                     new_path,
@@ -1974,6 +2090,8 @@ class OpenInterpreter:
                     cp_expected_version,
                     cp_efs_encrypted,
                     cp_windows_dacl,
+                    cp_windows_label,
+                    cp_windows_policy_unknown,
                 )
         pending[new_key] = (
             new_path,
@@ -1987,6 +2105,8 @@ class OpenInterpreter:
             expected_version,
             source_efs_encrypted,
             source_windows_dacl,
+            source_windows_label,
+            source_windows_policy_unknown,
         )
         # Install the destination copy before removing the old key: an
         # interrupt between these dict operations must leave a retryable
@@ -2078,6 +2198,12 @@ class OpenInterpreter:
         source_efs_encrypted = item[9] if len(item) > 9 else False
         dacl_captured = len(item) > 10
         source_windows_dacl = item[10] if dacl_captured else None
+        label_captured = len(item) > 11
+        source_windows_label = item[11] if label_captured else None
+        unknown_captured = len(item) > 12
+        source_windows_policy_unknown = (
+            item[12] if unknown_captured else False
+        )
         if self._conversation_owner is not None:
             return
         if self._conversation_save_generation(key) != generation:
@@ -2125,6 +2251,14 @@ class OpenInterpreter:
             promoted_windows_dacl = (
                 checkpoint[9] if dacl_captured else None
             )
+            label_captured = len(checkpoint) > 10
+            promoted_windows_label = (
+                checkpoint[10] if label_captured else None
+            )
+            unknown_captured = len(checkpoint) > 11
+            promoted_windows_policy_unknown = (
+                checkpoint[11] if unknown_captured else False
+            )
             # Promote a retained checkpoint into the standard pending layout,
             # so a failed replay keeps the destination metadata for its next
             # retry.
@@ -2140,6 +2274,8 @@ class OpenInterpreter:
                 promoted_version,
                 promoted_efs_encrypted,
                 promoted_windows_dacl,
+                promoted_windows_label,
+                promoted_windows_policy_unknown,
             )
             pending[key] = promoted
             item = promoted
@@ -2148,6 +2284,8 @@ class OpenInterpreter:
             expected_version = promoted_version
             source_efs_encrypted = promoted_efs_encrypted
             source_windows_dacl = promoted_windows_dacl
+            source_windows_label = promoted_windows_label
+            source_windows_policy_unknown = promoted_windows_policy_unknown
             if (
                 not completed
                 or self._conversation_save_generation(key) != generation
@@ -2160,6 +2298,14 @@ class OpenInterpreter:
             # it belongs to the replacement conversation.
             source_windows_dacl = getattr(
                 self, "_conversation_source_windows_dacl", None
+            )
+        if not label_captured and attached:
+            source_windows_label = getattr(
+                self, "_conversation_source_windows_label", None
+            )
+        if not unknown_captured and attached:
+            source_windows_policy_unknown = getattr(
+                self, "_conversation_source_windows_policy_unknown", False
             )
         try:
             parent = os.path.dirname(filesystem_absolute_path(path))
@@ -2311,10 +2457,20 @@ class OpenInterpreter:
                         _copy_windows_export_dacl(final_path, tmp_path)
                         _copy_windows_export_integrity_label(final_path, tmp_path)
                         _copy_selinux_export_label(final_path, tmp_path)
-                    elif source_windows_dacl:
-                        _apply_windows_export_dacl_snapshot(
-                            source_windows_dacl, tmp_path
+                    elif source_windows_policy_unknown:
+                        raise OSError(
+                            "Conversation Windows security policy is unknown; "
+                            "not publishing the saved transcript."
                         )
+                    elif source_windows_dacl or source_windows_label:
+                        if source_windows_dacl:
+                            _apply_windows_export_dacl_snapshot(
+                                source_windows_dacl, tmp_path
+                            )
+                        if source_windows_label:
+                            _apply_windows_integrity_label_snapshot(
+                                source_windows_label, tmp_path
+                            )
                 except BaseException:
                     os.close(staged_fd)
                     staged_fd = None
@@ -2353,6 +2509,9 @@ class OpenInterpreter:
                     os.path.realpath(os.path.dirname(final_path))
                 )
                 _verify_staged_file(tmp_path, new_identity, staged_fd)
+                staged_security_policy = _capture_conversation_security_policy(
+                    tmp_path
+                )
                 if os.name == "nt":
                     os.close(staged_fd)
                     staged_fd = None
@@ -2370,6 +2529,7 @@ class OpenInterpreter:
                             committed_filename,
                             new_identity,
                             directory=committed_directory,
+                            security_policy=staged_security_policy,
                         )
                 except BaseException:
                     # Ctrl-C can land after replace published but before
@@ -2392,6 +2552,7 @@ class OpenInterpreter:
                                 committed_filename,
                                 new_identity,
                                 directory=committed_directory,
+                                security_policy=staged_security_policy,
                             )
                     raise
             finally:
@@ -2715,6 +2876,15 @@ class OpenInterpreter:
                         )
                         return False
                     try:
+                        source_security_policy = (
+                            _capture_conversation_security_policy(old_path)
+                        )
+                    except OSError as e:
+                        self.display_message(
+                            f"> Could not rename conversation file: {e}"
+                        )
+                        return False
+                    try:
                         try:
                             os.replace(old_path, new_path)
                         except OSError as e:
@@ -2732,6 +2902,7 @@ class OpenInterpreter:
                             committed_filename,
                             current_identity,
                             directory=committed_directory,
+                            security_policy=source_security_policy,
                         )
                         self._migrate_deferred_conversation_save(
                             old_path, new_path, committed_filename
@@ -2760,6 +2931,7 @@ class OpenInterpreter:
                                     committed_filename,
                                     moved_identity,
                                     directory=committed_directory,
+                                    security_policy=source_security_policy,
                                 )
                                 self._migrate_deferred_conversation_save(
                                     old_path, new_path, committed_filename
@@ -3038,6 +3210,12 @@ class OpenInterpreter:
             previous_identity = self._conversation_file_identity
             previous_source_efs = self._conversation_source_efs_encrypted
             previous_source_dacl = self._conversation_source_windows_dacl
+            previous_source_label = (
+                self._conversation_source_windows_label
+            )
+            previous_source_unknown = (
+                self._conversation_source_windows_policy_unknown
+            )
             appended_message = None
             dict_role_added = False
             try:
@@ -3150,6 +3328,12 @@ class OpenInterpreter:
                         self._conversation_source_efs_encrypted = previous_source_efs
                         self._conversation_source_windows_dacl = (
                             previous_source_dacl
+                        )
+                        self._conversation_source_windows_label = (
+                            previous_source_label
+                        )
+                        self._conversation_source_windows_policy_unknown = (
+                            previous_source_unknown
                         )
                     finally:
                         if dict_role_added and isinstance(message, dict):
@@ -3517,6 +3701,18 @@ class OpenInterpreter:
                                                         self._conversation_source_windows_dacl = (
                                                             source_dacl
                                                         )
+                                                    source_label = (
+                                                        _windows_integrity_label_from_security_snapshot(
+                                                            inherited_snapshot
+                                                        )
+                                                    )
+                                                    if source_label is not None:
+                                                        self._conversation_source_windows_label = (
+                                                            source_label
+                                                        )
+                                                    self._conversation_source_windows_policy_unknown = (
+                                                        False
+                                                    )
                                                     inherited_policy = (
                                                         final_path,
                                                         captured_identity,
@@ -3660,6 +3856,18 @@ class OpenInterpreter:
                                                     self._conversation_source_windows_dacl = (
                                                         source_dacl
                                                     )
+                                                source_label = (
+                                                    _windows_integrity_label_from_security_snapshot(
+                                                        existing_security_snapshot
+                                                    )
+                                                )
+                                                if source_label is not None:
+                                                    self._conversation_source_windows_label = (
+                                                        source_label
+                                                    )
+                                                self._conversation_source_windows_policy_unknown = (
+                                                    False
+                                                )
                                             elif inherited_policy is not None:
                                                 (
                                                     permission_source_path,
@@ -3691,17 +3899,34 @@ class OpenInterpreter:
                                                 )
                                             elif (
                                                 not first_save
-                                                and self._conversation_source_windows_dacl
+                                                and self._conversation_source_windows_policy_unknown
+                                            ):
+                                                raise OSError(
+                                                    "Conversation Windows "
+                                                    "security policy is unknown; "
+                                                    "not publishing the saved "
+                                                    "transcript."
+                                                )
+                                            elif not first_save and (
+                                                self._conversation_source_windows_dacl
+                                                or self._conversation_source_windows_label
                                             ):
                                                 # The source may have moved to a
                                                 # rename destination, leaving no
                                                 # live path to copy from; apply
                                                 # the captured transcript DACL
-                                                # before serializing bytes.
-                                                _apply_windows_export_dacl_snapshot(
-                                                    self._conversation_source_windows_dacl,
-                                                    tmp_path,
-                                                )
+                                                # and integrity label before
+                                                # serializing bytes.
+                                                if self._conversation_source_windows_dacl:
+                                                    _apply_windows_export_dacl_snapshot(
+                                                        self._conversation_source_windows_dacl,
+                                                        tmp_path,
+                                                    )
+                                                if self._conversation_source_windows_label:
+                                                    _apply_windows_integrity_label_snapshot(
+                                                        self._conversation_source_windows_label,
+                                                        tmp_path,
+                                                    )
                                         except BaseException:
                                             os.close(staged_fd)
                                             staged_fd = None
@@ -3747,6 +3972,11 @@ class OpenInterpreter:
                                         _verify_staged_file(
                                             tmp_path, file_identity, staged_fd
                                         )
+                                        staged_security_policy = (
+                                            _capture_conversation_security_policy(
+                                                tmp_path
+                                            )
+                                        )
                                         if os.name == "nt":
                                             os.close(staged_fd)
                                             staged_fd = None
@@ -3762,6 +3992,7 @@ class OpenInterpreter:
                                                 committed_filename,
                                                 file_identity,
                                                 directory=committed_directory,
+                                                security_policy=staged_security_policy,
                                             )
                                             self._advance_conversation_save_generation(
                                                 final_path
@@ -3789,6 +4020,7 @@ class OpenInterpreter:
                                                     committed_filename,
                                                     file_identity,
                                                     directory=committed_directory,
+                                                    security_policy=staged_security_policy,
                                                 )
                                                 self._advance_conversation_save_generation(
                                                     final_path

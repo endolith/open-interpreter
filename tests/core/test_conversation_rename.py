@@ -6000,10 +6000,12 @@ def test_promoted_checkpoint_keeps_version_after_failed_replay_and_retry(tmp_pat
         oi._flush_deferred_conversation_save(key)
 
     promoted = oi._deferred_conversation_saves[key]
-    assert len(promoted) == 11
+    assert len(promoted) == 13
     assert promoted[7] is None
     assert promoted[8] == expected_version
     assert promoted[9] is False
+    assert promoted[11] in (None, "")
+    assert promoted[12] is False
     assert json.loads(path.read_text(encoding="utf-8")) == older_messages
 
     oi._flush_deferred_conversation_save(key)
@@ -6652,13 +6654,17 @@ def test_deferred_migration_preserves_checkpoint_content_version(tmp_path):
     old_checkpoint = oi._deferred_conversation_saves.get(old_key)
     assert old_checkpoint is None
     assert migrated[7] is not None
-    assert len(migrated[7]) == 10
+    assert len(migrated[7]) == 12
     assert migrated[7][6] is None
     assert migrated[7][7] == migrated[8]
     assert migrated[7][8] is False
     assert migrated[7][9] is None
+    assert migrated[7][10] in (None, "")
+    assert migrated[7][11] is False
     assert migrated[9] is False
     assert migrated[10] is None
+    assert migrated[11] in (None, "")
+    assert migrated[12] is False
 
 
 def test_deferred_flush_reconciles_interrupt_after_replace(tmp_path):
@@ -9066,3 +9072,307 @@ def test_set_conversation_filename_failure_keeps_previous_state(tmp_path, monkey
     assert oi._conversation_file_identity == old_identity
     assert oi._conversation_source_windows_dacl == "old-dacl"
     assert oi._conversation_source_efs_encrypted is False
+
+
+def test_set_conversation_filename_uses_captured_policy_without_path_read(
+    tmp_path, monkeypatch
+):
+    """Publication can cache the staged policy without rereading a replaced path."""
+    oi = OpenInterpreter(conversation_history=False, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    path = tmp_path / "chat.json"
+    path.write_text("[]", encoding="utf-8")
+
+    def reject_read(_path):
+        raise AssertionError("policy must not be read by path after publication")
+
+    monkeypatch.setattr(
+        "interpreter.core.core._windows_export_dacl_snapshot", reject_read
+    )
+    monkeypatch.setattr(
+        "interpreter.core.core._windows_export_integrity_label_snapshot",
+        reject_read,
+    )
+    monkeypatch.setattr(
+        "interpreter.core.core._conversation_source_is_windows_efs_encrypted",
+        reject_read,
+    )
+
+    oi._set_conversation_filename(
+        path.name,
+        (1, 2),
+        directory=str(tmp_path),
+        security_policy=(True, "captured-dacl", "captured-label", False),
+    )
+
+    assert oi._conversation_file_identity == (1, 2)
+    assert oi._conversation_source_efs_encrypted is True
+    assert oi._conversation_source_windows_dacl == "captured-dacl"
+    assert oi._conversation_source_windows_label == "captured-label"
+    assert oi._conversation_source_windows_policy_unknown is False
+
+
+def test_set_conversation_filename_marks_missing_policy_unknown(tmp_path, monkeypatch):
+    """An explicit identity without a captured policy is recorded as unknown."""
+    oi = OpenInterpreter(conversation_history=False, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    path = tmp_path / "chat.json"
+    path.write_text("[]", encoding="utf-8")
+
+    def reject_read(_path):
+        raise AssertionError("explicit identities must not reread the path")
+
+    monkeypatch.setattr(
+        "interpreter.core.core._windows_export_dacl_snapshot", reject_read
+    )
+    monkeypatch.setattr(
+        "interpreter.core.core._windows_export_integrity_label_snapshot",
+        reject_read,
+    )
+    monkeypatch.setattr(
+        "interpreter.core.core._conversation_source_is_windows_efs_encrypted",
+        reject_read,
+    )
+
+    oi._set_conversation_filename(path.name, (1, 2), directory=str(tmp_path))
+
+    assert oi._conversation_source_windows_dacl is None
+    assert oi._conversation_source_windows_label is None
+    assert oi._conversation_source_windows_policy_unknown is True
+
+
+def test_streaming_save_retains_windows_label_when_source_moved(tmp_path, monkeypatch):
+    """Recovery applies the captured integrity label before serializing a sibling."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+    name = "untitled__January_01_2025_12-00-00.json"
+    original = tmp_path / name
+    original.write_text(json.dumps({"messages": ["ours"]}), encoding="utf-8")
+    captured_dacl = "captured-dacl"
+    captured_label = "S:(ML;;NWNR;;;LW)"
+    monkeypatch.setattr(
+        "interpreter.core.core._windows_export_dacl_snapshot",
+        lambda _path: captured_dacl,
+    )
+    monkeypatch.setattr(
+        "interpreter.core.core._windows_export_integrity_label_snapshot",
+        lambda _path: captured_label,
+    )
+    oi.conversation_filename = name
+    assert oi._conversation_source_windows_label == captured_label
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(original))
+    oi.messages = [{"role": "user", "type": "message", "content": "ours"}]
+    moved = tmp_path / "renamed.json"
+    os.replace(original, moved)
+    events = []
+    real_dump = json.dump
+
+    def record_dacl(snapshot, temp):
+        events.append(("dacl", snapshot, temp))
+
+    def record_label(snapshot, temp):
+        events.append(("label", snapshot, temp))
+
+    def record_dump(value, handle, *args, **kwargs):
+        events.append(("dump", None, None))
+        return real_dump(value, handle, *args, **kwargs)
+
+    def fake_respond(_interpreter, stream_owner=None):
+        yield {"role": "assistant", "type": "message", "content": "new"}
+
+    monkeypatch.setattr(
+        "interpreter.core.core._apply_windows_export_dacl_snapshot", record_dacl
+    )
+    monkeypatch.setattr(
+        "interpreter.core.core._apply_windows_integrity_label_snapshot",
+        record_label,
+    )
+    with mock.patch(
+        "interpreter.core.core.json.dump", side_effect=record_dump
+    ), mock.patch("interpreter.core.core.respond", fake_respond):
+        list(oi._streaming_chat(message="hi", display=False))
+
+    sibling = tmp_path / oi.conversation_filename
+    assert sibling.is_file()
+    assert events[0][0] == "dacl"
+    assert events[0][1] == captured_dacl
+    assert events[1][0] == "label"
+    assert events[1][1] == captured_label
+    assert events[2][0] == "dump"
+
+
+def test_streaming_save_refuses_unknown_windows_policy_on_recovery(
+    tmp_path, monkeypatch
+):
+    """Recovery refuses to publish when the source policy could not be tied to it."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+    name = "chat__January_01_2025_12-00-00.json"
+    original = tmp_path / name
+    original.write_text(json.dumps([]), encoding="utf-8")
+    oi.conversation_filename = name
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(original))
+    oi._conversation_source_windows_policy_unknown = True
+    oi.messages = []
+    moved = tmp_path / "moved.json"
+    os.replace(original, moved)
+
+    def fake_respond(_interpreter, stream_owner=None):
+        yield {"role": "assistant", "type": "message", "content": "new"}
+
+    with mock.patch("interpreter.core.core.respond", fake_respond):
+        with pytest.raises(OSError, match="security policy is unknown"):
+            list(oi._streaming_chat(message="hi", display=False))
+
+    assert json.loads(moved.read_text(encoding="utf-8")) == []
+    assert [entry.name for entry in tmp_path.iterdir()] == [moved.name]
+
+
+def test_streaming_save_refuses_when_captured_label_cannot_be_applied(
+    tmp_path, monkeypatch
+):
+    """A failed captured-label application aborts recovery before json.dump."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+    name = "chat__January_01_2025_12-00-00.json"
+    original = tmp_path / name
+    original.write_text(json.dumps([]), encoding="utf-8")
+    monkeypatch.setattr(
+        "interpreter.core.core._windows_export_integrity_label_snapshot",
+        lambda _path: "captured-label",
+    )
+    oi.conversation_filename = name
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(original))
+    oi.messages = []
+    moved = tmp_path / "moved.json"
+    os.replace(original, moved)
+
+    def reject_label(_snapshot, _path):
+        raise OSError("label denied")
+
+    def fake_respond(_interpreter, stream_owner=None):
+        yield {"role": "assistant", "type": "message", "content": "new"}
+
+    monkeypatch.setattr(
+        "interpreter.core.core._apply_windows_integrity_label_snapshot",
+        reject_label,
+    )
+    with mock.patch("interpreter.core.core.respond", fake_respond):
+        with pytest.raises(OSError, match="label denied"):
+            list(oi._streaming_chat(message="hi", display=False))
+
+    assert json.loads(moved.read_text(encoding="utf-8")) == []
+    assert [entry.name for entry in tmp_path.iterdir()] == [moved.name]
+
+
+def test_deferred_replay_retains_windows_label_when_source_moved(
+    tmp_path, monkeypatch
+):
+    """Detached deferred replay applies both the queued DACL and integrity label."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+    path = tmp_path / "chat.json"
+    path.write_text(json.dumps([]), encoding="utf-8")
+    captured_dacl = "queued-dacl"
+    captured_label = "queued-label"
+    monkeypatch.setattr(
+        "interpreter.core.core._windows_export_dacl_snapshot",
+        lambda _candidate: captured_dacl,
+    )
+    monkeypatch.setattr(
+        "interpreter.core.core._windows_export_integrity_label_snapshot",
+        lambda _candidate: captured_label,
+    )
+    lifecycle = oi._conversation_lifecycle
+    oi.conversation_filename = path.name
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(path))
+    messages = [{"role": "user", "type": "message", "content": "queued"}]
+    oi.messages = messages
+    key = oi._deferred_conversation_save_key(str(path))
+    assert oi._queue_deferred_conversation_save(
+        str(path),
+        path.name,
+        list(messages),
+        completed=True,
+        lifecycle=lifecycle,
+    )
+    queued = oi._deferred_conversation_saves[key]
+    assert queued[11] == captured_label
+    assert queued[12] is False
+    moved = tmp_path / "moved.json"
+    os.replace(path, moved)
+    oi._conversation_lifecycle = object()
+    oi._conversation_source_windows_dacl = None
+    oi._conversation_source_windows_label = None
+    oi.conversation_filename = None
+    events = []
+    real_dump = json.dump
+
+    def record_dacl(snapshot, temp):
+        events.append(("dacl", snapshot))
+
+    def record_label(snapshot, temp):
+        events.append(("label", snapshot))
+
+    def record_dump(value, handle, *args, **kwargs):
+        events.append(("dump", None))
+        return real_dump(value, handle, *args, **kwargs)
+
+    monkeypatch.setattr(
+        "interpreter.core.core._apply_windows_export_dacl_snapshot", record_dacl
+    )
+    monkeypatch.setattr(
+        "interpreter.core.core._apply_windows_integrity_label_snapshot",
+        record_label,
+    )
+    with mock.patch("interpreter.core.core.json.dump", side_effect=record_dump):
+        oi._flush_deferred_conversation_save(key)
+
+    assert events[:3] == [
+        ("dacl", captured_dacl),
+        ("label", captured_label),
+        ("dump", None),
+    ]
+    assert key not in oi._deferred_conversation_saves
+
+
+def test_deferred_replay_refuses_unknown_windows_policy_when_source_moved(
+    tmp_path, monkeypatch
+):
+    """A detached queued turn with unknown Windows policy is not published."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    notices = []
+    oi.display_message = notices.append
+    path = tmp_path / "chat.json"
+    path.write_text(json.dumps([]), encoding="utf-8")
+    lifecycle = oi._conversation_lifecycle
+    oi.conversation_filename = path.name
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(path))
+    key = oi._deferred_conversation_save_key(str(path))
+    assert oi._queue_deferred_conversation_save(
+        str(path),
+        path.name,
+        [{"role": "user", "type": "message", "content": "queued"}],
+        completed=True,
+        lifecycle=lifecycle,
+    )
+    queued = oi._deferred_conversation_saves[key]
+    oi._deferred_conversation_saves[key] = queued[:12] + (True,)
+    moved = tmp_path / "moved.json"
+    os.replace(path, moved)
+    oi._conversation_lifecycle = object()
+    oi.conversation_filename = None
+
+    with mock.patch("interpreter.core.core.json.dump") as dump:
+        oi._flush_deferred_conversation_save(key)
+
+    dump.assert_not_called()
+    assert key in oi._deferred_conversation_saves
+    assert json.loads(moved.read_text(encoding="utf-8")) == []
+    assert [entry.name for entry in tmp_path.iterdir()] == [moved.name]
+    assert any("security policy is unknown" in notice for notice in notices)
