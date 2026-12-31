@@ -273,6 +273,47 @@ def test_manual_rename_allows_case_only_title_change_on_case_insensitive_fs(
     assert source_filename not in entries
 
 
+def test_case_only_alias_allows_source_with_another_hardlink(tmp_path):
+    """A case-only alias identifies the same directory entry even when the file has other hardlinks."""
+    old_path = tmp_path / "Topic__2025.json"
+    new_path = tmp_path / "topic__2025.json"
+    old_path.write_text("[]", encoding="utf-8")
+    try:
+        os.link(old_path, tmp_path / "archive.json")
+    except OSError as exc:
+        pytest.skip(f"hardlinks unavailable on this platform: {exc}")
+    real_lstat = os.lstat
+    source_stat = real_lstat(old_path)
+    source_identity = (source_stat.st_dev, source_stat.st_ino)
+
+    def aliased_lstat(path, *args, **kwargs):
+        if os.path.abspath(os.fspath(path)) == os.path.abspath(new_path):
+            return real_lstat(old_path, *args, **kwargs)
+        return real_lstat(path, *args, **kwargs)
+
+    with mock.patch("os.lstat", side_effect=aliased_lstat):
+        assert OpenInterpreter._rename_destination_aliases_source(
+            new_path, old_path, source_identity
+        )
+
+
+def test_case_only_check_rejects_distinct_hardlink_entry(tmp_path):
+    """Two differently cased hardlink entries remain a collision, not a case-only alias."""
+    old_path = tmp_path / "Topic__2025.json"
+    new_path = tmp_path / "topic__2025.json"
+    old_path.write_text("[]", encoding="utf-8")
+    try:
+        os.link(old_path, new_path)
+    except OSError as exc:
+        pytest.skip(f"hardlinks unavailable on this platform: {exc}")
+    stat_result = os.lstat(old_path)
+    source_identity = (stat_result.st_dev, stat_result.st_ino)
+
+    assert not OpenInterpreter._rename_destination_aliases_source(
+        new_path, old_path, source_identity
+    )
+
+
 def test_manual_rename_rejects_a_reserved_destination(
     interpreter_with_conversation_file,
 ):
@@ -4423,6 +4464,45 @@ def test_streaming_save_aborts_when_acl_policy_changes_during_save(tmp_path):
     assert list(tmp_path.glob("*.reserve")) == []
 
 
+def test_streaming_save_rejects_mode_revoked_during_preserve(tmp_path):
+    """A mode change during permission preservation aborts instead of republishing old access."""
+    from interpreter.core import core as core_module
+
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    name = "untitled__January_01_2025_12-00-00.json"
+    path = tmp_path / name
+    old_messages = [{"role": "user", "type": "message", "content": "old"}]
+    path.write_text(json.dumps(old_messages), encoding="utf-8")
+    os.chmod(path, 0o644)
+    oi.conversation_filename = name
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(path))
+    oi.messages = list(old_messages)
+    oi.display_message = lambda _message: None
+
+    def fake_respond(_interpreter, stream_owner=None):
+        yield {"role": "assistant", "type": "message", "content": "new"}
+
+    original = core_module._preserve_conversation_permissions
+
+    def revoke_inside(*args, **kwargs):
+        result = original(*args, **kwargs)
+        os.chmod(path, 0o600)
+        return result
+
+    with mock.patch(
+        "interpreter.core.core._preserve_conversation_permissions",
+        side_effect=revoke_inside,
+    ), mock.patch("interpreter.core.core.respond", fake_respond):
+        with pytest.raises(OSError, match="permissions changed during save"):
+            list(oi._streaming_chat(message="hi", display=False))
+
+    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+    assert json.loads(path.read_text(encoding="utf-8")) == old_messages
+    assert list(tmp_path.glob("*.tmp")) == []
+    assert list(tmp_path.glob("*.reserve")) == []
+
+
 def test_streaming_chat_reraises_unrelated_type_error_from_responder():
     """TypeError unrelated to the stream_owner compatibility probe is not retried."""
     oi = OpenInterpreter(conversation_history=False, offline=True)
@@ -6089,6 +6169,12 @@ def test_sibling_save_preserves_established_windows_dacl_before_dump(tmp_path):
 
     def record_dacl(existing, temp):
         events.append(("windows_dacl", existing, temp))
+        return False
+
+    def record_restore(path, protected):
+        events.append(
+            ("windows_restore", path, protected, os.path.exists(path))
+        )
 
     def record_dump(value, handle, *args, **kwargs):
         events.append(("dump", None, None))
@@ -6106,6 +6192,9 @@ def test_sibling_save_preserves_established_windows_dacl_before_dump(tmp_path):
         "interpreter.core.core._restrict_windows_export_dacl",
         side_effect=record_restrict,
     ), mock.patch(
+        "interpreter.core.core._restore_windows_export_dacl_inheritance",
+        side_effect=record_restore,
+    ), mock.patch(
         "interpreter.core.core.json.dump", side_effect=record_dump
     ), mock.patch("interpreter.core.core.respond", fake_respond):
         list(oi._streaming_chat(message="hi", display=False))
@@ -6121,6 +6210,7 @@ def test_sibling_save_preserves_established_windows_dacl_before_dump(tmp_path):
     assert all(event[1] == str(original) for event in windows_events)
     assert events.index(windows_events[0]) > 1
     assert events[0][1] == windows_events[0][2]
+    assert events[-1] == ("windows_restore", str(sibling), False, True)
 
 
 def test_renamed_transcript_sibling_applies_captured_windows_dacl(
@@ -6228,8 +6318,14 @@ def test_deferred_replay_after_reset_uses_queued_windows_dacl(
     applied = []
     real_dump = json.dump
 
+    restored = []
+
     def record_apply(snapshot, temp):
         applied.append(snapshot)
+        return False
+
+    def record_restore(path, protected):
+        restored.append((path, protected, os.path.exists(path)))
 
     def record_dump(value, handle, *args, **kwargs):
         applied.append("dump")
@@ -6239,12 +6335,17 @@ def test_deferred_replay_after_reset_uses_queued_windows_dacl(
         "interpreter.core.core._apply_windows_export_dacl_snapshot",
         record_apply,
     )
+    monkeypatch.setattr(
+        "interpreter.core.core._restore_windows_export_dacl_inheritance",
+        record_restore,
+    )
     with mock.patch("interpreter.core.core.json.dump", side_effect=record_dump):
         oi._flush_deferred_conversation_save(key)
 
     assert applied == ["dump", captured]
     saved = list(tmp_path.glob("chat*.json"))
     assert len(saved) == 1
+    assert restored == [(str(saved[0]), False, True)]
     assert json.loads(saved[0].read_text(encoding="utf-8")) == messages
     assert oi._conversation_source_windows_dacl is None
 
@@ -6373,6 +6474,58 @@ def test_windows_renamed_transcript_sibling_keeps_restrictive_dacl(tmp_path):
     assert sibling.is_file()
     assert sibling != moved
     assert _windows_export_dacl_snapshot(str(sibling)) == captured_dacl
+
+
+@pytest.mark.windows_ci
+@pytest.mark.skipif(os.name != "nt", reason="Windows ACL APIs required")
+def test_windows_renamed_transcript_sibling_tracks_parent_dacl_changes(tmp_path):
+    """A renamed Windows transcript's sibling remains inheritable when its source was."""
+    import subprocess
+    from interpreter.terminal_interface.magic_commands import (
+        _windows_export_dacl_snapshot,
+    )
+
+    share = tmp_path / "share"
+    share.mkdir()
+    subprocess.run(
+        ["icacls", str(share), "/grant:r", "*S-1-1-0:(OI)(CI)(RX)"],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(share)
+    oi.display_message = lambda _message: None
+    name = "untitled__January_01_2025_12-00-00.json"
+    original = share / name
+    old_messages = [{"role": "user", "type": "message", "content": "ours"}]
+    original.write_text(json.dumps(old_messages), encoding="utf-8")
+    assert "WD" in _windows_export_dacl_snapshot(str(original))
+    oi.conversation_filename = name
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(original))
+    oi.messages = list(old_messages)
+    moved = share / "renamed.json"
+    os.replace(original, moved)
+
+    def fake_respond(_interpreter, stream_owner=None):
+        yield {"role": "assistant", "type": "message", "content": "new"}
+
+    with mock.patch("interpreter.core.core.respond", fake_respond):
+        list(oi._streaming_chat(message="hi", display=False))
+
+    sibling = share / oi.conversation_filename
+    assert sibling.is_file()
+    assert sibling != moved
+    assert "WD" in _windows_export_dacl_snapshot(str(sibling))
+    subprocess.run(
+        ["icacls", str(share), "/remove:g", "*S-1-1-0"],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert "WD" not in _windows_export_dacl_snapshot(str(sibling))
 
 
 def test_nested_relative_history_path_survives_chdir_after_save(tmp_path, monkeypatch):
@@ -7649,6 +7802,44 @@ def test_deferred_replay_keeps_snapshot_when_acl_policy_changes(tmp_path):
 
     assert key not in oi._deferred_conversation_saves
     assert json.loads(path.read_text(encoding="utf-8")) == oi.messages
+
+
+def test_deferred_replay_rejects_mode_revoked_during_preserve(tmp_path):
+    """A deferred save also aborts when source permissions change during preservation."""
+    from interpreter.core import core as core_module
+
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = mock.Mock()
+    path = tmp_path / "chat__2025.json"
+    old_messages = [{"role": "user", "type": "message", "content": "old"}]
+    path.write_text(json.dumps(old_messages), encoding="utf-8")
+    os.chmod(path, 0o644)
+    oi.conversation_filename = path.name
+    oi.messages = [{"role": "user", "type": "message", "content": "new"}]
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(path))
+
+    key = _queue_deferred_save(oi, path)
+    original = core_module._preserve_conversation_permissions
+
+    def revoke_inside(*args, **kwargs):
+        result = original(*args, **kwargs)
+        os.chmod(path, 0o600)
+        return result
+
+    with mock.patch(
+        "interpreter.core.core._preserve_conversation_permissions",
+        side_effect=revoke_inside,
+    ):
+        oi._flush_deferred_conversation_save(key)
+
+    assert key in oi._deferred_conversation_saves
+    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+    assert json.loads(path.read_text(encoding="utf-8")) == old_messages
+    assert any(
+        "permissions changed during save" in call.args[0]
+        for call in oi.display_message.call_args_list
+    )
 
 
 def test_deferred_replay_keeps_snapshot_when_temp_creation_fails(tmp_path):
