@@ -167,15 +167,26 @@ class AsyncInterpreter(OpenInterpreter):
         # await output(), so it reconnects instead of staying bound to the
         # detached turn or forwarding an old complete frame.
         self.output_queue = janus.Queue()
-        local_state = getattr(self, "_reset_detached_output_queue_local", None)
-        stack = getattr(local_state, "stack", None) if local_state is not None else None
-        if stack:
-            stack[-1][0] = previous_queue
-        # Wake a sender parked on the detached channel before base reset starts
-        # blocking runtime teardown. The sender can then settle the old turn and
-        # read successor output from the replacement queue while teardown runs;
-        # the finalizer below still closes the channel if reset fails early.
-        self._wake_detached_output_queue(previous_queue)
+        try:
+            local_state = getattr(self, "_reset_detached_output_queue_local", None)
+            stack = (
+                getattr(local_state, "stack", None) if local_state is not None else None
+            )
+            if stack:
+                stack[-1][0] = previous_queue
+            # Wake a sender parked on the detached channel before base reset starts
+            # blocking runtime teardown. The sender can then settle the old turn and
+            # read successor output from the replacement queue while teardown runs;
+            # the finalizer below still closes the channel if reset fails early.
+            self._wake_detached_output_queue(previous_queue)
+        except BaseException:
+            # Direct callers of this hook do not run reset()'s finalizer, so an
+            # interrupt after the swap must still wake and close the old channel.
+            try:
+                self._close_detached_output_queue(previous_queue)
+            except BaseException:
+                pass
+            raise
         return previous_queue
 
     @staticmethod

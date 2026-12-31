@@ -685,6 +685,52 @@ def test_reset_failure_still_closes_detached_output_queue():
     asyncio.run(scenario())
 
 
+def test_reset_hook_closes_old_queue_when_wake_interrupted():
+    """A direct reset-hook interrupt after the swap still closes the old channel."""
+    import janus
+
+    async_i = AsyncInterpreter(offline=True)
+    old_queue = janus.Queue()
+    async_i.output_queue = old_queue
+    original_wake = AsyncInterpreter._wake_detached_output_queue
+
+    def interrupt_once(queue):
+        AsyncInterpreter._wake_detached_output_queue = original_wake
+        raise KeyboardInterrupt
+
+    with mock.patch.object(
+        AsyncInterpreter,
+        "_wake_detached_output_queue",
+        side_effect=interrupt_once,
+    ):
+        with pytest.raises(KeyboardInterrupt):
+            async_i._conversation_reset_locked(None)
+
+    assert async_i.output_queue is not old_queue
+    assert old_queue.closed
+    async_i.output_queue.close()
+
+
+def test_reset_hook_leaves_current_queue_open_when_swap_interrupted():
+    """An interrupt before installing the replacement leaves the old queue open."""
+    import janus
+
+    async_i = AsyncInterpreter(offline=True)
+    old_queue = janus.Queue()
+    async_i.output_queue = old_queue
+
+    with mock.patch(
+        "interpreter.core.async_core.janus.Queue",
+        side_effect=KeyboardInterrupt,
+    ):
+        with pytest.raises(KeyboardInterrupt):
+            async_i._conversation_reset_locked(None)
+
+    assert async_i.output_queue is old_queue
+    assert not old_queue.closed
+    old_queue.close()
+
+
 def test_detached_output_channel_surfaces_reset_for_sender():
     """A frame dropped from a detached queue returns the reset sentinel."""
     import janus
