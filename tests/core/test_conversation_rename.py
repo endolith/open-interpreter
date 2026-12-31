@@ -4324,10 +4324,14 @@ def test_streaming_chat_ignores_chmod_failure_when_saving(tmp_path):
         yield {"role": "assistant", "type": "message", "content": "new"}
 
     with mock.patch(
-        "interpreter.core.core.os.chmod", side_effect=OSError("unsupported")
-    ), mock.patch("interpreter.core.core.respond", fake_respond):
+        "interpreter.core.core._apply_staged_mode",
+        side_effect=OSError("unsupported"),
+    ) as apply_staged_mode, mock.patch(
+        "interpreter.core.core.respond", fake_respond
+    ):
         list(oi._streaming_chat(message="hi", display=False))
 
+    apply_staged_mode.assert_called_once()
     assert json.loads(path.read_text(encoding="utf-8"))[-1]["content"] == "new"
 
 
@@ -8292,9 +8296,10 @@ def test_deferred_flush_keeps_snapshot_when_replace_fails(tmp_path):
     oi._conversation_file_identity = oi._conversation_file_identity_at(str(path))
     key = _queue_deferred_save(oi, path)
     with mock.patch(
-        "interpreter.core.core.os.chmod", side_effect=OSError("denied")
-    ):
+        "interpreter.core.core._apply_staged_mode", side_effect=OSError("denied")
+    ) as apply_staged_mode:
         oi._flush_deferred_conversation_save(key)
+    apply_staged_mode.assert_called_once()
     assert json.loads(path.read_text(encoding="utf-8")) == oi.messages
     assert key not in oi._deferred_conversation_saves
 
