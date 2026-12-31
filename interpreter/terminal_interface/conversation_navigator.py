@@ -273,6 +273,7 @@ def conversation_navigator(interpreter):
                 terminal_lock = None
             stale_reason = None
             detached_queue = None
+            adoption_interruption = None
             with terminal_lock or contextlib.nullcontext():
                 terminal = getattr(getattr(interpreter, "computer", None), "terminal", None)
                 invalidate = getattr(terminal, "invalidate_conversation_runs", None)
@@ -367,83 +368,108 @@ def conversation_navigator(interpreter):
                             previous_lifecycle,
                             getattr(interpreter, "responding", False),
                         )
+                        adoption_committed = False
+                        pending_exception = None
                         try:
-                            interpreter.messages = messages
-                            interpreter.conversation_history_path = (
-                                conversations_dir
-                            )
-                            set_filename = getattr(
-                                interpreter, "_set_conversation_filename", None
-                            )
-                            if callable(set_filename):
-                                set_filename(
-                                    selected_filename,
-                                    opened_identity,
-                                    directory=conversations_dir,
-                                    security_policy=adoption_security_policy,
+                            try:
+                                interpreter.messages = messages
+                                interpreter.conversation_history_path = (
+                                    conversations_dir
                                 )
-                            else:
-                                interpreter.conversation_filename = selected_filename
-                                interpreter._conversation_file_identity = (
-                                    opened_identity
+                                set_filename = getattr(
+                                    interpreter, "_set_conversation_filename", None
                                 )
-                                (
-                                    source_efs,
-                                    source_dacl,
-                                    source_label,
-                                    source_selinux,
-                                    source_unknown,
-                                ) = _unpack_policy(adoption_security_policy)
-                                interpreter._conversation_source_efs_encrypted = source_efs
-                                interpreter._conversation_source_windows_dacl = source_dacl
-                                interpreter._conversation_source_windows_label = source_label
-                                interpreter._conversation_source_selinux_label = source_selinux
-                                interpreter._conversation_source_windows_policy_unknown = source_unknown
-                            interpreter._conversation_owner = None
-                            interpreter._conversation_lifecycle = object()
-                            interpreter.responding = False
-                            # Invalidate only after every fallible assignment,
-                            # including the filename setter's security snapshot,
-                            # succeeds. Both locks are still held so the old run
-                            # cannot dispatch while adoption is in progress.
-                            if callable(invalidate):
-                                invalidate()
-                        except BaseException:
-                            # Adoption must be all-or-nothing: a failed setter
-                            # cannot leave the new transcript under the old
-                            # conversation's owner and lifecycle.
-                            interpreter.messages = previous_messages
-                            interpreter.conversation_history_path = (
-                                previous_history_path
-                            )
-                            (
-                                interpreter._conversation_filename,
-                                interpreter._conversation_file_identity,
-                                interpreter._conversation_source_efs_encrypted,
-                                interpreter._conversation_source_windows_dacl,
-                                interpreter._conversation_source_windows_label,
-                                interpreter._conversation_source_selinux_label,
-                                interpreter._conversation_source_windows_policy_unknown,
-                                interpreter._conversation_owner,
-                                interpreter._conversation_lifecycle,
-                                interpreter.responding,
-                            ) = previous_state
-                            raise
-                        reset_lifecycle = getattr(
-                            interpreter, "_conversation_reset_locked", None
-                        )
-                        detached_queue = (
-                            reset_lifecycle(previous_lifecycle)
-                            if callable(reset_lifecycle)
-                            else None
-                        )
-                        detached_queue = detached_queue or None
+                                if callable(set_filename):
+                                    set_filename(
+                                        selected_filename,
+                                        opened_identity,
+                                        directory=conversations_dir,
+                                        security_policy=adoption_security_policy,
+                                    )
+                                else:
+                                    interpreter.conversation_filename = selected_filename
+                                    interpreter._conversation_file_identity = (
+                                        opened_identity
+                                    )
+                                    (
+                                        source_efs,
+                                        source_dacl,
+                                        source_label,
+                                        source_selinux,
+                                        source_unknown,
+                                    ) = _unpack_policy(adoption_security_policy)
+                                    interpreter._conversation_source_efs_encrypted = source_efs
+                                    interpreter._conversation_source_windows_dacl = source_dacl
+                                    interpreter._conversation_source_windows_label = source_label
+                                    interpreter._conversation_source_selinux_label = source_selinux
+                                    interpreter._conversation_source_windows_policy_unknown = source_unknown
+                                interpreter._conversation_owner = None
+                                interpreter._conversation_lifecycle = object()
+                                interpreter.responding = False
+                                adoption_committed = True
+                            except BaseException as exc:
+                                if not adoption_committed:
+                                    # Pre-commit adoption is all-or-nothing: a
+                                    # failed setter cannot leave the new
+                                    # transcript under the old owner/lifecycle.
+                                    interpreter.messages = previous_messages
+                                    interpreter.conversation_history_path = (
+                                        previous_history_path
+                                    )
+                                    (
+                                        interpreter._conversation_filename,
+                                        interpreter._conversation_file_identity,
+                                        interpreter._conversation_source_efs_encrypted,
+                                        interpreter._conversation_source_windows_dacl,
+                                        interpreter._conversation_source_windows_label,
+                                        interpreter._conversation_source_selinux_label,
+                                        interpreter._conversation_source_windows_policy_unknown,
+                                        interpreter._conversation_owner,
+                                        interpreter._conversation_lifecycle,
+                                        interpreter.responding,
+                                    ) = previous_state
+                                    raise
+                                pending_exception = exc
+                        finally:
+                            if adoption_committed:
+                                # Once state is committed, finish revocation and
+                                # lifecycle notification even if an interrupt
+                                # arrives mid-cleanup. Rolling back would revive
+                                # stale tokens or leave them partially revoked.
+                                steps = []
+                                if callable(invalidate):
+                                    steps.append(lambda: invalidate())
+                                reset_lifecycle = getattr(
+                                    interpreter, "_conversation_reset_locked", None
+                                )
+                                if callable(reset_lifecycle):
+                                    def reset_lifecycle_step():
+                                        nonlocal detached_queue
+                                        detached_queue = reset_lifecycle(
+                                            previous_lifecycle
+                                        )
+
+                                    steps.append(reset_lifecycle_step)
+                                interruption = pending_exception
+                                step_index = 0
+                                while step_index < len(steps):
+                                    try:
+                                        steps[step_index]()
+                                        step_index += 1
+                                    except BaseException as exc:
+                                        if interruption is None:
+                                            interruption = exc
+                                if interruption is not None:
+                                    adoption_interruption = interruption
                 if detached_queue is not None:
                     close_queue = getattr(
                         interpreter, "_close_detached_output_queue", None
                     )
                     if callable(close_queue):
                         close_queue(detached_queue)
+
+            if adoption_interruption is not None:
+                raise adoption_interruption
 
             if stale_reason is not None:
                 if stale_reason == "symlink":
