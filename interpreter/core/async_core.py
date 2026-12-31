@@ -162,12 +162,12 @@ class AsyncInterpreter(OpenInterpreter):
         self.unsent_messages.clear()
         if previous_queue is None:
             return None
-        # Allocate the replacement channel before any new turn can admit
-        # output. Closing the old channel cancels a sender parked in
-        # await output(), so it reconnects instead of staying bound to the
-        # detached turn or forwarding an old complete frame.
-        self.output_queue = janus.Queue()
         try:
+            # Allocate the replacement channel before any new turn can admit
+            # output. Closing the old channel cancels a sender parked in
+            # await output(), so it reconnects instead of staying bound to the
+            # detached turn or forwarding an old complete frame.
+            self.output_queue = janus.Queue()
             local_state = getattr(self, "_reset_detached_output_queue_local", None)
             stack = (
                 getattr(local_state, "stack", None) if local_state is not None else None
@@ -182,10 +182,12 @@ class AsyncInterpreter(OpenInterpreter):
         except BaseException:
             # Direct callers of this hook do not run reset()'s finalizer, so an
             # interrupt after the swap must still wake and close the old channel.
-            try:
-                self._close_detached_output_queue(previous_queue)
-            except BaseException:
-                pass
+            # Only close it when the replacement actually became current.
+            if self.output_queue is not previous_queue:
+                try:
+                    self._close_detached_output_queue(previous_queue)
+                except BaseException:
+                    pass
             raise
         return previous_queue
 

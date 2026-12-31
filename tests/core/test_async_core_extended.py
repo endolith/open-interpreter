@@ -711,6 +711,37 @@ def test_reset_hook_closes_old_queue_when_wake_interrupted():
     async_i.output_queue.close()
 
 
+def test_reset_hook_closes_old_queue_when_install_interrupted():
+    """An interrupt immediately after installing the replacement closes the old queue."""
+
+    class InterruptingInstallInterpreter(AsyncInterpreter):
+        def __init__(self, *args, **kwargs):
+            object.__setattr__(self, "_interrupt_queue_install", False)
+            super().__init__(*args, **kwargs)
+
+        def __setattr__(self, name, value):
+            super().__setattr__(name, value)
+            if name == "output_queue" and getattr(
+                self, "_interrupt_queue_install", False
+            ):
+                object.__setattr__(self, "_interrupt_queue_install", False)
+                raise KeyboardInterrupt
+
+    import janus
+
+    async_i = InterruptingInstallInterpreter(offline=True)
+    old_queue = janus.Queue()
+    async_i.output_queue = old_queue
+    async_i._interrupt_queue_install = True
+
+    with pytest.raises(KeyboardInterrupt):
+        async_i._conversation_reset_locked(None)
+
+    assert async_i.output_queue is not old_queue
+    assert old_queue.closed
+    async_i.output_queue.close()
+
+
 def test_reset_hook_leaves_current_queue_open_when_swap_interrupted():
     """An interrupt before installing the replacement leaves the old queue open."""
     import janus
