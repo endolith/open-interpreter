@@ -200,6 +200,7 @@ def conversation_navigator(interpreter):
                 continue
             raise
         try:
+            file_load_complete = False
             try:
                 selected_stat = os.fstat(fd)
             except BaseException:
@@ -256,6 +257,7 @@ def conversation_navigator(interpreter):
                         "Refreshing the list..."
                     )
                     continue
+            file_load_complete = True
             # Pass the data into render_past_conversation
             render_past_conversation(messages)
 
@@ -453,12 +455,20 @@ def conversation_navigator(interpreter):
                                 interruption = pending_exception
                                 step_index = 0
                                 while step_index < len(steps):
-                                    try:
-                                        steps[step_index]()
-                                        step_index += 1
-                                    except BaseException as exc:
-                                        if interruption is None:
-                                            interruption = exc
+                                    # Retry once so an interrupt mid-step can still
+                                    # finish cleanup, but bound a persistently failing
+                                    # override. Cleanup continues with the remaining
+                                    # steps afterward.
+                                    attempts_left = 2
+                                    while attempts_left:
+                                        try:
+                                            steps[step_index]()
+                                            break
+                                        except BaseException as exc:
+                                            if interruption is None:
+                                                interruption = exc
+                                            attempts_left -= 1
+                                    step_index += 1
                                 if interruption is not None:
                                     adoption_interruption = interruption
                 if detached_queue is not None:
@@ -489,6 +499,8 @@ def conversation_navigator(interpreter):
 
             break
         except FileNotFoundError:
+            if file_load_complete:
+                raise
             interpreter.display_message(
                 "> That conversation was moved or renamed. Refreshing the list..."
             )
