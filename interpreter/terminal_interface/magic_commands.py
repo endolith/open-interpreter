@@ -242,6 +242,74 @@ def _copy_export_acl(existing_path, temp_path):
             raise
 
 
+_SELINUX_XATTR_NAME = "security.selinux"
+
+
+def _selinux_export_label(path):
+    """Return the SELinux label bytes on *path*, or None when none applies."""
+    if os.name != "posix" or not sys.platform.startswith("linux"):
+        return None
+    getxattr = getattr(os, "getxattr", None)
+    if getxattr is None:
+        return None
+    try:
+        try:
+            value = getxattr(path, _SELINUX_XATTR_NAME, follow_symlinks=False)
+        except TypeError:
+            value = getxattr(path, _SELINUX_XATTR_NAME)
+    except OSError as exc:
+        if exc.errno in (
+            errno.ENODATA,
+            errno.ENOTSUP,
+            getattr(errno, "EOPNOTSUPP", errno.ENOTSUP),
+            errno.EINVAL,
+        ):
+            return None
+        raise
+    return value or None
+
+
+def _copy_selinux_export_label(existing_path, temp_path):
+    """Preserve an existing export target's SELinux label on the staged inode.
+
+    A staged file starts with the directory default context. Replacing the
+    destination would publish a different security context if the target's
+    label is not copied, so an unapplied or unverified label refuses publication.
+    """
+    label = _selinux_export_label(existing_path)
+    if label is None:
+        return
+    setxattr = getattr(os, "setxattr", None)
+    if setxattr is None:
+        raise OSError(
+            errno.ENOTSUP,
+            "Export target has an SELinux label that cannot be preserved",
+            temp_path,
+        )
+    try:
+        try:
+            setxattr(
+                temp_path,
+                _SELINUX_XATTR_NAME,
+                label,
+                follow_symlinks=False,
+            )
+        except TypeError:
+            setxattr(temp_path, _SELINUX_XATTR_NAME, label)
+    except OSError as exc:
+        raise OSError(
+            exc.errno or errno.EPERM,
+            "Export target SELinux label could not be preserved",
+            temp_path,
+        ) from exc
+    if _selinux_export_label(temp_path) != label:
+        raise OSError(
+            errno.EPERM,
+            "Export target SELinux label was not preserved on the staged replacement",
+            temp_path,
+        )
+
+
 def _macos_acl_api():
     """Load the native macOS ACL entry points used by export staging."""
     if sys.platform != "darwin":
@@ -930,6 +998,9 @@ def _export_security_snapshot(path):
                 raise
             values.append((name, value))
         snapshot.append(("posix", tuple(values)))
+    selinux_label = _selinux_export_label(path)
+    if selinux_label is not None:
+        snapshot.append(("selinux", selinux_label))
     if sys.platform == "darwin":
         snapshot.append(("macos", _macos_export_acl_snapshot(path)))
     if os.name == "nt":
@@ -1647,6 +1718,7 @@ def handle_save_message(self, json_path):
                     # publication policy passes.
                     _restrict_windows_export_dacl(temp_path)
                     _copy_windows_export_integrity_label(export_path, temp_path)
+                    _copy_selinux_export_label(export_path, temp_path)
                 else:
                     # A new destination has no target DACL to copy yet.
                     # Keep staged bytes owner-only until the creation probe
@@ -1757,6 +1829,7 @@ def handle_save_message(self, json_path):
                         _copy_windows_export_integrity_label(
                             export_path, temp_path
                         )
+                        _copy_selinux_export_label(export_path, temp_path)
                     except OSError as exc:
                         self.display_message(
                             "> Export target permissions or ACL could not be "

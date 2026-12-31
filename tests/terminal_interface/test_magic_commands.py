@@ -1026,6 +1026,32 @@ def test_save_message_releases_reservation_if_temp_cleanup_is_interrupted(tmp_pa
     assert list(tmp_path.glob("*.reserve")) == []
 
 
+def test_save_message_refuses_when_selinux_label_cannot_be_preserved(tmp_path):
+    """A failed SELinux label transfer refuses export replacement cleanly."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    path = tmp_path / "export.json"
+    path.write_text("old", encoding="utf-8")
+
+    with mock.patch.object(
+        magic_commands,
+        "_copy_selinux_export_label",
+        side_effect=OSError("SELinux label denied"),
+    ), mock.patch.object(magic_commands.os, "replace") as replace:
+        magic_commands.handle_save_message(interpreter, str(path))
+
+    replace.assert_not_called()
+    assert path.read_text(encoding="utf-8") == "old"
+    assert list(tmp_path.glob(".tmp-*")) == []
+    assert list(tmp_path.glob("*.reserve")) == []
+    assert any(
+        "permissions or ACL could not be preserved" in call.args[0]
+        and "SELinux label denied" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
+
+
 def test_save_message_follows_leaf_symlink_without_replacing_alias(tmp_path):
     """Exporting through a leaf symlink updates its target and keeps the alias."""
     interpreter = OpenInterpreter(conversation_history=False, offline=True)
@@ -1407,9 +1433,13 @@ def test_save_message_preserves_acl_of_replaced_target(tmp_path):
     ), mock.patch.object(
         magic_commands.os,
         "getxattr",
-        side_effect=lambda target, name, **_kwargs: b"acl-bytes"
-        if name == "system.posix_acl_access"
-        else b"user",
+        side_effect=lambda target, name, **_kwargs: (
+            (_ for _ in ()).throw(OSError(errno.ENODATA, "no selinux"))
+            if name == "security.selinux"
+            else b"acl-bytes"
+            if name == "system.posix_acl_access"
+            else b"user"
+        ),
         create=True,
     ), mock.patch.object(
         magic_commands.os,
@@ -1565,7 +1595,14 @@ def test_save_message_refuses_acl_transfer_across_different_ownership(tmp_path):
         return_value=["system.posix_acl_access"],
         create=True,
     ), mock.patch.object(
-        magic_commands.os, "getxattr", return_value=b"acl", create=True
+        magic_commands.os,
+        "getxattr",
+        side_effect=lambda target, name, **_kwargs: (
+            (_ for _ in ()).throw(OSError(errno.ENODATA, "no selinux"))
+            if name == "security.selinux"
+            else b"acl"
+        ),
+        create=True,
     ), mock.patch.object(
         magic_commands.os, "stat", side_effect=changed_temp_owner
     ), mock.patch.object(
@@ -2150,6 +2187,70 @@ def test_copy_windows_export_dacl_reports_win32_failures(monkeypatch, failure_st
         kernel32.LocalFree.assert_not_called()
     else:
         kernel32.LocalFree.assert_called_once()
+
+
+def test_copy_selinux_export_label_preserves_context(monkeypatch):
+    """An existing SELinux label is copied onto the staged replacement and verified."""
+    monkeypatch.setattr(magic_commands.sys, "platform", "linux")
+    monkeypatch.setattr(magic_commands.os, "name", "posix")
+    xattrs = {"existing": {b"security.selinux": b"system_u:object_r:secret_t"}}
+    staged = "staged"
+    xattrs[staged] = {}
+
+    def getxattr(path, name, **kwargs):
+        return xattrs[path][name.encode()]
+
+    def setxattr(path, name, value, **kwargs):
+        xattrs[path][name.encode()] = value
+
+    monkeypatch.setattr(magic_commands.os, "getxattr", getxattr, raising=False)
+    monkeypatch.setattr(magic_commands.os, "setxattr", setxattr, raising=False)
+
+    magic_commands._copy_selinux_export_label("existing", staged)
+
+    assert xattrs[staged][b"security.selinux"] == b"system_u:object_r:secret_t"
+
+
+def test_copy_selinux_export_label_refuses_when_label_cannot_be_set(monkeypatch):
+    """Failure to apply an existing SELinux label raises before publication."""
+    monkeypatch.setattr(magic_commands.sys, "platform", "linux")
+    monkeypatch.setattr(magic_commands.os, "name", "posix")
+    monkeypatch.setattr(
+        magic_commands.os,
+        "getxattr",
+        lambda path, name, **kwargs: b"system_u:object_r:secret_t",
+        raising=False,
+    )
+
+    def denied(path, name, value, **kwargs):
+        raise OSError(errno.EPERM, "label denied")
+
+    monkeypatch.setattr(magic_commands.os, "setxattr", denied, raising=False)
+
+    with pytest.raises(OSError, match="SELinux label could not be preserved"):
+        magic_commands._copy_selinux_export_label("existing", "staged")
+
+
+def test_copy_selinux_export_label_refuses_unverified_label(monkeypatch):
+    """A staged inode whose actual label differs from the target is refused."""
+    monkeypatch.setattr(magic_commands.sys, "platform", "linux")
+    monkeypatch.setattr(magic_commands.os, "name", "posix")
+
+    def getxattr(path, name, **kwargs):
+        if path == "existing":
+            return b"system_u:object_r:secret_t"
+        return b"unconfined_u:object_r:default_t"
+
+    monkeypatch.setattr(magic_commands.os, "getxattr", getxattr, raising=False)
+    monkeypatch.setattr(
+        magic_commands.os,
+        "setxattr",
+        lambda path, name, value, **kwargs: None,
+        raising=False,
+    )
+
+    with pytest.raises(OSError, match="was not preserved"):
+        magic_commands._copy_selinux_export_label("existing", "staged")
 
 
 def test_apply_windows_integrity_label_snapshot_restores_label(monkeypatch):
@@ -4076,7 +4177,7 @@ def test_export_security_snapshot_supports_legacy_getxattr_and_skips_missing(
             if kwargs:
                 raise TypeError("follow_symlinks unsupported")
             return b"legacy"
-        if name == "b.gone":
+        if name in ("b.gone", "security.selinux"):
             raise OSError(errno.ENODATA, "gone")
         return b"current"
 
