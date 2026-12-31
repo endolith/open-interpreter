@@ -1430,6 +1430,9 @@ def test_blocking_cancel_keeps_run_lock_free_when_stdin_close_would_block(tmp_pa
             assert time.monotonic() < deadline, "descendant did not start"
             time.sleep(0.05)
         descendant_pid = int(pid_path.read_text().strip())
+        # Replacement cleanup restarts start_cmd; avoid spawning another
+        # grandchild whose pid would not be the tracked descendant_pid.
+        lang.start_cmd = [sys.executable, "-c", "import time; time.sleep(60)"]
 
         runtime = lang
         run_token = object()
