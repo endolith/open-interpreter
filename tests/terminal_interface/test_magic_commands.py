@@ -5580,3 +5580,77 @@ def test_selinux_label_helpers_cover_fallback_and_error_paths(monkeypatch, tmp_p
     monkeypatch.setattr(magic_commands, "_selinux_export_label", lambda _path: b"label")
     magic_commands._apply_selinux_export_label(b"label", str(staged))
     assert applied == [(str(staged), magic_commands._SELINUX_XATTR_NAME, b"label")]
+
+
+def test_macos_acl_helpers_cover_missing_primitives_and_unexpected_results():
+    """Darwin ACL helpers reject missing primitives and unexpected iterator results."""
+
+    class FakeCtypes:
+        c_int = int
+        c_void_p = staticmethod(lambda: None)
+
+        def __init__(self, error=0):
+            self.error = error
+
+        def byref(self, value):
+            return value
+
+        def set_errno(self, _value):
+            pass
+
+        def get_errno(self):
+            return self.error
+
+    fake_ctypes = FakeCtypes()
+    assert magic_commands._macos_acl_has_entries(
+        fake_ctypes, SimpleNamespace(), None, "staged"
+    )
+
+    libc = SimpleNamespace(acl_get_entry=mock.Mock(return_value=-1))
+    fake_ctypes.error = errno.EINVAL
+    assert magic_commands._macos_acl_has_entries(
+        fake_ctypes, libc, None, "staged"
+    ) is False
+
+    fake_ctypes.error = errno.EIO
+    with pytest.raises(OSError, match="Cannot inspect inherited macOS export ACL"):
+        magic_commands._macos_acl_has_entries(fake_ctypes, libc, None, "staged")
+
+    fake_ctypes.error = 0
+    libc.acl_get_entry = mock.Mock(return_value=2)
+    with pytest.raises(OSError, match="Unexpected macOS ACL entry iterator result"):
+        magic_commands._macos_acl_has_entries(fake_ctypes, libc, None, "staged")
+
+    with pytest.raises(OSError, match="descriptor ACL reading is unavailable"):
+        magic_commands._macos_acl_read_fd(
+            fake_ctypes, SimpleNamespace(), 7, "staged"
+        )
+
+    with pytest.raises(OSError, match="descriptor ACL writing is unavailable"):
+        magic_commands._macos_acl_write_fd(
+            fake_ctypes, SimpleNamespace(), 7, "acl", "staged"
+        )
+
+    failing_write = SimpleNamespace(acl_set_fd=mock.Mock(return_value=-1))
+    fake_ctypes.error = errno.EIO
+    with pytest.raises(OSError, match="Cannot transfer macOS export ACL"):
+        magic_commands._macos_acl_write_fd(
+            fake_ctypes, failing_write, 7, "acl", "staged"
+        )
+
+    legacy_delete = SimpleNamespace(
+        acl_delete_fd=mock.Mock(return_value=0),
+    )
+    delete = magic_commands._macos_acl_delete_fd(
+        fake_ctypes, legacy_delete, 7, 0x100
+    )
+    assert delete is not None
+    assert delete() == 0
+    legacy_delete.acl_delete_fd.assert_called_once_with(7)
+
+    assert (
+        magic_commands._macos_acl_delete_fd(
+            fake_ctypes, SimpleNamespace(), 7, 0x100
+        )
+        is None
+    )
