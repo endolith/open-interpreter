@@ -1490,6 +1490,59 @@ def test_streaming_apt_install_revoked_before_iteration_does_not_start():
     installer.assert_not_called()
 
 
+def test_streaming_apt_install_retains_result_after_later_dispatch_revokes_it():
+    """An installer already blocked in apt reports completion despite later cancellation."""
+    terminal = Terminal(computer=_bare_computer())
+    entered = threading.Event()
+    release = threading.Event()
+    submitted = []
+    first_chunks = []
+    errors = []
+
+    def sudo_install(package):
+        entered.set()
+        assert release.wait(5)
+        return True
+
+    class Runtime:
+        name = "Shell"
+
+        def __init__(self):
+            pass
+
+        def run(self, code):
+            yield {"type": "console", "format": "output", "content": code}
+
+    terminal.get_language = lambda language: Runtime
+    terminal.sudo_install = sudo_install
+
+    def consume_install():
+        try:
+            first_chunks.extend(
+                terminal.run(
+                    "shell",
+                    "apt install cowsay",
+                    stream=True,
+                    _on_submit=lambda: submitted.append(True),
+                )
+            )
+        except BaseException as exc:
+            errors.append(exc)
+
+    worker = threading.Thread(target=consume_install)
+    worker.start()
+    assert entered.wait(5)
+    later_chunks = list(terminal.run("shell", "echo later", stream=True))
+    release.set()
+    worker.join(timeout=5)
+
+    assert not worker.is_alive()
+    assert errors == []
+    assert first_chunks[0]["content"] == "Package cowsay installed successfully."
+    assert submitted == [True]
+    assert later_chunks[0]["content"] == "echo later"
+
+
 def test_streaming_apt_install_conversation_reset_revokes_it():
     """Conversation invalidation revokes a prepared apt shortcut owned by that reset."""
     terminal = Terminal(computer=_bare_computer())
