@@ -67,6 +67,11 @@ class ResponseWriteTracker:
         with _RESPONSE_WRITE_TRACKERS_LOCK:
             _RESPONSE_WRITE_TRACKERS.add(self)
 
+    def has_recorded_writes(self):
+        """Return whether this request has uncommitted stored transcript writes."""
+        with _RESPONSE_WRITE_TRACKERS_LOCK:
+            return bool(self.created or self._operations or self._originals)
+
     def commit_request(self):
         """Keep writes from a completed provider request out of later rollback."""
         with _RESPONSE_WRITE_TRACKERS_LOCK:
@@ -610,14 +615,27 @@ def respond(
                 with conversation_lock or contextlib.nullcontext():
                     if not still_current():
                         return
+                    request_recorded_writes = None
                     if write_tracker is not None:
+                        has_recorded_writes = getattr(
+                            write_tracker, "has_recorded_writes", None
+                        )
+                        if callable(has_recorded_writes):
+                            request_recorded_writes = bool(has_recorded_writes())
                         # The provider request finished: its output is now a
                         # completed reply, not provisional rollback text.
                         write_tracker.commit_request()
-                    llm_made_progress = (
-                        len(interpreter.messages),
-                        interpreter.messages[-1].get("content"),
-                    ) != transcript_before_llm
+                    if request_recorded_writes is not None:
+                        # An overlapping response may own the transcript tail,
+                        # while this request extended an earlier message. Judge
+                        # progress from this request's own journal in that case;
+                        # an empty provider reply records no writes.
+                        llm_made_progress = request_recorded_writes
+                    else:
+                        llm_made_progress = (
+                            len(interpreter.messages),
+                            interpreter.messages[-1].get("content"),
+                        ) != transcript_before_llm
                     # A hosted retry completes recovery only when it produced a
                     # stored reply or pending code. A stream that yields nothing
                     # must stay incomplete so the exit handler suppresses save.

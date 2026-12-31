@@ -535,6 +535,64 @@ def test_respond_loop_stops_when_the_reply_adds_nothing():
     assert calls["n"] == 1
 
 
+def test_respond_loop_progress_uses_tracker_when_tail_is_unchanged():
+    """This request's stored writes count as progress despite another response's tail."""
+    interpreter = _message_interpreter()
+    interpreter.messages = [
+        {"role": "user", "type": "message", "content": "start"},
+        {"role": "assistant", "type": "message", "content": "working"},
+        {"role": "computer", "type": "console", "format": "output", "content": "out"},
+        {"role": "assistant", "type": "message", "content": "other"},
+    ]
+    interpreter.loop = True
+    interpreter.loop_message = "Proceed."
+    interpreter.loop_breakers = ["DONE"]
+    tracker = ResponseWriteTracker()
+    calls = {"n": 0}
+
+    def run(_messages):
+        calls["n"] += 1
+        turn = calls["n"]
+        earlier = interpreter.messages[1]
+        start = len(earlier["content"])
+        delta = f" turn{turn}"
+        earlier["content"] += delta
+        tracker.message_appended(earlier, "content", start, delta)
+        if turn == 2:
+            trailing = interpreter.messages[-1]
+            old = trailing["content"]
+            trailing["content"] = "DONE"
+            tracker.message_replaced(trailing, "content", old, "DONE")
+        return iter([{"type": "message", "content": "ok"}])
+
+    interpreter.llm.run = run
+    list(respond(interpreter, write_tracker=tracker))
+
+    assert calls["n"] == 2
+    assert interpreter.messages[1]["content"] == "working turn1 turn2"
+
+
+def test_respond_loop_tracker_empty_reply_makes_no_progress():
+    """A tracked request with no stored writes still stops instead of re-prompting."""
+    interpreter = _message_interpreter()
+    interpreter.messages = [
+        {"role": "assistant", "type": "message", "content": "Working on it."}
+    ]
+    interpreter.loop = True
+    interpreter.loop_message = "Proceed."
+    interpreter.loop_breakers = ["The task is complete"]
+    calls = {"n": 0}
+
+    def run(_messages):
+        calls["n"] += 1
+        return iter(())
+
+    interpreter.llm.run = run
+    list(respond(interpreter, write_tracker=ResponseWriteTracker()))
+
+    assert calls["n"] == 1
+
+
 def test_loop_mode_terminates_on_empty_completions():
     """End to end, through the real llm.run and _respond_and_store: when the
     provider returns empty completions, chat() in loop mode must return instead
