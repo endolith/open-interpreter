@@ -1244,6 +1244,8 @@ def test_save_message_cleans_temp_after_export_directory_renamed_during_dump(tmp
 
     assert list(moved_dir.glob(".tmp-*.tmp")) == []
     assert list(export_dir.glob(".tmp-*.tmp")) == []
+    assert list(moved_dir.glob("*.reserve")) == []
+    assert list(export_dir.glob("*.reserve")) == []
     assert not (moved_dir / "export.json").exists()
     assert not (export_dir / "export.json").exists()
 

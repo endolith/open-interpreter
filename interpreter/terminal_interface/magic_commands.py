@@ -1727,6 +1727,7 @@ def handle_save_message(self, json_path):
     existing_identity = None
     existing_security_snapshot = None
     release_unresolved = False
+    unresolved_reservation_path = None
     export_committed = False
     if os.name != "nt" and hasattr(os, "O_DIRECTORY"):
         try:
@@ -2140,71 +2141,63 @@ def handle_save_message(self, json_path):
                                 adopt_exported(staged_identity)
                     raise
         finally:
-            try:
-                if fd_owned is not None:
+            if fd_owned is not None:
+                try:
+                    os.close(fd_owned)
+                except OSError:
+                    pass
+                fd_owned = None
+            temp_name = (
+                os.path.basename(temp_path) if temp_path is not None else None
+            )
+
+            def unlink_temp_file():
+                if export_directory_fd is not None and os.name != "nt":
+                    os.unlink(temp_name, dir_fd=export_directory_fd)
+                else:
+                    os.unlink(temp_path)
+
+            if temp_path is not None and (
+                export_directory_fd is not None or os.path.exists(temp_path)
+            ):
+                cleanup_error = None
+                if os.name == "nt":
                     try:
-                        os.close(fd_owned)
-                    except OSError:
-                        pass
-                    fd_owned = None
-                temp_name = (
-                    os.path.basename(temp_path) if temp_path is not None else None
-                )
-
-                def unlink_temp_file():
-                    if export_directory_fd is not None and os.name != "nt":
-                        os.unlink(temp_name, dir_fd=export_directory_fd)
-                    else:
-                        os.unlink(temp_path)
-
-                if temp_path is not None and (
-                    export_directory_fd is not None or os.path.exists(temp_path)
-                ):
-                    cleanup_error = None
-                    if os.name == "nt":
-                        try:
-                            temp_mode = os.stat(temp_path).st_mode
-                            if not temp_mode & stat.S_IWRITE:
-                                os.chmod(
-                                    temp_path,
-                                    stat.S_IMODE(temp_mode) | stat.S_IWRITE,
-                                )
-                        except OSError as exc:
-                            cleanup_error = exc
+                        temp_mode = os.stat(temp_path).st_mode
+                        if not temp_mode & stat.S_IWRITE:
+                            os.chmod(
+                                temp_path,
+                                stat.S_IMODE(temp_mode) | stat.S_IWRITE,
+                            )
+                    except OSError as exc:
+                        cleanup_error = exc
+                try:
+                    unlink_temp_file()
+                except FileNotFoundError:
+                    pass
+                except KeyboardInterrupt:
+                    # Ctrl-C can arrive after unlink or just before it. Retry
+                    # once so a refused publication does not leave its staged
+                    # file behind, then propagate the original interrupt.
                     try:
                         unlink_temp_file()
                     except FileNotFoundError:
                         pass
-                    except KeyboardInterrupt:
-                        # Ctrl-C can arrive after unlink or just before it. Retry
-                        # once so a refused publication does not leave its staged
-                        # file behind, then propagate the original interrupt.
-                        try:
-                            unlink_temp_file()
-                        except FileNotFoundError:
-                            pass
-                        except OSError as exc:
-                            cleanup_error = exc
-                        if cleanup_error is not None:
-                            self.display_message(
-                                f"> Could not remove temporary export file "
-                                f"{temp_path}: {cleanup_error}"
-                            )
-                        raise
                     except OSError as exc:
-                        cleanup_error = cleanup_error or exc
+                        cleanup_error = exc
                     if cleanup_error is not None:
                         self.display_message(
-                            f"> Could not remove temporary export file {temp_path}: "
-                            f"{cleanup_error}"
+                            f"> Could not remove temporary export file "
+                            f"{temp_path}: {cleanup_error}"
                         )
-            finally:
-                if export_directory_fd is not None:
-                    try:
-                        os.close(export_directory_fd)
-                    except OSError:
-                        pass
-                    export_directory_fd = None
+                    raise
+                except OSError as exc:
+                    cleanup_error = cleanup_error or exc
+                if cleanup_error is not None:
+                    self.display_message(
+                        f"> Could not remove temporary export file {temp_path}: "
+                        f"{cleanup_error}"
+                    )
     finally:
         try:
             if creation_probe is not None:
@@ -2220,7 +2213,9 @@ def handle_save_message(self, json_path):
         finally:
             try:
                 if reservation_path is not None and release_via_pinned_directory:
-                    release_pinned_reservation()
+                    if not release_pinned_reservation():
+                        release_unresolved = True
+                        unresolved_reservation_path = reservation_path
                     reservation_path = None
                     reservation_content = None
                 if reservation_path is not None:
@@ -2284,21 +2279,30 @@ def handle_save_message(self, json_path):
                                 f"> Could not save a deferred conversation turn: {exc}"
                             )
                 finally:
+                    unresolved_path = (
+                        unresolved_reservation_path or reservation_path
+                    )
                     if release_unresolved:
                         if export_committed:
                             self.display_message(
                                 f"> Exported messages to {export_path}, but reservation "
-                                f"cleanup is unresolved: {reservation_path}"
+                                f"cleanup is unresolved: {unresolved_path}"
                             )
                         else:
                             self.display_message(
                                 "> Export did not overwrite the target, but reservation "
-                                f"cleanup is unresolved: {reservation_path}"
+                                f"cleanup is unresolved: {unresolved_path}"
                             )
                     elif export_committed:
                         self.display_message(
                             f"> messages json export to {export_path}"
                         )
+                    if export_directory_fd is not None:
+                        try:
+                            os.close(export_directory_fd)
+                        except OSError:
+                            pass
+                        export_directory_fd = None
 
 
 def handle_load_message(self, json_path):
