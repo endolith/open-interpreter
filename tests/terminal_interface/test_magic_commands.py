@@ -1193,23 +1193,27 @@ def test_save_message_aborts_if_reserved_directory_is_replaced_by_symlink(tmp_pa
     interpreter.messages = [{"role": "user", "type": "message", "content": "saved"}]
     real_reserve = interpreter._reserve_conversation_path
 
+    symlink_setup_errors = []
+
     def reserve_then_substitute(path):
         reserved = real_reserve(path)
-        dir_a.rename(moved)
-        dir_a.symlink_to(dir_b, target_is_directory=True)
+        try:
+            dir_a.rename(moved)
+            dir_a.symlink_to(dir_b, target_is_directory=True)
+        except (OSError, NotImplementedError) as exc:
+            symlink_setup_errors.append(exc)
         return reserved
 
-    try:
-        with mock.patch.object(
-            interpreter,
-            "_reserve_conversation_path",
-            side_effect=reserve_then_substitute,
-        ):
-            magic_commands.handle_save_message(
-                interpreter, str(dir_a / "export.json")
-            )
-    except (OSError, NotImplementedError) as exc:
-        pytest.skip(f"directory symlinks unavailable: {exc}")
+    with mock.patch.object(
+        interpreter,
+        "_reserve_conversation_path",
+        side_effect=reserve_then_substitute,
+    ):
+        magic_commands.handle_save_message(
+            interpreter, str(dir_a / "export.json")
+        )
+    if symlink_setup_errors:
+        pytest.skip(f"directory symlinks unavailable: {symlink_setup_errors[0]}")
 
     assert foreign.read_text(encoding="utf-8") == "foreign"
     assert not (moved / "export.json").exists()
@@ -5319,3 +5323,67 @@ def test_clear_macos_staged_acl_uses_staged_descriptor(monkeypatch, tmp_path):
     libc.acl_delete_file_np.assert_not_called()
     libc.acl_delete_file.assert_not_called()
     libc.acl_set_file.assert_not_called()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="directory pinning is POSIX-only")
+def test_save_message_releases_own_reservation_when_directory_moved_before_reserve(
+    tmp_path,
+):
+    """A foreign sentinel in the original directory survives a pre-reserve move."""
+    dir_a = tmp_path / "a"
+    moved = tmp_path / "moved"
+    dir_a.mkdir()
+    foreign_in_original = dir_a / "export.json.reserve"
+    foreign_in_original.write_text("foreign-owner", encoding="utf-8")
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "saved"}]
+    real_reserve = interpreter._reserve_conversation_path
+
+    def reserve_in_replacement(path):
+        dir_a.rename(moved)
+        dir_a.mkdir()
+        return real_reserve(path)
+
+    with mock.patch.object(
+        interpreter,
+        "_reserve_conversation_path",
+        side_effect=reserve_in_replacement,
+    ):
+        magic_commands.handle_save_message(interpreter, str(dir_a / "export.json"))
+
+    assert (moved / "export.json.reserve").read_text(encoding="utf-8") == "foreign-owner"
+    assert not (dir_a / "export.json.reserve").exists()
+    assert not (moved / "export.json").exists()
+    assert not (dir_a / "export.json").exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="directory-relative cleanup is POSIX-only")
+def test_save_message_cleans_temp_from_actual_directory_after_substitution(tmp_path):
+    """Cleanup removes a staged file created in a substituted export directory."""
+    export_dir = tmp_path / "out"
+    moved_dir = tmp_path / "moved"
+    export_dir.mkdir()
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "saved"}]
+    real_mkstemp = magic_commands.tempfile.mkstemp
+
+    def substitute_before_mkstemp(*args, **kwargs):
+        export_dir.rename(moved_dir)
+        export_dir.mkdir()
+        return real_mkstemp(*args, **kwargs)
+
+    with mock.patch.object(
+        magic_commands.tempfile,
+        "mkstemp",
+        side_effect=substitute_before_mkstemp,
+    ):
+        magic_commands.handle_save_message(interpreter, str(export_dir / "export.json"))
+
+    assert list(moved_dir.glob(".tmp-*.tmp")) == []
+    assert list(export_dir.glob(".tmp-*.tmp")) == []
+    assert list(moved_dir.glob("*.reserve")) == []
+    assert list(export_dir.glob("*.reserve")) == []
+    assert not (moved_dir / "export.json").exists()
+    assert not (export_dir / "export.json").exists()
