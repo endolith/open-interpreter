@@ -4024,6 +4024,111 @@ def test_ollama_warmup_request_prefers_live_context_and_max_tokens():
     assert captured["params"]["max_tokens"] == 1024
 
 
+def test_title_encoding_lookup_rejects_duplicate_inflight_lookup(monkeypatch):
+    """A duplicate lookup for a tokenizer already in flight fails immediately."""
+    endpoint = ("model", "busy-model")
+    monkeypatch.setattr(
+        llm_module, "_TITLE_ENCODING_LOOKUPS_IN_FLIGHT", {endpoint}
+    )
+    monkeypatch.setattr(llm_module, "_TITLE_ENCODING_LOOKUP_OWNERS", {})
+
+    with pytest.raises(TimeoutError, match="already in flight"):
+        llm_module._run_title_encoding_lookup(
+            endpoint, lambda: pytest.fail("duplicate lookup ran its callback")
+        )
+
+
+@pytest.mark.parametrize("failure", [RuntimeError("start failed"), KeyboardInterrupt("start interrupted")])
+def test_title_encoding_lookup_releases_reservation_when_start_fails(monkeypatch, failure):
+    """A failed or interrupted lookup start leaves no stale in-flight reservation."""
+    monkeypatch.setattr(llm_module, "_TITLE_ENCODING_LOOKUPS_IN_FLIGHT", set())
+    monkeypatch.setattr(llm_module, "_TITLE_ENCODING_LOOKUP_OWNERS", {})
+    monkeypatch.setattr(llm_module, "TITLE_ENCODING_LOOKUP_TIMEOUT", 0.05)
+    started_workers = []
+
+    if isinstance(failure, KeyboardInterrupt):
+        class FailingThread:
+            def __init__(self, target=None, args=(), kwargs=None, daemon=None):
+                self._worker = threading.Thread(
+                    target=target, args=args, kwargs=kwargs or {}, daemon=daemon
+                )
+
+            def start(self):
+                self._worker.start()
+                started_workers.append(self._worker)
+                raise failure
+    else:
+        class FailingThread:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def start(self):
+                raise failure
+
+    with mock.patch.object(
+        llm_module,
+        "threading",
+        SimpleNamespace(Thread=FailingThread, Event=threading.Event),
+    ):
+        with pytest.raises(type(failure)):
+            llm_module._run_title_encoding_lookup(
+                ("model", "interrupted-model"),
+                lambda: pytest.fail("cancelled worker ran its callback"),
+            )
+    for worker in started_workers:
+        worker.join(2)
+        assert not worker.is_alive()
+    assert ("model", "interrupted-model") not in llm_module._TITLE_ENCODING_LOOKUPS_IN_FLIGHT
+    assert ("model", "interrupted-model") not in llm_module._TITLE_ENCODING_LOOKUP_OWNERS
+
+
+def test_title_encoding_lookup_releases_registration_when_handoff_interrupts(monkeypatch):
+    """Interrupting proceed.set() cancels an unhanded lookup without leaking its token."""
+    monkeypatch.setattr(llm_module, "_TITLE_ENCODING_LOOKUPS_IN_FLIGHT", set())
+    monkeypatch.setattr(llm_module, "_TITLE_ENCODING_LOOKUP_OWNERS", {})
+    callbacks = []
+    events = []
+
+    class InterruptingEvent:
+        def __init__(self):
+            self._event = threading.Event()
+            self._set_calls = 0
+
+        def wait(self, timeout=None):
+            return self._event.wait(timeout)
+
+        def is_set(self):
+            return self._event.is_set()
+
+        def set(self):
+            self._set_calls += 1
+            if self._set_calls == 1:
+                raise KeyboardInterrupt("handoff interrupted")
+            self._event.set()
+
+    def make_event():
+        event = InterruptingEvent() if not events else threading.Event()
+        events.append(event)
+        return event
+
+    endpoint = ("model", "handoff-interrupted")
+    with mock.patch.object(llm_module, "_MetadataEvent", make_event):
+        with pytest.raises(KeyboardInterrupt, match="handoff interrupted"):
+            llm_module._run_title_encoding_lookup(
+                endpoint, lambda: callbacks.append("called")
+            )
+
+    deadline = time.monotonic() + 2
+    while (
+        endpoint in llm_module._TITLE_ENCODING_LOOKUPS_IN_FLIGHT
+        and time.monotonic() < deadline
+    ):
+        time.sleep(0.01)
+    assert callbacks == []
+    assert endpoint not in llm_module._TITLE_ENCODING_LOOKUPS_IN_FLIGHT
+    assert endpoint not in llm_module._TITLE_ENCODING_LOOKUP_OWNERS
+
+
 def test_title_encoding_lookup_deadline_falls_back_without_caching(monkeypatch):
     """A blocked tiktoken lookup returns the byte-count fallback at the deadline."""
     monkeypatch.setattr(llm_module, "_TITLE_ENCODINGS", {})
@@ -4042,13 +4147,29 @@ def test_title_encoding_lookup_deadline_falls_back_without_caching(monkeypatch):
         "tiktoken",
         SimpleNamespace(encoding_for_model=encoding_for_model),
     )
-    began = time.monotonic()
-    assert _get_title_encoding("slow-model") is None
-    assert time.monotonic() - began < 2
-    assert started.is_set()
-    assert "slow-model" not in llm_module._TITLE_ENCODINGS
 
-    release.set()
+    class EntrySynchronizedEvent(threading.Event):
+        """Hold the deadline wait until the lookup worker has actually entered."""
+
+        def wait(self, timeout=None):
+            assert started.wait(2)
+            return super().wait(timeout)
+
+    try:
+        with mock.patch.object(
+            llm_module,
+            "threading",
+            SimpleNamespace(
+                Event=EntrySynchronizedEvent, Thread=threading.Thread
+            ),
+        ):
+            began = time.monotonic()
+            assert _get_title_encoding("slow-model") is None
+            assert time.monotonic() - began < 2
+        assert started.is_set()
+        assert "slow-model" not in llm_module._TITLE_ENCODINGS
+    finally:
+        release.set()
     deadline = time.monotonic() + 5
     while (
         ("model", "slow-model") in llm_module._TITLE_ENCODING_LOOKUPS_IN_FLIGHT
