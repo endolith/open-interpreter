@@ -3975,3 +3975,58 @@ def test_superseded_failed_teardown_keeps_old_runtime_detached_and_stoppable():
     stream.close()
     assert stops == ["stop"]
     assert any(item[1] is runtime for item in terminal._detached_languages)
+
+
+def test_prepared_run_tracks_non_generator_completion_paths():
+    """Non-generator iterators mark finished when next/send/throw/close stop iteration."""
+
+    class StoppingIterator:
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            raise StopIteration
+
+        def send(self, _value):
+            raise StopIteration
+
+        def throw(self, *_args):
+            raise StopIteration
+
+        def close(self):
+            raise StopIteration
+
+    for action in (
+        lambda prepared: next(prepared),
+        lambda prepared: prepared.send(None),
+        lambda prepared: prepared.throw(ValueError("stop")),
+        lambda prepared: prepared.close(),
+    ):
+        discarded = []
+        prepared = _PreparedRun(
+            StoppingIterator(), lambda bucket=discarded: bucket.append(True)
+        )
+        with pytest.raises(StopIteration):
+            action(prepared)
+        assert prepared._finished is True
+        assert discarded == [True]
+
+
+def test_computer_api_initializer_supports_legacy_run_callable(monkeypatch):
+    """A legacy run callable without _on_submit still reports a successful import."""
+    monkeypatch.delenv("INTERPRETER_COMPUTER_API", raising=False)
+    monkeypatch.setattr("time.sleep", lambda _seconds: None)
+    computer = _bare_computer(import_computer_api=True)
+    calls = []
+
+    def legacy_run(language, code, display=False):
+        calls.append((language, code, display))
+
+    computer.run = legacy_run
+    terminal = Terminal(computer=computer)
+    initializations = dict(
+        terminal._python_initializations("python", "computer.display.view()")
+    )
+
+    assert initializations["_has_imported_computer_api"]() is True
+    assert calls and calls[0][0] == "python"
