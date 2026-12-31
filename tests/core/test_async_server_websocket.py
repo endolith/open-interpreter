@@ -558,6 +558,56 @@ def test_cancel_after_override_consumes_output_parks_completed_frame(
     assert frame in interp.unsent_messages
 
 
+def test_cancel_during_reset_settlement_parks_successor_frame(ws_pair, monkeypatch):
+    """A successor frame consumed by an override survives cancellation during reset settlement."""
+    import asyncio as asyncio_mod
+
+    client, interp, _ = ws_pair
+    interp.require_acknowledge = True
+    interp.computer.terminate = mock.Mock()
+    delattr(interp, "output")
+    fresh = {
+        "role": "assistant",
+        "type": "message",
+        "content": "fresh successor",
+    }
+    consumed = threading.Event()
+
+    class SubclassOutputInterpreter(AsyncInterpreter):
+        async def output(self):
+            frame = await super().output()
+            if frame is fresh:
+                consumed.set()
+            return frame
+
+    interp.__class__ = SubclassOutputInterpreter
+    ack_gate = asyncio_mod.Event()
+    ack_wait = threading.Event()
+    real_sleep = asyncio_mod.sleep
+
+    async def gated_sleep(delay):
+        if delay == 0.0001:
+            ack_wait.set()
+            await ack_gate.wait()
+        else:
+            await real_sleep(delay)
+
+    monkeypatch.setattr(asyncio_mod, "sleep", gated_sleep)
+    with client.websocket_connect("/") as ws:
+        _handshake(ws)
+        deadline = time.time() + 5
+        while interp.output_queue is None and time.time() < deadline:
+            time.sleep(0.01)
+        assert interp.output_queue is not None
+
+        interp.reset()
+        interp.output_queue.sync_q.put(fresh)
+        assert consumed.wait(5)
+        assert ack_wait.wait(5)
+
+    assert fresh in interp.unsent_messages
+
+
 def test_subclass_output_override_bypasses_channel_internal(ws_pair):
     """An AsyncInterpreter subclass output override is awaited instead of bypassed."""
     client, interp, _ = ws_pair

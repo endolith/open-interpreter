@@ -1173,17 +1173,39 @@ def create_router(async_interpreter):
                         print("\n\n--- (ERROR ABOVE) ---\n\n")
 
             async def send_output():
-                def park_output(payload, source_queue=None):
+                def park_output(payload, source_queue=None, reset_serial=None):
                     helper = getattr(async_interpreter, "_park_unsent_output", None)
+                    lock = getattr(
+                        async_interpreter, "_conversation_lock", None
+                    ) or contextlib.nullcontext()
                     if callable(helper):
-                        return helper(payload, source_queue)
-                    if (
-                        source_queue is not None
-                        and async_interpreter.output_queue is not source_queue
-                    ):
-                        return False
-                    async_interpreter.unsent_messages.append(payload)
-                    return True
+                        if reset_serial is None:
+                            return helper(payload, source_queue)
+                        with lock:
+                            if (
+                                getattr(
+                                    async_interpreter,
+                                    "_conversation_reset_serial",
+                                    0,
+                                )
+                                != reset_serial
+                            ):
+                                return False
+                            return helper(payload, source_queue)
+                    with lock:
+                        if (
+                            source_queue is not None
+                            and async_interpreter.output_queue is not source_queue
+                        ):
+                            return False
+                        if reset_serial is not None and getattr(
+                            async_interpreter,
+                            "_conversation_reset_serial",
+                            0,
+                        ) != reset_serial:
+                            return False
+                        async_interpreter.unsent_messages.append(payload)
+                        return True
 
                 settled_reset_serial = getattr(
                     async_interpreter, "_conversation_reset_serial", 0
@@ -1494,36 +1516,66 @@ def create_router(async_interpreter):
                                 ):
                                     await deliver_terminal_reset_frames()
                                 continue
-                            if await settle_reset():
-                                with conversation_lock or contextlib.nullcontext():
-                                    current_reset_serial = getattr(
-                                        async_interpreter,
-                                        "_conversation_reset_serial",
-                                        0,
-                                    )
-                                if source_queue is not None:
-                                    if (
-                                        async_interpreter.output_queue
-                                        is not source_queue
-                                    ):
-                                        continue
-                                elif current_reset_serial != retrieval_reset_serial:
+                            def park_retrieved_output():
+                                """Keep an unconfirmed retrieved frame for retry."""
+                                if source_queue is None:
                                     # A queue-free override can return a frame
                                     # without the channel identity that reset
                                     # uses to discard stale output. Compare the
-                                    # lifecycle serial instead so that frame
-                                    # cannot arrive after the terminal frames.
-                                    continue
+                                    # lifecycle serial so only a frame still
+                                    # owned by this retrieval is parked.
+                                    return park_output(
+                                        output,
+                                        reset_serial=retrieval_reset_serial,
+                                    )
+                                return park_output(output, source_queue)
+
                             try:
+                                if await settle_reset():
+                                    with (
+                                        conversation_lock
+                                        or contextlib.nullcontext()
+                                    ):
+                                        current_reset_serial = getattr(
+                                            async_interpreter,
+                                            "_conversation_reset_serial",
+                                            0,
+                                        )
+                                        current_queue = getattr(
+                                            async_interpreter,
+                                            "output_queue",
+                                            None,
+                                        )
+                                    if source_queue is not None:
+                                        if current_queue is not source_queue:
+                                            continue
+                                    elif (
+                                        current_reset_serial
+                                        != retrieval_reset_serial
+                                    ):
+                                        # A queue-free override can return a
+                                        # frame without the channel identity
+                                        # that reset uses to discard stale
+                                        # output. Compare the lifecycle serial
+                                        # instead so that frame cannot arrive
+                                        # after the terminal frames.
+                                        continue
                                 success = await send_message(output, source_queue)
                             except asyncio.CancelledError:
-                                # Cancelled mid-delivery (e.g. the client went
-                                # away while awaiting acknowledgement): park only
-                                # an unconfirmed frame from the current channel;
-                                # reset has already dropped the old lifecycle.
-                                park_output(output, source_queue)
+                                # Cancelled during reset settlement or delivery
+                                # (e.g. the client went away while awaiting
+                                # terminal-frame acknowledgement): park only an
+                                # unconfirmed frame still owned by this
+                                # retrieval; reset has dropped old lifecycles.
+                                park_retrieved_output()
                                 raise
-                            if await settle_reset():
+                            try:
+                                reset_during_delivery = await settle_reset()
+                            except asyncio.CancelledError:
+                                if not success:
+                                    park_retrieved_output()
+                                raise
+                            if reset_during_delivery:
                                 continue
                             if not success:
                                 park_output(output, source_queue)
