@@ -642,6 +642,54 @@ def test_detached_cleanup_transfers_cancellation_owner_to_live_predecessor():
     assert stops == ["stop"]
 
 
+def test_failed_teardown_after_owner_closed_transfers_to_live_predecessor():
+    """A stream that closed before recovery leaves detached ownership with a live predecessor."""
+    terminal = Terminal(computer=_bare_computer())
+    terminate_started = threading.Event()
+    allow_terminate = threading.Event()
+    stops = []
+
+    class Runtime:
+        def __init__(self):
+            pass
+
+        def run(self, code):
+            yield {"type": "console", "format": "output", "content": code}
+
+        def terminate(self):
+            terminate_started.set()
+            assert allow_terminate.wait(2)
+            raise RuntimeError("teardown interrupted")
+
+        def stop(self):
+            stops.append("stop")
+
+    terminal.get_language = lambda language: Runtime
+    stream_a = terminal._streaming_run("custom", "a", display=False)
+    assert next(stream_a)["content"] == "a"
+    token_a = terminal._active_run_tokens["custom"]
+    stream_b = terminal._streaming_run("custom", "b", display=False)
+    assert next(stream_b)["content"] == "b"
+    token_b = terminal._active_run_tokens["custom"]
+    assert token_b is not token_a
+
+    worker, outcome = _start_captured_thread(terminal.terminate)
+    assert terminate_started.wait(2)
+    terminal.terminate()
+    stream_b.close()
+    allow_terminate.set()
+    with pytest.raises(RuntimeError, match="teardown interrupted"):
+        _join_captured_thread(worker, outcome)
+
+    runtime = terminal._detached_languages[0][1]
+    assert terminal._detached_run_tokens.get(token_a) is runtime
+    assert token_b not in terminal._detached_run_tokens
+    assert stops == ["stop"]
+
+    stream_a.close()
+    assert stops == ["stop", "stop"]
+
+
 def test_terminate_failure_retains_cancellation_for_displaced_runtime():
     """A failed teardown keeps the displaced runtime stoppable by its own stream."""
     terminal = Terminal(computer=_bare_computer())
@@ -1823,6 +1871,36 @@ def test_completed_middle_run_restores_nearest_live_predecessor():
     # Closing C stops C while A is still live, then closing the restored A
     # stops it too; losing the predecessor would skip the second stop.
     assert runtime.stop.call_count == 2
+
+
+def test_closed_predecessor_chain_is_compacted_during_pruning():
+    """Repeated stream handoffs do not retain an unbounded closed predecessor chain."""
+    terminal = Terminal(computer=_bare_computer())
+
+    class Runtime:
+        def __init__(self):
+            pass
+
+        def run(self, code):
+            yield {"type": "console", "format": "output", "content": code}
+
+        def stop(self):
+            pass
+
+    terminal.get_language = lambda language: Runtime
+    streams = []
+    try:
+        for index in range(25):
+            stream = terminal._streaming_run("custom", str(index), display=False)
+            assert next(stream)["content"] == str(index)
+            if streams:
+                streams[-1].close()
+            streams.append(stream)
+        assert len(terminal._run_predecessors) <= 1
+    finally:
+        if streams:
+            streams[-1].close()
+    assert terminal._run_predecessors == {}
 
 
 def test_initializer_flag_marks_completion_only_after_callback_returns():

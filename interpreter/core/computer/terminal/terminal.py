@@ -1313,16 +1313,30 @@ class Terminal:
         """Drop run-token links no live or teardown-owned stream can reach."""
         roots = set(self._live_run_tokens)
         roots.update(self._teardown_run_tokens)
+        # Splice closed entries out of predecessor chains. Otherwise a long
+        # sequence of replacement streams leaves every closed predecessor
+        # reachable from the live successor and cleanup scans an ever-growing
+        # chain while holding the run lock.
+        for token, entry in list(self._run_predecessors.items()):
+            previous, previous_runtime = entry
+            while previous is not None and previous not in roots:
+                previous_entry = self._run_predecessors.get(previous)
+                if previous_entry is None:
+                    previous = None
+                    previous_runtime = None
+                    break
+                previous, previous_runtime = previous_entry
+            self._run_predecessors[token] = (previous, previous_runtime)
         reachable = set()
-        for live_token in roots:
-            token = live_token
-            while (
-                token is not None
-                and token not in reachable
-            ):
-                reachable.add(token)
-                entry = self._run_predecessors.get(token)
-                token = entry[0] if entry is not None else None
+        pending = list(roots)
+        while pending:
+            token = pending.pop()
+            if token in reachable:
+                continue
+            reachable.add(token)
+            entry = self._run_predecessors.get(token)
+            if entry is not None and entry[0] is not None:
+                pending.append(entry[0])
         for token in list(self._run_predecessors):
             if token not in reachable:
                 self._run_predecessors.pop(token, None)
@@ -1515,10 +1529,14 @@ class Terminal:
                         if detached or superseded:
                             # A runtime whose teardown failed after a later reset
                             # succeeded must not become selectable again. Keep it
-                            # detached and bound to its own stream token so that
-                            # stream can still stop it, then drop it.
+                            # detached and bound to the nearest live stream token
+                            # so that stream can still stop it, then drop it.
                             self._retain_detached_language_locked(
-                                language_name, language, run_token
+                                language_name,
+                                language,
+                                self._nearest_live_run_token_locked(
+                                    run_token, language
+                                ),
                             )
                             if closed_while_tearing_down:
                                 drop_detached = language_name
