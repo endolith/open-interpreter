@@ -1717,6 +1717,8 @@ def handle_save_message(self, json_path):
     reservation_content = None
     fd_owned = None
     export_directory_fd = None
+    reserved_directory_identity = None
+    release_via_pinned_directory = False
     temp_path = None
     creation_probe = None
     creation_mode = None
@@ -1726,6 +1728,91 @@ def handle_save_message(self, json_path):
     existing_security_snapshot = None
     release_unresolved = False
     export_committed = False
+    if os.name != "nt" and hasattr(os, "O_DIRECTORY"):
+        try:
+            # Pin the directory before reserving so publication and cleanup
+            # cannot follow a symlink swapped in at this pathname.
+            export_directory_fd = os.open(
+                export_directory, os.O_RDONLY | os.O_DIRECTORY
+            )
+        except OSError:
+            export_directory_fd = None
+    if os.name != "nt":
+        try:
+            directory_stat = (
+                os.fstat(export_directory_fd)
+                if export_directory_fd is not None
+                else os.stat(export_directory)
+            )
+        except OSError:
+            reserved_directory_identity = None
+        else:
+            if stat.S_ISDIR(directory_stat.st_mode):
+                reserved_directory_identity = (
+                    directory_stat.st_dev,
+                    directory_stat.st_ino,
+                )
+
+    def export_directory_is_unchanged():
+        if reserved_directory_identity is None:
+            return True
+        try:
+            directory_stat = os.stat(export_directory)
+        except OSError:
+            return False
+        if (
+            not stat.S_ISDIR(directory_stat.st_mode)
+            or (directory_stat.st_dev, directory_stat.st_ino)
+            != reserved_directory_identity
+        ):
+            return False
+        if export_directory_fd is not None:
+            try:
+                directory_stat = os.fstat(export_directory_fd)
+            except OSError:
+                return False
+            if (directory_stat.st_dev, directory_stat.st_ino) != (
+                reserved_directory_identity
+            ):
+                return False
+        return True
+
+    def release_pinned_reservation():
+        if (
+            reservation_path is None
+            or export_directory_fd is None
+            or os.name == "nt"
+        ):
+            return False
+        reservation_name = os.path.basename(os.fspath(reservation_path))
+        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            reservation_fd = os.open(
+                reservation_name, open_flags, dir_fd=export_directory_fd
+            )
+        except OSError:
+            return False
+        try:
+            if reservation_content is not None:
+                try:
+                    current_content = os.read(reservation_fd, 1024)
+                except OSError:
+                    return False
+                if current_content != reservation_content:
+                    return False
+            try:
+                os.unlink(reservation_name, dir_fd=export_directory_fd)
+            except FileNotFoundError:
+                return True
+            except OSError:
+                return False
+            return True
+        finally:
+            try:
+                os.close(reservation_fd)
+            except OSError:
+                pass
+
     try:
         try:
             reservation_path = reserve_export(export_path)
@@ -1740,21 +1827,18 @@ def handle_save_message(self, json_path):
                 "different path."
             )
             return
+        if not export_directory_is_unchanged():
+            release_via_pinned_directory = True
+            self.display_message(
+                "> Export directory changed during export; not overwriting it."
+            )
+            return
         reservation_content = getattr(reservation_path, "content", None)
         if reservation_content is None:
             reservation_content = getattr(
                 self, "_reservation_file_content", lambda _path: None
             )(reservation_path)
         try:
-            if os.name != "nt" and hasattr(os, "O_DIRECTORY"):
-                try:
-                    # Pin the directory so cleanup still reaches the staged
-                    # file if the directory is renamed during serialization.
-                    export_directory_fd = os.open(
-                        export_directory, os.O_RDONLY | os.O_DIRECTORY
-                    )
-                except OSError:
-                    export_directory_fd = None
             fd, temp_path = tempfile.mkstemp(
                 prefix=".tmp-",
                 suffix=".tmp",
@@ -1847,6 +1931,12 @@ def handle_save_message(self, json_path):
                 # Revalidate at publication time, under the same lock held
                 # across replace and adoption, so a concurrent save cannot
                 # change the mode after this check and before publication.
+                if not export_directory_is_unchanged():
+                    release_via_pinned_directory = True
+                    self.display_message(
+                        "> Export directory changed during export; not overwriting it."
+                    )
+                    return
                 if os.path.islink(export_path):
                     self.display_message(
                         "> Export target became a symbolic link during export; not overwriting it."
@@ -2001,6 +2091,12 @@ def handle_save_message(self, json_path):
                         )
 
                 try:
+                    if not export_directory_is_unchanged():
+                        release_via_pinned_directory = True
+                        self.display_message(
+                            "> Export directory changed during export; not overwriting it."
+                        )
+                        return
                     _require_safe_publication_directory(export_directory)
                     _verify_staged_file(temp_path, staged_identity, fd_owned)
                     if os.name == "nt":
@@ -2123,6 +2219,10 @@ def handle_save_message(self, json_path):
                     )
         finally:
             try:
+                if reservation_path is not None and release_via_pinned_directory:
+                    release_pinned_reservation()
+                    reservation_path = None
+                    reservation_content = None
                 if reservation_path is not None:
                     if reservation_content is not None:
                         owned_release = getattr(

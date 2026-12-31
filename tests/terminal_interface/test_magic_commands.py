@@ -1178,6 +1178,49 @@ def test_save_message_pins_symlinked_directory_during_dump(tmp_path):
     assert list(dir_b.glob("*.reserve")) == []
 
 
+@pytest.mark.skipif(os.name == "nt", reason="directory pinning is POSIX-only")
+def test_save_message_aborts_if_reserved_directory_is_replaced_by_symlink(tmp_path):
+    """A directory substitution after reservation cannot redirect publication."""
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    moved = tmp_path / "moved"
+    foreign = dir_b / "export.json"
+    foreign.write_text("foreign", encoding="utf-8")
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "saved"}]
+    real_reserve = interpreter._reserve_conversation_path
+
+    def reserve_then_substitute(path):
+        reserved = real_reserve(path)
+        dir_a.rename(moved)
+        dir_a.symlink_to(dir_b, target_is_directory=True)
+        return reserved
+
+    try:
+        with mock.patch.object(
+            interpreter,
+            "_reserve_conversation_path",
+            side_effect=reserve_then_substitute,
+        ):
+            magic_commands.handle_save_message(
+                interpreter, str(dir_a / "export.json")
+            )
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"directory symlinks unavailable: {exc}")
+
+    assert foreign.read_text(encoding="utf-8") == "foreign"
+    assert not (moved / "export.json").exists()
+    assert not (moved / "export.json.reserve").exists()
+    assert not (dir_b / "export.json.reserve").exists()
+    assert any(
+        "Export directory changed" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+    )
+
+
 @pytest.mark.skipif(os.name == "nt", reason="directory-relative cleanup is POSIX-only")
 def test_save_message_cleans_temp_after_export_directory_renamed_during_dump(tmp_path):
     """A renamed export directory does not leave the staged transcript behind."""
