@@ -938,6 +938,22 @@ def test_direct_respond_captures_lifecycle_and_queue_together_under_reset():
     assert complete_message in payloads
 
 
+def test_reset_hook_closes_detached_queue_before_returning():
+    """The hook closes the old channel itself so a lost return value cannot leak it."""
+    import janus
+
+    async_i = AsyncInterpreter(offline=True)
+    old_queue = janus.Queue()
+    async_i.output_queue = old_queue
+
+    returned = async_i._conversation_reset_locked(None)
+
+    assert returned is old_queue
+    assert async_i.output_queue is not old_queue
+    assert old_queue.closed
+    async_i.output_queue.close()
+
+
 def test_reset_and_close_detached_output_queue_tolerate_none_and_errors():
     """Reset returns no old queue when absent; cleanup ignores put and close failures."""
     async_i = AsyncInterpreter()

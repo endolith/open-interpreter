@@ -179,6 +179,10 @@ class AsyncInterpreter(OpenInterpreter):
             # read successor output from the replacement queue while teardown runs;
             # the finalizer below still closes the channel if reset fails early.
             self._wake_detached_output_queue(previous_queue)
+            # Close the detached channel in the hook itself. Callers may be
+            # interrupted during the return handoff or before they close the
+            # returned queue; closing here keeps that interrupt window safe.
+            self._close_detached_output_queue(previous_queue)
         except BaseException:
             # Direct callers of this hook do not run reset()'s finalizer, so an
             # interrupt after the swap must still wake and close the old channel.
