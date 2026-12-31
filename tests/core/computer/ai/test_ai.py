@@ -328,7 +328,7 @@ def test_query_defaults_the_reduce_prompt_to_the_map_prompt():
         "interpreter.core.computer.ai.ai.split_into_chunks", return_value=["c"]
     ):
         with mock.patch(
-            "interpreter.core.computer.ai.ai.query_map_chunks", return_value=["r"]
+            "interpreter.core.computer.ai.ai.query_map_chunks", return_value=["r1", "r2"]
         ):
             with mock.patch(
                 "interpreter.core.computer.ai.ai.query_reduce_chunks", return_value="final"
@@ -337,6 +337,25 @@ def test_query_defaults_the_reduce_prompt_to_the_map_prompt():
 
     # query_reduce_chunks(responses, llm, chunk_size, custom_reduce_query)
     assert reducer.call_args.args[3] == "same question"
+
+
+def test_query_skips_distinct_reduce_template_for_single_response():
+    """A single map result never renders or invokes a separate reduction prompt."""
+    computer = _query_computer()
+    ai = Ai(computer)
+
+    with mock.patch(
+        "interpreter.core.computer.ai.ai.split_into_chunks", return_value=["c"]
+    ), mock.patch(
+        "interpreter.core.computer.ai.ai.query_map_chunks", return_value=["only"]
+    ), mock.patch(
+        "interpreter.core.computer.ai.ai.query_reduce_chunks"
+    ) as reducer:
+        result = ai.query("body", "Map in {{'Spanish'}}", "Reduce in {{'French'}}")
+
+    assert result == "only"
+    reducer.assert_not_called()
+    assert computer.run.call_count == 1
 
 
 def test_summarize_uses_a_different_prompt_for_reducing_than_for_mapping():
@@ -353,7 +372,7 @@ def test_summarize_uses_a_different_prompt_for_reducing_than_for_mapping():
         "interpreter.core.computer.ai.ai.split_into_chunks", return_value=["c"]
     ):
         with mock.patch(
-            "interpreter.core.computer.ai.ai.query_map_chunks", return_value=["r"]
+            "interpreter.core.computer.ai.ai.query_map_chunks", return_value=["r1", "r2"]
         ) as mapper:
             with mock.patch(
                 "interpreter.core.computer.ai.ai.query_reduce_chunks", return_value="final"
@@ -543,7 +562,7 @@ def test_query_renders_dynamic_prompts_once_before_parallel_workers():
         "interpreter.core.computer.ai.ai.split_into_chunks", return_value=["c"]
     ):
         with mock.patch(
-            "interpreter.core.computer.ai.ai.query_map_chunks", return_value=["r"]
+            "interpreter.core.computer.ai.ai.query_map_chunks", return_value=["r1", "r2"]
         ) as mapper:
             with mock.patch(
                 "interpreter.core.computer.ai.ai.query_reduce_chunks", return_value="same"

@@ -277,9 +277,9 @@ class Ai:
 
         rendered_query = render_summary_prompt(query)
         if custom_reduce_query is None or custom_reduce_query == query:
-            custom_reduce_query = rendered_query
+            reduction_query_pending = None
         else:
-            custom_reduce_query = render_summary_prompt(custom_reduce_query)
+            reduction_query_pending = custom_reduce_query
         query = rendered_query
 
         chunk_size = 2000
@@ -292,10 +292,19 @@ class Ai:
 
         # (Map) Query each chunk
         responses = query_map_chunks(chunks, self.computer.interpreter.llm, query)
+        if len(responses) <= 1:
+            return responses[0] if responses else None
 
-        # (Reduce) Compress the responses
+        # (Reduce) Compress the responses. Render the reduction template only
+        # once mapping proves reduction is needed, and keep rendering on the
+        # caller thread rather than inside the reduce worker threads.
+        reduce_query = (
+            rendered_query
+            if reduction_query_pending is None
+            else render_summary_prompt(reduction_query_pending)
+        )
         response = query_reduce_chunks(
-            responses, self.computer.interpreter.llm, chunk_size, custom_reduce_query
+            responses, self.computer.interpreter.llm, chunk_size, reduce_query
         )
 
         return response
