@@ -5421,3 +5421,162 @@ def test_save_message_cleans_temp_from_actual_directory_after_substitution(tmp_p
     assert list(export_dir.glob("*.reserve")) == []
     assert not (moved_dir / "export.json").exists()
     assert not (export_dir / "export.json").exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX publication directory checks")
+def test_require_safe_publication_directory_rejects_regular_file(tmp_path):
+    """A non-directory publication path is rejected before staging a replacement."""
+    target = tmp_path / "file.txt"
+    target.write_text("x", encoding="utf-8")
+
+    with pytest.raises(OSError) as caught:
+        magic_commands._require_safe_publication_directory(str(target))
+
+    assert caught.value.errno == errno.ENOTDIR
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX staged identity checks")
+def test_verify_staged_file_reports_missing_path_and_changed_descriptor(tmp_path):
+    """Staged publication rejects a vanished path and a different open inode."""
+    staged = tmp_path / "staged.txt"
+    staged.write_text("payload", encoding="utf-8")
+    identity = magic_commands.os.stat(staged)
+    expected = (identity.st_dev, identity.st_ino)
+
+    staged.unlink()
+    with pytest.raises(OSError) as missing:
+        magic_commands._verify_staged_file(str(staged), expected)
+    assert missing.value.errno == errno.ENOENT
+
+    staged.write_text("payload", encoding="utf-8")
+    other = tmp_path / "other.txt"
+    other.write_text("other", encoding="utf-8")
+    expected = (magic_commands.os.stat(staged).st_dev, magic_commands.os.stat(staged).st_ino)
+    with open(other, "rb") as other_file:
+        with pytest.raises(OSError) as changed:
+            magic_commands._verify_staged_file(str(staged), expected, other_file.fileno())
+    assert changed.value.errno == errno.ESTALE
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX ownership preservation")
+def test_preserve_staged_ownership_handles_success_and_failures(monkeypatch):
+    """Ownership preservation uses chown, verifies resulting ids, and reports refusals."""
+    before = SimpleNamespace(st_uid=3, st_gid=4)
+    preserved = SimpleNamespace(st_uid=1, st_gid=2)
+    existing = SimpleNamespace(st_uid=1, st_gid=2)
+    calls = []
+
+    def record_chown(path, uid, gid):
+        calls.append((path, uid, gid))
+
+    fake_os = SimpleNamespace(
+        name="posix",
+        stat=lambda _path: before,
+        chown=record_chown,
+        fchown=None,
+        fstat=lambda _fd: before,
+    )
+    monkeypatch.setattr(magic_commands, "os", fake_os)
+
+    stats = iter([before, preserved])
+    fake_os.stat = lambda _path: next(stats)
+    result = magic_commands._preserve_staged_ownership(existing, "staged")
+    assert result is preserved
+    assert calls == [("staged", 1, 2)]
+
+    fake_os.stat = lambda _path: before
+    fake_os.chown = None
+    with pytest.raises(OSError) as unavailable:
+        magic_commands._preserve_staged_ownership(existing, "staged")
+    assert unavailable.value.errno == errno.EPERM
+
+    def fail_chown(*_args):
+        raise OSError(errno.EIO, "denied")
+
+    fake_os.chown = fail_chown
+    with pytest.raises(OSError) as failed:
+        magic_commands._preserve_staged_ownership(existing, "staged")
+    assert failed.value.errno == errno.EIO
+
+    fake_os.chown = lambda *_args: None
+    stats = iter([before, SimpleNamespace(st_uid=9, st_gid=9)])
+    fake_os.stat = lambda _path: next(stats)
+    with pytest.raises(OSError) as mismatched:
+        magic_commands._preserve_staged_ownership(existing, "staged")
+    assert mismatched.value.errno == errno.EPERM
+
+    fchown_calls = []
+
+    def record_fchown(fd, uid, gid):
+        fchown_calls.append((fd, uid, gid))
+
+    fake_os.stat = lambda _path: before
+    fake_os.fchown = record_fchown
+    fstats = iter([before, preserved])
+    fake_os.fstat = lambda _fd: next(fstats)
+    result = magic_commands._preserve_staged_ownership(existing, "staged", temp_fd=7)
+    assert result is preserved
+    assert fchown_calls == [(7, 1, 2)]
+
+    def fail_fchown(*_args):
+        raise OSError(errno.EIO, "denied")
+
+    fake_os.fchown = fail_fchown
+    fake_os.fstat = lambda _fd: before
+    with pytest.raises(OSError) as fd_failed:
+        magic_commands._preserve_staged_ownership(existing, "staged", temp_fd=7)
+    assert fd_failed.value.errno == errno.EIO
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"), reason="SELinux helpers are Linux-only"
+)
+def test_selinux_label_helpers_cover_fallback_and_error_paths(monkeypatch, tmp_path):
+    """SELinux helpers tolerate missing xattrs, fallback calls, and verification errors."""
+    staged = tmp_path / "staged.txt"
+    staged.write_text("x", encoding="utf-8")
+    sentinel = object()
+
+    def legacy_getxattr(path, name, follow_symlinks=sentinel):
+        if follow_symlinks is not sentinel:
+            raise TypeError("keyword unsupported")
+        return b"label"
+
+    fake_os = SimpleNamespace(name="posix", getxattr=None, setxattr=None)
+    monkeypatch.setattr(magic_commands, "os", fake_os)
+    assert magic_commands._selinux_export_label(str(staged)) is None
+
+    fake_os.getxattr = lambda *args, **kwargs: (
+        (_ for _ in ()).throw(TypeError("keyword unsupported"))
+        if kwargs
+        else b"label"
+    )
+    assert magic_commands._selinux_export_label(str(staged)) == b"label"
+
+    fake_os.getxattr = lambda *_args, **_kwargs: (
+        (_ for _ in ()).throw(OSError(errno.ENODATA, "none"))
+    )
+    assert magic_commands._selinux_export_label(str(staged)) is None
+
+    fake_os.getxattr = lambda *_args, **_kwargs: (
+        (_ for _ in ()).throw(OSError(errno.EIO, "failed"))
+    )
+    with pytest.raises(OSError) as unreadable:
+        magic_commands._selinux_export_label(str(staged))
+    assert unreadable.value.errno == errno.EIO
+
+    with pytest.raises(OSError) as unavailable:
+        magic_commands._apply_selinux_export_label(b"label", str(staged))
+    assert unavailable.value.errno == errno.ENOTSUP
+
+    applied = []
+
+    def legacy_setxattr(path, name, label, follow_symlinks=sentinel):
+        if follow_symlinks is not sentinel:
+            raise TypeError("keyword unsupported")
+        applied.append((path, name, label))
+
+    fake_os.setxattr = legacy_setxattr
+    monkeypatch.setattr(magic_commands, "_selinux_export_label", lambda _path: b"label")
+    magic_commands._apply_selinux_export_label(b"label", str(staged))
+    assert applied == [(str(staged), magic_commands._SELINUX_XATTR_NAME, b"label")]
