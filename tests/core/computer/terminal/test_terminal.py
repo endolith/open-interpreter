@@ -592,6 +592,63 @@ def test_terminate_failure_restores_live_cancellation_predecessor():
     assert stops == ["stop"]
 
 
+def test_deferred_terminate_recovery_keeps_token_and_predecessor_links():
+    """Teardown tokens stay rooted until deferred stop restores the live predecessor."""
+    terminal = Terminal(computer=_bare_computer())
+    terminate_started = threading.Event()
+    allow_terminate = threading.Event()
+    stop_seen = []
+    stops = []
+
+    class Runtime:
+        def __init__(self):
+            pass
+
+        def run(self, code):
+            yield {"type": "console", "format": "output", "content": code}
+
+        def terminate(self):
+            terminate_started.set()
+            assert allow_terminate.wait(2)
+            raise RuntimeError("teardown interrupted")
+
+        def stop(self):
+            with terminal._run_lock:
+                token_b = terminal._active_run_tokens.get("custom")
+                stop_seen.append(
+                    (
+                        token_b,
+                        dict(terminal._teardown_run_tokens),
+                        dict(terminal._run_predecessors),
+                        dict(terminal._active_run_tokens),
+                    )
+                )
+            stops.append("stop")
+
+    terminal.get_language = lambda language: Runtime
+    stream_a = terminal._streaming_run("custom", "a", display=False)
+    assert next(stream_a)["content"] == "a"
+    token_a = terminal._active_run_tokens["custom"]
+    stream_b = terminal._streaming_run("custom", "b", display=False)
+    assert next(stream_b)["content"] == "b"
+    token_b = terminal._active_run_tokens["custom"]
+
+    worker, outcome = _start_captured_thread(terminal.terminate)
+    assert terminate_started.wait(2)
+    stream_b.close()
+
+    allow_terminate.set()
+    with pytest.raises(RuntimeError, match="teardown interrupted"):
+        _join_captured_thread(worker, outcome)
+
+    assert len(stop_seen) == 1
+    _active_before_stop, teardown_tokens, predecessors, _active_tokens = stop_seen[0]
+    assert any(token is token_b for token in teardown_tokens)
+    assert predecessors.get(token_b) == (token_a, terminal._active_languages["custom"])
+    assert terminal._active_run_tokens["custom"] is token_a
+    stream_a.close()
+    assert stops == ["stop", "stop"]
+
 def test_terminate_failure_stops_closed_stream_before_republishing_runtime():
     """A stream that closes during failed teardown stops before its runtime returns."""
     terminal = Terminal(computer=_bare_computer())

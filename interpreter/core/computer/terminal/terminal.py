@@ -1307,127 +1307,134 @@ class Terminal:
             # stop request; honor it before republishing the runtime so a
             # successor cannot dispatch on it and receive that stop.
             deferred_recoveries = []
-            with self._run_lock:
-                for (
-                    language_name,
-                    language,
-                    run_token,
-                    detached,
-                    setup_flags,
-                ) in pending:
-                    closed_while_tearing_down = (
-                        run_token is not None
-                        and run_token
-                        in self._closed_during_teardown_run_tokens
-                    )
-                    deferred_restore = None
-                    if detached:
-                        self._retain_detached_language_locked(
-                            language_name, language
+            try:
+                with self._run_lock:
+                    for (
+                        language_name,
+                        language,
+                        run_token,
+                        detached,
+                        setup_flags,
+                    ) in pending:
+                        closed_while_tearing_down = (
+                            run_token is not None
+                            and run_token
+                            in self._closed_during_teardown_run_tokens
                         )
-                    elif language_name in self._active_languages:
-                        # A successor occupied the slot while the hook ran.
-                        # Keep that mapping, but retain the displaced runtime so
-                        # later stop()/terminate() calls can still reach it.
-                        self._retain_detached_language_locked(
-                            language_name, language
-                        )
-                    elif closed_while_tearing_down:
-                        deferred_restore = (
-                            language_name,
-                            language,
-                            run_token,
-                            setup_flags,
-                        )
-                        self._retain_detached_language_locked(
-                            language_name, language
-                        )
-                    else:
-                        self._active_languages[language_name] = language
-                        if setup_flags is not None:
-                            (
-                                self.computer._has_imported_computer_api,
-                                self.computer._has_imported_skills,
-                            ) = setup_flags
-                        if run_token is not None:
-                            restored_token = self._nearest_live_run_token_locked(
-                                run_token, language
+                        deferred_restore = None
+                        if detached:
+                            self._retain_detached_language_locked(
+                                language_name, language
                             )
-                            if restored_token is not None:
-                                self._active_run_tokens[language_name] = (
-                                    restored_token
-                                )
-                            else:
-                                self._active_run_tokens.pop(
-                                    language_name, None
-                                )
-                    if closed_while_tearing_down:
-                        deferred_recoveries.append(
-                            (language, deferred_restore)
-                        )
-                self._finish_teardown_run_tokens_locked(claimed_tokens)
-                self._initialization_condition.notify_all()
-            stop_error = None
-            for language, deferred_restore in deferred_recoveries:
-                try:
-                    language.stop()
-                except BaseException as exc:
-                    if stop_error is None:
-                        stop_error = exc
-                finally:
-                    if deferred_restore is not None:
-                        (
-                            language_name,
-                            restore_language,
-                            run_token,
-                            setup_flags,
-                        ) = deferred_restore
-                        with self._run_lock:
-                            still_detached = any(
-                                item[1] is restore_language
-                                for item in self._detached_languages
+                        elif language_name in self._active_languages:
+                            # A successor occupied the slot while the hook ran.
+                            # Keep that mapping, but retain the displaced runtime so
+                            # later stop()/terminate() calls can still reach it.
+                            self._retain_detached_language_locked(
+                                language_name, language
                             )
-                            if not still_detached:
-                                # A competing terminate claimed the runtime from
-                                # detached_languages while deferred stop ran.
-                                # Do not republish or re-retain it under them.
-                                pass
-                            elif language_name in self._active_languages:
-                                self._retain_detached_language_locked(
-                                    language_name, restore_language
+                        elif closed_while_tearing_down:
+                            deferred_restore = (
+                                language_name,
+                                language,
+                                run_token,
+                                setup_flags,
+                            )
+                            self._retain_detached_language_locked(
+                                language_name, language
+                            )
+                        else:
+                            self._active_languages[language_name] = language
+                            if setup_flags is not None:
+                                (
+                                    self.computer._has_imported_computer_api,
+                                    self.computer._has_imported_skills,
+                                ) = setup_flags
+                            if run_token is not None:
+                                restored_token = self._nearest_live_run_token_locked(
+                                    run_token, language
                                 )
-                            else:
-                                self._detached_languages[:] = [
-                                    item
-                                    for item in self._detached_languages
-                                    if item[1] is not restore_language
-                                ]
-                                self._active_languages[language_name] = (
-                                    restore_language
-                                )
-                                if setup_flags is not None:
-                                    (
-                                        self.computer._has_imported_computer_api,
-                                        self.computer._has_imported_skills,
-                                    ) = setup_flags
-                                if run_token is not None:
-                                    restored_token = (
-                                        self._nearest_live_run_token_locked(
-                                            run_token, restore_language
-                                        )
+                                if restored_token is not None:
+                                    self._active_run_tokens[language_name] = (
+                                        restored_token
                                     )
-                                    if restored_token is not None:
-                                        self._active_run_tokens[language_name] = (
-                                            restored_token
+                                else:
+                                    self._active_run_tokens.pop(
+                                        language_name, None
+                                    )
+                        if closed_while_tearing_down:
+                            deferred_recoveries.append(
+                                (language, deferred_restore)
+                            )
+                    self._initialization_condition.notify_all()
+                stop_error = None
+                for language, deferred_restore in deferred_recoveries:
+                    try:
+                        language.stop()
+                    except BaseException as exc:
+                        if stop_error is None:
+                            stop_error = exc
+                    finally:
+                        if deferred_restore is not None:
+                            (
+                                language_name,
+                                restore_language,
+                                run_token,
+                                setup_flags,
+                            ) = deferred_restore
+                            with self._run_lock:
+                                still_detached = any(
+                                    item[1] is restore_language
+                                    for item in self._detached_languages
+                                )
+                                if not still_detached:
+                                    # A competing terminate claimed the runtime from
+                                    # detached_languages while deferred stop ran.
+                                    # Do not republish or re-retain it under them.
+                                    pass
+                                elif language_name in self._active_languages:
+                                    self._retain_detached_language_locked(
+                                        language_name, restore_language
+                                    )
+                                else:
+                                    self._detached_languages[:] = [
+                                        item
+                                        for item in self._detached_languages
+                                        if item[1] is not restore_language
+                                    ]
+                                    self._active_languages[language_name] = (
+                                        restore_language
+                                    )
+                                    if setup_flags is not None:
+                                        (
+                                            self.computer._has_imported_computer_api,
+                                            self.computer._has_imported_skills,
+                                        ) = setup_flags
+                                    if run_token is not None:
+                                        restored_token = (
+                                            self._nearest_live_run_token_locked(
+                                                run_token, restore_language
+                                            )
                                         )
-                                    else:
-                                        self._active_run_tokens.pop(
-                                            language_name, None
-                                        )
-                                self._initialization_condition.notify_all()
-            if stop_error is not None:
-                raise stop_error
-            raise
+                                        if restored_token is not None:
+                                            self._active_run_tokens[language_name] = (
+                                                restored_token
+                                            )
+                                        else:
+                                            self._active_run_tokens.pop(
+                                                language_name, None
+                                            )
+                                    self._initialization_condition.notify_all()
+                if stop_error is not None:
+                    raise stop_error
+                raise
+            finally:
+                # Keep teardown tokens and predecessor links rooted until
+                # deferred stop recovery finishes; pruning earlier would erase
+                # the link needed to restore a live cancellation predecessor.
+                with self._run_lock:
+                    self._finish_teardown_run_tokens_locked(claimed_tokens)
+                    self._initialization_condition.notify_all()
         with self._run_lock:
             self._finish_teardown_run_tokens_locked(claimed_tokens)
 
