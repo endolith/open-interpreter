@@ -1788,7 +1788,11 @@ def handle_save_message(self, json_path):
         ):
             return False
         reservation_name = os.path.basename(os.fspath(reservation_path))
-        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        open_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
         try:
             reservation_fd = os.open(
                 reservation_name, open_flags, dir_fd=export_directory_fd
@@ -1797,6 +1801,8 @@ def handle_save_message(self, json_path):
             return False
         try:
             try:
+                if not stat.S_ISREG(os.fstat(reservation_fd).st_mode):
+                    return False
                 current_content = os.read(reservation_fd, 1024)
             except OSError:
                 return False
