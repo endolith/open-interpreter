@@ -3608,3 +3608,37 @@ def test_inflight_cancel_stops_process_when_successor_owns_language():
     )
     lang.process.terminate.assert_called_once_with()
     lang.process.wait.assert_called_once_with(timeout=1)
+
+
+def test_deferred_stream_closes_swallow_close_errors_and_accept_none():
+    """Idle lifecycle helpers tolerate missing streams and failing deferred close."""
+    from interpreter.core.computer.terminal.languages.subprocess_language import (
+        SubprocessLanguage,
+    )
+
+    lang = SubprocessLanguage()
+
+    class FailingStream:
+        def close(self):
+            raise RuntimeError("already closed")
+
+    stdin = FailingStream()
+    token = lang._begin_active_stdin_write(stdin)
+    lang._close_stdin_when_writer_idle(stdin)
+    lang._finish_active_stdin_write(stdin, token)
+
+    stream = FailingStream()
+    lang._begin_active_output_read(stream)
+    lang._close_output_stream_when_reader_idle(stream)
+    lang._finish_active_output_read(stream)
+
+    closed = []
+    idle = SimpleNamespace(close=lambda: closed.append(True))
+    lang._close_stdin_when_writer_idle(idle)
+    assert closed == [True]
+
+    lang._close_stdin_when_writer_idle(None)
+    lang._begin_active_output_read(None)
+    lang._finish_active_output_read(None)
+    lang._close_output_stream_when_reader_idle(None)
+    assert lang._remove_echoed_input_record(None) is False
