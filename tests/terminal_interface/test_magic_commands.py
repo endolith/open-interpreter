@@ -1254,6 +1254,40 @@ def test_save_message_cleans_temp_after_export_directory_renamed_during_dump(tmp
     assert not (export_dir / "export.json").exists()
 
 
+@pytest.mark.skipif(
+    os.name == "nt" or not hasattr(os, "mkfifo"),
+    reason="directory pinning and FIFOs are POSIX-only",
+)
+def test_save_message_rejects_fifo_reservation_without_blocking(tmp_path):
+    """A FIFO substituted for the pinned reservation is rejected without blocking."""
+    export_dir = tmp_path / "out"
+    export_dir.mkdir()
+    moved_dir = tmp_path / "moved"
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "saved"}]
+    real_dump = json.dump
+    fifo_path = moved_dir / "export.json.reserve"
+
+    def replace_reservation_during_dump(value, handle, *args, **kwargs):
+        export_dir.rename(moved_dir)
+        try:
+            fifo_path.unlink()
+            os.mkfifo(fifo_path)
+        except OSError as exc:
+            pytest.skip(f"FIFO creation unavailable: {exc}")
+        return real_dump(value, handle, *args, **kwargs)
+
+    with mock.patch.object(
+        magic_commands.json, "dump", side_effect=replace_reservation_during_dump
+    ):
+        magic_commands.handle_save_message(interpreter, str(export_dir / "export.json"))
+
+    assert fifo_path.exists()
+    assert not (moved_dir / "export.json").exists()
+    assert not (export_dir / "export.json").exists()
+
+
 @pytest.mark.skipif(os.name == "nt", reason="directory pinning is POSIX-only")
 def test_save_message_closes_directory_fd_when_confirmation_raises(
     tmp_path, monkeypatch
