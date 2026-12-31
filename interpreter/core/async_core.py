@@ -733,9 +733,14 @@ class AsyncInterpreter(OpenInterpreter):
                                 sent_chunks = True
 
                                 self._approval_granted = False
-                                self._approval_event.clear()
+                                # Each confirmation owns its wakeup event. A
+                                # successor worker installs a fresh event rather
+                                # than clearing a revoked worker's already-set
+                                # event before that worker resumes.
+                                approval_event = threading.Event()
+                                self._approval_event = approval_event
                                 output_queue.sync_q.put(complete_message)
-                            self._approval_event.wait()
+                            approval_event.wait()
 
                             with conversation_lock or contextlib.nullcontext():
                                 approved = (

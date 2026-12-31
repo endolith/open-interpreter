@@ -871,6 +871,45 @@ class TestAsyncRespondApproval(TestCase):
         )
         self.assertTrue(any(c.get("content") == "ok" for c in put_chunks))
 
+    def test_confirmation_does_not_clear_another_workers_approval_event(self):
+        """A successor confirmation installs its own wakeup event without clearing a revoked one."""
+        import threading
+
+        revoked_event = threading.Event()
+        revoked_event.set()
+        self.interpreter._approval_event = revoked_event
+        confirmation = {
+            "type": "confirmation",
+            "role": "computer",
+            "content": self._confirmation_payload(),
+        }
+
+        def fake_store():
+            """Yield one confirmation so respond parks waiting for approval."""
+            yield confirmation
+
+        with mock.patch.object(self.interpreter, "_respond_and_store", fake_store):
+            worker = threading.Thread(target=self.interpreter.respond, daemon=True)
+            worker.start()
+            try:
+                wait_until(
+                    lambda: self.interpreter.pending_confirmation is not None
+                    and complete_message
+                    in [
+                        call.args[0]
+                        for call in self.mock_q.put.call_args_list
+                    ],
+                    "respond() never parked on its own approval event",
+                    fail=self.fail,
+                )
+                self.assertIsNot(self.interpreter._approval_event, revoked_event)
+                self.assertTrue(revoked_event.is_set())
+                self.assertFalse(self.interpreter._approval_event.is_set())
+            finally:
+                self.interpreter._cancel_pending_approval()
+                worker.join(timeout=5)
+                self.assertFalse(worker.is_alive())
+
     def test_respond_stops_when_approval_denied(self):
         """Denied approval must not run code after the confirmation chunk."""
         confirmation = {

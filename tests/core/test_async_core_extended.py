@@ -486,16 +486,19 @@ def test_keyboard_interrupt_during_approval_releases_owned_iterator():
         iter([confirmation]),
         iter([{"role": "assistant", "type": "message", "content": "recovered"}]),
     ])
+    class InterruptingEvent(threading.Event):
+        def wait(self, timeout=None):
+            raise KeyboardInterrupt
+
     with mock.patch.object(
         async_i,
         "_ownerless_respond_and_store",
         side_effect=lambda *_args, **_kwargs: next(replies),
+    ), mock.patch.object(
+        threading, "Event", InterruptingEvent
     ):
-        with mock.patch.object(
-            async_i._approval_event, "wait", side_effect=KeyboardInterrupt
-        ):
-            with pytest.raises(KeyboardInterrupt):
-                async_i.respond()
+        with pytest.raises(KeyboardInterrupt):
+            async_i.respond()
         assert async_i._respond_iterator is None
         assert async_i._respond_iterator_owner is None
         assert async_i._approval_owner is None
@@ -1470,17 +1473,18 @@ def test_direct_respond_confirmation_prints_and_resumes_after_approval(capsys):
         "role": "computer",
         "content": {"format": "python", "content": "print(1)"},
     }
+    class GrantingEvent(threading.Event):
+        def wait(self, timeout=None):
+            async_i._approval_granted = True
+            return True
+
     with (
         mock.patch.object(
             async_i,
             "_ownerless_respond_and_store",
             return_value=iter([confirmation]),
         ),
-        mock.patch.object(
-            async_i._approval_event,
-            "wait",
-            side_effect=lambda: setattr(async_i, "_approval_granted", True),
-        ),
+        mock.patch.object(threading, "Event", GrantingEvent),
     ):
         async_i.respond()
     out = capsys.readouterr().out
@@ -1506,13 +1510,17 @@ def test_direct_respond_confirmation_denied_when_approval_not_granted():
         "role": "computer",
         "content": {"format": "python", "content": "print(1)"},
     }
+    class DenyingEvent(threading.Event):
+        def wait(self, timeout=None):
+            return None
+
     with (
         mock.patch.object(
             async_i,
             "_ownerless_respond_and_store",
             return_value=iter([confirmation]),
         ),
-        mock.patch.object(async_i._approval_event, "wait", return_value=None),
+        mock.patch.object(threading, "Event", DenyingEvent),
     ):
         async_i.respond()
     payloads = [call.args[0] for call in queue.sync_q.put.call_args_list]
