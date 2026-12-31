@@ -1230,3 +1230,64 @@ def test_queue_free_override_drops_frame_when_reset_follows_retrieval(ws_pair):
             message.get("content") != "stale queue-free frame"
             for message in interp.unsent_messages
         )
+
+
+def test_queue_free_override_retry_rejected_after_reset(ws_pair):
+    """A failed queue-free frame retry cannot resend across a reset."""
+    from starlette.websockets import WebSocket
+
+    client, interp, _ = ws_pair
+    delattr(interp, "output")
+    first_attempt = threading.Event()
+    allow_return = threading.Event()
+    calls = 0
+    delivery_attempts = 0
+    start_serial = getattr(interp, "_conversation_reset_serial", 0)
+    real_send_text = WebSocket.send_text
+
+    class QueueFreeOutputInterpreter(AsyncInterpreter):
+        async def output(self):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                while not allow_return.is_set():
+                    await asyncio.sleep(0.005)
+                return {
+                    "role": "assistant",
+                    "type": "message",
+                    "content": "stale queue-free retry",
+                }
+            await asyncio.sleep(3600)
+
+    async def fail_until_reset(self, data):
+        nonlocal delivery_attempts
+        payload = json.loads(data)
+        if payload.get("content") == "stale queue-free retry":
+            delivery_attempts += 1
+            first_attempt.set()
+            while (
+                getattr(interp, "_conversation_reset_serial", 0) == start_serial
+            ):
+                await asyncio.sleep(0.005)
+            raise RuntimeError("send interrupted")
+        return await real_send_text(self, data)
+
+    interp.__class__ = QueueFreeOutputInterpreter
+    with client.websocket_connect("/") as ws:
+        _handshake(ws)
+        with mock.patch.object(WebSocket, "send_text", fail_until_reset):
+            allow_return.set()
+            assert first_attempt.wait(5)
+            interp.reset()
+            first = ws.receive_json()
+            second = ws.receive_json()
+            assert [first, second] == [
+                {"role": "server", "type": "status", "content": "cancelled"},
+                {"role": "server", "type": "status", "content": "complete"},
+            ]
+            time.sleep(0.2)
+    assert delivery_attempts == 1
+    assert all(
+        message.get("content") != "stale queue-free retry"
+        for message in interp.unsent_messages
+    )

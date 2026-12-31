@@ -1560,7 +1560,15 @@ def create_router(async_interpreter):
                                         # instead so that frame cannot arrive
                                         # after the terminal frames.
                                         continue
-                                success = await send_message(output, source_queue)
+                                success = await send_message(
+                                    output,
+                                    source_queue,
+                                    source_reset_serial=(
+                                        retrieval_reset_serial
+                                        if source_queue is None
+                                        else None
+                                    ),
+                                )
                             except asyncio.CancelledError:
                                 # Cancelled during reset settlement or delivery
                                 # (e.g. the client went away while awaiting
@@ -1606,6 +1614,7 @@ def create_router(async_interpreter):
                 source_queue=None,
                 source_lifecycle=lifecycle_unset,
                 delivered=None,
+                source_reset_serial=None,
             ):
                 retry_lock = getattr(async_interpreter, "_conversation_lock", None)
                 if isinstance(output, dict) and "id" in output:
@@ -1626,6 +1635,7 @@ def create_router(async_interpreter):
                     if (
                         source_queue is not None
                         or source_lifecycle is not lifecycle_unset
+                        or source_reset_serial is not None
                     ):
                         with retry_lock or contextlib.nullcontext():
                             if (
@@ -1641,6 +1651,16 @@ def create_router(async_interpreter):
                                     None,
                                 )
                                 is not source_lifecycle
+                            ):
+                                return False
+                            if (
+                                source_reset_serial is not None
+                                and getattr(
+                                    async_interpreter,
+                                    "_conversation_reset_serial",
+                                    0,
+                                )
+                                != source_reset_serial
                             ):
                                 return False
 
