@@ -928,6 +928,68 @@ def test_terminate_failure_does_not_republish_runtime_claimed_by_competing_termi
     )
 
 
+def test_deferred_terminate_generation_recheck_keeps_superseded_runtime_detached():
+    """A parked recovery from T1 cannot restore a runtime after T2 and T3 terminated."""
+    terminal = Terminal(computer=_bare_computer())
+    first_terminate_started = threading.Event()
+    allow_first_terminate = threading.Event()
+    first_stop_started = threading.Event()
+    allow_first_stop = threading.Event()
+    second_terminate_started = threading.Event()
+    allow_second_terminate = threading.Event()
+    terminate_calls = []
+    stop_calls = []
+
+    class Runtime:
+        def __init__(self):
+            pass
+
+        def run(self, code):
+            yield {"type": "console", "format": "output", "content": code}
+
+        def terminate(self):
+            terminate_calls.append(self)
+            if len(terminate_calls) == 1:
+                first_terminate_started.set()
+                assert allow_first_terminate.wait(2)
+                raise RuntimeError("first teardown failed")
+            second_terminate_started.set()
+            assert allow_second_terminate.wait(2)
+            raise RuntimeError("second teardown failed")
+
+        def stop(self):
+            stop_calls.append(self)
+            first_stop_started.set()
+            assert allow_first_stop.wait(2)
+
+    terminal.get_language = lambda language: Runtime
+    stream = terminal._streaming_run("custom", "a", display=False)
+    assert next(stream)["content"] == "a"
+    runtime = terminal._active_languages["custom"]
+
+    first_worker, first_outcome = _start_captured_thread(terminal.terminate)
+    assert first_terminate_started.wait(2)
+    stream.close()
+    allow_first_terminate.set()
+    assert first_stop_started.wait(2)
+
+    second_worker, second_outcome = _start_captured_thread(terminal.terminate)
+    assert second_terminate_started.wait(2)
+    terminal.terminate()
+    allow_second_terminate.set()
+    with pytest.raises(RuntimeError, match="second teardown failed"):
+        _join_captured_thread(second_worker, second_outcome)
+
+    allow_first_stop.set()
+    with pytest.raises(RuntimeError, match="first teardown failed"):
+        _join_captured_thread(first_worker, first_outcome)
+
+    assert len(terminate_calls) == 2
+    assert stop_calls == [runtime]
+    assert terminal._active_languages.get("custom") is None
+    assert any(item[1] is runtime for item in terminal._detached_languages)
+
+
 def test_terminate_skips_none_languages_and_clears():
     """terminate() tolerates None entries and drops every active language."""
     terminal = Terminal(computer=_bare_computer())

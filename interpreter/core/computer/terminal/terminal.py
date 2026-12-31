@@ -1487,6 +1487,7 @@ class Terminal:
                                 language,
                                 run_token,
                                 setup_flags,
+                                claim_generation,
                             )
                             self._retain_detached_language_locked(
                                 language_name, language
@@ -1529,6 +1530,7 @@ class Terminal:
                                 restore_language,
                                 run_token,
                                 setup_flags,
+                                deferred_generation,
                             ) = deferred_restore
                             with self._run_lock:
                                 still_detached = any(
@@ -1540,6 +1542,18 @@ class Terminal:
                                     # detached_languages while deferred stop ran.
                                     # Do not republish or re-retain it under them.
                                     pass
+                                elif (
+                                    deferred_generation is not None
+                                    and deferred_generation
+                                    != self._terminate_generation
+                                ):
+                                    # A later termination ran while this recovery
+                                    # was parked in stop(); its claim generation
+                                    # supersedes this restoration, so keep the
+                                    # runtime detached for that termination to own.
+                                    self._retain_detached_language_locked(
+                                        language_name, restore_language
+                                    )
                                 elif language_name in self._active_languages:
                                     self._retain_detached_language_locked(
                                         language_name, restore_language
