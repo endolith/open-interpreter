@@ -543,41 +543,41 @@ import matplotlib.pyplot as plt
             generation = getattr(self, "_listener_generation", 0) + 1
             request["generation"] = generation
             # Fence a predecessor listener that wakes while kc.execute() is
-            # making this request visible to the kernel. Clear the marker only
-            # after a failed submission or after publishing the new generation.
-            with self._listener_state_guard():
-                self._submitting_request = request
+            # making this request visible to the kernel. The outer finally clears
+            # the marker only if it still identifies this request, preserving a
+            # marker published by a later submission.
             try:
+                with self._listener_state_guard():
+                    self._submitting_request = request
                 request["execution_id"] = self.kc.execute(code)
-            except BaseException:
+                with self._control_state_lock():
+                    with self._listener_state_guard():
+                        self._listener_generation = generation
+                        self._listener_request = request
+                        if getattr(self, "_submitting_request", None) is request:
+                            self._submitting_request = None
+                    # A fresh flag belongs to this request. Its own preprocessing
+                    # stop is preserved; a predecessor's shared flag is discarded.
+                    self.finish_flag = bool(request.get("stopped", False))
+                    self._execution_id = request["execution_id"]
+                    # Once the kernel accepted the request it owns cancellation,
+                    # even if Ctrl-C prevents constructing or starting its output
+                    # listener next. Record that acceptance before fallible setup.
+                    self._request_submitted = True
+                    self._listener_started = False
+                    activate_locked = getattr(admission, "_activate_locked", None)
+                    if activate_locked is not None:
+                        activate_locked()
+                    self.listener_thread = threading.Thread(
+                        target=iopub_message_listener
+                    )
+                # self.listener_thread.daemon = True
+                self.listener_thread.start()
+                self._listener_started = True
+            finally:
                 with self._listener_state_guard():
                     if getattr(self, "_submitting_request", None) is request:
                         self._submitting_request = None
-                raise
-            with self._control_state_lock():
-                with self._listener_state_guard():
-                    self._listener_generation = generation
-                    self._listener_request = request
-                    if getattr(self, "_submitting_request", None) is request:
-                        self._submitting_request = None
-                # A fresh flag belongs to this request. Its own preprocessing
-                # stop is preserved; a predecessor's shared flag is discarded.
-                self.finish_flag = bool(request.get("stopped", False))
-                self._execution_id = request["execution_id"]
-                # Once the kernel accepted the request it owns cancellation,
-                # even if Ctrl-C prevents constructing or starting its output
-                # listener next. Record that acceptance before fallible setup.
-                self._request_submitted = True
-                self._listener_started = False
-                activate_locked = getattr(admission, "_activate_locked", None)
-                if activate_locked is not None:
-                    activate_locked()
-                self.listener_thread = threading.Thread(
-                    target=iopub_message_listener
-                )
-            # self.listener_thread.daemon = True
-            self.listener_thread.start()
-            self._listener_started = True
 
         # Serialize listener-generation allocation and publication with the
         # same terminal launch lock admission.dispatch() uses. A single

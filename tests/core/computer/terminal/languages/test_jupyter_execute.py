@@ -956,6 +956,58 @@ def test_jupyter_ctrl_c_before_submission_preserves_predecessor():
     assert lang._submitting_request is None
 
 
+def test_jupyter_ctrl_c_after_marking_submission_clears_marker():
+    """Ctrl-C after publication but before execute clears this request's marker."""
+    from contextlib import contextmanager
+
+    lang = _language()
+    lang.kc.execute.return_value = "exec-1"
+
+    class Admission:
+        def __init__(self):
+            self.activated = False
+
+        def _is_current_locked(self):
+            return True
+
+        def is_current(self):
+            return True
+
+        def _activate_locked(self):
+            self.activated = True
+
+        def dispatch(self, callback):
+            callback()
+            self._activate_locked()
+            return True
+
+        def run_if_active(self, callback):
+            if not self.activated:
+                return False
+            callback()
+            return True
+
+    admission = Admission()
+    real_guard = lang._listener_state_guard
+    first = [True]
+
+    @contextmanager
+    def interrupting_guard():
+        with real_guard():
+            yield
+        if first[0]:
+            first[0] = False
+            raise KeyboardInterrupt
+
+    lang._listener_state_guard = interrupting_guard
+
+    with pytest.raises(KeyboardInterrupt):
+        list(lang.begin_run("x = 1", admission))
+
+    lang.kc.execute.assert_not_called()
+    assert lang._submitting_request is None
+
+
 def test_jupyter_interrupted_successor_preserves_pending_predecessor_stop():
     """A stop during A's preprocess survives B starting and being interrupted."""
     lang = _language()
