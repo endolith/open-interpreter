@@ -6383,10 +6383,10 @@ def test_renamed_transcript_sibling_skips_captured_windows_dacl(
         assert "S-1-5-32-546" not in str(sibling_dacl)
 
 
-def test_deferred_replay_after_reset_uses_queued_windows_dacl(
+def test_deferred_replay_after_reset_keeps_staged_owner_only_windows_dacl(
     tmp_path, monkeypatch
 ):
-    """A queued turn after reset stages with the DACL captured when queued."""
+    """A detached replay after reset keeps the staged owner-only DACL."""
     oi = OpenInterpreter(conversation_history=True, offline=True)
     oi.conversation_history_path = str(tmp_path)
     oi.display_message = lambda _message: None
@@ -6422,25 +6422,32 @@ def test_deferred_replay_after_reset_uses_queued_windows_dacl(
     oi._conversation_lifecycle = object()
     oi._conversation_source_windows_dacl = None
     oi.conversation_filename = None
-    applied = []
+    events = []
     real_dump = json.dump
 
     restored = []
 
     def record_apply(snapshot, temp):
-        applied.append(snapshot)
+        events.append(("dacl", snapshot, temp))
         return False
+
+    def record_restrict(temp):
+        events.append(("restrict", None, temp))
 
     def record_restore(path, protected, baseline=None):
         restored.append((path, protected, os.path.exists(path), baseline))
 
     def record_dump(value, handle, *args, **kwargs):
-        applied.append("dump")
+        events.append(("dump", None, os.fstat(handle.fileno()).st_ino))
         return real_dump(value, handle, *args, **kwargs)
 
     monkeypatch.setattr(
         "interpreter.core.core._apply_windows_export_dacl_snapshot",
         record_apply,
+    )
+    monkeypatch.setattr(
+        "interpreter.core.core._restrict_windows_export_dacl",
+        record_restrict,
     )
     monkeypatch.setattr(
         "interpreter.core.core._restore_windows_export_dacl_inheritance",
@@ -6449,10 +6456,10 @@ def test_deferred_replay_after_reset_uses_queued_windows_dacl(
     with mock.patch("interpreter.core.core.json.dump", side_effect=record_dump):
         oi._flush_deferred_conversation_save(key)
 
-    assert applied == ["dump", captured]
+    assert [event[0] for event in events] == ["restrict", "dump"]
     saved = list(tmp_path.glob("chat*.json"))
     assert len(saved) == 1
-    assert restored == [(str(saved[0]), False, True, captured)]
+    assert restored == [(str(saved[0]), None, True, None)]
     assert json.loads(saved[0].read_text(encoding="utf-8")) == messages
     assert oi._conversation_source_windows_dacl is None
 
@@ -9974,13 +9981,15 @@ def test_streaming_save_does_not_apply_captured_label_on_recovery(
 def test_deferred_replay_retains_windows_label_when_source_moved(
     tmp_path, monkeypatch
 ):
-    """Detached deferred replay applies both the queued DACL and integrity label."""
+    """Detached replay keeps the queued label but not a revoked reader grant."""
     oi = OpenInterpreter(conversation_history=True, offline=True)
     oi.conversation_history_path = str(tmp_path)
     oi.display_message = lambda _message: None
     path = tmp_path / "chat.json"
     path.write_text(json.dumps([]), encoding="utf-8")
-    captured_dacl = "queued-dacl"
+    captured_dacl = (
+        "O:LAD:PAI(A;;FA;;;OW)(A;;FR;;;S-1-5-32-546)"
+    )
     captured_label = "queued-label"
     monkeypatch.setattr(
         "interpreter.core.core._windows_export_dacl_snapshot",
@@ -10042,16 +10051,15 @@ def test_deferred_replay_retains_windows_label_when_source_moved(
     with mock.patch("interpreter.core.core.json.dump", side_effect=record_dump):
         oi._flush_deferred_conversation_save(key)
 
-    assert [event[0] for event in events[:4]] == [
-        "restrict",
-        "label",
-        "dump",
-        "dacl",
-    ]
+    assert [event[0] for event in events] == ["restrict", "label", "dump"]
     assert events[1] == ("label", captured_label)
-    assert events[3][1] == captured_dacl
-    assert events[3][2] == events[0][1]
     assert key not in oi._deferred_conversation_saves
+    published = [
+        entry for entry in tmp_path.iterdir() if entry.name != "moved.json"
+    ]
+    assert len(published) == 1
+    assert published[0].is_file()
+    assert json.loads(published[0].read_text(encoding="utf-8")) == messages
 
 
 def test_deferred_replay_refuses_unknown_windows_policy_when_source_moved(

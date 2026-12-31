@@ -2689,13 +2689,6 @@ class OpenInterpreter:
                         "Conversation file contents changed during save; "
                         "not overwriting it."
                     )
-                if existing_stat is None and source_windows_dacl:
-                    windows_dacl_protected = (
-                        _apply_windows_export_dacl_snapshot(
-                            source_windows_dacl, tmp_path
-                        )
-                    )
-                    windows_dacl_baseline = source_windows_dacl
                 _require_safe_publication_directory(
                     os.path.realpath(os.path.dirname(final_path))
                 )
