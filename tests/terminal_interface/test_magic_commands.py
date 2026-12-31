@@ -1250,6 +1250,53 @@ def test_save_message_cleans_temp_after_export_directory_renamed_during_dump(tmp
     assert not (export_dir / "export.json").exists()
 
 
+@pytest.mark.skipif(os.name == "nt", reason="directory pinning is POSIX-only")
+def test_save_message_closes_directory_fd_when_confirmation_raises(
+    tmp_path, monkeypatch
+):
+    """A failing export confirmation still closes the pinned directory descriptor."""
+    export_dir = tmp_path / "out"
+    export_dir.mkdir()
+    path = export_dir / "export.json"
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.messages = [{"role": "user", "type": "message", "content": "saved"}]
+
+    def display(message):
+        if "messages json export" in message:
+            raise RuntimeError("display failed")
+
+    interpreter.display_message = display
+    export_fds = []
+    closed_fds = []
+    target = os.path.abspath(str(export_dir))
+    real_open = os.open
+    real_close = os.close
+
+    def record_open(path_arg, flags, *args, **kwargs):
+        fd = real_open(path_arg, flags, *args, **kwargs)
+        try:
+            if os.path.abspath(os.fspath(path_arg)) == target:
+                export_fds.append(fd)
+        except TypeError:
+            pass
+        return fd
+
+    def record_close(fd):
+        closed_fds.append(fd)
+        return real_close(fd)
+
+    monkeypatch.setattr(magic_commands.os, "open", record_open)
+    monkeypatch.setattr(magic_commands.os, "close", record_close)
+
+    with pytest.raises(RuntimeError, match="display failed"):
+        magic_commands.handle_save_message(interpreter, str(path))
+
+    assert export_fds
+    assert set(export_fds) <= set(closed_fds)
+    assert json.loads(path.read_text(encoding="utf-8")) == interpreter.messages
+    assert list(export_dir.glob("*.reserve")) == []
+
+
 def test_save_message_rejects_leaf_symlink_created_during_dump(tmp_path):
     """A target swapped for a symlink to its backup is not replaced or overwritten."""
     interpreter = OpenInterpreter(conversation_history=False, offline=True)

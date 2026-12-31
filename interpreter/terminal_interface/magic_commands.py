@@ -2279,30 +2279,32 @@ def handle_save_message(self, json_path):
                                 f"> Could not save a deferred conversation turn: {exc}"
                             )
                 finally:
-                    unresolved_path = (
-                        unresolved_reservation_path or reservation_path
-                    )
-                    if release_unresolved:
-                        if export_committed:
-                            self.display_message(
-                                f"> Exported messages to {export_path}, but reservation "
-                                f"cleanup is unresolved: {unresolved_path}"
-                            )
-                        else:
-                            self.display_message(
-                                "> Export did not overwrite the target, but reservation "
-                                f"cleanup is unresolved: {unresolved_path}"
-                            )
-                    elif export_committed:
-                        self.display_message(
-                            f"> messages json export to {export_path}"
+                    try:
+                        unresolved_path = (
+                            unresolved_reservation_path or reservation_path
                         )
-                    if export_directory_fd is not None:
-                        try:
-                            os.close(export_directory_fd)
-                        except OSError:
-                            pass
-                        export_directory_fd = None
+                        if release_unresolved:
+                            if export_committed:
+                                self.display_message(
+                                    f"> Exported messages to {export_path}, but reservation "
+                                    f"cleanup is unresolved: {unresolved_path}"
+                                )
+                            else:
+                                self.display_message(
+                                    "> Export did not overwrite the target, but reservation "
+                                    f"cleanup is unresolved: {unresolved_path}"
+                                )
+                        elif export_committed:
+                            self.display_message(
+                                f"> messages json export to {export_path}"
+                            )
+                    finally:
+                        if export_directory_fd is not None:
+                            try:
+                                os.close(export_directory_fd)
+                            except OSError:
+                                pass
+                            export_directory_fd = None
 
 
 def handle_load_message(self, json_path):
