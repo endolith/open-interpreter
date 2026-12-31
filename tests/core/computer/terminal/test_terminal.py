@@ -1178,6 +1178,53 @@ def test_unstarted_stream_throw_revokes_pending_token():
     assert terminal._pending_run_tokens == {}
 
 
+@pytest.mark.parametrize("operation", ["close", "throw"])
+def test_rejected_prepared_run_operation_preserves_live_runtime_metadata(operation):
+    """A concurrent close/throw rejection must not discard a live run's cancellation metadata."""
+    terminal = Terminal(computer=_bare_computer())
+    entered = threading.Event()
+    release = threading.Event()
+    chunk = {"type": "console", "format": "output", "content": "done"}
+
+    def blocking_run(code):
+        entered.set()
+        assert release.wait(5)
+        yield chunk
+
+    language = SimpleNamespace(run=blocking_run, stop=mock.Mock())
+    terminal._active_languages["fake"] = language
+    stream = terminal._streaming_run("fake", "x", display=False)
+    results = []
+    errors = []
+
+    def advance():
+        try:
+            results.append(next(stream))
+        except BaseException as exc:
+            errors.append(exc)
+
+    worker = threading.Thread(target=advance)
+    worker.start()
+    try:
+        assert entered.wait(5)
+        if operation == "close":
+            with pytest.raises(ValueError, match="already executing"):
+                stream.close()
+        else:
+            with pytest.raises(ValueError, match="already executing"):
+                stream.throw(RuntimeError("interrupt"))
+        assert terminal._run_token_runtimes
+        assert not language.stop.called
+    finally:
+        release.set()
+        worker.join(5)
+    assert not worker.is_alive()
+    assert errors == []
+    assert results == [chunk]
+    stream.close()
+    language.stop.assert_called_once_with()
+
+
 def test_begin_run_dispatch_is_acknowledged_before_reset_lock_released():
     """Reset waits for backend dispatch on a claimed run instead of racing it."""
     from tests.helpers import ObservingRLock

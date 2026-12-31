@@ -315,33 +315,69 @@ class _PreparedRun:
     def __init__(self, generator, discard_pending):
         self._generator = generator
         self._discard_pending = discard_pending
+        self._started = False
+        self._finished = False
 
     def __iter__(self):
         return self
 
+    def _generator_finished(self):
+        if inspect.isgenerator(self._generator):
+            return inspect.getgeneratorstate(self._generator) == inspect.GEN_CLOSED
+        return self._finished
+
+    def _discard_pending_if_inactive(self):
+        # A close()/throw() rejected because another thread is advancing the
+        # generator must leave its live-run metadata in place. The pending
+        # token may only be revoked while never started or after the generator
+        # has actually ended.
+        if not self._started or self._generator_finished():
+            self._discard_pending()
+
     def __next__(self):
-        return next(self._generator)
+        self._started = True
+        try:
+            return next(self._generator)
+        except StopIteration:
+            self._finished = True
+            raise
+        finally:
+            self._discard_pending_if_inactive()
 
     def send(self, value):
-        return self._generator.send(value)
+        self._started = True
+        try:
+            return self._generator.send(value)
+        except StopIteration:
+            self._finished = True
+            raise
+        finally:
+            self._discard_pending_if_inactive()
 
     def throw(self, *args):
+        self._started = True
         try:
             return self._generator.throw(*args)
+        except StopIteration:
+            self._finished = True
+            raise
         finally:
             # An unstarted generator closes without running consume(), so
             # revoke the pending launch token even when throw() never starts it.
-            self._discard_pending()
+            self._discard_pending_if_inactive()
 
     def close(self):
         try:
             self._generator.close()
+        except StopIteration:
+            self._finished = True
+            raise
         finally:
-            self._discard_pending()
+            self._discard_pending_if_inactive()
 
     def __del__(self):
         try:
-            self._discard_pending()
+            self._discard_pending_if_inactive()
         except Exception:
             pass
 
