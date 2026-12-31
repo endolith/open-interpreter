@@ -4132,7 +4132,7 @@ def test_streaming_chat_ignores_chmod_failure_when_saving(tmp_path):
 
 
 def test_streaming_save_transfers_acl_before_mode_and_windows_dacl(tmp_path):
-    """Replacing a transcript restricts the DACL early and preserves ACLs late."""
+    """Replacing a transcript stages privately, then preserves ACLs after serializing."""
     oi = OpenInterpreter(conversation_history=True, offline=True)
     oi.conversation_history_path = str(tmp_path)
     name = "untitled__January_01_2025_12-00-00.json"
@@ -4195,6 +4195,9 @@ def test_streaming_save_transfers_acl_before_mode_and_windows_dacl(tmp_path):
             ("windows_dacl", existing, temp)
         ),
     ), mock.patch(
+        "interpreter.core.core._restrict_windows_export_dacl",
+        side_effect=lambda temp: events.append(("windows_restrict", temp)),
+    ), mock.patch(
         "interpreter.core.core._copy_windows_export_integrity_label",
         side_effect=lambda existing, temp: events.append(
             ("windows_label", existing, temp)
@@ -4206,7 +4209,7 @@ def test_streaming_save_transfers_acl_before_mode_and_windows_dacl(tmp_path):
 
     names = [event[0] for event in events]
     assert names == [
-        "windows_dacl",
+        "windows_restrict",
         "windows_label",
         "dump",
         "posix_acl",
@@ -4214,11 +4217,12 @@ def test_streaming_save_transfers_acl_before_mode_and_windows_dacl(tmp_path):
         mode_event,
         "windows_dacl",
     ]
-    assert events[0][1] == str(path)
-    assert events[0][2] == events[3][2]
-    assert events[1] == ("windows_label", str(path), events[0][2])
+    staged = events[0][1]
+    assert events[1] == ("windows_label", str(path), staged)
+    assert events[3][2] == staged
+    assert events[6] == ("windows_dacl", str(path), staged)
     if mode_event == "chmod":
-        assert events[5][1] == events[3][2]
+        assert events[5][1] == staged
     else:
         assert isinstance(events[5][1], int)
 
@@ -4253,7 +4257,7 @@ def test_deferred_snapshot_deep_copies_queued_messages(tmp_path):
 
 
 def test_deferred_replay_restricts_windows_dacl_before_serializing(tmp_path):
-    """Deferred staging applies the destination DACL before writing bytes."""
+    """Deferred staging restricts before serializing and copies the live DACL after."""
     oi = OpenInterpreter(conversation_history=True, offline=True)
     oi.conversation_history_path = str(tmp_path)
     oi.display_message = mock.Mock()
@@ -4274,6 +4278,9 @@ def test_deferred_replay_restricts_windows_dacl_before_serializing(tmp_path):
         "interpreter.core.core._copy_windows_export_dacl",
         side_effect=lambda existing, temp: events.append("windows_dacl"),
     ), mock.patch(
+        "interpreter.core.core._restrict_windows_export_dacl",
+        side_effect=lambda temp: events.append("windows_restrict"),
+    ), mock.patch(
         "interpreter.core.core._copy_windows_export_integrity_label",
         side_effect=lambda existing, temp: events.append("windows_label"),
     ), mock.patch(
@@ -4281,7 +4288,12 @@ def test_deferred_replay_restricts_windows_dacl_before_serializing(tmp_path):
     ):
         oi._flush_deferred_conversation_save(key)
 
-    assert events[:3] == ["windows_dacl", "windows_label", "dump"]
+    assert events[:4] == [
+        "windows_restrict",
+        "windows_label",
+        "dump",
+        "windows_dacl",
+    ]
     assert key not in oi._deferred_conversation_saves
     assert json.loads(path.read_text(encoding="utf-8")) == oi.messages
 
@@ -6061,7 +6073,7 @@ def test_deferred_replay_rechecks_content_version_before_replacement(
 
 
 def test_sibling_save_preserves_established_windows_dacl_before_dump(tmp_path):
-    """A sibling diversion keeps the established transcript's DACL early."""
+    """A sibling diversion stages privately, then copies the established DACL."""
     oi = OpenInterpreter(conversation_history=True, offline=True)
     oi.conversation_history_path = str(tmp_path)
     oi.display_message = lambda _message: None
@@ -6085,8 +6097,14 @@ def test_sibling_save_preserves_established_windows_dacl_before_dump(tmp_path):
     def fake_respond(_interpreter, stream_owner=None):
         yield {"role": "assistant", "type": "message", "content": "new"}
 
+    def record_restrict(temp):
+        events.append(("windows_restrict", temp))
+
     with mock.patch(
         "interpreter.core.core._copy_windows_export_dacl", side_effect=record_dacl
+    ), mock.patch(
+        "interpreter.core.core._restrict_windows_export_dacl",
+        side_effect=record_restrict,
     ), mock.patch(
         "interpreter.core.core.json.dump", side_effect=record_dump
     ), mock.patch("interpreter.core.core.respond", fake_respond):
@@ -6096,12 +6114,13 @@ def test_sibling_save_preserves_established_windows_dacl_before_dump(tmp_path):
     sibling = tmp_path / oi.conversation_filename
     assert sibling.is_file()
     assert json.loads(sibling.read_text(encoding="utf-8")) == oi.messages
-    assert events[0][0] == "windows_dacl"
-    assert events[0][1] == str(original)
+    assert events[0][0] == "windows_restrict"
     assert events[1][0] == "dump"
     windows_events = [event for event in events if event[0] == "windows_dacl"]
-    assert len(windows_events) >= 2
+    assert windows_events
     assert all(event[1] == str(original) for event in windows_events)
+    assert events.index(windows_events[0]) > 1
+    assert events[0][1] == windows_events[0][2]
 
 
 def test_renamed_transcript_sibling_applies_captured_windows_dacl(
@@ -6146,6 +6165,10 @@ def test_renamed_transcript_sibling_applies_captured_windows_dacl(
         "interpreter.core.core._apply_windows_export_dacl_snapshot",
         record_apply,
     )
+    monkeypatch.setattr(
+        "interpreter.core.core._restrict_windows_export_dacl",
+        lambda temp: events.append(("restrict", None, temp)),
+    )
     with mock.patch(
         "interpreter.core.core.json.dump", side_effect=record_dump
     ), mock.patch("interpreter.core.core.respond", fake_respond):
@@ -6155,9 +6178,9 @@ def test_renamed_transcript_sibling_applies_captured_windows_dacl(
     assert sibling.is_file()
     assert sibling != moved
     assert json.loads(sibling.read_text(encoding="utf-8")) == oi.messages
-    assert events[0][0] == "apply"
-    assert events[0][1] == captured_dacl
-    assert events[1][0] == "dump"
+    assert [event[0] for event in events[:3]] == ["restrict", "dump", "apply"]
+    assert events[2][1] == captured_dacl
+    assert events[0][2] == events[2][2]
     apply_events = [event for event in events if event[0] == "apply"]
     assert apply_events
     assert all(event[1] == captured_dacl for event in apply_events)
@@ -6219,7 +6242,7 @@ def test_deferred_replay_after_reset_uses_queued_windows_dacl(
     with mock.patch("interpreter.core.core.json.dump", side_effect=record_dump):
         oi._flush_deferred_conversation_save(key)
 
-    assert applied == [captured, "dump"]
+    assert applied == ["dump", captured]
     saved = list(tmp_path.glob("chat*.json"))
     assert len(saved) == 1
     assert json.loads(saved[0].read_text(encoding="utf-8")) == messages
@@ -9153,7 +9176,7 @@ def test_set_conversation_filename_marks_missing_policy_unknown(tmp_path, monkey
 
 
 def test_streaming_save_retains_windows_label_when_source_moved(tmp_path, monkeypatch):
-    """Recovery applies the captured integrity label before serializing a sibling."""
+    """Recovery serializes privately, then applies captured labels to the sibling."""
     oi = OpenInterpreter(conversation_history=True, offline=True)
     oi.conversation_history_path = str(tmp_path)
     oi.display_message = lambda _message: None
@@ -9199,6 +9222,10 @@ def test_streaming_save_retains_windows_label_when_source_moved(tmp_path, monkey
         "interpreter.core.core._apply_windows_integrity_label_snapshot",
         record_label,
     )
+    monkeypatch.setattr(
+        "interpreter.core.core._restrict_windows_export_dacl",
+        lambda temp: events.append(("restrict", None, temp)),
+    )
     with mock.patch(
         "interpreter.core.core.json.dump", side_effect=record_dump
     ), mock.patch("interpreter.core.core.respond", fake_respond):
@@ -9206,11 +9233,15 @@ def test_streaming_save_retains_windows_label_when_source_moved(tmp_path, monkey
 
     sibling = tmp_path / oi.conversation_filename
     assert sibling.is_file()
-    assert events[0][0] == "dacl"
-    assert events[0][1] == captured_dacl
-    assert events[1][0] == "label"
+    assert [event[0] for event in events[:4]] == [
+        "restrict",
+        "label",
+        "dump",
+        "dacl",
+    ]
     assert events[1][1] == captured_label
-    assert events[2][0] == "dump"
+    assert events[3][1] == captured_dacl
+    assert events[0][2] == events[3][2]
 
 
 def test_streaming_save_refuses_unknown_windows_policy_on_recovery(
@@ -9324,10 +9355,13 @@ def test_deferred_replay_retains_windows_label_when_source_moved(
     real_dump = json.dump
 
     def record_dacl(snapshot, temp):
-        events.append(("dacl", snapshot))
+        events.append(("dacl", snapshot, temp))
 
     def record_label(snapshot, temp):
         events.append(("label", snapshot))
+
+    def record_restrict(temp):
+        events.append(("restrict", temp))
 
     def record_dump(value, handle, *args, **kwargs):
         events.append(("dump", None))
@@ -9337,17 +9371,25 @@ def test_deferred_replay_retains_windows_label_when_source_moved(
         "interpreter.core.core._apply_windows_export_dacl_snapshot", record_dacl
     )
     monkeypatch.setattr(
+        "interpreter.core.core._restrict_windows_export_dacl",
+        record_restrict,
+    )
+    monkeypatch.setattr(
         "interpreter.core.core._apply_windows_integrity_label_snapshot",
         record_label,
     )
     with mock.patch("interpreter.core.core.json.dump", side_effect=record_dump):
         oi._flush_deferred_conversation_save(key)
 
-    assert events[:3] == [
-        ("dacl", captured_dacl),
-        ("label", captured_label),
-        ("dump", None),
+    assert [event[0] for event in events[:4]] == [
+        "restrict",
+        "label",
+        "dump",
+        "dacl",
     ]
+    assert events[1] == ("label", captured_label)
+    assert events[3][1] == captured_dacl
+    assert events[3][2] == events[0][1]
     assert key not in oi._deferred_conversation_saves
 
 

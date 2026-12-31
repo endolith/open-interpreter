@@ -1938,7 +1938,7 @@ def test_restrict_windows_export_dacl_applies_protected_owner_only_acl(monkeypat
 
 @pytest.mark.parametrize("protected", [True, False])
 def test_apply_windows_export_dacl_snapshot_restores_dacl(monkeypatch, protected):
-    """A captured SDDL snapshot restores its DACL and protection state on staging."""
+    """A captured SDDL snapshot restores its DACL with a protected DACL on staging."""
     import ctypes
 
     advapi32 = mock.MagicMock()
@@ -1979,9 +1979,9 @@ def test_apply_windows_export_dacl_snapshot_restores_dacl(monkeypatch, protected
         == "O:BAG:SYD:PAI(A;;FA;;;OW)"
     )
     assert advapi32.SetNamedSecurityInfoW.call_args.args[0] == "staged"
-    assert advapi32.SetNamedSecurityInfoW.call_args.args[2] == (
-        4 | (0x80000000 if protected else 0x20000000)
-    )
+    # The stage is always protected so parent inheritance cannot add readers
+    # even when the captured source DACL was itself unprotected.
+    assert advapi32.SetNamedSecurityInfoW.call_args.args[2] == (4 | 0x80000000)
     assert advapi32.SetNamedSecurityInfoW.call_args.args[5].value == 4321
     kernel32.LocalFree.assert_called_once()
 
@@ -2218,7 +2218,7 @@ def test_copy_export_acl_ignores_missing_and_propagates_other_xattr_errors(monke
 
 @pytest.mark.parametrize("protected", [True, False])
 def test_copy_windows_export_dacl_transfers_control_state(monkeypatch, protected):
-    """Windows export replacement copies the destination DACL and protection bit."""
+    """Windows export replacement copies the destination DACL with protection forced."""
     import ctypes
 
     advapi32 = mock.MagicMock()
@@ -2238,7 +2238,8 @@ def test_copy_windows_export_dacl_transfers_control_state(monkeypatch, protected
     assert advapi32.GetNamedSecurityInfoW.call_args.args[0] == "existing"
     assert advapi32.SetNamedSecurityInfoW.call_args.args[0] == "staged"
     security_info = advapi32.SetNamedSecurityInfoW.call_args.args[2]
-    assert security_info == (4 | (0x80000000 if protected else 0x20000000))
+    # Preserve explicit ACEs without letting the stage inherit extra parent ACEs.
+    assert security_info == (4 | 0x80000000)
     kernel32.LocalFree.assert_called_once()
 
 

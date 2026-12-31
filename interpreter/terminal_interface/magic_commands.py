@@ -1234,7 +1234,6 @@ def _copy_windows_export_dacl(existing_path, temp_path):
     descriptor = ctypes.c_void_p()
     dacl_security_information = 0x00000004
     protected_dacl = 0x80000000
-    unprotected_dacl = 0x20000000
     error = advapi32.GetNamedSecurityInfoW(
         str(existing_path),
         1,  # SE_FILE_OBJECT
@@ -1254,11 +1253,11 @@ def _copy_windows_export_dacl(existing_path, temp_path):
             descriptor, ctypes.byref(control), ctypes.byref(revision)
         ):
             raise ctypes.WinError(ctypes.get_last_error())
-        security_information = dacl_security_information | (
-            protected_dacl
-            if control.value & 0x1000  # SE_DACL_PROTECTED
-            else unprotected_dacl
-        )
+        # Apply the destination's DACL with SE_DACL_PROTECTED even when the
+        # destination itself inherited entries. The stage sits in the same
+        # directory, and leaving it unprotected would let the parent recompute
+        # inherited ACEs and grant readers the target itself did not have.
+        security_information = dacl_security_information | protected_dacl
         error = advapi32.SetNamedSecurityInfoW(
             str(temp_path),
             1,
@@ -1344,12 +1343,9 @@ def _apply_windows_export_dacl_snapshot(snapshot, temp_path):
             raise OSError("Captured Windows export DACL has no DACL")
         dacl_security_information = 0x00000004
         protected_dacl = 0x80000000
-        unprotected_dacl = 0x20000000
-        security_information = dacl_security_information | (
-            protected_dacl
-            if control.value & 0x1000  # SE_DACL_PROTECTED
-            else unprotected_dacl
-        )
+        # Restore the captured DACL without allowing the staged parent to
+        # recompute inheritance and add readers beyond the snapshot.
+        security_information = dacl_security_information | protected_dacl
         error = advapi32.SetNamedSecurityInfoW(
             str(temp_path),
             1,  # SE_FILE_OBJECT

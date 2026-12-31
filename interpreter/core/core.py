@@ -42,6 +42,7 @@ from ..terminal_interface.magic_commands import (
     _reject_windows_encrypted_snapshot,
     _remove_export_acl,
     _require_safe_publication_directory,
+    _restrict_windows_export_dacl,
     _selinux_export_label,
     _verify_staged_file,
     _windows_efs_replacement_error,
@@ -2523,9 +2524,10 @@ class OpenInterpreter:
                     _clear_macos_staged_acl(tmp_path, temp_fd=staged_fd)
                     if existing_stat is not None:
                         # Windows inherits the parent DACL at creation, before
-                        # json.dump writes transcript bytes. Restrict it first
-                        # instead of waiting until after serialization.
-                        _copy_windows_export_dacl(final_path, tmp_path)
+                        # json.dump writes transcript bytes. Restrict the stage
+                        # to its owner until destination policy is revalidated;
+                        # the live target DACL is copied only after that check.
+                        _restrict_windows_export_dacl(tmp_path)
                         _copy_windows_export_integrity_label(final_path, tmp_path)
                         _copy_selinux_export_label(final_path, tmp_path)
                     elif source_windows_policy_unknown:
@@ -2538,10 +2540,7 @@ class OpenInterpreter:
                         or source_windows_label
                         or source_selinux_label
                     ):
-                        if source_windows_dacl:
-                            _apply_windows_export_dacl_snapshot(
-                                source_windows_dacl, tmp_path
-                            )
+                        _restrict_windows_export_dacl(tmp_path)
                         if source_windows_label:
                             _apply_windows_integrity_label_snapshot(
                                 source_windows_label, tmp_path
@@ -2583,6 +2582,10 @@ class OpenInterpreter:
                     raise OSError(
                         "Conversation file contents changed during save; "
                         "not overwriting it."
+                    )
+                if existing_stat is None and source_windows_dacl:
+                    _apply_windows_export_dacl_snapshot(
+                        source_windows_dacl, tmp_path
                     )
                 _require_safe_publication_directory(
                     os.path.realpath(os.path.dirname(final_path))
@@ -3984,9 +3987,11 @@ class OpenInterpreter:
                                                 # directory DACL when mkstemp
                                                 # creates the file. Restrict
                                                 # it before json.dump writes
-                                                # any transcript bytes.
-                                                _copy_windows_export_dacl(
-                                                    permission_source_path, tmp_path
+                                                # any transcript bytes; copy
+                                                # the live target DACL only
+                                                # after policy revalidation.
+                                                _restrict_windows_export_dacl(
+                                                    tmp_path
                                                 )
                                                 _copy_windows_export_integrity_label(
                                                     permission_source_path, tmp_path
@@ -4011,15 +4016,13 @@ class OpenInterpreter:
                                             ):
                                                 # The source may have moved to a
                                                 # rename destination, leaving no
-                                                # live path to copy from; apply
-                                                # the captured transcript DACL,
-                                                # integrity label, and SELinux
-                                                # label before serializing bytes.
-                                                if self._conversation_source_windows_dacl:
-                                                    _apply_windows_export_dacl_snapshot(
-                                                        self._conversation_source_windows_dacl,
-                                                        tmp_path,
-                                                    )
+                                                # live path to copy from; keep
+                                                # the stage private while
+                                                # serializing, then apply the
+                                                # captured DACL and labels.
+                                                _restrict_windows_export_dacl(
+                                                    tmp_path
+                                                )
                                                 if self._conversation_source_windows_label:
                                                     _apply_windows_integrity_label_snapshot(
                                                         self._conversation_source_windows_label,
@@ -4066,6 +4069,14 @@ class OpenInterpreter:
                                                 existing_stat,
                                                 file_stat,
                                                 temp_fd=staged_fd,
+                                            )
+                                        elif (
+                                            not first_save
+                                            and self._conversation_source_windows_dacl
+                                        ):
+                                            _apply_windows_export_dacl_snapshot(
+                                                self._conversation_source_windows_dacl,
+                                                tmp_path,
                                             )
                                         _require_safe_publication_directory(
                                             os.path.realpath(
