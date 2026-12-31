@@ -8,6 +8,7 @@ from pathlib import Path
 
 from ....terminal_interface.utils.oi_dir import oi_dir
 from ..utils.recipient_utils import format_to_recipient
+from ..utils.save_skills import suppress_save_skills
 
 element = None
 element_box = None
@@ -102,11 +103,7 @@ class Skills:
         if not self.computer.import_skills:
             return
 
-        previous_save_skills_setting = self.computer.save_skills
-
-        self.computer.save_skills = False
-
-        try:
+        with suppress_save_skills(self.computer):
             # Make sure it's not over 100mb
             total_size = 0
             for path, dirs, files in os.walk(self.path):
@@ -169,8 +166,6 @@ class Skills:
                             f"Skill at {file} might be broken— it produces a traceback when run."
                         )
             return True
-        finally:
-            self.computer.save_skills = previous_save_skills_setting
 
 
 class NewSkill:

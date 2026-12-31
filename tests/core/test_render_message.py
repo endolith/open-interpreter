@@ -193,3 +193,64 @@ def test_multiple_output_lines_joined_with_newlines():
     )
     assert render_message(interpreter, "{{ 1 }}") == "one\ntwo"
 
+
+
+def test_render_message_restores_save_skills_when_template_raises():
+    """A failing template block must not leave save_skills temporarily disabled."""
+    import pytest
+
+    def failing_run(language, code, display=False):
+        raise RuntimeError("template failed")
+
+    computer = SimpleNamespace(save_skills=True, run=failing_run)
+    interpreter = SimpleNamespace(computer=computer, verbose=False, debug=False)
+
+    with pytest.raises(RuntimeError, match="template failed"):
+        render_message(interpreter, "{{broken}}")
+
+    assert computer.save_skills is True
+
+
+def test_overlapping_skill_import_and_render_preserve_save_skills(tmp_path):
+    """Concurrent suppressors restore the original save_skills only after both finish."""
+    import threading
+
+    from interpreter.core.computer.skills.skills import Skills
+
+    skills_dir = tmp_path / "skills"
+    skills_dir.mkdir()
+    (skills_dir / "skill.py").write_text("x = 1", encoding="utf-8")
+    import_started = threading.Event()
+    release_import = threading.Event()
+
+    def run(language, code, _on_submit=None, display=False):
+        if _on_submit is not None:
+            import_started.set()
+            assert release_import.wait(5)
+            _on_submit()
+        return []
+
+    computer = SimpleNamespace(
+        import_skills=True,
+        save_skills=True,
+        interpreter=SimpleNamespace(debug=False),
+        run=run,
+    )
+    skills = Skills(computer)
+    skills.path = str(skills_dir)
+    importer = threading.Thread(target=skills.import_skills, daemon=True)
+    importer.start()
+    try:
+        assert import_started.wait(5)
+        assert computer.save_skills is False
+
+        interpreter = SimpleNamespace(computer=computer, verbose=False, debug=False)
+        assert render_message(interpreter, "plain message") == "plain message"
+        # The import is still active, so rendering must not re-enable saving.
+        assert computer.save_skills is False
+    finally:
+        release_import.set()
+        importer.join(5)
+
+    assert not importer.is_alive()
+    assert computer.save_skills is True
