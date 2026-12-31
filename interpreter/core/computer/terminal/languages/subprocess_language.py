@@ -833,9 +833,12 @@ class SubprocessLanguage(BaseLanguage):
                 payload = memoryview(data.encode(encoding, errors))
                 offset = 0
                 filter_installed = False
+                possible_acceptance = False
+                activation_completed = False
 
                 def write_once():
-                    nonlocal offset, filter_installed
+                    nonlocal offset, filter_installed, possible_acceptance
+                    nonlocal activation_completed
                     guard = (
                         write_guard
                         if offset == 0 and write_guard is not None
@@ -863,9 +866,15 @@ class SubprocessLanguage(BaseLanguage):
                                 raise
                             installed_now = True
                             filter_installed = True
+                        # A signal can arrive after the kernel accepted bytes
+                        # but before the count below records them. Track that
+                        # uncertain window so cleanup still restarts the input.
+                        possible_acceptance = True
                         try:
                             written = os.write(owned_fd, payload[offset:])
                         except OSError as exc:
+                            # A failed write syscall transfers no bytes.
+                            possible_acceptance = False
                             if installed_now and on_write_aborted is not None:
                                 on_write_aborted()
                                 installed_now = False
@@ -892,6 +901,7 @@ class SubprocessLanguage(BaseLanguage):
                                 self.done.set()
                             raise
                         if written == 0 and os.name == "nt":
+                            possible_acceptance = False
                             if installed_now and on_write_aborted is not None:
                                 on_write_aborted()
                                 installed_now = False
@@ -905,6 +915,7 @@ class SubprocessLanguage(BaseLanguage):
                                 errno.EAGAIN, "stdin pipe is full"
                             )
                         if written <= 0:
+                            possible_acceptance = False
                             if installed_now and on_write_aborted is not None:
                                 on_write_aborted()
                                 installed_now = False
@@ -923,6 +934,7 @@ class SubprocessLanguage(BaseLanguage):
                             )
                             if activate_locked is not None:
                                 activate_locked()
+                            activation_completed = True
                         else:
                             offset += written
                         return written
@@ -952,12 +964,15 @@ class SubprocessLanguage(BaseLanguage):
                                     pass
                             return False
                 except KeyboardInterrupt:
-                    if offset > 0:
-                        # Ctrl-C after bytes reached the pipe leaves the command
-                        # partially typed on stdin. Discard that process so the
-                        # next submission starts from a clean prompt.
+                    if offset > 0 or possible_acceptance:
+                        # Ctrl-C after bytes may have reached the pipe leaves the
+                        # command partially typed on stdin. Before activation the
+                        # active-token check cannot authorize cleanup, so use the
+                        # owner-checked in-flight path until activation completes.
                         try:
-                            self._discard_partially_written_submission(admission)
+                            self._discard_partially_written_submission(
+                                admission, in_flight=not activation_completed
+                            )
                         except BaseException:
                             # Cleanup must not replace the original interrupt or
                             # let the outer retry loop resubmit cancelled code.

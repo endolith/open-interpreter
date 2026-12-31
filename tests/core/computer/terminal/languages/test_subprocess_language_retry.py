@@ -1016,6 +1016,76 @@ def test_write_submission_interrupt_after_partial_write_discards_process(monkeyp
     lang.start_process.assert_called_once_with()
 
 
+def test_write_submission_interrupt_during_first_write_discards_inflight(monkeypatch):
+    """Ctrl-C around an accepted first write restarts even before offset is recorded."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    lang = _language()
+    stdin = _Stdin()
+    lang.process = SimpleNamespace(stdin=stdin)
+    lang.start_process = mock.Mock()
+
+    class Admission:
+        def _is_current_locked(self):
+            return True
+
+        def run_if_inflight_submission(self, callback):
+            callback()
+            return True
+
+        def run_if_active(self, callback):
+            raise AssertionError("pre-activation cleanup must use owner-checked path")
+
+    def accepted_then_interrupt(fd, data):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(subprocess_language.os, "dup", lambda fd: fd)
+    monkeypatch.setattr(subprocess_language.os, "close", lambda fd: None)
+    monkeypatch.setattr(subprocess_language.os, "get_blocking", lambda fd: True, raising=False)
+    monkeypatch.setattr(subprocess_language.os, "set_blocking", lambda fd, blocking: None, raising=False)
+    monkeypatch.setattr(subprocess_language.os, "write", accepted_then_interrupt)
+
+    with pytest.raises(KeyboardInterrupt):
+        lang._write_submission("long code\n", Admission())
+
+    lang.start_process.assert_called_once_with()
+
+
+def test_write_submission_interrupt_during_activation_discards_inflight(monkeypatch):
+    """Ctrl-C during admission activation permits owner-checked cleanup before active token."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+
+    lang = _language()
+    stdin = _Stdin()
+    lang.process = SimpleNamespace(stdin=stdin)
+    lang.start_process = mock.Mock()
+
+    class Admission:
+        def _is_current_locked(self):
+            return True
+
+        def _activate_locked(self):
+            raise KeyboardInterrupt
+
+        def run_if_inflight_submission(self, callback):
+            callback()
+            return True
+
+        def run_if_active(self, callback):
+            raise AssertionError("pre-activation cleanup must use owner-checked path")
+
+    monkeypatch.setattr(subprocess_language.os, "dup", lambda fd: fd)
+    monkeypatch.setattr(subprocess_language.os, "close", lambda fd: None)
+    monkeypatch.setattr(subprocess_language.os, "get_blocking", lambda fd: True, raising=False)
+    monkeypatch.setattr(subprocess_language.os, "set_blocking", lambda fd, blocking: None, raising=False)
+    monkeypatch.setattr(subprocess_language.os, "write", lambda fd, data: 2)
+
+    with pytest.raises(KeyboardInterrupt):
+        lang._write_submission("long code\n", Admission())
+
+    lang.start_process.assert_called_once_with()
+
+
 def test_write_submission_rejects_revocable_launch_without_valid_fileno(monkeypatch):
     """Missing or non-integer filenodes fail safely instead of buffering."""
     from interpreter.core.computer.terminal.languages import subprocess_language
