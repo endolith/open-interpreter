@@ -179,6 +179,12 @@ class AsyncInterpreter(OpenInterpreter):
             # read successor output from the replacement queue while teardown runs;
             # the finalizer below still closes the channel if reset fails early.
             self._wake_detached_output_queue(previous_queue)
+            # Close the detached channel in the hook itself. Callers may be
+            # interrupted during the return handoff or before they close the
+            # returned queue; closing here keeps that interrupt window safe.
+            self._close_detached_output_queue(previous_queue)
+            if stack:
+                stack[-1][1] = True
         except BaseException:
             # Direct callers of this hook do not run reset()'s finalizer, so an
             # interrupt after the swap must still wake and close the old channel.
@@ -186,10 +192,12 @@ class AsyncInterpreter(OpenInterpreter):
             if self.output_queue is not previous_queue:
                 try:
                     self._close_detached_output_queue(previous_queue)
+                    if stack:
+                        stack[-1][1] = True
                 except BaseException:
                     pass
             raise
-        return previous_queue
+        return None
 
     @staticmethod
     def _wake_detached_output_queue(queue):
@@ -287,7 +295,7 @@ class AsyncInterpreter(OpenInterpreter):
         stack = getattr(local_state, "stack", None)
         if stack is None:
             stack = local_state.stack = []
-        detached_frame = [None]
+        detached_frame = [None, False]
         stack.append(detached_frame)
         previous_queue = self.output_queue
         previous_approval_owner = self._approval_owner
@@ -324,16 +332,19 @@ class AsyncInterpreter(OpenInterpreter):
             # Wake and close it even if shutdown raises, so no connected sender
             # stays parked on the old channel, then preserve that exception.
             detached_queue = detached_frame[0]
-            if detached_queue is not None:
+            hook_closed = detached_frame[1]
+            if detached_queue is not None and not hook_closed:
                 queue_to_close = detached_queue
             elif (
-                queue_to_close is None
+                not hook_closed
+                and queue_to_close is None
                 and previous_queue is not None
                 and self.output_queue is not previous_queue
             ):
                 queue_to_close = previous_queue
             stack.pop()
-            self._close_detached_output_queue(queue_to_close)
+            if not hook_closed:
+                self._close_detached_output_queue(queue_to_close)
 
     def _clear_pending_confirmation(self, owner=_ANY_WORKER):
         lock = getattr(self, "_conversation_lock", None)
