@@ -4,6 +4,7 @@ import os
 import stat
 import sys
 import threading
+from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest import mock
 
@@ -139,8 +140,21 @@ def test_conversation_navigator_waits_for_the_conversation_lock(tmp_path):
             holding.set()
             assert release.wait(5)
 
-    holder = threading.Thread(target=hold_the_lock)
-    navigator = threading.Thread(target=conversation_navigator, args=(interpreter,))
+    def run_worker(result, target, *args):
+        try:
+            result.set_result(target(*args))
+        except BaseException as exc:
+            result.set_exception(exc)
+
+    holder_result = Future()
+    navigator_result = Future()
+    holder = threading.Thread(
+        target=run_worker, args=(holder_result, hold_the_lock)
+    )
+    navigator = threading.Thread(
+        target=run_worker,
+        args=(navigator_result, conversation_navigator, interpreter),
+    )
 
     with mock.patch(
         "interpreter.terminal_interface.conversation_navigator.get_storage_path",
@@ -169,6 +183,10 @@ def test_conversation_navigator_waits_for_the_conversation_lock(tmp_path):
         holder.join(5)
         navigator.join(5)
 
+    assert not holder.is_alive()
+    assert not navigator.is_alive()
+    holder_result.result(timeout=5)
+    navigator_result.result(timeout=5)
     assert interpreter.messages == messages
     interpreter.chat.assert_called_once()
 
