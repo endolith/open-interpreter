@@ -6305,6 +6305,16 @@ def test_renamed_transcript_sibling_skips_captured_windows_dacl(
     oi = OpenInterpreter(conversation_history=True, offline=True)
     oi.conversation_history_path = str(tmp_path)
     oi.display_message = lambda _message: None
+    if os.name == "nt":
+        import subprocess
+
+        subprocess.run(
+            ["icacls", str(tmp_path), "/grant", "*S-1-5-32-546:(OI)(CI)(R)"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
     name = "untitled__January_01_2025_12-00-00.json"
     original = tmp_path / name
     original.write_text(json.dumps({"messages": ["ours"]}), encoding="utf-8")
@@ -6330,7 +6340,7 @@ def test_renamed_transcript_sibling_skips_captured_windows_dacl(
         events.append(("apply", snapshot, temp))
 
     def record_dump(value, handle, *args, **kwargs):
-        events.append(("dump", None, None))
+        events.append(("dump", None, os.fstat(handle.fileno()).st_ino))
         return real_dump(value, handle, *args, **kwargs)
 
     def fake_respond(_interpreter, stream_owner=None):
@@ -6342,7 +6352,7 @@ def test_renamed_transcript_sibling_skips_captured_windows_dacl(
     )
     monkeypatch.setattr(
         "interpreter.core.core._restrict_windows_export_dacl",
-        lambda temp: events.append(("restrict", None, temp)),
+        lambda temp: events.append(("restrict", None, os.stat(temp).st_ino)),
     )
     with mock.patch(
         "interpreter.core.core.json.dump", side_effect=record_dump
@@ -6353,7 +6363,16 @@ def test_renamed_transcript_sibling_skips_captured_windows_dacl(
     assert sibling.is_file()
     assert sibling != moved
     assert json.loads(sibling.read_text(encoding="utf-8")) == oi.messages
-    assert [event[0] for event in events] == ["dump"]
+    assert [event[0] for event in events] == ["restrict", "dump"]
+    assert events[0][2] == events[1][2]
+    if os.name == "nt":
+        from interpreter.terminal_interface.magic_commands import (
+            _windows_export_dacl_snapshot as real_dacl_snapshot,
+        )
+
+        sibling_dacl = real_dacl_snapshot(str(sibling))
+        assert sibling_dacl == _windows_restricted_dacl_snapshot(tmp_path)
+        assert "S-1-5-32-546" not in str(sibling_dacl)
 
 
 def test_deferred_replay_after_reset_uses_queued_windows_dacl(
@@ -6503,6 +6522,18 @@ def test_deferred_migration_preserves_checkpoint_windows_dacl(
     assert migrated[10] == "queued-dacl"
 
 
+def _windows_restricted_dacl_snapshot(tmp_path):
+    from interpreter.terminal_interface.magic_commands import (
+        _restrict_windows_export_dacl,
+        _windows_export_dacl_snapshot,
+    )
+
+    reference = tmp_path / "restricted-policy.json"
+    reference.write_text("[]", encoding="utf-8")
+    _restrict_windows_export_dacl(str(reference))
+    return _windows_export_dacl_snapshot(str(reference))
+
+
 @pytest.mark.windows_ci
 @pytest.mark.skipif(os.name != "nt", reason="Windows ACL APIs required")
 def test_windows_renamed_transcript_sibling_does_not_reapply_captured_dacl(tmp_path):
@@ -6553,10 +6584,8 @@ def test_windows_renamed_transcript_sibling_does_not_reapply_captured_dacl(tmp_p
     sibling = tmp_path / oi.conversation_filename
     assert sibling.is_file()
     assert sibling != moved
-    default_file = tmp_path / "default-policy.json"
-    default_file.write_text("[]", encoding="utf-8")
     assert _windows_export_dacl_snapshot(str(sibling)) == (
-        _windows_export_dacl_snapshot(str(default_file))
+        _windows_restricted_dacl_snapshot(tmp_path)
     )
 
 
@@ -6603,12 +6632,10 @@ def test_windows_renamed_transcript_sibling_does_not_restore_revoked_grant(tmp_p
         list(oi._streaming_chat(message="hi", display=False))
 
     sibling = tmp_path / oi.conversation_filename
-    default_file = tmp_path / "default-policy.json"
-    default_file.write_text("[]", encoding="utf-8")
     assert sibling.is_file()
     assert sibling != moved
     assert _windows_export_dacl_snapshot(str(sibling)) == (
-        _windows_export_dacl_snapshot(str(default_file))
+        _windows_restricted_dacl_snapshot(tmp_path)
     )
 
 
@@ -6659,19 +6686,19 @@ def test_windows_revoked_grant_stays_removed_after_export_and_recovery(tmp_path)
         list(oi._streaming_chat(message="hi", display=False))
 
     sibling = tmp_path / oi.conversation_filename
-    default_file = tmp_path / "default-policy.json"
-    default_file.write_text("[]", encoding="utf-8")
     assert sibling.is_file()
     assert sibling != moved
     assert _windows_export_dacl_snapshot(str(sibling)) == (
-        _windows_export_dacl_snapshot(str(default_file))
+        _windows_restricted_dacl_snapshot(tmp_path)
     )
 
 
 @pytest.mark.windows_ci
 @pytest.mark.skipif(os.name != "nt", reason="Windows ACL APIs required")
-def test_windows_renamed_transcript_sibling_tracks_parent_dacl_changes(tmp_path):
-    """A renamed Windows transcript's sibling remains inheritable when its source was."""
+def test_windows_renamed_transcript_sibling_is_owner_only_despite_parent_dacl(
+    tmp_path,
+):
+    """A recovery sibling is owner-only even when its directory grants Everyone."""
     import subprocess
     from interpreter.terminal_interface.magic_commands import (
         _windows_export_dacl_snapshot,
@@ -6709,15 +6736,10 @@ def test_windows_renamed_transcript_sibling_tracks_parent_dacl_changes(tmp_path)
     sibling = share / oi.conversation_filename
     assert sibling.is_file()
     assert sibling != moved
-    assert "WD" in _windows_export_dacl_snapshot(str(sibling))
-    subprocess.run(
-        ["icacls", str(share), "/remove:g", "*S-1-1-0"],
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
     assert "WD" not in _windows_export_dacl_snapshot(str(sibling))
+    fresh = share / "fresh.json"
+    fresh.write_text("[]", encoding="utf-8")
+    assert "WD" in _windows_export_dacl_snapshot(str(fresh))
 
 
 @pytest.mark.windows_ci
@@ -8801,20 +8823,30 @@ def test_allocate_filename_fallback_releases_reservation_on_interrupted_check(tm
     oi = OpenInterpreter(conversation_history=True, offline=True)
     oi.conversation_history_path = str(tmp_path)
     real_lexists = os.path.lexists
+    real_mkstemp = tempfile.mkstemp
+    mkstemp_calls = []
+
+    def record_mkstemp(*args, **kwargs):
+        result = real_mkstemp(*args, **kwargs)
+        mkstemp_calls.append(result[1])
+        return result
 
     def interrupted_lexists(path):
-        if str(path).endswith(".json"):
+        if mkstemp_calls and str(path).endswith(".json"):
             raise KeyboardInterrupt
         return real_lexists(path)
 
     with mock.patch.object(
         oi, "_reserve_conversation_path", return_value=None
     ), mock.patch(
+        "interpreter.core.core.tempfile.mkstemp", side_effect=record_mkstemp
+    ), mock.patch(
         "interpreter.core.core.os.path.lexists", side_effect=interrupted_lexists
     ):
         with pytest.raises(KeyboardInterrupt):
             oi._allocate_conversation_filename()
 
+    assert len(mkstemp_calls) == 1
     assert not list(tmp_path.glob("*.reserve"))
 
 
@@ -9825,7 +9857,7 @@ def test_streaming_save_skips_stale_windows_label_when_source_moved(
         events.append(("label", snapshot, temp))
 
     def record_dump(value, handle, *args, **kwargs):
-        events.append(("dump", None, None))
+        events.append(("dump", None, os.fstat(handle.fileno()).st_ino))
         return real_dump(value, handle, *args, **kwargs)
 
     def fake_respond(_interpreter, stream_owner=None):
@@ -9840,7 +9872,7 @@ def test_streaming_save_skips_stale_windows_label_when_source_moved(
     )
     monkeypatch.setattr(
         "interpreter.core.core._restrict_windows_export_dacl",
-        lambda temp: events.append(("restrict", None, temp)),
+        lambda temp: events.append(("restrict", None, os.stat(temp).st_ino)),
     )
     with mock.patch(
         "interpreter.core.core.json.dump", side_effect=record_dump
@@ -9849,7 +9881,8 @@ def test_streaming_save_skips_stale_windows_label_when_source_moved(
 
     sibling = tmp_path / oi.conversation_filename
     assert sibling.is_file()
-    assert [event[0] for event in events] == ["dump"]
+    assert [event[0] for event in events] == ["restrict", "dump"]
+    assert events[0][2] == events[1][2]
 
 
 def test_streaming_save_refuses_unknown_windows_policy_on_recovery(

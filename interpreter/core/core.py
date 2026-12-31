@@ -4154,22 +4154,33 @@ class OpenInterpreter:
                                                 _copy_selinux_export_label(
                                                     permission_source_path, tmp_path
                                                 )
-                                            elif (
-                                                not first_save
-                                                and self._conversation_source_windows_policy_unknown
-                                            ):
-                                                raise OSError(
-                                                    "Conversation Windows "
-                                                    "security policy is unknown; "
-                                                    "not publishing the saved "
-                                                    "transcript."
+                                            elif not first_save:
+                                                if (
+                                                    self._conversation_source_windows_policy_unknown
+                                                ):
+                                                    raise OSError(
+                                                        "Conversation Windows "
+                                                        "security policy is unknown; "
+                                                        "not publishing the saved "
+                                                        "transcript."
+                                                    )
+                                                # A recovery sibling must not
+                                                # inherit a directory DACL that
+                                                # grants more access than the
+                                                # owner-only staged file. Restrict
+                                                # it before transcript bytes are
+                                                # written; never replay the stale
+                                                # cached DACL, which may contain
+                                                # revoked grants.
+                                                _restrict_windows_export_dacl(
+                                                    tmp_path
                                                 )
                                             # When the live source vanished, the
                                             # cached DACL/labels belong to a file
                                             # that may since have lost grants.
-                                            # Recovery inherits the directory's
-                                            # current policy instead of replaying
-                                            # that stale cached policy.
+                                            # New conversations still inherit the
+                                            # directory's policy; recovery keeps
+                                            # the owner-only restriction.
                                         except BaseException:
                                             os.close(staged_fd)
                                             staged_fd = None
