@@ -262,20 +262,58 @@ def test_respond_rate_limit_quota_shows_billing_message():
 
 
 def test_respond_model_access_prompt_switches_to_i_model():
-    """Accepting the 'no access' prompt switches the model to hosted `i`."""
+    """Accepting the 'no access' prompt switches to hosted `i` and retries immediately."""
     interpreter = _message_interpreter()
     interpreter.offline = False
     interpreter.llm.model = "gpt-4o"
+    calls = {"n": 0}
 
     def run(msgs):
-        raise Exception("You do not have access to this model")
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise Exception("You do not have access to this model")
+        return iter(())
 
     interpreter.llm.run = run
     with mock.patch("builtins.input", return_value="y"):
         list(respond(interpreter))
 
+    assert calls["n"] == 2
     assert interpreter.llm.model == "i"
     assert "Model set to `i`" in interpreter.display_message.call_args_list[0][0][0]
+
+
+def test_respond_model_access_retry_after_partial_loop_reply():
+    """An accepted hosted fallback retries after rollback even in loop mode."""
+    interpreter = _message_interpreter()
+    interpreter.offline = False
+    interpreter.llm.model = "gpt-4o"
+    interpreter.loop = True
+    interpreter.loop_breakers = ["recovered"]
+    calls = {"n": 0}
+
+    def run(_messages):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            yield {"role": "assistant", "type": "message", "content": "partial"}
+            raise Exception("You do not have access to this model")
+        assert interpreter.llm.model == "i"
+        interpreter.messages.append(
+            {"role": "assistant", "type": "message", "content": "recovered"}
+        )
+        yield {"role": "assistant", "type": "message", "content": "recovered"}
+
+    interpreter.llm.run = run
+    with mock.patch("builtins.input", return_value="y"):
+        chunks = list(respond(interpreter))
+
+    assert calls["n"] == 2
+    assert all(
+        message.get("content") != "partial" for message in interpreter.messages
+    )
+    assert any(chunk.get("content") == "recovered" for chunk in chunks)
+    assert not getattr(interpreter, "_response_failed", False)
+    assert not getattr(interpreter, "_response_incomplete", False)
 
 
 def test_respond_model_access_prompt_no_raises():

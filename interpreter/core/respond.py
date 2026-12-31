@@ -730,6 +730,11 @@ def respond(
                         interpreter.display_message(
                             "***Note:*** *Conversations with this model will be used to train our open-source model.*\n"
                         )
+                        # Rollback removed the failed partial assistant reply,
+                        # so loop readiness would otherwise see the original
+                        # user turn and exit without ever trying the accepted
+                        # hosted model. Explicitly start the recovery request.
+                        continue
 
                     else:
                         mark_failed()
