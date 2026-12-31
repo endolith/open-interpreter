@@ -1600,6 +1600,79 @@ def test_conversation_navigator_restores_state_when_windows_dacl_read_fails(
     invalidate.assert_not_called()
 
 
+def test_conversation_navigator_rolls_back_when_interrupted_after_setting_state(
+    tmp_path, monkeypatch
+):
+    """An interrupt after the filename setter updates state restores the prior conversation."""
+    conv_dir = tmp_path / "conversations"
+    conv_dir.mkdir()
+    (conv_dir / "new__2024.json").write_text(
+        json.dumps([{"role": "user", "type": "message", "content": "new"}]),
+        encoding="utf-8",
+    )
+    old_dir = conv_dir
+    old_path = old_dir / "old.json"
+    old_path.write_text("[]", encoding="utf-8")
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    previous_messages = [{"role": "user", "type": "message", "content": "old"}]
+    interpreter.messages = previous_messages
+    interpreter.conversation_history_path = str(old_dir)
+    interpreter._conversation_filename = old_path.name
+    old_identity = interpreter._conversation_file_identity_at(str(old_path))
+    interpreter._conversation_file_identity = old_identity
+    interpreter._conversation_source_efs_encrypted = False
+    interpreter._conversation_source_windows_dacl = "old-dacl"
+    interpreter._conversation_source_windows_label = "old-label"
+    interpreter._conversation_source_selinux_label = "old-selinux"
+    interpreter._conversation_source_windows_policy_unknown = False
+    owner = object()
+    lifecycle = object()
+    interpreter._conversation_owner = owner
+    interpreter._conversation_lifecycle = lifecycle
+    interpreter.responding = True
+    real_setter = interpreter._set_conversation_filename
+
+    def interrupt_after_set(*args, **kwargs):
+        real_setter(*args, **kwargs)
+        raise KeyboardInterrupt("interrupted during adoption")
+
+    monkeypatch.setattr(
+        interpreter, "_set_conversation_filename", interrupt_after_set
+    )
+    invalidate = mock.Mock()
+    monkeypatch.setattr(
+        interpreter.computer.terminal,
+        "invalidate_conversation_runs",
+        invalidate,
+        raising=False,
+    )
+    with mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.get_storage_path",
+        return_value=str(conv_dir),
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.inquirer.prompt",
+        return_value={"name": "new... (2024)"},
+    ), mock.patch(
+        "interpreter.terminal_interface.conversation_navigator.render_past_conversation"
+    ):
+        with pytest.raises(KeyboardInterrupt, match="interrupted during adoption"):
+            conversation_navigator(interpreter)
+
+    assert interpreter.messages is previous_messages
+    assert interpreter.conversation_history_path == str(old_dir)
+    assert interpreter.conversation_filename == old_path.name
+    assert interpreter._conversation_file_identity == old_identity
+    assert interpreter._conversation_source_efs_encrypted is False
+    assert interpreter._conversation_source_windows_dacl == "old-dacl"
+    assert interpreter._conversation_source_windows_label == "old-label"
+    assert interpreter._conversation_source_selinux_label == "old-selinux"
+    assert interpreter._conversation_source_windows_policy_unknown is False
+    assert interpreter._conversation_owner is owner
+    assert interpreter._conversation_lifecycle is lifecycle
+    assert interpreter.responding is True
+    invalidate.assert_not_called()
+
+
 def test_conversation_navigator_records_captured_policy_on_adoption(
     tmp_path, monkeypatch
 ):
