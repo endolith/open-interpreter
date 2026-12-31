@@ -109,6 +109,18 @@ def _split_java_options(text, *, argfile=False):
                     index += 1
                 else:
                     token.append("\\")
+            elif argfile and char in "\r\n":
+                # An unescaped newline ends an argument-file token even while
+                # a quote is open; the launcher does not carry the quote to the
+                # following line.
+                tokens.append("".join(token))
+                token = []
+                started = False
+                quote = None
+                index += 1
+                if char == "\r" and index < length and text[index] == "\n":
+                    index += 1
+                continue
             else:
                 token.append(char)
             started = True

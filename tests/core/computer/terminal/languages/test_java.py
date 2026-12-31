@@ -692,6 +692,23 @@ def test_java_argument_files_decode_quoted_escapes_only(tmp_path, monkeypatch):
     assert _effective_launcher_classpath() == r"C:\Program Files\Lib"
 
 
+def test_java_argument_file_newline_ends_quoted_token():
+    """An unescaped argfile newline closes an open quote and keeps tokens separate."""
+    from interpreter.core.computer.terminal.languages.java import (
+        _split_java_options,
+    )
+
+    assert _split_java_options(
+        '-cp ".:runtime-deps\n-Dprobe=yes\n', argfile=True
+    ) == ["-cp", ".:runtime-deps", "-Dprobe=yes"]
+    assert _split_java_options(
+        '-cp ".:runtime-deps\r\n-Dprobe=yes\r\n', argfile=True
+    ) == ["-cp", ".:runtime-deps", "-Dprobe=yes"]
+    assert _split_java_options(
+        '-Dfoo="a\\\n  b"\n', argfile=True
+    ) == ["-Dfoo=ab"]
+
+
 def test_java_launch_environment_prepends_staging_to_java_options_classpath(
     monkeypatch,
 ):
