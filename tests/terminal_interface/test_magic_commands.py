@@ -1477,6 +1477,69 @@ def test_save_message_reconciles_active_identity_if_replace_is_interrupted(tmp_p
     assert list(tmp_path.glob(".tmp-*")) == []
 
 
+def test_save_message_retries_new_export_dacl_after_restore_failure(tmp_path):
+    """A new export whose first restore fails retries before adoption."""
+    interpreter = _export_stub()
+    adopt = interpreter._adopt_exported_conversation_identity
+    path = tmp_path / "new-export.json"
+    restored = []
+
+    def restore(target, protected, baseline=None):
+        restored.append((target, protected, baseline))
+        if len(restored) == 1:
+            raise OSError("restore failed")
+
+    with mock.patch.object(
+        magic_commands,
+        "_restore_windows_export_dacl_inheritance",
+        side_effect=restore,
+    ):
+        with pytest.raises(OSError, match="restore failed"):
+            magic_commands.handle_save_message(interpreter, str(path))
+
+    assert len(restored) == 2
+    assert restored[0] == restored[1]
+    assert restored[0][0] == str(path)
+    adopt.assert_called_once()
+    assert json.loads(path.read_text(encoding="utf-8")) == interpreter.messages
+    assert list(tmp_path.glob(".tmp-*")) == []
+    assert list(tmp_path.glob(".oi-mode-*")) == []
+
+
+def test_save_message_retries_existing_export_dacl_after_interrupted_replace(tmp_path):
+    """Replacing an export retries DACL restoration before adopting identity."""
+    interpreter = _export_stub()
+    adopt = interpreter._adopt_exported_conversation_identity
+    path = tmp_path / "existing-export.json"
+    path.write_text("old", encoding="utf-8")
+    restored = []
+    real_replace = magic_commands.os.replace
+
+    def replace_then_interrupt(source, destination):
+        real_replace(source, destination)
+        raise KeyboardInterrupt
+
+    def restore(target, protected, baseline=None):
+        restored.append((target, protected, baseline))
+
+    with mock.patch.object(
+        magic_commands.os, "replace", side_effect=replace_then_interrupt
+    ), mock.patch.object(
+        magic_commands,
+        "_restore_windows_export_dacl_inheritance",
+        side_effect=restore,
+    ):
+        with pytest.raises(KeyboardInterrupt):
+            magic_commands.handle_save_message(interpreter, str(path))
+
+    assert len(restored) == 1
+    assert restored[0][0] == str(path)
+    adopt.assert_called_once()
+    assert json.loads(path.read_text(encoding="utf-8")) == interpreter.messages
+    assert list(tmp_path.glob(".tmp-*")) == []
+    assert list(tmp_path.glob(".oi-mode-*")) == []
+
+
 def test_save_message_preserves_acl_of_replaced_target(tmp_path):
     """An atomic export copies ACL grants from the existing target inode."""
     interpreter = OpenInterpreter(conversation_history=False, offline=True)
@@ -2645,8 +2708,15 @@ def test_save_message_preserves_no_read_up_integrity_label(tmp_path):
 
 
 @pytest.mark.windows_ci
-def test_save_message_restores_inherited_windows_dacl(tmp_path):
-    """A published export still follows later inherited ACE removals from its parent."""
+@pytest.mark.parametrize(
+    "existing,interrupted",
+    [(False, False), (True, False), (False, True), (True, True)],
+    ids=["new", "existing", "new-interrupted", "existing-interrupted"],
+)
+def test_save_message_restores_inherited_windows_dacl(
+    tmp_path, existing, interrupted
+):
+    """A published export still follows parent ACE removals after ordinary or interrupted saves."""
     if sys.platform != "win32":
         pytest.skip("requires Windows DACL inheritance")
     import subprocess
@@ -2661,14 +2731,27 @@ def test_save_message_restores_inherited_windows_dacl(tmp_path):
         timeout=30,
     )
     path = parent / "export.json"
-    path.write_text("old", encoding="utf-8")
-    before = magic_commands._windows_export_dacl_snapshot(str(path))
-    assert "WD" in before
+    if existing:
+        path.write_text("old", encoding="utf-8")
+        before = magic_commands._windows_export_dacl_snapshot(str(path))
+        assert "WD" in before
     interpreter = OpenInterpreter(conversation_history=False, offline=True)
     interpreter.display_message = mock.Mock()
     interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+    if interrupted:
+        real_replace = os.replace
 
-    magic_commands.handle_save_message(interpreter, str(path))
+        def replace_then_interrupt(source, destination):
+            real_replace(source, destination)
+            raise KeyboardInterrupt
+
+        with mock.patch.object(
+            magic_commands.os, "replace", side_effect=replace_then_interrupt
+        ):
+            with pytest.raises(KeyboardInterrupt):
+                magic_commands.handle_save_message(interpreter, str(path))
+    else:
+        magic_commands.handle_save_message(interpreter, str(path))
 
     assert "WD" in magic_commands._windows_export_dacl_snapshot(str(path))
     subprocess.run(
@@ -2681,7 +2764,6 @@ def test_save_message_restores_inherited_windows_dacl(tmp_path):
     after = magic_commands._windows_export_dacl_snapshot(str(path))
     assert "WD" not in after
     assert json.loads(path.read_text(encoding="utf-8")) == interpreter.messages
-
 
 def test_handle_auto_run_unknown_and_disable(capsys):
     """%auto_run reports unknown arguments and disables an already-enabled flag."""

@@ -2658,6 +2658,16 @@ class OpenInterpreter:
                         self._conversation_file_identity_at(final_path)
                         == new_identity
                     ):
+                        try:
+                            _restore_windows_export_dacl_inheritance(
+                                final_path,
+                                windows_dacl_protected,
+                                windows_dacl_baseline,
+                            )
+                        except BaseException:
+                            # The original interruption already owns the error;
+                            # reconciliation still adopts the published file.
+                            pass
                         self._discard_deferred_conversation_save(key)
                         if attached:
                             (
@@ -4213,6 +4223,18 @@ class OpenInterpreter:
                                                 )
                                                 == file_identity
                                             ):
+                                                try:
+                                                    _restore_windows_export_dacl_inheritance(
+                                                        final_path,
+                                                        windows_dacl_protected,
+                                                        windows_dacl_baseline,
+                                                    )
+                                                except BaseException:
+                                                    # The original interruption
+                                                    # already owns the error;
+                                                    # reconciliation still adopts
+                                                    # the published file.
+                                                    pass
                                                 (
                                                     committed_filename,
                                                     committed_directory,

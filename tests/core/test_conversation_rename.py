@@ -3444,6 +3444,88 @@ def test_streaming_chat_reconciles_interrupt_after_atomic_replace(tmp_path):
     assert not list(tmp_path.glob("*.tmp"))
 
 
+def test_streaming_chat_reapplies_dacl_after_failed_restore(tmp_path):
+    """A restore failure after replace retries against the published transcript."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    name = "untitled__January_01_2025_12-00-00.json"
+    path = tmp_path / name
+    path.write_text(
+        json.dumps([{"role": "user", "type": "message", "content": "old"}]),
+        encoding="utf-8",
+    )
+    oi.conversation_filename = name
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(path))
+    oi.display_message = lambda _message: None
+    restored = []
+
+    def restore(target, protected, baseline=None):
+        restored.append((target, protected, baseline))
+        if len(restored) == 1:
+            raise OSError("restore failed")
+
+    def fake_respond(_interpreter, stream_owner=None):
+        yield {"role": "assistant", "type": "message", "content": "new"}
+
+    with mock.patch("interpreter.core.core.respond", fake_respond), mock.patch(
+        "interpreter.core.core._restore_windows_export_dacl_inheritance",
+        side_effect=restore,
+    ):
+        with pytest.raises(OSError, match="restore failed"):
+            list(oi._streaming_chat(message="hi", display=False))
+
+    assert len(restored) == 2
+    assert restored[0] == restored[1]
+    assert restored[0][0] == str(path)
+    assert oi._conversation_file_identity == (
+        path.stat().st_dev,
+        path.stat().st_ino,
+    )
+    assert any(
+        message.get("content") == "new"
+        for message in json.loads(path.read_text(encoding="utf-8"))
+    )
+
+
+def test_deferred_replay_reapplies_dacl_after_failed_restore(tmp_path):
+    """Deferred-save reconciliation retries a failed Windows DACL restore."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+    name = "chat__January_01_2025_12-00-00.json"
+    path = tmp_path / name
+    path.write_text(
+        json.dumps([{"role": "user", "type": "message", "content": "old"}]),
+        encoding="utf-8",
+    )
+    oi.conversation_filename = name
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(path))
+    oi.messages = [{"role": "user", "type": "message", "content": "queued"}]
+    key = _queue_deferred_save(oi, path, completed=True)
+    restored = []
+
+    def restore(target, protected, baseline=None):
+        restored.append((target, protected, baseline))
+        if len(restored) == 1:
+            raise OSError("restore failed")
+
+    with mock.patch(
+        "interpreter.core.core._restore_windows_export_dacl_inheritance",
+        side_effect=restore,
+    ):
+        oi._flush_deferred_conversation_save(key)
+
+    assert len(restored) == 2
+    assert restored[0] == restored[1]
+    assert restored[0][0] == str(path)
+    assert oi.conversation_filename == name
+    assert oi._conversation_file_identity == (
+        path.stat().st_dev,
+        path.stat().st_ino,
+    )
+    assert json.loads(path.read_text(encoding="utf-8")) == oi.messages
+
+
 def test_stale_reservation_reaper_lock_serializes_concurrent_reapers(tmp_path):
     """A live process-lifetime lock makes a second reaper wait, even after a dead owner."""
     if os.name == "nt":
@@ -6529,6 +6611,126 @@ def test_windows_renamed_transcript_sibling_tracks_parent_dacl_changes(tmp_path)
         timeout=30,
     )
     assert "WD" not in _windows_export_dacl_snapshot(str(sibling))
+
+
+@pytest.mark.windows_ci
+@pytest.mark.skipif(os.name != "nt", reason="Windows ACL APIs required")
+def test_windows_interrupted_streaming_save_tracks_parent_dacl_changes(tmp_path):
+    """An interrupted streaming save restores inheritance before adopting it."""
+    import subprocess
+    from interpreter.terminal_interface.magic_commands import (
+        _windows_export_dacl_snapshot,
+    )
+
+    share = tmp_path / "share"
+    share.mkdir()
+    subprocess.run(
+        ["icacls", str(share), "/grant:r", "*S-1-1-0:(OI)(CI)(RX)"],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(share)
+    oi.display_message = lambda _message: None
+    name = "untitled__January_01_2025_12-00-00.json"
+    path = share / name
+    old_messages = [{"role": "user", "type": "message", "content": "old"}]
+    path.write_text(json.dumps(old_messages), encoding="utf-8")
+    assert "WD" in _windows_export_dacl_snapshot(str(path))
+    oi.conversation_filename = name
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(path))
+    oi.messages = list(old_messages)
+    real_replace = os.replace
+
+    def replace_then_interrupt(source, destination):
+        real_replace(source, destination)
+        raise KeyboardInterrupt
+
+    def fake_respond(_interpreter, stream_owner=None):
+        yield {"role": "assistant", "type": "message", "content": "first"}
+
+    with mock.patch("interpreter.core.core.respond", fake_respond), mock.patch(
+        "interpreter.core.core.os.replace", side_effect=replace_then_interrupt
+    ):
+        with pytest.raises(KeyboardInterrupt):
+            list(oi._streaming_chat(message="hi", display=False))
+
+    def second_respond(_interpreter, stream_owner=None):
+        yield {"role": "assistant", "type": "message", "content": "second"}
+
+    with mock.patch("interpreter.core.core.respond", second_respond):
+        list(oi._streaming_chat(message="again", display=False))
+    saved = share / oi.conversation_filename
+    assert saved.is_file()
+    subprocess.run(
+        ["icacls", str(share), "/remove:g", "*S-1-1-0"],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert "WD" not in _windows_export_dacl_snapshot(str(saved))
+
+
+@pytest.mark.windows_ci
+@pytest.mark.skipif(os.name != "nt", reason="Windows ACL APIs required")
+def test_windows_interrupted_deferred_save_tracks_parent_dacl_changes(tmp_path):
+    """Interrupted deferred-save reconciliation restores inherited DACL rights."""
+    import subprocess
+    from interpreter.terminal_interface.magic_commands import (
+        _windows_export_dacl_snapshot,
+    )
+
+    share = tmp_path / "share"
+    share.mkdir()
+    subprocess.run(
+        ["icacls", str(share), "/grant:r", "*S-1-1-0:(OI)(CI)(RX)"],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(share)
+    oi.display_message = lambda _message: None
+    name = "chat__January_01_2025_12-00-00.json"
+    path = share / name
+    old_messages = [{"role": "user", "type": "message", "content": "old"}]
+    path.write_text(json.dumps(old_messages), encoding="utf-8")
+    assert "WD" in _windows_export_dacl_snapshot(str(path))
+    oi.conversation_filename = name
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(path))
+    oi.messages = [{"role": "user", "type": "message", "content": "queued"}]
+    key = _queue_deferred_save(oi, path, completed=True)
+    real_replace = os.replace
+
+    def replace_then_interrupt(source, destination):
+        real_replace(source, destination)
+        raise KeyboardInterrupt
+
+    with mock.patch(
+        "interpreter.core.core.os.replace", side_effect=replace_then_interrupt
+    ):
+        with pytest.raises(KeyboardInterrupt):
+            oi._flush_deferred_conversation_save(key)
+
+    def fake_respond(_interpreter, stream_owner=None):
+        yield {"role": "assistant", "type": "message", "content": "ordinary"}
+
+    with mock.patch("interpreter.core.core.respond", fake_respond):
+        list(oi._streaming_chat(message="again", display=False))
+    saved = share / oi.conversation_filename
+    assert saved.is_file()
+    subprocess.run(
+        ["icacls", str(share), "/remove:g", "*S-1-1-0"],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert "WD" not in _windows_export_dacl_snapshot(str(saved))
 
 
 def test_nested_relative_history_path_survives_chdir_after_save(tmp_path, monkeypatch):

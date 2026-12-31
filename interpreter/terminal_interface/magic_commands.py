@@ -2017,6 +2017,17 @@ def handle_save_message(self, json_path):
                                 destination_stat.st_ino,
                             ) == staged_identity:
                                 export_committed = True
+                                try:
+                                    _restore_windows_export_dacl_inheritance(
+                                        export_path,
+                                        windows_dacl_protected,
+                                        windows_dacl_baseline,
+                                    )
+                                except BaseException:
+                                    # The original interruption already owns the
+                                    # error; reconciliation still adopts the
+                                    # completed export.
+                                    pass
                                 adopt_exported(staged_identity)
                     raise
         finally:
