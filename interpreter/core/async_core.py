@@ -1586,7 +1586,7 @@ def create_router(async_interpreter):
                             if reset_during_delivery:
                                 continue
                             if not success:
-                                park_output(output, source_queue)
+                                park_retrieved_output()
                                 if async_interpreter.debug:
                                     print(
                                         f"Added message to unsent_messages queue after failed attempts: {output}"
