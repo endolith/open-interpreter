@@ -1442,8 +1442,17 @@ def test_blocking_cancel_keeps_run_lock_free_when_stdin_close_would_block(tmp_pa
         admission = _RunAdmission(terminal, "custom", runtime, run_token)
 
         write_started = threading.Event()
-        revoked = threading.Event()
-        lock_acquired_after_revoke = threading.Event()
+        cleanup_started = threading.Event()
+        lock_observed = threading.Event()
+        lock_acquired_during_cleanup = threading.Event()
+        original_discard = lang._discard_partially_written_submission
+
+        def discard_after_observation(*args, **kwargs):
+            cleanup_started.set()
+            assert lock_observed.wait(5), "observer did not acquire the launch lock"
+            return original_discard(*args, **kwargs)
+
+        lang._discard_partially_written_submission = discard_after_observation
 
         def revoke_submission():
             assert write_started.wait(5)
@@ -1451,18 +1460,15 @@ def test_blocking_cancel_keeps_run_lock_free_when_stdin_close_would_block(tmp_pa
             time.sleep(0.2)
             with terminal._run_lock:
                 terminal._pending_run_tokens.pop("custom", None)
-            revoked.set()
 
         def observe_run_lock():
-            assert revoked.wait(5)
-            # Cancellation is now running; if it held _run_lock while waiting
-            # on a blocked stdin close, this acquisition could not succeed.
-            time.sleep(0.1)
-            if terminal._run_lock.acquire(timeout=2):
-                try:
-                    lock_acquired_after_revoke.set()
-                finally:
-                    terminal._run_lock.release()
+            assert cleanup_started.wait(5)
+            # Cleanup is blocked until this acquisition succeeds, so the test
+            # proves _run_lock is available while cancellation waits on the
+            # blocked stdin writer rather than relying on a sleep or timeout.
+            with terminal._run_lock:
+                lock_acquired_during_cleanup.set()
+            lock_observed.set()
 
         revoker = threading.Thread(target=revoke_submission, daemon=True)
         lock_observer = threading.Thread(target=observe_run_lock, daemon=True)
@@ -1484,7 +1490,8 @@ def test_blocking_cancel_keeps_run_lock_free_when_stdin_close_would_block(tmp_pa
         lock_observer.join(3)
 
         assert elapsed < subprocess_language._WRITER_CLEANUP_TIMEOUT + 0.7
-        assert lock_acquired_after_revoke.is_set()
+        assert lock_acquired_during_cleanup.is_set()
+        assert lock_observed.is_set()
         assert lang._has_unfinished_stdin_writer()
     finally:
         if descendant_pid is not None:
@@ -2075,6 +2082,26 @@ def test_terminate_clears_residual_echo_counts_for_partial_submission():
 
     assert list(lang._echoed_input_counts) == []
     process.terminate.assert_called_once_with()
+
+
+def test_terminate_preserves_echo_counts_when_process_termination_fails():
+    """Failed termination leaves echoed source filtering active while the process survives."""
+    import collections
+
+    lang = _language()
+    lang._echoed_input_counts = collections.deque([4])
+    lang._echoed_input_lock = threading.Lock()
+    process = SimpleNamespace(
+        terminate=mock.Mock(side_effect=OSError("termination denied")),
+        stdin=mock.Mock(),
+        stdout=mock.Mock(),
+    )
+    lang.process = process
+
+    with pytest.raises(OSError, match="termination denied"):
+        lang.terminate()
+
+    assert list(lang._echoed_input_counts) == [4]
 
 
 def test_windows_blocking_fallback_quarantines_stuck_writer_after_bounded_wait(

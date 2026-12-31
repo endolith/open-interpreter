@@ -332,9 +332,10 @@ class SubprocessLanguage(BaseLanguage):
         return False
 
     def terminate(self):
-        self._clear_echoed_input_lines()
         if self.process:
             self.process.terminate()
+        self._clear_echoed_input_lines()
+        if self.process:
             # A blocked stdin writer must not make terminate (or a restart
             # holding the terminal launch lock) wait on a Windows pipe close.
             # Defer closing that pipe until the writer thread exits.
