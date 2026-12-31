@@ -1118,3 +1118,42 @@ def test_reset_terminal_frames_retry_before_successor_after_send_failure(ws_pair
             assert [first["content"], second["content"]] == ["cancelled", "complete"]
             assert ws.receive_json() == fresh
             assert failures["remaining"] == 0
+
+
+def test_queue_free_override_drops_frame_when_reset_follows_retrieval(ws_pair):
+    """A queue-free output override cannot deliver stale output after reset."""
+    client, interp, _ = ws_pair
+    delattr(interp, "output")
+    obtained = threading.Event()
+    calls = 0
+
+    class QueueFreeOutputInterpreter(AsyncInterpreter):
+        async def output(self):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                obtained.set()
+                await asyncio.sleep(0.2)
+                return {
+                    "role": "assistant",
+                    "type": "message",
+                    "content": "stale queue-free frame",
+                }
+            await asyncio.sleep(3600)
+
+    interp.__class__ = QueueFreeOutputInterpreter
+    with client.websocket_connect("/") as ws:
+        _handshake(ws)
+        assert obtained.wait(5)
+        interp.reset()
+        first = ws.receive_json()
+        second = ws.receive_json()
+        assert [first, second] == [
+            {"role": "server", "type": "status", "content": "cancelled"},
+            {"role": "server", "type": "status", "content": "complete"},
+        ]
+        time.sleep(0.35)
+        assert all(
+            message.get("content") != "stale queue-free frame"
+            for message in interp.unsent_messages
+        )

@@ -1458,6 +1458,12 @@ def create_router(async_interpreter):
                         with conversation_lock or contextlib.nullcontext():
                             has_unsent = bool(async_interpreter.unsent_messages)
                         if not has_unsent:
+                            with conversation_lock or contextlib.nullcontext():
+                                retrieval_reset_serial = getattr(
+                                    async_interpreter,
+                                    "_conversation_reset_serial",
+                                    0,
+                                )
                             if (
                                 "output" not in vars(async_interpreter)
                                 and getattr(type(async_interpreter), "output", None)
@@ -1488,11 +1494,26 @@ def create_router(async_interpreter):
                                 ):
                                     await deliver_terminal_reset_frames()
                                 continue
-                            if await settle_reset() and (
-                                source_queue is not None
-                                and async_interpreter.output_queue is not source_queue
-                            ):
-                                continue
+                            if await settle_reset():
+                                with conversation_lock or contextlib.nullcontext():
+                                    current_reset_serial = getattr(
+                                        async_interpreter,
+                                        "_conversation_reset_serial",
+                                        0,
+                                    )
+                                if source_queue is not None:
+                                    if (
+                                        async_interpreter.output_queue
+                                        is not source_queue
+                                    ):
+                                        continue
+                                elif current_reset_serial != retrieval_reset_serial:
+                                    # A queue-free override can return a frame
+                                    # without the channel identity that reset
+                                    # uses to discard stale output. Compare the
+                                    # lifecycle serial instead so that frame
+                                    # cannot arrive after the terminal frames.
+                                    continue
                             try:
                                 success = await send_message(output, source_queue)
                             except asyncio.CancelledError:
