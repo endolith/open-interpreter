@@ -13,7 +13,10 @@ import litellm
 
 from ..terminal_interface.utils.display_markdown_message import display_markdown_message
 from .render_message import render_message
-from .utils.run_capabilities import supports_submission_callback
+from .utils.run_capabilities import (
+    SUBMISSION_CALLBACK_ATTRIBUTE,
+    supports_submission_callback,
+)
 
 
 def _pending_code_message(messages):
@@ -353,6 +356,23 @@ def respond(
             for parameter in parameters.values()
         )
 
+    def run_accepts_launch_callback(run):
+        try:
+            parameter = inspect.signature(run).parameters.get(
+                "_launch_is_current"
+            )
+        except (TypeError, ValueError):
+            return False
+        if parameter is not None and parameter.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+        # A forwarding wrapper (such as Computer.run) hides the terminal's
+        # parameters behind **kwargs; only an explicit forwarding marker lets
+        # this private keyword through rather than guessing from **kwargs.
+        return bool(getattr(run, SUBMISSION_CALLBACK_ATTRIBUTE, False))
+
     def run_computer(language, code, **kwargs):
         run = interpreter.computer.run
         accepts_lifecycle = run_accepts_keyword(run, "conversation_lifecycle")
@@ -360,6 +380,8 @@ def respond(
             kwargs["conversation_lifecycle"] = conversation_lifecycle
         if "_on_submit" in kwargs and not supports_submission_callback(run):
             kwargs.pop("_on_submit")
+        if "_launch_is_current" in kwargs and not run_accepts_launch_callback(run):
+            kwargs.pop("_launch_is_current")
         return run(language, code, **kwargs)
 
     def launch_is_current(transcript, pending=None):
@@ -990,25 +1012,28 @@ def respond(
                 # sync up the interpreter's computer with your computer
                 try:
                     if interpreter.sync_computer and language == "python":
-                        # Keep reset from revoking ownership between the check
-                        # and preparation of the sync request. Consume the
-                        # streamed sync outside the terminal lock so reset does
-                        # not wait behind synchronous kernel execution.
-                        with terminal_lock or contextlib.nullcontext():
-                            if not launch_is_current(active_messages, code_message):
-                                return
-                            computer_dict = interpreter.computer.to_dict()
-                            if "_hashes" in computer_dict:
-                                computer_dict.pop("_hashes")
-                            if "system_message" in computer_dict:
-                                computer_dict.pop("system_message")
-                            computer_json = json.dumps(computer_dict)
-                            if not launch_is_current(active_messages, code_message):
-                                return
-                            sync_code = f"""import json\ncomputer.load_dict(json.loads('''{computer_json}'''))"""
-                            sync_stream = run_computer(
-                                "python", sync_code, stream=True
-                            )
+                        # Terminal rechecks this launch callback atomically
+                        # before claiming its run token; consuming the stream
+                        # unlocked keeps reset responsive during kernel work.
+                        if not launch_is_current(active_messages, code_message):
+                            return
+                        computer_dict = interpreter.computer.to_dict()
+                        if "_hashes" in computer_dict:
+                            computer_dict.pop("_hashes")
+                        if "system_message" in computer_dict:
+                            computer_dict.pop("system_message")
+                        computer_json = json.dumps(computer_dict)
+                        if not launch_is_current(active_messages, code_message):
+                            return
+                        sync_code = f"""import json\ncomputer.load_dict(json.loads('''{computer_json}'''))"""
+                        sync_stream = run_computer(
+                            "python",
+                            sync_code,
+                            stream=True,
+                            _launch_is_current=lambda: launch_is_current(
+                                active_messages, code_message
+                            ),
+                        )
                         if (
                             consume_computer_stream(
                                 sync_stream, active_messages, code_message
@@ -1034,18 +1059,21 @@ def respond(
                     nonlocal submitted
                     submitted = True
 
-                with terminal_lock or contextlib.nullcontext():
-                    if not launch_is_current(active_messages, code_message):
-                        return
-                    # Terminal.run claims its run token synchronously for a
-                    # streaming run; do not hold the conversation lock across
-                    # the call, which could block reset during execution.
-                    computer_stream = run_computer(
-                        language,
-                        code,
-                        stream=True,
-                        _on_submit=mark_submitted,
-                    )
+                if not launch_is_current(active_messages, code_message):
+                    return
+                # Terminal constructs a missing runtime outside both locks and
+                # rechecks this launch callback before claiming its run token,
+                # so reset can revoke the response or terminate runtimes even
+                # while runtime construction is blocked.
+                computer_stream = run_computer(
+                    language,
+                    code,
+                    stream=True,
+                    _on_submit=mark_submitted,
+                    _launch_is_current=lambda: launch_is_current(
+                        active_messages, code_message
+                    ),
+                )
                 for line in computer_stream:
                     if not launch_is_current(active_messages):
                         return
@@ -1072,27 +1100,28 @@ def respond(
                 # sync up your computer with the interpreter's computer
                 try:
                     if interpreter.sync_computer and language == "python":
-                        # Prepare the sync request under the terminal launch
-                        # lock, then consume it unlocked. Only the final
-                        # ownership check and snapshot application reacquire
-                        # both locks, in reset's terminal-then-conversation
-                        # order, so reset never waits for kernel execution.
-                        with terminal_lock or contextlib.nullcontext():
-                            if not launch_is_current(active_messages):
-                                return
-                            sync_stream = run_computer(
-                                "python",
-                                """
-                                import json
-                                computer_dict = computer.to_dict()
-                                if '_hashes' in computer_dict:
-                                    computer_dict.pop('_hashes')
-                                if "system_message" in computer_dict:
-                                    computer_dict.pop("system_message")
-                                print(json.dumps(computer_dict))
-                                """,
-                                stream=True,
-                            )
+                        # Terminal constructs and claims the sync launch with
+                        # the same lifecycle handoff; only the final ownership
+                        # check and snapshot application reacquire both locks,
+                        # in reset's terminal-then-conversation order.
+                        if not launch_is_current(active_messages):
+                            return
+                        sync_stream = run_computer(
+                            "python",
+                            """
+                            import json
+                            computer_dict = computer.to_dict()
+                            if '_hashes' in computer_dict:
+                                computer_dict.pop('_hashes')
+                            if "system_message" in computer_dict:
+                                computer_dict.pop("system_message")
+                            print(json.dumps(computer_dict))
+                            """,
+                            stream=True,
+                            _launch_is_current=lambda: launch_is_current(
+                                active_messages
+                            ),
+                        )
                         result = consume_computer_stream(sync_stream, active_messages)
                         if result is None:
                             return

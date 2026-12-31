@@ -2020,6 +2020,55 @@ def test_custom_run_blocks_outside_launch_lock_and_reset_revokes_it():
     stop.assert_not_called()
 
 
+def test_blocking_language_construction_runs_outside_lock_and_reset_revokes_it():
+    """A blocked runtime constructor cannot hold reset or survive a revoked launch."""
+    terminal = Terminal(computer=_bare_computer())
+    constructor_started = threading.Event()
+    allow_constructor = threading.Event()
+    terminate = mock.Mock()
+    stop = mock.Mock()
+    initial_generation = terminal._terminate_generation
+
+    class SlowLanguage:
+        name = "Slow"
+
+        def __init__(self, computer):
+            constructor_started.set()
+            assert allow_constructor.wait(2)
+            self.stop = stop
+            self.terminate = terminate
+
+        def run(self, code):
+            yield {"type": "console", "format": "output", "content": "late"}
+
+    terminal.languages = [SlowLanguage]
+    results = []
+    worker, worker_outcome = _start_captured_thread(
+        lambda: results.append(
+            list(
+                terminal._streaming_run(
+                    "slow",
+                    "x",
+                    display=False,
+                    _launch_is_current=lambda: terminal._terminate_generation
+                    == initial_generation,
+                )
+            )
+        )
+    )
+    assert constructor_started.wait(2)
+    reset_thread, reset_outcome = _start_captured_thread(terminal.terminate)
+    assert _join_captured_thread(reset_thread, reset_outcome) is None
+    assert terminal._terminate_generation != initial_generation
+    allow_constructor.set()
+    assert _join_captured_thread(worker, worker_outcome) is None
+    assert results == [[]]
+    terminate.assert_called_once_with()
+    stop.assert_not_called()
+    assert terminal._active_languages == {}
+    assert terminal._pending_run_tokens == {}
+
+
 def test_python_setup_is_reselected_when_flags_clear_before_consumption():
     """Setup cleared after run() returns is reselected for the consuming runtime."""
     computer = _bare_computer()
@@ -3484,4 +3533,4 @@ def test_superseded_failed_teardown_keeps_old_runtime_detached_and_stoppable():
     assert any(item[1] is runtime for item in terminal._detached_languages)
     stream.close()
     assert stops == ["stop"]
-    assert not any(item[1] is runtime for item in terminal._detached_languages)
+    assert any(item[1] is runtime for item in terminal._detached_languages)

@@ -873,7 +873,7 @@ def test_respond_reads_llm_progress_under_conversation_lock():
 
 
 def test_respond_does_not_hold_conversation_lock_across_computer_run_call():
-    """Terminal launch holds the run lock but not the conversation lock during computer.run."""
+    """Launch releases both coordination locks across computer.run."""
     interpreter = _code_interpreter(code="1+1")
     interpreter._conversation_lock = threading.RLock()
     interpreter.computer.terminal._run_lock = threading.RLock()
@@ -913,6 +913,12 @@ def test_respond_does_not_hold_conversation_lock_across_computer_run_call():
         if acquired:
             interpreter._conversation_lock.release()
         assert acquired
+        acquired_terminal = interpreter.computer.terminal._run_lock.acquire(
+            blocking=False
+        )
+        if acquired_terminal:
+            interpreter.computer.terminal._run_lock.release()
+        assert acquired_terminal
     finally:
         allow_run.set()
         worker.join(2)
@@ -920,6 +926,92 @@ def test_respond_does_not_hold_conversation_lock_across_computer_run_call():
     assert finished.is_set()
     assert errors == []
     assert any(chunk.get("content") == "42" for chunk in chunks)
+
+
+def test_reset_revokes_respond_while_terminal_runtime_construction_blocks():
+    """Reset can run and discard a slow runtime before a response claims it."""
+    from interpreter.core.computer.terminal.terminal import Terminal
+
+    interpreter = _code_interpreter(language="slow", code="1+1")
+    terminal = Terminal(computer=interpreter.computer)
+    constructor_started = threading.Event()
+    allow_constructor = threading.Event()
+    terminate = mock.Mock()
+    stop = mock.Mock()
+
+    class SlowLanguage:
+        name = "Slow"
+
+        def __init__(self, computer):
+            constructor_started.set()
+            assert allow_constructor.wait(5)
+            self.stop = stop
+            self.terminate = terminate
+
+        def run(self, code):
+            yield {"type": "console", "format": "output", "content": "late"}
+
+    terminal.languages = [SlowLanguage]
+    interpreter.computer.terminal = terminal
+    interpreter.computer.run = lambda language, code, **kwargs: terminal.run(
+        language, code, **kwargs
+    )
+    interpreter.computer.run._oi_supports_submission_callback = True
+    interpreter._conversation_lock = threading.RLock()
+    lifecycle = object()
+    owner = SimpleNamespace(response_cancelled=False, response_failed=False)
+    interpreter._conversation_owner = owner
+    interpreter._conversation_lifecycle = lifecycle
+    generator = respond(interpreter)
+    chunks = []
+    errors = []
+    worker_done = threading.Event()
+
+    def consume():
+        try:
+            chunks.extend(generator)
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            worker_done.set()
+
+    worker = threading.Thread(target=consume)
+    worker.start()
+    assert constructor_started.wait(2)
+    reset_done = threading.Event()
+    reset_errors = []
+
+    def reset():
+        try:
+            with interpreter._conversation_lock:
+                assert terminal._run_lock.acquire(blocking=False)
+                terminal._run_lock.release()
+                terminal.terminate()
+                interpreter._conversation_owner = None
+                interpreter._conversation_lifecycle = object()
+        except BaseException as exc:
+            reset_errors.append(exc)
+        finally:
+            reset_done.set()
+
+    reset_thread = threading.Thread(target=reset)
+    reset_thread.start()
+    try:
+        assert reset_done.wait(2), "reset blocked behind runtime construction"
+        assert reset_errors == []
+        assert not worker_done.is_set()
+    finally:
+        allow_constructor.set()
+        worker.join(5)
+        reset_thread.join(2)
+
+    assert worker_done.is_set()
+    assert errors == []
+    assert not any(chunk.get("content") == "late" for chunk in chunks)
+    terminate.assert_called_once_with()
+    stop.assert_not_called()
+    assert terminal._active_languages == {}
+    assert terminal._pending_run_tokens == {}
 
 
 def test_respond_stops_after_computer_iterator_ends_when_ownership_lost():
@@ -1397,7 +1489,7 @@ def test_pre_execution_sync_consumption_does_not_block_reset():
 
     def run(lang, code_to_run, **run_kwargs):
         if "computer.load_dict" in code_to_run:
-            assert terminal_lock._owner == threading.get_ident()
+            assert terminal_lock._owner is None
             return sync_stream()
         return iter([{"type": "console", "format": "output", "content": "42"}])
 

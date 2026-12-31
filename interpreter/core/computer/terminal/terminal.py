@@ -617,6 +617,7 @@ class Terminal:
         display=False,
         conversation_lifecycle=_RUN_LIFECYCLE_UNSET,
         _on_submit=None,
+        _launch_is_current=None,
     ):
         # Normalize aliases ("bash" -> "shell", "py" -> "python") so aliased
         # blocks share one persistent process and hit the exact-name checks
@@ -653,6 +654,8 @@ class Terminal:
             extra["conversation_lifecycle"] = conversation_lifecycle
         if _on_submit is not None:
             extra["on_submit"] = _on_submit
+        if _launch_is_current is not None:
+            extra["_launch_is_current"] = _launch_is_current
 
         if language == "shell" and apt_install and stream:
             return self._streaming_run(
@@ -753,6 +756,7 @@ class Terminal:
         conversation_lifecycle=_RUN_LIFECYCLE_UNSET,
         package_install=None,
         on_submit=None,
+        _launch_is_current=None,
     ):
         if conversation_lifecycle is _RUN_LIFECYCLE_UNSET:
             conversation_lifecycle = _NESTED_RUN_LIFECYCLE.get()
@@ -761,28 +765,65 @@ class Terminal:
                 # A nested initialization request that outlived a reset must
                 # not construct or warm up the runtime the reset just removed.
                 return iter(())
-            if language not in self._active_languages:
-                # Get the language. Pass in self.computer *if it takes a single argument*
-                # but pass in nothing if it doesn't. This makes custom languages easier to add / understand.
-                lang_class = self.get_language(language)
-                if lang_class.__init__.__code__.co_argcount > 1:
-                    runtime = lang_class(self.computer)
-                else:
-                    runtime = lang_class()
-                self._active_languages[language] = runtime
-                if language == "python":
-                    # A replacement Python runtime has not imported the setup
-                    # yet; keeping the predecessor's flags would skip it.
-                    self.computer._has_imported_computer_api = False
-                    self.computer._has_imported_skills = False
-            runtime = self._active_languages[language]
-            run_token = object()
-            self._prepared_run_sequence += 1
-            self._pending_run_order[run_token] = self._prepared_run_sequence
-            if conversation_lifecycle is not _RUN_LIFECYCLE_UNSET:
-                self._pending_run_conversations[run_token] = conversation_lifecycle
-            self._pending_run_tokens.setdefault(language, {})[run_token] = runtime
-            self._run_token_runtimes[run_token] = runtime
+            runtime = self._active_languages.get(language)
+
+        newly_constructed = False
+        if runtime is None:
+            # Construct outside the launch lock: container/kernel startup can
+            # block on readiness, and reset() must still acquire this lock to
+            # revoke the response and terminate runtimes.
+            lang_class = self.get_language(language)
+            if lang_class.__init__.__code__.co_argcount > 1:
+                runtime = lang_class(self.computer)
+            else:
+                runtime = lang_class()
+            newly_constructed = True
+
+        stale_runtime = None
+        with self._run_lock:
+            revoked = parent_guard is not None and not parent_guard._is_current_locked()
+            if not revoked and _launch_is_current is not None:
+                revoked = not _launch_is_current()
+            if revoked:
+                if newly_constructed:
+                    stale_runtime = runtime
+                runtime = None
+            else:
+                existing = self._active_languages.get(language)
+                if existing is not None and existing is not runtime:
+                    if newly_constructed:
+                        stale_runtime = runtime
+                    runtime = existing
+                elif existing is None:
+                    self._active_languages[language] = runtime
+                    if language == "python":
+                        # A replacement Python runtime has not imported setup
+                        # yet; keeping the predecessor's flags would skip it.
+                        self.computer._has_imported_computer_api = False
+                        self.computer._has_imported_skills = False
+                run_token = object()
+                self._prepared_run_sequence += 1
+                self._pending_run_order[run_token] = self._prepared_run_sequence
+                if conversation_lifecycle is not _RUN_LIFECYCLE_UNSET:
+                    self._pending_run_conversations[run_token] = (
+                        conversation_lifecycle
+                    )
+                self._pending_run_tokens.setdefault(language, {})[run_token] = (
+                    runtime
+                )
+                self._run_token_runtimes[run_token] = runtime
+
+        if stale_runtime is not None:
+            terminate = getattr(stale_runtime, "terminate", None)
+            if not callable(terminate):
+                terminate = getattr(stale_runtime, "stop", None)
+            if callable(terminate):
+                try:
+                    terminate()
+                except Exception:
+                    pass
+        if runtime is None:
+            return iter(())
 
         launch_guard = _LaunchGuard(
             self, language, runtime, run_token, parent_guard=parent_guard
@@ -1120,9 +1161,9 @@ class Terminal:
                     elif self._detached_run_tokens.get(run_token) is runtime:
                         # A runtime restored after a failed teardown that was
                         # superseded by a later reset stays detached. Its own
-                        # stream can still stop it, but new runs cannot reuse it.
+                        # stream can still stop it, but stop() does not prove
+                        # termination; keep it tracked until terminate succeeds.
                         claimed_runtime = runtime
-                        self._forget_detached_language_locked(runtime)
                 if claimed_runtime is not None:
                     claimed_runtime.stop()
             finally:
@@ -1503,8 +1544,9 @@ class Terminal:
                                             )
                                     self._initialization_condition.notify_all()
                         elif drop_detached is not None:
+                            # stop() is not termination; retain the detached
+                            # runtime so a later terminate can still reach it.
                             with self._run_lock:
-                                self._forget_detached_language_locked(language)
                                 self._initialization_condition.notify_all()
                 if stop_error is not None:
                     raise stop_error
