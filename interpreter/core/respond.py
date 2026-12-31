@@ -13,6 +13,7 @@ import litellm
 
 from ..terminal_interface.utils.display_markdown_message import display_markdown_message
 from .render_message import render_message
+from .utils.run_capabilities import supports_submission_callback
 
 
 def _pending_code_message(messages):
@@ -355,10 +356,9 @@ def respond(
     def run_computer(language, code, **kwargs):
         run = interpreter.computer.run
         accepts_lifecycle = run_accepts_keyword(run, "conversation_lifecycle")
-        accepts_submit = run_accepts_keyword(run, "_on_submit")
         if conversation_lifecycle is not None and accepts_lifecycle is not False:
             kwargs["conversation_lifecycle"] = conversation_lifecycle
-        if "_on_submit" in kwargs and accepts_submit is not True:
+        if "_on_submit" in kwargs and not supports_submission_callback(run):
             kwargs.pop("_on_submit")
         return run(language, code, **kwargs)
 
@@ -1021,8 +1021,8 @@ def respond(
 
                 submitted = False
                 stream_yielded_output = False
-                submission_tracked = (
-                    run_accepts_keyword(interpreter.computer.run, "_on_submit") is True
+                submission_tracked = supports_submission_callback(
+                    interpreter.computer.run
                 )
 
                 def mark_submitted():

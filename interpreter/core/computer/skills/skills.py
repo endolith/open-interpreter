@@ -119,6 +119,7 @@ class Skills:
                     f"Skills at path {self.path} can't exceed 100mb. Try deleting some."
                 )
 
+            from ...utils.run_capabilities import supports_submission_callback
             from ..terminal.terminal import _SETUP_NOT_SUBMITTED
 
             code_to_run = ""
@@ -132,7 +133,13 @@ class Skills:
             if self.computer.interpreter.debug:
                 print("IMPORTING SKILLS:\n", code_to_run)
 
+            supports_submission = supports_submission_callback(self.computer.run)
+
             def run_skill_code(code):
+                if not supports_submission:
+                    # Legacy run callables have no acceptance signal to wait
+                    # for; preserve their normal-return success semantics.
+                    return self.computer.run("python", code), True
                 submitted = []
                 output = self.computer.run(
                     "python", code, _on_submit=lambda: submitted.append(True)

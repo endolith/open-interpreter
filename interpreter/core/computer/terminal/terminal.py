@@ -652,6 +652,8 @@ class Terminal:
     def _python_initializations(self, language, code):
         if language != "python":
             return []
+        from ...utils.run_capabilities import supports_submission_callback
+
         initializations = []
         with self._run_lock:
             computer_api_done = self.computer._has_imported_computer_api
@@ -671,6 +673,15 @@ class Terminal:
                 ):
                     return False
                 time.sleep(0.5)
+                if not supports_submission_callback(self.computer.run):
+                    # Legacy run callables have no acceptance signal to wait
+                    # for; preserve their normal-return success semantics.
+                    self.computer.run(
+                        language="python",
+                        code=import_computer_api_code,
+                        display=self.computer.verbose,
+                    )
+                    return True
                 submitted = []
                 self.computer.run(
                     language="python",

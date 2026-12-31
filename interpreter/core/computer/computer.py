@@ -184,6 +184,10 @@ Do not import the computer module, or any of its sub-modules. They are already i
         """
         return self.terminal.run(*args, **kwargs)
 
+    # This forwarding wrapper preserves the terminal's explicit submission
+    # callback even though its own signature exposes only **kwargs.
+    run._oi_supports_submission_callback = True
+
     def exec(self, code):
         """
         Shortcut for computer.terminal.run("shell", code)

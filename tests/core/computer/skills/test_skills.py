@@ -136,15 +136,41 @@ def test_import_skills_runs_python_files(tmp_path):
         import_skills=True,
         save_skills=True,
         interpreter=SimpleNamespace(debug=False),
-        run=mock.Mock(side_effect=lambda *args, _on_submit=None: (_on_submit() if _on_submit else None) or []),
+    )
+    run = mock.Mock(
+        side_effect=lambda language, code, _on_submit=None: _on_submit() or []
+    )
+    computer.run = run
+    skills = Skills(computer)
+    skills.path = str(skills_dir)
+    assert skills.import_skills() is True
+    run.assert_called_once_with(
+        "python", skill_file.read_text() + "\n", _on_submit=mock.ANY
+    )
+    assert computer.save_skills is True
+
+
+def test_import_skills_preserves_legacy_run_without_callback_support(tmp_path):
+    """Legacy run callables are called without _on_submit and succeed on return."""
+    skills_dir = tmp_path / "skills"
+    skills_dir.mkdir()
+    (skills_dir / "skill.py").write_text("x = 1", encoding="utf-8")
+    calls = []
+
+    def legacy_run(language, code):
+        calls.append((language, code))
+        return []
+
+    computer = SimpleNamespace(
+        import_skills=True,
+        save_skills=True,
+        interpreter=SimpleNamespace(debug=False),
+        run=legacy_run,
     )
     skills = Skills(computer)
     skills.path = str(skills_dir)
     assert skills.import_skills() is True
-    computer.run.assert_called_once_with(
-        "python", skill_file.read_text() + "\n", _on_submit=mock.ANY
-    )
-    assert computer.save_skills is True
+    assert calls == [("python", "x = 1\n")]
 
 
 def test_import_skills_empty_directory_is_a_successful_noop(tmp_path):
@@ -170,11 +196,15 @@ def test_import_skills_returns_not_submitted_when_dispatch_is_rejected(tmp_path)
     skills_dir = tmp_path / "skills"
     skills_dir.mkdir()
     (skills_dir / "skill.py").write_text("x = 1", encoding="utf-8")
+
+    def rejected_run(language, code, _on_submit=None):
+        return []
+
     computer = SimpleNamespace(
         import_skills=True,
         save_skills=True,
         interpreter=SimpleNamespace(debug=False),
-        run=mock.Mock(return_value=[]),
+        run=rejected_run,
     )
     skills = Skills(computer)
     skills.path = str(skills_dir)

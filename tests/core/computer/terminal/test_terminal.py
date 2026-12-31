@@ -2783,8 +2783,9 @@ def test_computer_api_initializer_returns_true_when_nested_run_submits(monkeypat
     monkeypatch.setattr("time.sleep", lambda _seconds: None)
     computer = _bare_computer(import_computer_api=True)
 
-    def fake_run(**kwargs):
-        kwargs["_on_submit"]()
+    def fake_run(language, code, display=False, _on_submit=None):
+        assert language == "python" and code and display is False
+        _on_submit()
 
     computer.run = fake_run
     terminal = Terminal(computer=computer)
@@ -2814,13 +2815,14 @@ def test_computer_api_initializer_succeeds_for_silent_custom_run_generator(
 
     custom_terminal._active_languages["custom"] = Runtime()
 
-    def fake_run(**kwargs):
+    def fake_run(language, code, display=False, _on_submit=None):
+        assert language == "python" and display is False
         list(
             custom_terminal._streaming_run(
                 "custom",
-                kwargs["code"],
-                display=kwargs["display"],
-                on_submit=kwargs["_on_submit"],
+                code,
+                display=display,
+                on_submit=_on_submit,
             )
         )
 

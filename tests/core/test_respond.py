@@ -913,8 +913,8 @@ def test_respond_reports_superseded_unsubmitted_code_as_not_run():
     interpreter = _code_interpreter(code="1+1")
     seen_callbacks = []
 
-    def run(lang, code_to_run, **run_kwargs):
-        seen_callbacks.append(run_kwargs.get("_on_submit"))
+    def run(lang, code_to_run, stream=False, _on_submit=None):
+        seen_callbacks.append(_on_submit)
         return iter(())
 
     interpreter.computer.run = run
@@ -933,6 +933,47 @@ def test_respond_reports_superseded_unsubmitted_code_as_not_run():
         if chunk.get("format") == "active_line"
     )
     assert chunks.index(not_run[0]) < active_line_index
+
+
+def test_respond_does_not_treat_var_keyword_run_as_submit_capable():
+    """A **kwargs run is not assumed to consume _on_submit and is not warned."""
+    interpreter = _code_interpreter(code="1+1")
+    received = []
+
+    def run(lang, code_to_run, stream=False, **kwargs):
+        received.append((lang, code_to_run, stream, kwargs))
+        return iter(())
+
+    interpreter.computer.run = run
+    chunks = _chunks_through_active_line(interpreter)
+
+    assert received == [("python", "1+1", True, {})]
+    assert not any(
+        chunk.get("format") == "output"
+        and "not run" in chunk.get("content", "").lower()
+        for chunk in chunks
+    )
+
+
+def test_respond_uses_explicit_marker_for_forwarding_submit_wrapper():
+    """A wrapper marked as forwarding receives _on_submit despite **kwargs signature."""
+    interpreter = _code_interpreter(code="1+1")
+    callbacks = []
+
+    def run(lang, code_to_run, stream=False, **kwargs):
+        callbacks.append(kwargs.get("_on_submit"))
+        return iter(())
+
+    run._oi_supports_submission_callback = True
+    interpreter.computer.run = run
+    chunks = _chunks_through_active_line(interpreter)
+
+    assert len(callbacks) == 1 and callable(callbacks[0])
+    assert any(
+        chunk.get("format") == "output"
+        and "not run" in chunk.get("content", "").lower()
+        for chunk in chunks
+    )
 
 
 def test_respond_keeps_custom_run_without_submit_parameter_compatible():
