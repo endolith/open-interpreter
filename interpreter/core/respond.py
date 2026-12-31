@@ -1136,6 +1136,32 @@ def respond(
             ## LOOP MESSAGE
             # This makes it utter specific phrases if it doesn't want to be told to "Proceed."
 
+            def transfer_compacted_result_ownership(removed, kept):
+                """Point active response results at the assistant message that absorbed their reply."""
+                for tracker in tuple(
+                    getattr(interpreter, "_active_response_write_trackers", ())
+                ):
+                    result_messages = getattr(tracker, "result_messages", None)
+                    if not isinstance(result_messages, list) or not any(
+                        message is removed for message in result_messages
+                    ):
+                        continue
+                    preserved = []
+                    kept_present = False
+                    for message in result_messages:
+                        if message is kept:
+                            if kept_present:
+                                continue
+                            kept_present = True
+                            preserved.append(message)
+                        elif message is removed:
+                            if not kept_present:
+                                preserved.append(kept)
+                                kept_present = True
+                        else:
+                            preserved.append(message)
+                    result_messages[:] = preserved
+
             loop_message = interpreter.loop_message
             if interpreter.os:
                 loop_message = loop_message.replace(
@@ -1192,6 +1218,9 @@ def respond(
                         ):
                             combined_messages[-1]["content"] += (
                                 "\n" + message["content"]
+                            )
+                            transfer_compacted_result_ownership(
+                                message, combined_messages[-1]
                             )
                         else:
                             combined_messages.append(message)

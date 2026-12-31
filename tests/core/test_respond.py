@@ -2649,6 +2649,41 @@ def test_loop_compaction_preserves_transcript_identity_for_current_response():
     assert all(message["content"] != "Proceed." for message in original_messages)
 
 
+def test_loop_compaction_keeps_owned_reply_in_chat_result():
+    """A chat result retains its reply when compaction merges it into another response's message."""
+    interpreter = OpenInterpreter(
+        disable_telemetry=True, conversation_history=False, offline=True, loop=True
+    )
+    interpreter.loop_message = "continue"
+    interpreter.loop_breakers = ["The task is done."]
+    calls = {"n": 0}
+
+    def run(_messages):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            interpreter.messages.append(
+                {
+                    "role": "assistant",
+                    "type": "message",
+                    "content": "ownerless async",
+                }
+            )
+            yield {"type": "message", "content": "owned reply"}
+        else:
+            yield {"type": "message", "content": "The task is done."}
+
+    interpreter.llm.run = run
+    result = interpreter.chat("task", display=False)
+
+    assert calls["n"] == 2
+    assert any("owned reply" in message.get("content", "") for message in result)
+    assert any(
+        "ownerless async" in message.get("content", "")
+        and "owned reply" in message.get("content", "")
+        for message in interpreter.messages
+    )
+
+
 def test_response_write_tracker_commit_holds_tracker_lock():
     """commit_request waits for the journal lock so undo cannot see half-cleared state."""
     from interpreter.core import respond as respond_module

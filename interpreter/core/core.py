@@ -3978,6 +3978,14 @@ class OpenInterpreter:
                     stream_owner.result_tracked = True
                 except AttributeError:
                     pass
+                result_messages = getattr(stream_owner, "result_messages", None)
+                if isinstance(result_messages, list):
+                    # Loop compaction can merge a message owned by this stream
+                    # into another response's assistant message. Let the
+                    # compaction transfer this stream's result reference to the
+                    # surviving message instead of letting the live-object
+                    # filter silently drop the reply.
+                    write_tracker.result_messages = result_messages
             try:
                 respond_iter = respond(
                     self,
