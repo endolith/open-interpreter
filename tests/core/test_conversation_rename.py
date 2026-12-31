@@ -2008,6 +2008,83 @@ def test_streaming_filename_uses_generic_prefix_without_text(tmp_path):
     }
 
 
+def test_streaming_retarget_to_moved_file_uses_sibling_instead_of_recreating_it(tmp_path):
+    """Retargeting to an existing conversation that moved away keeps it as history."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+    established_name = "established__January_01_2025_12-00-00.json"
+    established = tmp_path / established_name
+    established.write_text(json.dumps({"messages": ["old"]}), encoding="utf-8")
+    moved = tmp_path / "moved-away.json"
+
+    first_reply = threading.Event()
+    continue_reply = threading.Event()
+
+    def respond():
+        first_reply.set()
+        yield {"role": "assistant", "type": "message", "content": "first"}
+        assert continue_reply.wait(5)
+        yield {"role": "assistant", "type": "message", "content": "second"}
+
+    oi._respond_and_store = respond
+    stream = oi._streaming_chat(message="hello", display=False)
+    first_chunk = next(stream)
+    assert first_chunk["content"] == "first"
+    assert first_reply.wait(5)
+
+    oi.conversation_filename = established_name
+    os.replace(established, moved)
+    continue_reply.set()
+    remaining = list(stream)
+
+    assert remaining[-1]["content"] == "second"
+    assert oi.conversation_filename == "established__January_01_2025_12-00-00_2.json"
+    assert json.loads(moved.read_text(encoding="utf-8")) == {"messages": ["old"]}
+    assert not established.exists()
+    sibling = tmp_path / oi.conversation_filename
+    assert sibling.is_file()
+    saved = json.loads(sibling.read_text(encoding="utf-8"))
+    assert saved == oi.messages
+    assert saved[0]["content"] == "hello"
+    assert list(tmp_path.glob("*.reserve")) == []
+
+
+def test_streaming_retarget_to_moved_file_keeps_selector_when_save_fails(tmp_path):
+    """A failed save at a retargeted moved destination must not clear its selector."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+    established_name = "established__January_01_2025_12-00-00.json"
+    established = tmp_path / established_name
+    established.write_text(json.dumps({"messages": ["old"]}), encoding="utf-8")
+    moved = tmp_path / "moved-away.json"
+    continue_reply = threading.Event()
+
+    def respond():
+        yield {"role": "assistant", "type": "message", "content": "first"}
+        assert continue_reply.wait(5)
+        yield {"role": "assistant", "type": "message", "content": "second"}
+
+    oi._respond_and_store = respond
+    stream = oi._streaming_chat(message="hello", display=False)
+    next(stream)
+    oi.conversation_filename = established_name
+    os.replace(established, moved)
+    continue_reply.set()
+    with mock.patch(
+        "interpreter.core.core.os.replace", side_effect=OSError("disk full")
+    ):
+        with pytest.raises(OSError, match="disk full"):
+            list(stream)
+
+    assert oi.conversation_filename == established_name
+    assert json.loads(moved.read_text(encoding="utf-8")) == {"messages": ["old"]}
+    assert not established.exists()
+    assert not (tmp_path / "established__January_01_2025_12-00-00_2.json").exists()
+    assert list(tmp_path.glob("*.reserve")) == []
+
+
 def test_streaming_chat_saves_resumed_missing_file_as_sibling(tmp_path):
     """A missing file with a recorded identity must not overwrite a new reservation."""
     oi = OpenInterpreter(conversation_history=True, offline=False)
@@ -7141,6 +7218,35 @@ def test_default_history_directory_is_private_under_group_writable_umask(
     assert list(default_directory.glob("*.json"))
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX umask semantics required")
+def test_default_history_directory_ignores_failed_tightening_chmod(
+    tmp_path, monkeypatch
+):
+    """A rejected chmod leaves a protected sticky default directory usable."""
+    import interpreter.core.core as core_module
+
+    default_directory = tmp_path / "conversations"
+    default_directory.mkdir()
+    os.chmod(default_directory, 0o1777)
+    real_get_storage_path = core_module.get_storage_path
+
+    def storage_path(name):
+        if name == "conversations":
+            return str(default_directory)
+        return real_get_storage_path(name)
+
+    monkeypatch.setattr(core_module, "get_storage_path", storage_path)
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(default_directory)
+
+    with mock.patch.object(
+        core_module.os, "chmod", side_effect=OSError("denied")
+    ):
+        oi._prepare_conversation_history_directory()
+
+    assert stat.S_IMODE(default_directory.stat().st_mode) == 0o1777
+
+
 def test_deferred_export_identity_uses_captured_content_version(tmp_path):
     """Adoption records the caller's staged version rather than rereading the destination."""
     oi = OpenInterpreter(conversation_history=True, offline=True)
@@ -7340,23 +7446,50 @@ def test_deferred_flush_reconciles_interrupt_after_replace(tmp_path):
 
 
 def test_deferred_flush_discards_stale_lifecycle_and_path(tmp_path):
-    """Deferred snapshots are dropped when their lifecycle or active path changed."""
+    """Partial deferred snapshots are dropped when their lifecycle or path changed."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    path = tmp_path / "chat__2025.json"
+    saved = [{"role": "assistant", "type": "message", "content": "saved"}]
+    path.write_text(json.dumps(saved), encoding="utf-8")
+    original_inode = path.stat().st_ino
+    oi.conversation_filename = path.name
+    oi.messages = [{"role": "user", "type": "message", "content": "pending"}]
+
+    oi._conversation_lifecycle = object()
+    key = _queue_deferred_save(oi, path, completed=False)
+    oi._conversation_lifecycle = object()
+    oi._flush_deferred_conversation_save(key)
+    assert not oi._deferred_conversation_saves
+    assert json.loads(path.read_text(encoding="utf-8")) == saved
+    assert path.stat().st_ino == original_inode
+
+    oi._conversation_lifecycle = object()
+    key = _queue_deferred_save(oi, path, completed=False)
+    oi.conversation_filename = "other.json"
+    oi._flush_deferred_conversation_save(key)
+    assert not oi._deferred_conversation_saves
+    assert json.loads(path.read_text(encoding="utf-8")) == saved
+    assert path.stat().st_ino == original_inode
+
+
+def test_deferred_flush_consumes_completed_checkpoint_after_lifecycle_change(tmp_path):
+    """A completed deferred checkpoint still writes to its captured path."""
     oi = OpenInterpreter(conversation_history=True, offline=True)
     oi.conversation_history_path = str(tmp_path)
     path = tmp_path / "chat__2025.json"
     path.write_text(json.dumps([]), encoding="utf-8")
     oi.conversation_filename = path.name
+    queued = [{"role": "assistant", "type": "message", "content": "checkpoint"}]
+    oi.messages = queued
 
     oi._conversation_lifecycle = object()
-    key = _queue_deferred_save(oi, path)
+    key = _queue_deferred_save(oi, path, completed=True)
     oi._conversation_lifecycle = object()
     oi._flush_deferred_conversation_save(key)
-    assert not oi._deferred_conversation_saves
 
-    key = _queue_deferred_save(oi, path)
-    oi.conversation_filename = "other.json"
-    oi._flush_deferred_conversation_save(key)
     assert not oi._deferred_conversation_saves
+    assert json.loads(path.read_text(encoding="utf-8")) == queued
 
 
 def test_deferred_flush_discards_untraversable_and_symlink_destinations(tmp_path):
@@ -8455,6 +8588,67 @@ def test_deferred_flush_guard_serializes_with_conversation_lock(tmp_path):
         first.join(5)
         second.join(5)
     assert calls == [key, key]
+
+
+def test_conversation_setup_rejects_shared_selected_directory_before_responder(
+    tmp_path,
+):
+    """A shared custom history directory fails setup before any response starts."""
+    if os.name == "nt":
+        pytest.skip("POSIX directory mode policy applies on Unix hosts")
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(0o775)
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(shared)
+    oi.conversation_filename = "chat__2025.json"
+    target = shared / oi.conversation_filename
+    target.write_text(json.dumps([]), encoding="utf-8")
+    responder_called = []
+    oi.display_message = lambda _message: None
+
+    def respond():
+        responder_called.append(True)
+        yield {"role": "assistant", "type": "message", "content": "reply"}
+
+    oi._respond_and_store = respond
+    try:
+        with pytest.raises(OSError, match="writable by other users"):
+            list(oi._streaming_chat(message="hello", display=False))
+    finally:
+        shared.chmod(0o700)
+    assert responder_called == []
+    assert json.loads(target.read_text(encoding="utf-8")) == []
+
+
+def test_conversation_setup_rejects_shared_nested_filename_parent(tmp_path):
+    """A nested conversation filename validates its own shared parent during setup."""
+    if os.name == "nt":
+        pytest.skip("POSIX directory mode policy applies on Unix hosts")
+    root = tmp_path / "history"
+    nested = root / "nested"
+    nested.mkdir(parents=True)
+    nested.chmod(0o775)
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(root)
+    oi.conversation_filename = os.path.join("nested", "chat.json")
+    target = nested / "chat.json"
+    target.write_text(json.dumps([]), encoding="utf-8")
+    responder_called = []
+    oi.display_message = lambda _message: None
+
+    def respond():
+        responder_called.append(True)
+        yield {"role": "assistant", "type": "message", "content": "reply"}
+
+    oi._respond_and_store = respond
+    try:
+        with pytest.raises(OSError, match="writable by other users"):
+            list(oi._streaming_chat(message="hello", display=False))
+    finally:
+        nested.chmod(0o700)
+    assert responder_called == []
+    assert json.loads(target.read_text(encoding="utf-8")) == []
 
 
 def test_streaming_save_refuses_unprotected_writable_directory(tmp_path):

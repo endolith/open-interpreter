@@ -1084,26 +1084,33 @@ class OpenInterpreter:
         """Create the history directory and keep the user-owned default private."""
         directory = self.conversation_history_path
         os.makedirs(directory, mode=0o700, exist_ok=True)
-        if os.name == "nt":
-            return
-        try:
-            default_directory = get_storage_path("conversations")
-            if not same_filesystem_path(directory, default_directory):
-                return
-            info = os.lstat(directory)
-        except OSError:
-            return
-        if (
-            not stat.S_ISDIR(info.st_mode)
-            or getattr(info, "st_uid", None) != os.getuid()
-            or stat.S_IMODE(info.st_mode) == 0o700
-        ):
-            return
-        # An existing default directory may have been created under a
-        # group-writable umask. Tighten only the user-owned default path;
-        # genuinely shared or custom directories stay subject to the
-        # publication guard's stricter policy.
-        os.chmod(directory, 0o700)
+        if os.name != "nt":
+            try:
+                default_directory = get_storage_path("conversations")
+                if same_filesystem_path(directory, default_directory):
+                    info = os.lstat(directory)
+                    if (
+                        stat.S_ISDIR(info.st_mode)
+                        and getattr(info, "st_uid", None) == os.getuid()
+                        and stat.S_IMODE(info.st_mode) != 0o700
+                    ):
+                        # An existing default directory may have been created
+                        # under a group-writable umask. Tighten only the
+                        # user-owned default path; genuinely shared or custom
+                        # directories stay subject to the publication guard's
+                        # stricter policy.
+                        os.chmod(directory, 0o700)
+            except OSError:
+                pass
+        if self.conversation_filename:
+            destination = filesystem_absolute_path(
+                os.path.join(directory, self.conversation_filename)
+            )
+            parent = os.path.dirname(destination)
+        else:
+            parent = filesystem_absolute_path(directory)
+        require_traversable_directory(parent)
+        _require_safe_publication_directory(os.path.realpath(parent))
 
     def _adopt_exported_conversation_identity(
         self,
@@ -3623,6 +3630,7 @@ class OpenInterpreter:
                 previous_messages,
                 previous_last_messages_count,
             ) = self._begin_conversation_stream(message, stream_owner)
+            allocated_destination = reserved_path if allocated_filename else None
             retired_reservations = []
             completed = False
             save_allowed = True
@@ -3710,6 +3718,9 @@ class OpenInterpreter:
                             ) = self._allocate_conversation_filename()
                             reserved_path = (
                                 allocated_path if reservation_path is not None else None
+                            )
+                            allocated_destination = (
+                                reserved_path if allocated_filename else None
                             )
                         if (
                             owns_conversation
@@ -3853,7 +3864,15 @@ class OpenInterpreter:
                                 # the reservation is released below, so a retry must
                                 # allocate (and reserve) a fresh name instead of
                                 # replacing whichever conversation takes the freed one.
-                                first_save = allocated_filename and on_disk is None
+                                first_save = (
+                                    allocated_filename
+                                    and allocated_destination is not None
+                                    and same_filesystem_path(
+                                        final_path, allocated_destination
+                                    )
+                                    and self._conversation_file_identity is None
+                                    and on_disk is None
+                                )
                                 replacement_filename = None
                                 inherited_policy = None
                                 if path_reserved_elsewhere or (
@@ -4361,13 +4380,26 @@ class OpenInterpreter:
                         elif (
                             owns_conversation
                             and allocated_filename
-                            and self.conversation_filename == allocated_candidate
+                            and allocated_destination is not None
+                            and self.conversation_filename
+                            and self._conversation_file_identity is None
+                            and same_filesystem_path(
+                                filesystem_absolute_path(
+                                    os.path.join(
+                                        self.conversation_history_path,
+                                        self.conversation_filename,
+                                    )
+                                ),
+                                allocated_destination,
+                            )
                         ):
                             # History was switched off, or the response failed,
                             # before this call committed a file. Drop the name
-                            # the way a failed first save does; the reservation
-                            # is released below. Comparing the name first keeps
-                            # a concurrent reset or load from being undone.
+                            # the way a failed first save does only while the
+                            # selector still names this call's allocated
+                            # destination; the reservation is released below.
+                            # A retargeted selector and a concurrent reset or
+                            # load are left untouched.
                             self.conversation_filename = None
                 finally:
                     # The sentinel must be released even when temporary-file
