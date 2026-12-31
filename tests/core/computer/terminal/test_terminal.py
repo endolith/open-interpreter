@@ -592,6 +592,106 @@ def test_terminate_failure_restores_live_cancellation_predecessor():
     assert stops == ["stop"]
 
 
+def test_detached_cleanup_transfers_cancellation_owner_to_live_predecessor():
+    """A finishing stream hands detached cancellation ownership to its predecessor."""
+    terminal = Terminal(computer=_bare_computer())
+    terminate_started = threading.Event()
+    allow_terminate = threading.Event()
+    stops = []
+
+    class Runtime:
+        def __init__(self):
+            pass
+
+        def run(self, code):
+            yield {"type": "console", "format": "output", "content": code}
+
+        def terminate(self):
+            terminate_started.set()
+            assert allow_terminate.wait(2)
+            raise RuntimeError("teardown interrupted")
+
+        def stop(self):
+            stops.append("stop")
+
+    terminal.get_language = lambda language: Runtime
+    stream_a = terminal._streaming_run("custom", "a", display=False)
+    assert next(stream_a)["content"] == "a"
+    token_a = terminal._active_run_tokens["custom"]
+    stream_b = terminal._streaming_run("custom", "b", display=False)
+    assert next(stream_b)["content"] == "b"
+    token_b = terminal._active_run_tokens["custom"]
+    assert token_b is not token_a
+
+    worker, outcome = _start_captured_thread(terminal.terminate)
+    assert terminate_started.wait(2)
+    terminal.terminate()
+    allow_terminate.set()
+    with pytest.raises(RuntimeError, match="teardown interrupted"):
+        _join_captured_thread(worker, outcome)
+
+    runtime = terminal._detached_languages[0][1]
+    assert terminal._detached_run_tokens.get(token_b) is runtime
+    with pytest.raises(StopIteration):
+        next(stream_b)
+    assert token_b not in terminal._detached_run_tokens
+    assert terminal._detached_run_tokens.get(token_a) is runtime
+    assert any(item[1] is runtime for item in terminal._detached_languages)
+
+    stream_a.close()
+    assert stops == ["stop"]
+
+
+def test_terminate_failure_retains_cancellation_for_displaced_runtime():
+    """A failed teardown keeps the displaced runtime stoppable by its own stream."""
+    terminal = Terminal(computer=_bare_computer())
+    terminate_started = threading.Event()
+    allow_terminate = threading.Event()
+    instances = []
+
+    class Runtime:
+        def __init__(self):
+            self.label = f"runtime{len(instances) + 1}"
+            self.stops = []
+            instances.append(self)
+
+        def run(self, code):
+            yield {"type": "console", "format": "output", "content": code}
+
+        def terminate(self):
+            terminate_started.set()
+            assert allow_terminate.wait(2)
+            raise RuntimeError("teardown interrupted")
+
+        def stop(self):
+            self.stops.append("stop")
+
+    terminal.get_language = lambda language: Runtime
+    stream_a = terminal._streaming_run("custom", "a", display=False)
+    assert next(stream_a)["content"] == "a"
+    runtime_a = terminal._active_languages["custom"]
+    token_a = terminal._active_run_tokens["custom"]
+    worker, outcome = _start_captured_thread(terminal.terminate)
+    assert terminate_started.wait(2)
+    stream_b = terminal._streaming_run("custom", "b", display=False)
+    assert next(stream_b)["content"] == "b"
+    runtime_b = terminal._active_languages["custom"]
+    token_b = terminal._active_run_tokens["custom"]
+    assert runtime_b is not runtime_a
+    allow_terminate.set()
+    with pytest.raises(RuntimeError, match="teardown interrupted"):
+        _join_captured_thread(worker, outcome)
+
+    assert terminal._active_languages["custom"] is runtime_b
+    assert terminal._active_run_tokens["custom"] is token_b
+    assert terminal._detached_run_tokens.get(token_a) is runtime_a
+    stream_a.close()
+    assert runtime_a.stops == ["stop"]
+    assert runtime_b.stops == []
+    stream_b.close()
+    assert runtime_b.stops == ["stop"]
+
+
 def test_deferred_terminate_recovery_keeps_token_and_predecessor_links():
     """Teardown tokens stay rooted until deferred stop restores the live predecessor."""
     terminal = Terminal(computer=_bare_computer())

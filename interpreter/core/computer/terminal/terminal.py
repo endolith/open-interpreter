@@ -1216,20 +1216,9 @@ class Terminal:
                                 if item[1] is not claimed_runtime
                             ]
                         if self._active_languages.get(language) is runtime:
-                            previous, previous_runtime = (
-                                self._run_predecessors.get(
-                                    run_token, (None, None)
-                                )
+                            previous = self._nearest_live_predecessor_locked(
+                                run_token, runtime
                             )
-                            while previous is not None and (
-                                previous_runtime is not runtime
-                                or previous not in self._live_run_tokens
-                            ):
-                                previous, previous_runtime = (
-                                    self._run_predecessors.get(
-                                        previous, (None, None)
-                                    )
-                                )
                             if previous is not None:
                                 self._active_run_tokens[language] = previous
                             else:
@@ -1250,7 +1239,18 @@ class Terminal:
                             removed_claim = True
                     if removed_claim:
                         self._initialization_condition.notify_all()
-                    self._detached_run_tokens.pop(run_token, None)
+                    detached_runtime = self._detached_run_tokens.pop(
+                        run_token, None
+                    )
+                    if detached_runtime is runtime and any(
+                        item[1] is runtime
+                        for item in self._detached_languages
+                    ):
+                        predecessor = self._nearest_live_predecessor_locked(
+                            run_token, runtime
+                        )
+                        if predecessor is not None:
+                            self._detached_run_tokens[predecessor] = runtime
                     self._live_run_tokens.discard(run_token)
                     self._prune_run_token_graph_locked()
 
@@ -1286,23 +1286,27 @@ class Terminal:
             ):
                 self._run_token_runtimes.pop(token, None)
 
-    def _nearest_live_run_token_locked(self, run_token, language):
-        """Return ``run_token`` or its nearest live predecessor on ``language``."""
-        if run_token in self._live_run_tokens:
-            return run_token
+    def _nearest_live_predecessor_locked(self, run_token, runtime):
+        """Return the nearest live predecessor stream on ``runtime``."""
         previous, previous_runtime = self._run_predecessors.get(
             run_token, (None, None)
         )
         while previous is not None:
             if (
                 previous in self._live_run_tokens
-                and previous_runtime is language
+                and previous_runtime is runtime
             ):
                 return previous
             previous, previous_runtime = self._run_predecessors.get(
                 previous, (None, None)
             )
         return None
+
+    def _nearest_live_run_token_locked(self, run_token, language):
+        """Return ``run_token`` or its nearest live predecessor on ``language``."""
+        if run_token in self._live_run_tokens:
+            return run_token
+        return self._nearest_live_predecessor_locked(run_token, language)
 
     def _retain_detached_language_locked(
         self, language_name, runtime, run_token=None
@@ -1467,10 +1471,15 @@ class Terminal:
                                 drop_detached = language_name
                         elif language_name in self._active_languages:
                             # A successor occupied the slot while the hook ran.
-                            # Keep that mapping, but retain the displaced runtime so
-                            # later stop()/terminate() calls can still reach it.
+                            # Keep that mapping, but retain the displaced runtime
+                            # and its live cancellation owner so closing that
+                            # stream cannot stop the successor.
                             self._retain_detached_language_locked(
-                                language_name, language
+                                language_name,
+                                language,
+                                self._nearest_live_run_token_locked(
+                                    run_token, language
+                                ),
                             )
                         elif closed_while_tearing_down:
                             deferred_restore = (
