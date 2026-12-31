@@ -583,6 +583,9 @@ def test_cancel_during_reset_settlement_parks_successor_frame(ws_pair, monkeypat
     interp.__class__ = SubclassOutputInterpreter
     ack_gate = asyncio_mod.Event()
     ack_wait = threading.Event()
+    poll_entered = threading.Event()
+    allow_poll = threading.Event()
+    real_wait = asyncio_mod.wait
     real_sleep = asyncio_mod.sleep
 
     async def gated_sleep(delay):
@@ -592,6 +595,24 @@ def test_cancel_during_reset_settlement_parks_successor_frame(ws_pair, monkeypat
         else:
             await real_sleep(delay)
 
+    async def wait_after_consumption(tasks, *args, **kwargs):
+        if len(tasks) == 1 and kwargs.get("timeout") == 0.05:
+            if not poll_entered.is_set():
+                poll_entered.set()
+                while not allow_poll.is_set():
+                    await asyncio_mod.sleep(0.01)
+        return await real_wait(tasks, *args, **kwargs)
+
+    class AsyncioProxy:
+        def __getattr__(self, name):
+            return getattr(asyncio_mod, name)
+
+        def wait(self, tasks, *args, **kwargs):
+            return wait_after_consumption(tasks, *args, **kwargs)
+
+    import interpreter.core.async_core as async_core
+
+    monkeypatch.setattr(async_core, "asyncio", AsyncioProxy())
     monkeypatch.setattr(asyncio_mod, "sleep", gated_sleep)
     with client.websocket_connect("/") as ws:
         _handshake(ws)
@@ -599,10 +620,12 @@ def test_cancel_during_reset_settlement_parks_successor_frame(ws_pair, monkeypat
         while interp.output_queue is None and time.time() < deadline:
             time.sleep(0.01)
         assert interp.output_queue is not None
+        assert poll_entered.wait(5)
 
         interp.reset()
         interp.output_queue.sync_q.put(fresh)
         assert consumed.wait(5)
+        allow_poll.set()
         assert ack_wait.wait(5)
 
     assert fresh in interp.unsent_messages
