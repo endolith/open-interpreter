@@ -1026,6 +1026,70 @@ def test_save_message_releases_reservation_if_temp_cleanup_is_interrupted(tmp_pa
     assert list(tmp_path.glob("*.reserve")) == []
 
 
+def test_save_message_retries_interrupted_temp_cleanup_and_preserves_reservation(tmp_path):
+    """Ctrl-C during staged cleanup retries the unlink, then propagates the interrupt."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.conversation_history_path = str(tmp_path)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "saved"}]
+    path = tmp_path / "export.json"
+    path.write_text("old", encoding="utf-8")
+    real_unlink = os.unlink
+    temp_unlinks = []
+
+    def interrupt_first_temp_unlink(target, *args, **kwargs):
+        if os.path.basename(str(target)).startswith(".tmp-"):
+            temp_unlinks.append(target)
+            if len(temp_unlinks) == 1:
+                raise KeyboardInterrupt
+        return real_unlink(target, *args, **kwargs)
+
+    with mock.patch.object(
+        magic_commands.os, "replace", side_effect=OSError("replace failed")
+    ), mock.patch.object(
+        magic_commands.os, "unlink", side_effect=interrupt_first_temp_unlink
+    ):
+        with pytest.raises(KeyboardInterrupt):
+            magic_commands.handle_save_message(interpreter, str(path))
+
+    assert len(temp_unlinks) == 2
+    assert list(tmp_path.glob(".tmp-*")) == []
+    assert list(tmp_path.glob("*.reserve")) == []
+    assert path.read_text(encoding="utf-8") == "old"
+
+
+def test_save_message_tolerates_temp_already_unlinked_during_interrupt(tmp_path):
+    """A retry after Ctrl-C accepts a staged file already removed by the first unlink."""
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.conversation_history_path = str(tmp_path)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "saved"}]
+    path = tmp_path / "export.json"
+    path.write_text("old", encoding="utf-8")
+    real_unlink = os.unlink
+    temp_unlinks = []
+
+    def unlink_then_interrupt(target, *args, **kwargs):
+        if os.path.basename(str(target)).startswith(".tmp-"):
+            temp_unlinks.append(target)
+            real_unlink(target, *args, **kwargs)
+            raise KeyboardInterrupt
+        return real_unlink(target, *args, **kwargs)
+
+    with mock.patch.object(
+        magic_commands.os, "replace", side_effect=OSError("replace failed")
+    ), mock.patch.object(
+        magic_commands.os, "unlink", side_effect=unlink_then_interrupt
+    ):
+        with pytest.raises(KeyboardInterrupt):
+            magic_commands.handle_save_message(interpreter, str(path))
+
+    assert len(temp_unlinks) == 2
+    assert list(tmp_path.glob(".tmp-*")) == []
+    assert list(tmp_path.glob("*.reserve")) == []
+    assert path.read_text(encoding="utf-8") == "old"
+
+
 def test_save_message_refuses_when_selinux_label_cannot_be_preserved(tmp_path):
     """A failed SELinux label transfer refuses export replacement cleanly."""
     interpreter = OpenInterpreter(conversation_history=False, offline=True)

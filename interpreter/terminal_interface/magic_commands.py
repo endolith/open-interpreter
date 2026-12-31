@@ -1931,6 +1931,22 @@ def handle_save_message(self, json_path):
                         cleanup_error = exc
                 try:
                     os.unlink(temp_path)
+                except KeyboardInterrupt:
+                    # Ctrl-C can arrive after unlink or just before it. Retry
+                    # once so a refused publication does not leave its staged
+                    # file behind, then propagate the original interrupt.
+                    try:
+                        os.unlink(temp_path)
+                    except FileNotFoundError:
+                        pass
+                    except OSError as exc:
+                        cleanup_error = exc
+                    if cleanup_error is not None:
+                        self.display_message(
+                            f"> Could not remove temporary export file {temp_path}: "
+                            f"{cleanup_error}"
+                        )
+                    raise
                 except OSError as exc:
                     cleanup_error = cleanup_error or exc
                 if cleanup_error is not None:
