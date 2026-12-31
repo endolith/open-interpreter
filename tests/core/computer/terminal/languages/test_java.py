@@ -299,6 +299,20 @@ def test_java_staging_uses_ascii_fallback_for_unrepresentable_locale_path(
         directory.cleanup()
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows Java paths use Unicode")
+def test_java_launcher_path_encoding_uses_c_locale_when_locale_env_unset(monkeypatch):
+    """No locale variables means the child C locale, not Python's UTF-8 mode."""
+    from interpreter.core.computer.terminal.languages import java as java_module
+
+    for name in ("LC_ALL", "LC_CTYPE", "LANG"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(
+        java_module.locale, "getpreferredencoding", lambda *_args, **_kwargs: "utf-8"
+    )
+
+    assert java_module._java_launcher_path_encoding() == "ascii"
+
+
 def test_available_posix_locales_handles_probe_timeout(monkeypatch):
     """A locale probe timeout returns unknown availability and reaps the child."""
     import subprocess
