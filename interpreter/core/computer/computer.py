@@ -227,9 +227,13 @@ Do not import the computer module, or any of its sub-modules. They are already i
             except:
                 return False
 
-        return {k: v for k, v in self.__dict__.items() if json_serializable(v)}
+        return {
+            k: v
+            for k, v in self.__dict__.items()
+            if k != "_oi_save_skills_suppression" and json_serializable(v)
+        }
 
     def load_dict(self, data_dict):
         for key, value in data_dict.items():
-            if hasattr(self, key):
+            if key != "_oi_save_skills_suppression" and hasattr(self, key):
                 setattr(self, key, value)
