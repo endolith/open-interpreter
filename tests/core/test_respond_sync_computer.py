@@ -2,9 +2,9 @@
 
 When ``sync_computer`` is on, respond() pushes the interpreter's computer state
 into the code being run before it executes, and reads it back afterwards, so
-that user code sees the same desktop, notes and apps the interpreter has. Both
-directions are wrapped in a bare ``except Exception`` that prints and continues,
-which means a sync failure must never be able to abort a turn.
+that user code sees the same desktop, notes and apps the interpreter has. Sync
+exceptions are printed and execution continues, while a pre-execution sync whose
+launch is superseded before submission is retried and then aborts the turn.
 """
 
 import json
@@ -320,3 +320,60 @@ def test_state_is_read_back_after_the_code_runs():
     assert len(sync_out) == 1
     assert interpreter.calls.index(sync_out[0]) > interpreter.calls.index(user_code[0])
     assert interpreter.loaded == [{"os": "darwin"}]
+
+
+def test_pre_execution_sync_retries_when_superseded_before_submission():
+    """A revoked pre-sync is retried before user code runs on stale state."""
+    interpreter = _sync_interpreter()
+    original_run = interpreter.computer.run
+    sync_calls = []
+    user_calls = []
+
+    def run(lang, code, stream=False, _on_submit=None, **kwargs):
+        if SYNC_IN_MARKER in code:
+            sync_calls.append(_on_submit)
+            if len(sync_calls) == 1:
+                return iter(())
+            _on_submit()
+            return iter(
+                [{"type": "console", "format": "output", "content": "{}"}]
+            )
+        if SYNC_OUT_MARKER in code:
+            interpreter.state["sync_out_attempted"] = True
+            return iter(())
+        user_calls.append(code)
+        return original_run(lang, code, stream=stream, **kwargs)
+
+    interpreter.computer.run = run
+    _drain(interpreter)
+
+    assert len(sync_calls) == 2
+    assert user_calls
+
+
+def test_pre_execution_sync_aborts_when_retry_is_not_submitted():
+    """User code does not run when every pre-sync launch is superseded."""
+    interpreter = _sync_interpreter()
+    original_run = interpreter.computer.run
+    sync_calls = []
+    user_calls = []
+
+    def run(lang, code, stream=False, _on_submit=None, **kwargs):
+        if SYNC_IN_MARKER in code:
+            sync_calls.append(_on_submit)
+            return iter(())
+        if SYNC_OUT_MARKER in code:
+            interpreter.state["sync_out_attempted"] = True
+            return iter(())
+        user_calls.append(code)
+        return original_run(lang, code, stream=stream, **kwargs)
+
+    interpreter.computer.run = run
+    messages = _drain(interpreter)
+
+    assert len(sync_calls) == 2
+    assert user_calls == []
+    assert any(
+        "pre-execution computer sync was superseded" in str(m.get("content"))
+        for m in messages
+    )

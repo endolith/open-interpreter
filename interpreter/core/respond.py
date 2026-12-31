@@ -1026,20 +1026,53 @@ def respond(
                         if not launch_is_current(active_messages, code_message):
                             return
                         sync_code = f"""import json\ncomputer.load_dict(json.loads('''{computer_json}'''))"""
-                        sync_stream = run_computer(
-                            "python",
-                            sync_code,
-                            stream=True,
-                            _launch_is_current=lambda: launch_is_current(
-                                active_messages, code_message
-                            ),
+                        sync_tracked = supports_submission_callback(
+                            interpreter.computer.run
                         )
-                        if (
-                            consume_computer_stream(
+
+                        def run_sync_until_submitted():
+                            sync_submitted = False
+
+                            def mark_sync_submitted():
+                                nonlocal sync_submitted
+                                sync_submitted = True
+
+                            sync_stream = run_computer(
+                                "python",
+                                sync_code,
+                                stream=True,
+                                _on_submit=mark_sync_submitted,
+                                _launch_is_current=lambda: launch_is_current(
+                                    active_messages, code_message
+                                ),
+                            )
+                            result = consume_computer_stream(
                                 sync_stream, active_messages, code_message
                             )
-                            is None
-                        ):
+                            return result, sync_submitted
+
+                        for attempt in range(2):
+                            sync_result, sync_submitted = (
+                                run_sync_until_submitted()
+                            )
+                            if sync_result is None:
+                                return
+                            if not sync_tracked or sync_submitted:
+                                break
+                            if attempt == 0 and not launch_is_current(
+                                active_messages, code_message
+                            ):
+                                return
+                        if sync_tracked and not sync_submitted:
+                            yield {
+                                "role": "computer",
+                                "type": "console",
+                                "format": "output",
+                                "content": (
+                                    "Code was not run: the pre-execution computer "
+                                    "sync was superseded before submission."
+                                ),
+                            }
                             return
                 except Exception as e:
                     if interpreter.debug:
