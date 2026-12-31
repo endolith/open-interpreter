@@ -3413,3 +3413,82 @@ def test_end_chunk_falls_back_to_full_args_when_signature_unavailable(monkeypatc
     assert not interpreter.respond_thread.is_alive()
     assert len(received) == 1
     assert len(received[0]) == 3
+
+
+def test_respond_thread_start_interrupt_retains_started_worker(monkeypatch):
+    """A KeyboardInterrupt after the worker starts still exposes it for joining."""
+    import asyncio
+    import interpreter.core.async_core as async_core
+
+    started = threading.Event()
+    release = threading.Event()
+
+    class GatedInterpreter(AsyncInterpreter):
+        def respond(self, *args):
+            started.set()
+            release.wait(timeout=5)
+
+    class InterruptingThread(threading.Thread):
+        def start(self):
+            super().start()
+            started.wait(timeout=5)
+            raise KeyboardInterrupt
+
+    class ThreadingProxy:
+        def __getattr__(self, name):
+            return getattr(threading, name)
+
+        def Thread(self, *args, **kwargs):
+            return InterruptingThread(*args, **kwargs)
+
+    interpreter = GatedInterpreter()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "turn"}]
+    interpreter.respond_thread = None
+    monkeypatch.setattr(async_core, "threading", ThreadingProxy())
+
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            asyncio.run(
+                interpreter.input({"role": "user", "type": "message", "end": True})
+            )
+        assert interpreter.respond_thread is not None
+        assert interpreter.respond_thread.is_alive()
+    finally:
+        release.set()
+        if interpreter.respond_thread is not None:
+            interpreter.respond_thread.join(timeout=5)
+
+
+def test_respond_thread_start_interrupt_before_launch_leaves_slot_empty(monkeypatch):
+    """A start failure before the OS thread begins does not register a dead thread."""
+    import asyncio
+    import interpreter.core.async_core as async_core
+
+    class UnstartedThread:
+        def __init__(self, *args, **kwargs):
+            self.ident = None
+
+        def start(self):
+            raise KeyboardInterrupt
+
+        def is_alive(self):
+            return False
+
+    class ThreadingProxy:
+        def __getattr__(self, name):
+            return getattr(threading, name)
+
+        def Thread(self, *args, **kwargs):
+            return UnstartedThread(*args, **kwargs)
+
+    interpreter = AsyncInterpreter()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "turn"}]
+    interpreter.respond_thread = None
+    monkeypatch.setattr(async_core, "threading", ThreadingProxy())
+
+    with pytest.raises(KeyboardInterrupt):
+        asyncio.run(
+            interpreter.input({"role": "user", "type": "message", "end": True})
+        )
+
+    assert interpreter.respond_thread is None

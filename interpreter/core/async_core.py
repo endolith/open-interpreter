@@ -494,8 +494,19 @@ class AsyncInterpreter(OpenInterpreter):
                     return
                 if self.output_queue is not conversation_output_queue:
                     return
-                respond_thread.start()
-                self.respond_thread = respond_thread
+                try:
+                    respond_thread.start()
+                except BaseException:
+                    # An interrupt in Thread.start() can arrive after the OS
+                    # thread exists. Keep that live worker referenced so a
+                    # later turn joins it instead of launching an overlapping
+                    # one; leave genuinely unstarted threads unregistered so
+                    # joins cannot fail on a thread that never began.
+                    if respond_thread.ident is not None or respond_thread.is_alive():
+                        self.respond_thread = respond_thread
+                    raise
+                else:
+                    self.respond_thread = respond_thread
 
     async def _output_with_channel(self, settled_reset_serial=None):
         while True:
