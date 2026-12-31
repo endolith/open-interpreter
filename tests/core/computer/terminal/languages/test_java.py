@@ -275,6 +275,7 @@ def test_java_staging_directory_avoids_classpath_separator(monkeypatch, tmp_path
         directory.cleanup()
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows Java paths use Unicode")
 def test_java_staging_uses_ascii_fallback_for_unrepresentable_locale_path(
     tmp_path, monkeypatch
 ):
