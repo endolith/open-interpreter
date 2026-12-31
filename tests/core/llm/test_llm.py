@@ -1,4 +1,6 @@
 import sys
+import threading
+import time
 
 import requests
 from types import SimpleNamespace
@@ -4020,3 +4022,37 @@ def test_ollama_warmup_request_prefers_live_context_and_max_tokens():
         llm_module._OLLAMA_LOADING_LIMITS.reset(limits_token)
 
     assert captured["params"]["max_tokens"] == 1024
+
+
+def test_title_encoding_lookup_deadline_falls_back_without_caching(monkeypatch):
+    """A blocked tiktoken lookup returns the byte-count fallback at the deadline."""
+    monkeypatch.setattr(llm_module, "_TITLE_ENCODINGS", {})
+    monkeypatch.setattr(llm_module, "TITLE_ENCODING_LOOKUP_TIMEOUT", 0.05)
+    monkeypatch.setattr(llm_module, "_TITLE_ENCODING_LOOKUPS_IN_FLIGHT", set())
+    started = threading.Event()
+    release = threading.Event()
+
+    def encoding_for_model(model):
+        started.set()
+        assert release.wait(5)
+        return object()
+
+    monkeypatch.setitem(
+        sys.modules,
+        "tiktoken",
+        SimpleNamespace(encoding_for_model=encoding_for_model),
+    )
+    began = time.monotonic()
+    assert _get_title_encoding("slow-model") is None
+    assert time.monotonic() - began < 2
+    assert started.is_set()
+    assert "slow-model" not in llm_module._TITLE_ENCODINGS
+
+    release.set()
+    deadline = time.monotonic() + 5
+    while (
+        ("model", "slow-model") in llm_module._TITLE_ENCODING_LOOKUPS_IN_FLIGHT
+        and time.monotonic() < deadline
+    ):
+        time.sleep(0.01)
+    assert ("model", "slow-model") not in llm_module._TITLE_ENCODING_LOOKUPS_IN_FLIGHT

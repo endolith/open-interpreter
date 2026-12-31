@@ -43,12 +43,56 @@ AUXILIARY_TITLE_MAX_TOKENS = 2048
 # get a short bound; a model pull gets a separate download allowance.
 OLLAMA_TITLE_METADATA_TIMEOUT = 10
 
+# tiktoken has no timeout argument and may download tokenizer assets on first
+# use. Title generation is best-effort, so bound its initialization and let
+# the caller fall back to the conservative byte bound.
+TITLE_ENCODING_LOOKUP_TIMEOUT = 5
 
 _TITLE_ENCODING_READY = False
 _TITLE_ENCODING = None
 _TITLE_ENCODINGS = {}
 _TITLE_ENCODING_UNAVAILABLE = object()
 _ENCODING_UNSET = object()
+_TITLE_ENCODING_LOOKUPS_IN_FLIGHT = set()
+_TITLE_ENCODING_LOOKUP_LOCK = threading.Lock()
+
+
+def _run_title_encoding_lookup(endpoint_key, callback):
+    """Run one tokenizer lookup within a bounded deadline.
+
+    A timed-out tiktoken lookup cannot be cancelled because tiktoken exposes no
+    timeout hook. Keep its daemon worker alive until it settles, and reject
+    duplicate lookups for that tokenizer while it is still in flight so retries
+    cannot accumulate blocked threads.
+    """
+    with _TITLE_ENCODING_LOOKUP_LOCK:
+        if endpoint_key in _TITLE_ENCODING_LOOKUPS_IN_FLIGHT:
+            raise TimeoutError("tokenizer lookup already in flight")
+        _TITLE_ENCODING_LOOKUPS_IN_FLIGHT.add(endpoint_key)
+    result = {}
+    done = threading.Event()
+
+    def target():
+        try:
+            result["value"] = callback()
+        except BaseException as exc:
+            result["error"] = exc
+        finally:
+            with _TITLE_ENCODING_LOOKUP_LOCK:
+                _TITLE_ENCODING_LOOKUPS_IN_FLIGHT.discard(endpoint_key)
+            done.set()
+
+    try:
+        threading.Thread(target=target, daemon=True).start()
+    except BaseException:
+        with _TITLE_ENCODING_LOOKUP_LOCK:
+            _TITLE_ENCODING_LOOKUPS_IN_FLIGHT.discard(endpoint_key)
+        raise
+    if not done.wait(TITLE_ENCODING_LOOKUP_TIMEOUT):
+        raise TimeoutError("tokenizer lookup deadline exceeded")
+    if "error" in result:
+        raise result["error"]
+    return result["value"]
 
 
 def _get_title_encoding(model=None):
@@ -62,13 +106,18 @@ def _get_title_encoding(model=None):
             import tiktoken
 
             try:
-                encoding = tiktoken.encoding_for_model(model)
+                encoding = _run_title_encoding_lookup(
+                    ("model", model),
+                    lambda: tiktoken.encoding_for_model(model),
+                )
             except KeyError:
                 raise LookupError(f"no tokenizer for {model}")
         except KeyboardInterrupt:
             raise
         except LookupError:
             _TITLE_ENCODINGS[model] = _TITLE_ENCODING_UNAVAILABLE
+            return None
+        except TimeoutError:
             return None
         except Exception:
             # A transient load failure (for example a failed encoding
@@ -80,9 +129,14 @@ def _get_title_encoding(model=None):
         try:
             import tiktoken
 
-            _TITLE_ENCODING = tiktoken.get_encoding("cl100k_base")
+            _TITLE_ENCODING = _run_title_encoding_lookup(
+                ("default", "cl100k_base"),
+                lambda: tiktoken.get_encoding("cl100k_base"),
+            )
         except KeyboardInterrupt:
             raise
+        except TimeoutError:
+            return None
         except Exception:
             _TITLE_ENCODING = None
         _TITLE_ENCODING_READY = True
