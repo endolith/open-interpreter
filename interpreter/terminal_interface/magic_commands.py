@@ -52,7 +52,10 @@ def _require_safe_publication_directory(directory):
     A non-sticky group/world-writable directory lets another local user swap
     our staged file for a symlink between serialization and publication. That
     turns path-based permission calls into arbitrary chmod/chown and lets
-    recovery publish the symlink instead of the transcript.
+    recovery publish the symlink instead of the transcript. The refusal is
+    intentionally based only on the directory mode: membership and ACLs can
+    change after a save starts, so having no other writer in the caller's
+    current group is not proof that no other account can write.
     """
     if os.name == "nt":
         return
@@ -1713,6 +1716,7 @@ def handle_save_message(self, json_path):
     reservation_path = None
     reservation_content = None
     fd_owned = None
+    export_directory_fd = None
     temp_path = None
     creation_probe = None
     creation_mode = None
@@ -1742,6 +1746,15 @@ def handle_save_message(self, json_path):
                 self, "_reservation_file_content", lambda _path: None
             )(reservation_path)
         try:
+            if os.name != "nt" and hasattr(os, "O_DIRECTORY"):
+                try:
+                    # Pin the directory so cleanup still reaches the staged
+                    # file if the directory is renamed during serialization.
+                    export_directory_fd = os.open(
+                        export_directory, os.O_RDONLY | os.O_DIRECTORY
+                    )
+                except OSError:
+                    export_directory_fd = None
             fd, temp_path = tempfile.mkstemp(
                 prefix=".tmp-",
                 suffix=".tmp",
@@ -2031,46 +2044,71 @@ def handle_save_message(self, json_path):
                                 adopt_exported(staged_identity)
                     raise
         finally:
-            if fd_owned is not None:
-                try:
-                    os.close(fd_owned)
-                except OSError:
-                    pass
-                fd_owned = None
-            if temp_path is not None and os.path.exists(temp_path):
-                cleanup_error = None
-                if os.name == "nt":
+            try:
+                if fd_owned is not None:
                     try:
-                        temp_mode = os.stat(temp_path).st_mode
-                        if not temp_mode & stat.S_IWRITE:
-                            os.chmod(temp_path, stat.S_IMODE(temp_mode) | stat.S_IWRITE)
-                    except OSError as exc:
-                        cleanup_error = exc
-                try:
-                    os.unlink(temp_path)
-                except KeyboardInterrupt:
-                    # Ctrl-C can arrive after unlink or just before it. Retry
-                    # once so a refused publication does not leave its staged
-                    # file behind, then propagate the original interrupt.
-                    try:
+                        os.close(fd_owned)
+                    except OSError:
+                        pass
+                    fd_owned = None
+                temp_name = (
+                    os.path.basename(temp_path) if temp_path is not None else None
+                )
+
+                def unlink_temp_file():
+                    if export_directory_fd is not None and os.name != "nt":
+                        os.unlink(temp_name, dir_fd=export_directory_fd)
+                    else:
                         os.unlink(temp_path)
+
+                if temp_path is not None and (
+                    export_directory_fd is not None or os.path.exists(temp_path)
+                ):
+                    cleanup_error = None
+                    if os.name == "nt":
+                        try:
+                            temp_mode = os.stat(temp_path).st_mode
+                            if not temp_mode & stat.S_IWRITE:
+                                os.chmod(
+                                    temp_path,
+                                    stat.S_IMODE(temp_mode) | stat.S_IWRITE,
+                                )
+                        except OSError as exc:
+                            cleanup_error = exc
+                    try:
+                        unlink_temp_file()
                     except FileNotFoundError:
                         pass
+                    except KeyboardInterrupt:
+                        # Ctrl-C can arrive after unlink or just before it. Retry
+                        # once so a refused publication does not leave its staged
+                        # file behind, then propagate the original interrupt.
+                        try:
+                            unlink_temp_file()
+                        except FileNotFoundError:
+                            pass
+                        except OSError as exc:
+                            cleanup_error = exc
+                        if cleanup_error is not None:
+                            self.display_message(
+                                f"> Could not remove temporary export file "
+                                f"{temp_path}: {cleanup_error}"
+                            )
+                        raise
                     except OSError as exc:
-                        cleanup_error = exc
+                        cleanup_error = cleanup_error or exc
                     if cleanup_error is not None:
                         self.display_message(
                             f"> Could not remove temporary export file {temp_path}: "
                             f"{cleanup_error}"
                         )
-                    raise
-                except OSError as exc:
-                    cleanup_error = cleanup_error or exc
-                if cleanup_error is not None:
-                    self.display_message(
-                        f"> Could not remove temporary export file {temp_path}: "
-                        f"{cleanup_error}"
-                    )
+            finally:
+                if export_directory_fd is not None:
+                    try:
+                        os.close(export_directory_fd)
+                    except OSError:
+                        pass
+                    export_directory_fd = None
     finally:
         try:
             if creation_probe is not None:

@@ -1178,6 +1178,33 @@ def test_save_message_pins_symlinked_directory_during_dump(tmp_path):
     assert list(dir_b.glob("*.reserve")) == []
 
 
+@pytest.mark.skipif(os.name == "nt", reason="directory-relative cleanup is POSIX-only")
+def test_save_message_cleans_temp_after_export_directory_renamed_during_dump(tmp_path):
+    """A renamed export directory does not leave the staged transcript behind."""
+    export_dir = tmp_path / "out"
+    export_dir.mkdir()
+    moved_dir = tmp_path / "moved"
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "saved"}]
+    real_dump = json.dump
+
+    def rename_directory_during_dump(value, handle, *args, **kwargs):
+        export_dir.rename(moved_dir)
+        export_dir.mkdir()
+        return real_dump(value, handle, *args, **kwargs)
+
+    with mock.patch.object(
+        magic_commands.json, "dump", side_effect=rename_directory_during_dump
+    ):
+        magic_commands.handle_save_message(interpreter, str(export_dir / "export.json"))
+
+    assert list(moved_dir.glob(".tmp-*.tmp")) == []
+    assert list(export_dir.glob(".tmp-*.tmp")) == []
+    assert not (moved_dir / "export.json").exists()
+    assert not (export_dir / "export.json").exists()
+
+
 def test_save_message_rejects_leaf_symlink_created_during_dump(tmp_path):
     """A target swapped for a symlink to its backup is not replaced or overwritten."""
     interpreter = OpenInterpreter(conversation_history=False, offline=True)
