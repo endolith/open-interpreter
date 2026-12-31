@@ -2488,6 +2488,7 @@ class OpenInterpreter:
             existing_identity = None
             existing_security_snapshot = None
             windows_dacl_protected = None
+            windows_dacl_baseline = None
             if on_disk is not None and os.path.lexists(final_path):
                 try:
                     _reject_windows_encrypted_replacement(final_path)
@@ -2503,6 +2504,9 @@ class OpenInterpreter:
                     existing_security_snapshot = _export_security_snapshot(final_path)
                     _reject_windows_encrypted_snapshot(
                         existing_security_snapshot, final_path
+                    )
+                    windows_dacl_baseline = _windows_dacl_from_security_snapshot(
+                        existing_security_snapshot
                     )
                 except OSError as exc:
                     self._discard_deferred_conversation_save(key)
@@ -2601,6 +2605,7 @@ class OpenInterpreter:
                             source_windows_dacl, tmp_path
                         )
                     )
+                    windows_dacl_baseline = source_windows_dacl
                 _require_safe_publication_directory(
                     os.path.realpath(os.path.dirname(final_path))
                 )
@@ -2625,7 +2630,9 @@ class OpenInterpreter:
                     os.replace(tmp_path, final_path)
                     tmp_path = None
                     _restore_windows_export_dacl_inheritance(
-                        final_path, windows_dacl_protected
+                        final_path,
+                        windows_dacl_protected,
+                        windows_dacl_baseline,
                     )
                     self._discard_deferred_conversation_save(key)
                     self._advance_conversation_save_generation(
@@ -3951,6 +3958,7 @@ class OpenInterpreter:
                                             existing_stat = None
                                             existing_security_snapshot = None
                                             windows_dacl_protected = None
+                                            windows_dacl_baseline = None
                                             if os.path.lexists(final_path):
                                                 _reject_windows_encrypted_replacement(
                                                     final_path
@@ -3980,6 +3988,11 @@ class OpenInterpreter:
                                                 _reject_windows_encrypted_snapshot(
                                                     existing_security_snapshot,
                                                     final_path,
+                                                )
+                                                windows_dacl_baseline = (
+                                                    _windows_dacl_from_security_snapshot(
+                                                        existing_security_snapshot
+                                                    )
                                                 )
                                                 source_dacl = (
                                                     _windows_dacl_from_security_snapshot(
@@ -4132,6 +4145,9 @@ class OpenInterpreter:
                                                     tmp_path,
                                                 )
                                             )
+                                            windows_dacl_baseline = (
+                                                self._conversation_source_windows_dacl
+                                            )
                                         _require_safe_publication_directory(
                                             os.path.realpath(
                                                 os.path.dirname(final_path)
@@ -4167,6 +4183,7 @@ class OpenInterpreter:
                                             _restore_windows_export_dacl_inheritance(
                                                 final_path,
                                                 windows_dacl_protected,
+                                                windows_dacl_baseline,
                                             )
                                             (
                                                 committed_filename,

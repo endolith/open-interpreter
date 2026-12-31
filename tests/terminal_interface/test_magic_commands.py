@@ -2054,7 +2054,7 @@ def test_save_message_restricts_stage_before_destination_security_descriptor(
         events.append(("windows_dacl", existing, temp))
         return False
 
-    def restore_inheritance(target, protected):
+    def restore_inheritance(target, protected, baseline=None):
         events.append(("restore_inheritance", target, protected, target == str(path)))
 
     with mock.patch.object(
@@ -2283,17 +2283,35 @@ def test_copy_windows_export_dacl_reports_win32_failures(monkeypatch, failure_st
 
 
 @pytest.mark.parametrize("protected", [True, False])
-def test_restore_windows_export_dacl_inheritance_only_unprotects_inherited_dacl(
+def test_restore_windows_export_dacl_inheritance_uses_baseline_dacl(
     monkeypatch, protected
 ):
-    """Published staged files restore inheritance only when the source was unprotected."""
+    """Published files restore inheritance from the pre-staging baseline DACL."""
     import ctypes
 
     advapi32 = mock.MagicMock()
     kernel32 = mock.MagicMock()
-    advapi32.GetNamedSecurityInfoW.return_value = 0
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.return_value = 1
+    advapi32.GetSecurityDescriptorDacl.return_value = 1
     advapi32.SetNamedSecurityInfoW.return_value = 0
+    baseline = "O:BAG:SYD:AI(A;ID;FA;;;WD)"
+    descriptor = 99
 
+    def convert(snapshot, revision, descriptor_arg, size):
+        assert snapshot == baseline
+        assert revision == 1
+        descriptor_arg._obj.value = descriptor
+        return 1
+
+    def get_dacl(descriptor_arg, present_ref, dacl_ref, defaulted_ref):
+        assert descriptor_arg.value == descriptor
+        present_ref._obj.value = True
+        dacl_ref._obj.value = 4321
+        defaulted_ref._obj.value = False
+        return 1
+
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.side_effect = convert
+    advapi32.GetSecurityDescriptorDacl.side_effect = get_dacl
     monkeypatch.setattr(magic_commands.os, "name", "nt")
     monkeypatch.setattr(
         ctypes,
@@ -2304,25 +2322,19 @@ def test_restore_windows_export_dacl_inheritance_only_unprotects_inherited_dacl(
     monkeypatch.setattr(
         ctypes, "WinError", lambda code: OSError(f"win32 {code}"), raising=False
     )
-    # GetNamedSecurityInfoW fills pDacl directly, so emulate its output.
-    def get_named(path, object_type, info, owner, group, dacl, sacl, descriptor):
-        dacl._obj.value = 4321
-        descriptor._obj.value = 99
-        return 0
-
-    advapi32.GetNamedSecurityInfoW.side_effect = get_named
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: 0, raising=False)
 
     magic_commands._restore_windows_export_dacl_inheritance(
-        "published", protected
+        "published", protected, baseline
     )
 
     if protected:
-        advapi32.GetNamedSecurityInfoW.assert_not_called()
+        advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.assert_not_called()
         advapi32.SetNamedSecurityInfoW.assert_not_called()
         kernel32.LocalFree.assert_not_called()
     else:
-        advapi32.GetNamedSecurityInfoW.assert_called_once()
-        assert advapi32.GetNamedSecurityInfoW.call_args.args[0] == "published"
+        advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.assert_called_once()
+        advapi32.GetSecurityDescriptorDacl.assert_called_once()
         advapi32.SetNamedSecurityInfoW.assert_called_once()
         args = advapi32.SetNamedSecurityInfoW.call_args.args
         assert args[0] == "published"
@@ -2337,15 +2349,17 @@ def test_restore_windows_export_dacl_inheritance_reports_win32_failures(monkeypa
 
     advapi32 = mock.MagicMock()
     kernel32 = mock.MagicMock()
-    advapi32.GetNamedSecurityInfoW.return_value = 0
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.return_value = 1
+    advapi32.GetSecurityDescriptorDacl.return_value = 1
     advapi32.SetNamedSecurityInfoW.return_value = 5
 
-    def get_named(path, object_type, info, owner, group, dacl, sacl, descriptor):
-        dacl._obj.value = 4321
-        descriptor._obj.value = 99
-        return 0
+    def get_dacl(descriptor, present_ref, dacl_ref, defaulted_ref):
+        present_ref._obj.value = True
+        dacl_ref._obj.value = 4321
+        defaulted_ref._obj.value = False
+        return 1
 
-    advapi32.GetNamedSecurityInfoW.side_effect = get_named
+    advapi32.GetSecurityDescriptorDacl.side_effect = get_dacl
     monkeypatch.setattr(magic_commands.os, "name", "nt")
     monkeypatch.setattr(
         ctypes,
@@ -2359,9 +2373,10 @@ def test_restore_windows_export_dacl_inheritance_reports_win32_failures(monkeypa
     monkeypatch.setattr(ctypes, "get_last_error", lambda: 0, raising=False)
 
     with pytest.raises(OSError, match="win32 5"):
-        magic_commands._restore_windows_export_dacl_inheritance("published", False)
+        magic_commands._restore_windows_export_dacl_inheritance(
+            "published", False, "O:BAG:SYD:AI(A;ID;FA;;;WD)"
+        )
     kernel32.LocalFree.assert_called_once()
-
 
 def test_copy_selinux_export_label_preserves_context(monkeypatch):
     """An existing SELinux label is copied onto the staged replacement and verified."""
@@ -4958,6 +4973,11 @@ def test_save_message_reports_windows_temp_stat_failure_during_cleanup(
     )
     monkeypatch.setattr(
         magic_commands, "_copy_windows_export_dacl", lambda *_args: None
+    )
+    monkeypatch.setattr(
+        magic_commands,
+        "_windows_export_dacl_snapshot",
+        lambda _path: "O:BAG:SYD:AI(A;;FA;;;OW)",
     )
 
     with pytest.raises(OSError, match="replace failed"):

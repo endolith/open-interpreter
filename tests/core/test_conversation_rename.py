@@ -4464,6 +4464,9 @@ def test_streaming_save_aborts_when_acl_policy_changes_during_save(tmp_path):
     assert list(tmp_path.glob("*.reserve")) == []
 
 
+@pytest.mark.skipif(
+    os.name == "nt", reason="POSIX mode bits are not meaningful on Windows"
+)
 def test_streaming_save_rejects_mode_revoked_during_preserve(tmp_path):
     """A mode change during permission preservation aborts instead of republishing old access."""
     from interpreter.core import core as core_module
@@ -6171,9 +6174,9 @@ def test_sibling_save_preserves_established_windows_dacl_before_dump(tmp_path):
         events.append(("windows_dacl", existing, temp))
         return False
 
-    def record_restore(path, protected):
+    def record_restore(path, protected, baseline=None):
         events.append(
-            ("windows_restore", path, protected, os.path.exists(path))
+            ("windows_restore", path, protected, os.path.exists(path), baseline)
         )
 
     def record_dump(value, handle, *args, **kwargs):
@@ -6210,7 +6213,7 @@ def test_sibling_save_preserves_established_windows_dacl_before_dump(tmp_path):
     assert all(event[1] == str(original) for event in windows_events)
     assert events.index(windows_events[0]) > 1
     assert events[0][1] == windows_events[0][2]
-    assert events[-1] == ("windows_restore", str(sibling), False, True)
+    assert events[-1][:4] == ("windows_restore", str(sibling), False, True)
 
 
 def test_renamed_transcript_sibling_applies_captured_windows_dacl(
@@ -6324,8 +6327,8 @@ def test_deferred_replay_after_reset_uses_queued_windows_dacl(
         applied.append(snapshot)
         return False
 
-    def record_restore(path, protected):
-        restored.append((path, protected, os.path.exists(path)))
+    def record_restore(path, protected, baseline=None):
+        restored.append((path, protected, os.path.exists(path), baseline))
 
     def record_dump(value, handle, *args, **kwargs):
         applied.append("dump")
@@ -6345,7 +6348,7 @@ def test_deferred_replay_after_reset_uses_queued_windows_dacl(
     assert applied == ["dump", captured]
     saved = list(tmp_path.glob("chat*.json"))
     assert len(saved) == 1
-    assert restored == [(str(saved[0]), False, True)]
+    assert restored == [(str(saved[0]), False, True, captured)]
     assert json.loads(saved[0].read_text(encoding="utf-8")) == messages
     assert oi._conversation_source_windows_dacl is None
 
@@ -7804,6 +7807,9 @@ def test_deferred_replay_keeps_snapshot_when_acl_policy_changes(tmp_path):
     assert json.loads(path.read_text(encoding="utf-8")) == oi.messages
 
 
+@pytest.mark.skipif(
+    os.name == "nt", reason="POSIX mode bits are not meaningful on Windows"
+)
 def test_deferred_replay_rejects_mode_revoked_during_preserve(tmp_path):
     """A deferred save also aborts when source permissions change during preservation."""
     from interpreter.core import core as core_module
