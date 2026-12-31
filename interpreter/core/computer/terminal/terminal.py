@@ -45,6 +45,15 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_LIVE_TERMINALS.clear)
 
 
+def _stop_claimed_runtime(runtime, run_token):
+    """Stop only the request owned by one run token when the runtime supports it."""
+    stop_run = getattr(runtime, "stop_run", None)
+    if run_token is not None and callable(stop_run):
+        stop_run(run_token)
+    else:
+        runtime.stop()
+
+
 def _terminate_live_terminals():
     for terminal in list(_LIVE_TERMINALS):
         try:
@@ -1220,7 +1229,7 @@ class Terminal:
                         # termination; keep it tracked until terminate succeeds.
                         claimed_runtime = runtime
                 if claimed_runtime is not None:
-                    claimed_runtime.stop()
+                    _stop_claimed_runtime(claimed_runtime, run_token)
             finally:
                 with self._run_lock:
                     pending = self._pending_run_tokens.get(language)
@@ -1549,13 +1558,23 @@ class Terminal:
                                     )
                         if closed_while_tearing_down:
                             deferred_recoveries.append(
-                                (language, deferred_restore, drop_detached)
+                                (
+                                    language,
+                                    deferred_restore,
+                                    drop_detached,
+                                    run_token,
+                                )
                             )
                     self._initialization_condition.notify_all()
                 stop_error = None
-                for language, deferred_restore, drop_detached in deferred_recoveries:
+                for (
+                    language,
+                    deferred_restore,
+                    drop_detached,
+                    deferred_token,
+                ) in deferred_recoveries:
                     try:
-                        language.stop()
+                        _stop_claimed_runtime(language, deferred_token)
                     except BaseException as exc:
                         if stop_error is None:
                             stop_error = exc

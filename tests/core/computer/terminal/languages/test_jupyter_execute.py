@@ -1140,3 +1140,73 @@ def test_capture_output_marks_request_finished_on_stop_event():
     ):
         assert list(lang._capture_output(q)) == []
     assert state["finished"] is True
+
+
+def test_stop_run_only_stops_matching_request_during_preprocessing():
+    """Stopping one terminal stream leaves another stream's preprocessing request alone."""
+    lang = _language()
+    started = {code: threading.Event() for code in ("A", "B")}
+    release = threading.Event()
+
+    def preprocess(code):
+        started[code].set()
+        assert release.wait(5)
+        return code
+
+    class Admission:
+        def __init__(self, token):
+            self._run_token = token
+
+        def is_current(self):
+            return True
+
+        def _activate_locked(self):
+            pass
+
+        def dispatch(self, callback):
+            callback()
+            self._activate_locked()
+            return True
+
+        def run_if_current(self, callback):
+            callback()
+            return True
+
+        def run_if_active(self, callback):
+            callback()
+            return True
+
+    lang.preprocess_code = preprocess
+    lang._execute_code = mock.Mock(return_value=False)
+    errors = []
+
+    def run(code, token):
+        try:
+            list(lang._run(code, Admission(token)))
+        except BaseException as exc:  # pragma: no cover - asserted below
+            errors.append(exc)
+
+    thread_a = threading.Thread(target=run, args=("A", "A-token"))
+    thread_b = threading.Thread(target=run, args=("B", "B-token"))
+    thread_a.start()
+    assert started["A"].wait(5)
+    thread_b.start()
+    assert started["B"].wait(5)
+    request_a = next(
+        item for item in lang._starting_requests if item.get("_run_token") == "A-token"
+    )
+    request_b = next(
+        item for item in lang._starting_requests if item.get("_run_token") == "B-token"
+    )
+
+    lang.stop(run_token="A-token")
+    assert request_a["stopped"] is True
+    assert request_b["stopped"] is False
+
+    release.set()
+    thread_a.join(5)
+    thread_b.join(5)
+    assert not thread_a.is_alive()
+    assert not thread_b.is_alive()
+    assert errors == []
+    assert lang._starting_requests == []

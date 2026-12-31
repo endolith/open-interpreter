@@ -215,6 +215,10 @@ import matplotlib.pyplot as plt
         #             file.write(function_code)
 
         request = {"finished": False, "stopped": False}
+        if admission is not None:
+            run_token = getattr(admission, "_run_token", None)
+            if run_token is not None:
+                request["_run_token"] = run_token
         state_lock = self._control_state_lock()
         with state_lock:
             # Keep every live pre-dispatch request so an interrupted successor
@@ -676,9 +680,33 @@ import matplotlib.pyplot as plt
                                 print("we're done")
                             break
 
-    def stop(self, request=None):
+    def stop(self, request=None, *, run_token=None):
         with self._control_state_lock():
             self._stop_epoch = getattr(self, "_stop_epoch", 0) + 1
+            if request is None and run_token is not None:
+                candidates = []
+                with self._listener_state_guard():
+                    listener_request = getattr(self, "_listener_request", None)
+                if listener_request is not None:
+                    candidates.append(listener_request)
+                starting_requests = getattr(self, "_starting_requests", None)
+                if starting_requests:
+                    candidates.extend(starting_requests)
+                legacy_request = getattr(self, "_starting_request", None)
+                if legacy_request is not None and not any(
+                    candidate is legacy_request for candidate in candidates
+                ):
+                    candidates.append(legacy_request)
+                request = next(
+                    (
+                        candidate
+                        for candidate in candidates
+                        if candidate.get("_run_token") is run_token
+                    ),
+                    None,
+                )
+                if request is None:
+                    return
             if request is None:
                 targets = []
                 with self._listener_state_guard():
@@ -707,6 +735,11 @@ import matplotlib.pyplot as plt
             else:
                 request["stopped"] = True
             self.finish_flag = True
+
+    def stop_run(self, run_token):
+        """Stop only the run request owned by one terminal run token."""
+        if run_token is not None:
+            self.stop(run_token=run_token)
 
     def preprocess_code(self, code):
         return preprocess_python(code)
