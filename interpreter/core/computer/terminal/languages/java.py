@@ -1,4 +1,5 @@
 import codecs
+import functools
 import locale
 import os
 import queue
@@ -13,6 +14,52 @@ from .subprocess_language import SubprocessLanguage
 
 # The launcher splits on C isspace() bytes, not Unicode whitespace.
 _JAVA_WHITESPACE = " \t\n\r\f\v"
+# Capture the launcher used for the one-time locale availability probe so
+# replacing subprocess.Popen to intercept javac/jvm starts cannot hijack it.
+_LOCALE_PROBE_POPEN = subprocess.Popen
+
+
+def _normalized_locale_name(locale_name):
+    """Normalize a POSIX locale identifier for availability comparison."""
+    return (
+        locale_name.strip().lower().replace("-", "_").replace("_", "")
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _available_posix_locales():
+    """Return normalized POSIX locales reported by the system locale tool."""
+    process = None
+    try:
+        process = _LOCALE_PROBE_POPEN(
+            ["locale", "-a"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        output, _ = process.communicate(timeout=5)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        if process is not None:
+            process.kill()
+            process.wait()
+        return None
+    if process.returncode != 0:
+        return None
+    return frozenset(
+        _normalized_locale_name(line)
+        for line in output.splitlines()
+        if line.strip()
+    )
+
+
+def _posix_locale_is_available(locale_name):
+    """Return whether the configured POSIX locale is installed."""
+    if locale_name in ("C", "POSIX"):
+        return True
+    available = _available_posix_locales()
+    if available is None:
+        return True
+    return _normalized_locale_name(locale_name) in available
 
 
 def _java_launcher_path_encoding():
@@ -26,6 +73,10 @@ def _java_launcher_path_encoding():
             locale_name = value
             break
     if locale_name in ("C", "POSIX"):
+        return "ascii"
+    if locale_name and not _posix_locale_is_available(locale_name):
+        # Java falls back to the C locale when setlocale() cannot install the
+        # configured locale, regardless of the name's charset suffix.
         return "ascii"
     lowered = locale_name.lower()
     if "utf-8" in lowered or "utf8" in lowered:

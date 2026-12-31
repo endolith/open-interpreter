@@ -299,6 +299,92 @@ def test_java_staging_uses_ascii_fallback_for_unrepresentable_locale_path(
         directory.cleanup()
 
 
+def test_available_posix_locales_handles_probe_timeout(monkeypatch):
+    """A locale probe timeout returns unknown availability and reaps the child."""
+    import subprocess
+
+    from interpreter.core.computer.terminal.languages import java as java_module
+
+    process = mock.Mock()
+    process.communicate.side_effect = subprocess.TimeoutExpired(["locale", "-a"], 5)
+    monkeypatch.setattr(
+        java_module, "_LOCALE_PROBE_POPEN", mock.Mock(return_value=process)
+    )
+    java_module._available_posix_locales.cache_clear()
+    try:
+        assert java_module._available_posix_locales() is None
+    finally:
+        java_module._available_posix_locales.cache_clear()
+    process.kill.assert_called_once_with()
+    process.wait.assert_called_once_with()
+
+
+def test_available_posix_locales_handles_missing_probe(monkeypatch):
+    """A missing locale executable is reported as unknown availability."""
+    from interpreter.core.computer.terminal.languages import java as java_module
+
+    monkeypatch.setattr(
+        java_module, "_LOCALE_PROBE_POPEN", mock.Mock(side_effect=OSError("missing"))
+    )
+    java_module._available_posix_locales.cache_clear()
+    try:
+        assert java_module._available_posix_locales() is None
+    finally:
+        java_module._available_posix_locales.cache_clear()
+
+
+def test_available_posix_locales_handles_failed_probe_exit(monkeypatch):
+    """A failing locale tool is treated as unknown rather than an empty locale set."""
+    from interpreter.core.computer.terminal.languages import java as java_module
+
+    process = mock.Mock()
+    process.communicate.return_value = ("", "")
+    process.returncode = 2
+    monkeypatch.setattr(
+        java_module, "_LOCALE_PROBE_POPEN", mock.Mock(return_value=process)
+    )
+    java_module._available_posix_locales.cache_clear()
+    try:
+        assert java_module._available_posix_locales() is None
+    finally:
+        java_module._available_posix_locales.cache_clear()
+
+
+def test_posix_locale_is_available_handles_c_locale_and_unknown_probe(monkeypatch):
+    """C/POSIX are always available and an unknown probe keeps existing behavior."""
+    from interpreter.core.computer.terminal.languages import java as java_module
+
+    assert java_module._posix_locale_is_available("C") is True
+    assert java_module._posix_locale_is_available("POSIX") is True
+    monkeypatch.setattr(
+        java_module, "_available_posix_locales", lambda: None
+    )
+    assert java_module._posix_locale_is_available("missing.UTF-8") is True
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows Java paths use Unicode")
+def test_java_staging_ignores_unavailable_utf8_locale(tmp_path, monkeypatch):
+    """An uninstalled requested locale falls back to the C launcher encoding."""
+    from interpreter.core.computer.terminal.languages import java as java_module
+
+    nonascii = tmp_path / "café"
+    nonascii.mkdir()
+    monkeypatch.setenv("LC_ALL", "open-interpreter-missing.UTF-8")
+    monkeypatch.setenv("TMPDIR", str(nonascii))
+    monkeypatch.delenv("TEMP", raising=False)
+    monkeypatch.delenv("TMP", raising=False)
+    monkeypatch.setattr(java_module.tempfile, "gettempdir", lambda: str(nonascii))
+
+    assert java_module._java_launcher_path_encoding() == "ascii"
+    directory = java_module._create_java_staging_directory()
+    try:
+        absolute = os.path.abspath(directory.name)
+        absolute.encode("ascii")
+        assert os.pathsep not in absolute
+    finally:
+        directory.cleanup()
+
+
 def test_java_staging_rejects_unrepresentable_final_fallback(monkeypatch, tmp_path):
     """The implicit TemporaryDirectory fallback is checked for launcher encoding too."""
     from types import SimpleNamespace as NS
