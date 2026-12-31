@@ -2194,3 +2194,26 @@ def test_websocket_sends_bytes_output():
     with mock.patch.dict(os.environ, {"INTERPRETER_REQUIRE_AUTH": "False"}):
         sent = asyncio.run(scenario())
     assert sent == [b"binary"]
+
+
+def test_wake_detached_output_queue_accepts_none():
+    """Waking an absent detached queue is a no-op."""
+    AsyncInterpreter._wake_detached_output_queue(None)
+
+
+def test_reset_hook_swallows_close_failure_while_propagating_interrupt():
+    """A cleanup failure during an interrupted reset must not mask the original error."""
+    async_i = AsyncInterpreter(offline=True)
+    old_queue = object()
+    async_i.output_queue = old_queue
+    close = mock.Mock(side_effect=RuntimeError("close failed"))
+    async_i._wake_detached_output_queue = mock.Mock(
+        side_effect=RuntimeError("wake failed")
+    )
+    async_i._close_detached_output_queue = close
+
+    with pytest.raises(RuntimeError, match="wake failed"):
+        async_i._conversation_reset_locked(None)
+
+    close.assert_called_once_with(old_queue)
+    assert async_i.output_queue is not old_queue
