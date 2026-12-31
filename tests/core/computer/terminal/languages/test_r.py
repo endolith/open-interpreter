@@ -98,3 +98,12 @@ def test_r_subclass_preprocess_override_is_preserved(monkeypatch):
     assert "print(1)" in seen["code"]
     assert "VALUE" not in seen["code"]
     assert seen["echoed"] > 0
+
+
+def test_r_instance_preprocess_override_is_preserved():
+    """An instance-level preprocess_code override is used for R submissions."""
+    lang = R()
+    lang.preprocess_code = lambda code: f"instance:{code}"
+    processed, echoed = lang._prepare_submission("x")
+    assert processed == "instance:x"
+    assert echoed == lang.echoed_input_line_count("instance:x")

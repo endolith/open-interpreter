@@ -20,6 +20,15 @@ from .render_past_conversation import render_past_conversation
 from .utils.local_storage_path import get_storage_path
 
 
+def _unpack_policy(policy):
+    """Normalize legacy four-field and current five-field policy tuples."""
+    if len(policy) == 4:
+        encrypted, dacl, label, unknown = policy
+        return encrypted, dacl, label, None, unknown
+    if len(policy) == 5:
+        return tuple(policy)
+    raise ValueError("Conversation security policy must have 4 or 5 fields")
+
 def _conversation_is_reserved(interpreter, path):
     """Return whether a live writer reservation covers ``path``."""
     reservation_path_at = getattr(
@@ -346,6 +355,11 @@ def conversation_navigator(interpreter):
                             ),
                             getattr(
                                 interpreter,
+                                "_conversation_source_selinux_label",
+                                None,
+                            ),
+                            getattr(
+                                interpreter,
                                 "_conversation_source_windows_policy_unknown",
                                 False,
                             ),
@@ -374,11 +388,17 @@ def conversation_navigator(interpreter):
                                     opened_identity
                                 )
                                 (
-                                    interpreter._conversation_source_efs_encrypted,
-                                    interpreter._conversation_source_windows_dacl,
-                                    interpreter._conversation_source_windows_label,
-                                    interpreter._conversation_source_windows_policy_unknown,
-                                ) = adoption_security_policy
+                                    source_efs,
+                                    source_dacl,
+                                    source_label,
+                                    source_selinux,
+                                    source_unknown,
+                                ) = _unpack_policy(adoption_security_policy)
+                                interpreter._conversation_source_efs_encrypted = source_efs
+                                interpreter._conversation_source_windows_dacl = source_dacl
+                                interpreter._conversation_source_windows_label = source_label
+                                interpreter._conversation_source_selinux_label = source_selinux
+                                interpreter._conversation_source_windows_policy_unknown = source_unknown
                             interpreter._conversation_owner = None
                             interpreter._conversation_lifecycle = object()
                             interpreter.responding = False
@@ -402,6 +422,7 @@ def conversation_navigator(interpreter):
                                 interpreter._conversation_source_efs_encrypted,
                                 interpreter._conversation_source_windows_dacl,
                                 interpreter._conversation_source_windows_label,
+                                interpreter._conversation_source_selinux_label,
                                 interpreter._conversation_source_windows_policy_unknown,
                                 interpreter._conversation_owner,
                                 interpreter._conversation_lifecycle,

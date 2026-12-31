@@ -269,14 +269,8 @@ def _selinux_export_label(path):
     return value or None
 
 
-def _copy_selinux_export_label(existing_path, temp_path):
-    """Preserve an existing export target's SELinux label on the staged inode.
-
-    A staged file starts with the directory default context. Replacing the
-    destination would publish a different security context if the target's
-    label is not copied, so an unapplied or unverified label refuses publication.
-    """
-    label = _selinux_export_label(existing_path)
+def _apply_selinux_export_label(label, temp_path):
+    """Apply and verify a captured SELinux label on a staged inode."""
     if label is None:
         return
     setxattr = getattr(os, "setxattr", None)
@@ -308,6 +302,16 @@ def _copy_selinux_export_label(existing_path, temp_path):
             "Export target SELinux label was not preserved on the staged replacement",
             temp_path,
         )
+
+
+def _copy_selinux_export_label(existing_path, temp_path):
+    """Preserve an existing export target's SELinux label on the staged inode.
+
+    A staged file starts with the directory default context. Replacing the
+    destination would publish a different security context if the target's
+    label is not copied, so an unapplied or unverified label refuses publication.
+    """
+    _apply_selinux_export_label(_selinux_export_label(existing_path), temp_path)
 
 
 def _macos_acl_api():

@@ -20,9 +20,17 @@ def test_accepts_explicit_keyword_requires_a_named_parameter():
     def positional_only(run, _on_submit=None, /):
         pass
 
+    def variadic(run, *_on_submit, **kwargs):
+        pass
+
+    def keyword_only(run, *, _on_submit=None):
+        pass
+
     assert accepts_explicit_keyword(explicit, "_on_submit") is True
     assert accepts_explicit_keyword(forwarding, "_on_submit") is False
     assert accepts_explicit_keyword(positional_only, "_on_submit") is False
+    assert accepts_explicit_keyword(variadic, "_on_submit") is False
+    assert accepts_explicit_keyword(keyword_only, "_on_submit") is True
 
 
 def test_accepts_explicit_keyword_returns_none_when_signature_is_unavailable(

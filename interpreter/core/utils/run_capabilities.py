@@ -17,9 +17,9 @@ def accepts_explicit_keyword(run, name):
     except (TypeError, ValueError):
         return None
     parameter = parameters.get(name)
-    if (
-        parameter is not None
-        and parameter.kind is not inspect.Parameter.POSITIONAL_ONLY
+    if parameter is not None and parameter.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
     ):
         return True
     return False

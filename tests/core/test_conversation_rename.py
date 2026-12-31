@@ -6000,12 +6000,13 @@ def test_promoted_checkpoint_keeps_version_after_failed_replay_and_retry(tmp_pat
         oi._flush_deferred_conversation_save(key)
 
     promoted = oi._deferred_conversation_saves[key]
-    assert len(promoted) == 13
+    assert len(promoted) == 14
     assert promoted[7] is None
     assert promoted[8] == expected_version
     assert promoted[9] is False
     assert promoted[11] in (None, "")
     assert promoted[12] is False
+    assert promoted[13] is None
     assert json.loads(path.read_text(encoding="utf-8")) == older_messages
 
     oi._flush_deferred_conversation_save(key)
@@ -6654,17 +6655,19 @@ def test_deferred_migration_preserves_checkpoint_content_version(tmp_path):
     old_checkpoint = oi._deferred_conversation_saves.get(old_key)
     assert old_checkpoint is None
     assert migrated[7] is not None
-    assert len(migrated[7]) == 12
+    assert len(migrated[7]) == 13
     assert migrated[7][6] is None
     assert migrated[7][7] == migrated[8]
     assert migrated[7][8] is False
     assert migrated[7][9] is None
     assert migrated[7][10] in (None, "")
     assert migrated[7][11] is False
+    assert migrated[7][12] is None
     assert migrated[9] is False
     assert migrated[10] is None
     assert migrated[11] in (None, "")
     assert migrated[12] is False
+    assert migrated[13] is None
 
 
 def test_deferred_flush_reconciles_interrupt_after_replace(tmp_path):
@@ -9102,13 +9105,20 @@ def test_set_conversation_filename_uses_captured_policy_without_path_read(
         path.name,
         (1, 2),
         directory=str(tmp_path),
-        security_policy=(True, "captured-dacl", "captured-label", False),
+        security_policy=(
+            True,
+            "captured-dacl",
+            "captured-label",
+            b"captured-selinux",
+            False,
+        ),
     )
 
     assert oi._conversation_file_identity == (1, 2)
     assert oi._conversation_source_efs_encrypted is True
     assert oi._conversation_source_windows_dacl == "captured-dacl"
     assert oi._conversation_source_windows_label == "captured-label"
+    assert oi._conversation_source_selinux_label == b"captured-selinux"
     assert oi._conversation_source_windows_policy_unknown is False
 
 
@@ -9138,6 +9148,7 @@ def test_set_conversation_filename_marks_missing_policy_unknown(tmp_path, monkey
 
     assert oi._conversation_source_windows_dacl is None
     assert oi._conversation_source_windows_label is None
+    assert oi._conversation_source_selinux_label is None
     assert oi._conversation_source_windows_policy_unknown is True
 
 
@@ -9362,7 +9373,7 @@ def test_deferred_replay_refuses_unknown_windows_policy_when_source_moved(
         lifecycle=lifecycle,
     )
     queued = oi._deferred_conversation_saves[key]
-    oi._deferred_conversation_saves[key] = queued[:12] + (True,)
+    oi._deferred_conversation_saves[key] = queued[:12] + (True, queued[13])
     moved = tmp_path / "moved.json"
     os.replace(path, moved)
     oi._conversation_lifecycle = object()
@@ -9376,3 +9387,221 @@ def test_deferred_replay_refuses_unknown_windows_policy_when_source_moved(
     assert json.loads(moved.read_text(encoding="utf-8")) == []
     assert [entry.name for entry in tmp_path.iterdir()] == [moved.name]
     assert any("security policy is unknown" in notice for notice in notices)
+
+
+def test_streaming_save_retains_selinux_label_when_source_moved(
+    tmp_path, monkeypatch
+):
+    """Recovery applies a captured SELinux label before serializing a sibling."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+    name = "chat__January_01_2025_12-00-00.json"
+    original = tmp_path / name
+    original.write_text(json.dumps([]), encoding="utf-8")
+    captured_label = b"system_u:object_r:secret_t:s0"
+    monkeypatch.setattr(
+        "interpreter.core.core._selinux_export_label",
+        lambda candidate: (
+            captured_label
+            if os.path.abspath(os.fspath(candidate)) == str(original)
+            else None
+        ),
+    )
+    oi.conversation_filename = name
+    assert oi._conversation_source_selinux_label == captured_label
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(original))
+    oi.messages = []
+    moved = tmp_path / "moved.json"
+    os.replace(original, moved)
+    events = []
+    real_dump = json.dump
+
+    def record_apply(label, temp):
+        events.append(("selinux", label, temp))
+
+    def record_dump(value, handle, *args, **kwargs):
+        events.append(("dump", None, None))
+        return real_dump(value, handle, *args, **kwargs)
+
+    def fake_respond(_interpreter, stream_owner=None):
+        yield {"role": "assistant", "type": "message", "content": "new"}
+
+    monkeypatch.setattr(
+        "interpreter.core.core._apply_selinux_export_label", record_apply
+    )
+    with mock.patch(
+        "interpreter.core.core.json.dump", side_effect=record_dump
+    ), mock.patch("interpreter.core.core.respond", fake_respond):
+        list(oi._streaming_chat(message="hi", display=False))
+
+    assert events[0][0] == "selinux"
+    assert events[0][1] == captured_label
+    assert events[1][0] == "dump"
+    assert any(entry.name != "moved.json" for entry in tmp_path.iterdir())
+
+
+def test_streaming_save_refuses_when_captured_selinux_label_cannot_be_applied(
+    tmp_path, monkeypatch
+):
+    """A failed captured SELinux label application aborts before json.dump."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+    name = "chat__January_01_2025_12-00-00.json"
+    original = tmp_path / name
+    original.write_text(json.dumps([]), encoding="utf-8")
+    captured_label = b"system_u:object_r:secret_t:s0"
+    monkeypatch.setattr(
+        "interpreter.core.core._selinux_export_label",
+        lambda candidate: (
+            captured_label
+            if os.path.abspath(os.fspath(candidate)) == str(original)
+            else None
+        ),
+    )
+    oi.conversation_filename = name
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(original))
+    oi.messages = []
+    moved = tmp_path / "moved.json"
+    os.replace(original, moved)
+
+    def reject_label(_label, _path):
+        raise OSError("selinux label denied")
+
+    def fake_respond(_interpreter, stream_owner=None):
+        yield {"role": "assistant", "type": "message", "content": "new"}
+
+    monkeypatch.setattr(
+        "interpreter.core.core._apply_selinux_export_label", reject_label
+    )
+    with mock.patch("interpreter.core.core.respond", fake_respond):
+        with mock.patch("interpreter.core.core.json.dump") as dump:
+            with pytest.raises(OSError, match="selinux label denied"):
+                list(oi._streaming_chat(message="hi", display=False))
+
+    dump.assert_not_called()
+    assert json.loads(moved.read_text(encoding="utf-8")) == []
+    assert [entry.name for entry in tmp_path.iterdir()] == [moved.name]
+
+
+def test_deferred_replay_retains_selinux_label_when_source_moved(
+    tmp_path, monkeypatch
+):
+    """Detached deferred replay applies a queued SELinux label before writing."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+    path = tmp_path / "chat.json"
+    path.write_text(json.dumps([]), encoding="utf-8")
+    captured_label = b"system_u:object_r:secret_t:s0"
+    monkeypatch.setattr(
+        "interpreter.core.core._selinux_export_label",
+        lambda candidate: (
+            captured_label
+            if os.path.abspath(os.fspath(candidate)) == str(path)
+            else None
+        ),
+    )
+    lifecycle = oi._conversation_lifecycle
+    oi.conversation_filename = path.name
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(path))
+    messages = [{"role": "user", "type": "message", "content": "queued"}]
+    oi.messages = messages
+    key = oi._deferred_conversation_save_key(str(path))
+    assert oi._queue_deferred_conversation_save(
+        str(path),
+        path.name,
+        list(messages),
+        completed=True,
+        lifecycle=lifecycle,
+    )
+    queued = oi._deferred_conversation_saves[key]
+    assert queued[13] == captured_label
+    moved = tmp_path / "moved.json"
+    os.replace(path, moved)
+    oi._conversation_lifecycle = object()
+    oi._conversation_source_selinux_label = None
+    oi.conversation_filename = None
+    events = []
+    real_dump = json.dump
+
+    def record_label(label, temp):
+        events.append(("selinux", label))
+
+    def record_dump(value, handle, *args, **kwargs):
+        events.append(("dump", None))
+        return real_dump(value, handle, *args, **kwargs)
+
+    monkeypatch.setattr(
+        "interpreter.core.core._apply_selinux_export_label", record_label
+    )
+    with mock.patch("interpreter.core.core.json.dump", side_effect=record_dump):
+        oi._flush_deferred_conversation_save(key)
+
+    assert events == [("selinux", captured_label), ("dump", None)]
+    assert key not in oi._deferred_conversation_saves
+
+
+def test_replacement_reservation_skips_sibling_with_completed_snapshot(tmp_path):
+    """A recovery sibling keeps another conversation's queued completed turn."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    stem = "chat__January_01_2025_12-00-00"
+    path = tmp_path / f"{stem}.json"
+    path.write_text(json.dumps([]), encoding="utf-8")
+    sibling = tmp_path / f"{stem}_2.json"
+    assert oi._queue_deferred_conversation_save(
+        str(sibling),
+        sibling.name,
+        [{"role": "user", "type": "message", "content": "newer"}],
+        completed=True,
+        lifecycle=oi._conversation_lifecycle,
+    )
+    sibling_key = oi._deferred_conversation_save_key(str(sibling))
+
+    replacement = oi._reserve_replacement_conversation(str(path))
+
+    assert replacement is not None
+    destination, reservation = replacement
+    try:
+        assert destination == str(tmp_path / f"{stem}_3.json")
+        assert sibling_key in oi._deferred_conversation_saves
+    finally:
+        oi._abandon_conversation_reservation(
+            reservation, oi._reservation_content_after_acquire(reservation)
+        )
+
+
+def test_deferred_replay_advances_generation_with_snapshot_lifecycle(
+    tmp_path, monkeypatch
+):
+    """A detached replay advances only the generation belonging to its snapshot."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+    path = tmp_path / "chat.json"
+    path.write_text(json.dumps([]), encoding="utf-8")
+    oi.conversation_filename = path.name
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(path))
+    old_lifecycle = oi._conversation_lifecycle
+    key = oi._deferred_conversation_save_key(str(path))
+    assert oi._queue_deferred_conversation_save(
+        str(path),
+        path.name,
+        [{"role": "user", "type": "message", "content": "older"}],
+        completed=True,
+        lifecycle=old_lifecycle,
+    )
+    moved = tmp_path / "moved.json"
+    os.replace(path, moved)
+    oi._conversation_lifecycle = object()
+    oi.conversation_filename = None
+    advance = mock.Mock(wraps=oi._advance_conversation_save_generation)
+    monkeypatch.setattr(oi, "_advance_conversation_save_generation", advance)
+
+    oi._flush_deferred_conversation_save(key)
+
+    assert advance.call_count == 1
+    assert advance.call_args.kwargs["lifecycle"] is old_lifecycle
+    assert key not in oi._deferred_conversation_saves

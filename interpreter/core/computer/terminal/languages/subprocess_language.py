@@ -251,6 +251,7 @@ class SubprocessLanguage(BaseLanguage):
         if (
             prepare_owner is not SubprocessLanguage
             and mro.index(prepare_owner) <= mro.index(preprocess_owner)
+            and "preprocess_code" not in vars(self)
         ):
             return self.prepare_code(code)
         processed = self.preprocess_code(code)

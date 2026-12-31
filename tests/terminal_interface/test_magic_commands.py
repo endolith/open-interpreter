@@ -1528,6 +1528,12 @@ def test_save_message_refuses_target_whose_acl_cannot_be_preserved(tmp_path):
     path = tmp_path / "export.json"
     path.write_text("old", encoding="utf-8")
 
+    setxattr_calls = []
+
+    def deny_setxattr(target, name, value, *args, **kwargs):
+        setxattr_calls.append(name)
+        raise PermissionError("cannot set ACL")
+
     with mock.patch.object(
         magic_commands.os,
         "listxattr",
@@ -1536,16 +1542,21 @@ def test_save_message_refuses_target_whose_acl_cannot_be_preserved(tmp_path):
     ), mock.patch.object(
         magic_commands.os,
         "getxattr",
-        return_value=b"acl-bytes",
+        side_effect=lambda target, name, **_kwargs: (
+            (_ for _ in ()).throw(OSError(errno.ENODATA, "no selinux"))
+            if name == "security.selinux"
+            else b"acl-bytes"
+        ),
         create=True,
     ), mock.patch.object(
         magic_commands.os,
         "setxattr",
-        side_effect=PermissionError("cannot set ACL"),
+        side_effect=deny_setxattr,
         create=True,
     ):
         magic_commands.handle_save_message(interpreter, str(path))
 
+    assert setxattr_calls == ["system.posix_acl_access"]
     assert path.read_text(encoding="utf-8") == "old"
     assert list(tmp_path.glob("*.reserve")) == []
     assert list(tmp_path.glob(".tmp-*")) == []

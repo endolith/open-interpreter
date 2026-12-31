@@ -24,6 +24,7 @@ from datetime import datetime
 import psutil
 
 from ..terminal_interface.magic_commands import (
+    _apply_selinux_export_label,
     _apply_staged_mode,
     _apply_windows_export_dacl_snapshot,
     _apply_windows_integrity_label_snapshot,
@@ -41,6 +42,7 @@ from ..terminal_interface.magic_commands import (
     _reject_windows_encrypted_snapshot,
     _remove_export_acl,
     _require_safe_publication_directory,
+    _selinux_export_label,
     _verify_staged_file,
     _windows_efs_replacement_error,
     _windows_export_dacl_snapshot,
@@ -115,8 +117,32 @@ def _windows_integrity_label_from_security_snapshot(snapshot):
     return None
 
 
+def _selinux_label_from_security_snapshot(snapshot):
+    """Extract a captured SELinux label from a security snapshot."""
+    for entry in snapshot or ():
+        if (
+            isinstance(entry, tuple)
+            and len(entry) == 2
+            and entry[0] == "selinux"
+        ):
+            return entry[1]
+    return None
+
+
+def _unpack_conversation_security_policy(policy):
+    """Normalize legacy four-field and current five-field policy tuples."""
+    if len(policy) == 4:
+        encrypted, dacl, label, unknown = policy
+        selinux_label = None
+    elif len(policy) == 5:
+        encrypted, dacl, label, selinux_label, unknown = policy
+    else:
+        raise ValueError("Conversation security policy must have 4 or 5 fields")
+    return encrypted, dacl, label, selinux_label, unknown
+
+
 def _windows_security_policy_from_snapshot(snapshot):
-    """Return the cached ``(efs, dacl, label, unknown)`` policy for a snapshot."""
+    """Return the cached security policy for a snapshot."""
     encrypted = any(
         isinstance(entry, tuple)
         and len(entry) == 2
@@ -128,12 +154,13 @@ def _windows_security_policy_from_snapshot(snapshot):
         encrypted,
         _windows_dacl_from_security_snapshot(snapshot),
         _windows_integrity_label_from_security_snapshot(snapshot),
+        _selinux_label_from_security_snapshot(snapshot),
         False,
     )
 
 
 def _capture_conversation_security_policy(path):
-    """Capture a source file's Windows policy while the path still exists.
+    """Capture a source file's security policy while the path still exists.
 
     The caller revalidates the source identity after this returns so a file
     swapped during the capture cannot donate an unrelated file's policy.
@@ -144,6 +171,7 @@ def _capture_conversation_security_policy(path):
         bool(_conversation_source_is_windows_efs_encrypted(path)),
         _windows_export_dacl_snapshot(path),
         _windows_export_integrity_label_snapshot(path),
+        _selinux_export_label(path),
         False,
     )
 
@@ -496,6 +524,7 @@ class OpenInterpreter:
         self._conversation_source_efs_encrypted = False
         self._conversation_source_windows_dacl = None
         self._conversation_source_windows_label = None
+        self._conversation_source_selinux_label = None
         self._conversation_source_windows_policy_unknown = False
         # Distinguishes this interpreter's reservations from another
         # interpreter's export in the same process. Only an export this
@@ -940,10 +969,12 @@ class OpenInterpreter:
         to when it differs from the live history-path setting.
 
         Publication and rename callers also pass the ``(efs, dacl, label,
-        unknown)`` policy captured from the file they published or moved, so a
-        replacement between ``os.replace`` and bookkeeping can never donate
-        its DACL. Without a captured policy for an explicit identity the
-        policy is recorded as unknown and recovery refuses to publish.
+        selinux_label, unknown)`` policy captured from the file they published
+        or moved, so a replacement between ``os.replace`` and bookkeeping can
+        never donate its DACL or SELinux label. A legacy four-field policy is
+        accepted for compatibility. Without a captured policy for an explicit
+        identity the policy is recorded as unknown and recovery refuses to
+        publish.
         """
         with self._conversation_lock:
             path = (
@@ -963,12 +994,14 @@ class OpenInterpreter:
                     source_efs,
                     source_dacl,
                     source_label,
+                    source_selinux_label,
                     source_unknown,
-                ) = security_policy
+                ) = _unpack_conversation_security_policy(security_policy)
             elif identity is not _CONVERSATION_IDENTITY_UNSET:
                 source_efs = False
                 source_dacl = None
                 source_label = None
+                source_selinux_label = None
                 source_unknown = new_identity is not None
             else:
                 source_efs = bool(
@@ -977,11 +1010,13 @@ class OpenInterpreter:
                 )
                 source_dacl = None
                 source_label = None
+                source_selinux_label = None
                 if active_path and os.path.lexists(active_path):
                     source_dacl = _windows_export_dacl_snapshot(active_path)
                     source_label = _windows_export_integrity_label_snapshot(
                         active_path
                     )
+                    source_selinux_label = _selinux_export_label(active_path)
                 source_unknown = (
                     active_path is not None
                     and new_identity is not None
@@ -997,6 +1032,7 @@ class OpenInterpreter:
             self._conversation_source_efs_encrypted = bool(source_efs)
             self._conversation_source_windows_dacl = source_dacl
             self._conversation_source_windows_label = source_label
+            self._conversation_source_selinux_label = source_selinux_label
             self._conversation_source_windows_policy_unknown = bool(
                 source_unknown
             )
@@ -1671,6 +1707,8 @@ class OpenInterpreter:
                 # worse, so fall through to the short mkstemp name instead of
                 # raising ENAMETOOLONG out of the save.
                 break
+            if self._deferred_conversation_save_has_completed(candidate):
+                continue
             if os.path.lexists(candidate):
                 continue
             try:
@@ -1731,6 +1769,9 @@ class OpenInterpreter:
             )
             reserved = _ReservedConversationPath(reserved, content, candidate_path)
             try:
+                if self._deferred_conversation_save_has_completed(candidate_path):
+                    self._release_owned_conversation_reservation(reserved, content)
+                    continue
                 if os.path.lexists(candidate_path):
                     self._release_owned_conversation_reservation(reserved, content)
                     continue
@@ -1970,6 +2011,8 @@ class OpenInterpreter:
                     candidate = candidate + (existing[11],)
                 if len(existing) > 12:
                     candidate = candidate + (existing[12],)
+                if len(existing) > 13:
+                    candidate = candidate + (existing[13],)
             else:
                 candidate = existing[7] if len(existing) > 7 else None
             if isinstance(candidate, tuple) and len(candidate) >= 4:
@@ -1985,18 +2028,25 @@ class OpenInterpreter:
                         checkpoint = checkpoint + (candidate[10],)
                     if len(candidate) > 11:
                         checkpoint = checkpoint + (candidate[11],)
+                    if len(candidate) > 12:
+                        checkpoint = checkpoint + (candidate[12],)
         source_windows_dacl = None
         source_windows_label = None
+        source_selinux_label = None
         source_windows_policy_unknown = False
         if path and os.path.lexists(path):
             source_windows_dacl = _windows_export_dacl_snapshot(path)
             source_windows_label = _windows_export_integrity_label_snapshot(path)
+            source_selinux_label = _selinux_export_label(path)
         else:
             source_windows_dacl = getattr(
                 self, "_conversation_source_windows_dacl", None
             )
             source_windows_label = getattr(
                 self, "_conversation_source_windows_label", None
+            )
+            source_selinux_label = getattr(
+                self, "_conversation_source_selinux_label", None
             )
             source_windows_policy_unknown = getattr(
                 self, "_conversation_source_windows_policy_unknown", False
@@ -2015,6 +2065,7 @@ class OpenInterpreter:
             source_windows_dacl,
             source_windows_label,
             source_windows_policy_unknown,
+            source_selinux_label,
         )
         return True
 
@@ -2041,6 +2092,7 @@ class OpenInterpreter:
         source_windows_dacl = item[10] if len(item) > 10 else None
         source_windows_label = item[11] if len(item) > 11 else None
         source_windows_policy_unknown = item[12] if len(item) > 12 else False
+        source_selinux_label = item[13] if len(item) > 13 else None
         old_generation = self._conversation_save_generation(old_key)
         if old_generation != generation:
             # A newer committed save already superseded this snapshot.  Re-keying
@@ -2078,6 +2130,11 @@ class OpenInterpreter:
                 if len(item[7]) > 11
                 else source_windows_policy_unknown
             )
+            cp_selinux_label = (
+                item[7][12]
+                if len(item[7]) > 12
+                else source_selinux_label
+            )
             if cp_completed and cp_generation == old_generation:
                 checkpoint = (
                     new_path,
@@ -2092,6 +2149,7 @@ class OpenInterpreter:
                     cp_windows_dacl,
                     cp_windows_label,
                     cp_windows_policy_unknown,
+                    cp_selinux_label,
                 )
         pending[new_key] = (
             new_path,
@@ -2107,6 +2165,7 @@ class OpenInterpreter:
             source_windows_dacl,
             source_windows_label,
             source_windows_policy_unknown,
+            source_selinux_label,
         )
         # Install the destination copy before removing the old key: an
         # interrupt between these dict operations must leave a retryable
@@ -2204,6 +2263,8 @@ class OpenInterpreter:
         source_windows_policy_unknown = (
             item[12] if unknown_captured else False
         )
+        selinux_captured = len(item) > 13
+        source_selinux_label = item[13] if selinux_captured else None
         if self._conversation_owner is not None:
             return
         if self._conversation_save_generation(key) != generation:
@@ -2259,6 +2320,10 @@ class OpenInterpreter:
             promoted_windows_policy_unknown = (
                 checkpoint[11] if unknown_captured else False
             )
+            selinux_captured = len(checkpoint) > 12
+            promoted_selinux_label = (
+                checkpoint[12] if selinux_captured else None
+            )
             # Promote a retained checkpoint into the standard pending layout,
             # so a failed replay keeps the destination metadata for its next
             # retry.
@@ -2276,6 +2341,7 @@ class OpenInterpreter:
                 promoted_windows_dacl,
                 promoted_windows_label,
                 promoted_windows_policy_unknown,
+                promoted_selinux_label,
             )
             pending[key] = promoted
             item = promoted
@@ -2286,6 +2352,7 @@ class OpenInterpreter:
             source_windows_dacl = promoted_windows_dacl
             source_windows_label = promoted_windows_label
             source_windows_policy_unknown = promoted_windows_policy_unknown
+            source_selinux_label = promoted_selinux_label
             if (
                 not completed
                 or self._conversation_save_generation(key) != generation
@@ -2306,6 +2373,10 @@ class OpenInterpreter:
         if not unknown_captured and attached:
             source_windows_policy_unknown = getattr(
                 self, "_conversation_source_windows_policy_unknown", False
+            )
+        if not selinux_captured and attached:
+            source_selinux_label = getattr(
+                self, "_conversation_source_selinux_label", None
             )
         try:
             parent = os.path.dirname(filesystem_absolute_path(path))
@@ -2462,7 +2533,11 @@ class OpenInterpreter:
                             "Conversation Windows security policy is unknown; "
                             "not publishing the saved transcript."
                         )
-                    elif source_windows_dacl or source_windows_label:
+                    elif (
+                        source_windows_dacl
+                        or source_windows_label
+                        or source_selinux_label
+                    ):
                         if source_windows_dacl:
                             _apply_windows_export_dacl_snapshot(
                                 source_windows_dacl, tmp_path
@@ -2470,6 +2545,10 @@ class OpenInterpreter:
                         if source_windows_label:
                             _apply_windows_integrity_label_snapshot(
                                 source_windows_label, tmp_path
+                            )
+                        if source_selinux_label:
+                            _apply_selinux_export_label(
+                                source_selinux_label, tmp_path
                             )
                 except BaseException:
                     os.close(staged_fd)
@@ -2519,7 +2598,9 @@ class OpenInterpreter:
                     os.replace(tmp_path, final_path)
                     tmp_path = None
                     self._discard_deferred_conversation_save(key)
-                    self._advance_conversation_save_generation(final_path)
+                    self._advance_conversation_save_generation(
+                        final_path, lifecycle=lifecycle
+                    )
                     if attached:
                         (
                             committed_filename,
@@ -3213,6 +3294,9 @@ class OpenInterpreter:
             previous_source_label = (
                 self._conversation_source_windows_label
             )
+            previous_source_selinux = (
+                self._conversation_source_selinux_label
+            )
             previous_source_unknown = (
                 self._conversation_source_windows_policy_unknown
             )
@@ -3331,6 +3415,9 @@ class OpenInterpreter:
                         )
                         self._conversation_source_windows_label = (
                             previous_source_label
+                        )
+                        self._conversation_source_selinux_label = (
+                            previous_source_selinux
                         )
                         self._conversation_source_windows_policy_unknown = (
                             previous_source_unknown
@@ -3710,6 +3797,11 @@ class OpenInterpreter:
                                                         self._conversation_source_windows_label = (
                                                             source_label
                                                         )
+                                                    self._conversation_source_selinux_label = (
+                                                        _selinux_label_from_security_snapshot(
+                                                            inherited_snapshot
+                                                        )
+                                                    )
                                                     self._conversation_source_windows_policy_unknown = (
                                                         False
                                                     )
@@ -3865,6 +3957,11 @@ class OpenInterpreter:
                                                     self._conversation_source_windows_label = (
                                                         source_label
                                                     )
+                                                self._conversation_source_selinux_label = (
+                                                    _selinux_label_from_security_snapshot(
+                                                        existing_security_snapshot
+                                                    )
+                                                )
                                                 self._conversation_source_windows_policy_unknown = (
                                                     False
                                                 )
@@ -3910,13 +4007,14 @@ class OpenInterpreter:
                                             elif not first_save and (
                                                 self._conversation_source_windows_dacl
                                                 or self._conversation_source_windows_label
+                                                or self._conversation_source_selinux_label
                                             ):
                                                 # The source may have moved to a
                                                 # rename destination, leaving no
                                                 # live path to copy from; apply
-                                                # the captured transcript DACL
-                                                # and integrity label before
-                                                # serializing bytes.
+                                                # the captured transcript DACL,
+                                                # integrity label, and SELinux
+                                                # label before serializing bytes.
                                                 if self._conversation_source_windows_dacl:
                                                     _apply_windows_export_dacl_snapshot(
                                                         self._conversation_source_windows_dacl,
@@ -3925,6 +4023,11 @@ class OpenInterpreter:
                                                 if self._conversation_source_windows_label:
                                                     _apply_windows_integrity_label_snapshot(
                                                         self._conversation_source_windows_label,
+                                                        tmp_path,
+                                                    )
+                                                if self._conversation_source_selinux_label:
+                                                    _apply_selinux_export_label(
+                                                        self._conversation_source_selinux_label,
                                                         tmp_path,
                                                     )
                                         except BaseException:

@@ -589,6 +589,14 @@ class AsyncInterpreter(OpenInterpreter):
                     )
                 else:
                     stream_lifecycle = conversation_lifecycle
+                    if (
+                        output_queue is _OUTPUT_QUEUE_UNSET
+                        and getattr(self, "_conversation_lifecycle", None)
+                        is not stream_lifecycle
+                    ):
+                        # A stale worker must not create or attach to the
+                        # replacement conversation's default output queue.
+                        return
                 if output_queue is _OUTPUT_QUEUE_UNSET:
                     if self.output_queue is None:
                         self.output_queue = janus.Queue()

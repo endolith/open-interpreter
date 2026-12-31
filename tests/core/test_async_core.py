@@ -3532,3 +3532,50 @@ def test_respond_thread_is_published_before_worker_body_runs(monkeypatch):
 
     assert observed == [interpreter.respond_thread]
     assert not interpreter.respond_thread.is_alive()
+
+
+def test_explicit_stale_lifecycle_does_not_bind_replacement_default_queue():
+    """A stale explicit lifecycle neither creates nor receives the replacement queue."""
+    interpreter = AsyncInterpreter()
+    stale_lifecycle = object()
+    interpreter._conversation_lifecycle = object()
+    replacement = mock.MagicMock(sync_q=mock.MagicMock())
+    interpreter.output_queue = replacement
+
+    interpreter.respond(
+        run_code=mock.Mock(), conversation_lifecycle=stale_lifecycle
+    )
+
+    assert interpreter.output_queue is replacement
+    replacement.sync_q.put.assert_not_called()
+
+    interpreter.output_queue = None
+    interpreter.respond(
+        run_code=mock.Mock(), conversation_lifecycle=stale_lifecycle
+    )
+    assert interpreter.output_queue is None
+
+
+def test_explicit_stale_lifecycle_delivers_cancellation_to_supplied_queue():
+    """A caller-supplied queue still receives stale-turn cancellation frames."""
+    interpreter = AsyncInterpreter()
+    stale_lifecycle = object()
+    interpreter._conversation_lifecycle = object()
+    replacement = mock.MagicMock(sync_q=mock.MagicMock())
+    original = mock.MagicMock(sync_q=mock.MagicMock())
+    interpreter.output_queue = replacement
+
+    interpreter.respond(
+        run_code=mock.Mock(),
+        conversation_lifecycle=stale_lifecycle,
+        output_queue=original,
+    )
+
+    payloads = [
+        call.args[0] for call in original.sync_q.put.call_args_list
+    ]
+    assert [payload["content"] for payload in payloads] == [
+        "cancelled",
+        "complete",
+    ]
+    replacement.sync_q.put.assert_not_called()
