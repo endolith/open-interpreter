@@ -1188,9 +1188,9 @@ def _preserve_windows_staged_owner(existing_path, temp_path):
 
 
 def _copy_windows_export_dacl(existing_path, temp_path):
-    """Preserve a Windows destination DACL on the staged replacement file."""
+    """Copy a Windows DACL to staging and return its saved protection state."""
     if os.name != "nt":
-        return
+        return None
     import ctypes
     from ctypes import wintypes
 
@@ -1253,6 +1253,7 @@ def _copy_windows_export_dacl(existing_path, temp_path):
             descriptor, ctypes.byref(control), ctypes.byref(revision)
         ):
             raise ctypes.WinError(ctypes.get_last_error())
+        protected = bool(control.value & 0x1000)
         # Apply the destination's DACL with SE_DACL_PROTECTED even when the
         # destination itself inherited entries. The stage sits in the same
         # directory, and leaving it unprotected would let the parent recompute
@@ -1269,14 +1270,15 @@ def _copy_windows_export_dacl(existing_path, temp_path):
         )
         if error:
             raise ctypes.WinError(error)
+        return protected
     finally:
         kernel32.LocalFree(descriptor)
 
 
 def _apply_windows_export_dacl_snapshot(snapshot, temp_path):
-    """Apply a previously captured Windows owner/DACL SDDL to a staged file."""
+    """Apply a captured Windows DACL and return its saved protection state."""
     if os.name != "nt":
-        return
+        return None
     if not snapshot:
         raise OSError(errno.EINVAL, "Captured Windows export DACL is empty", temp_path)
     import ctypes
@@ -1343,6 +1345,7 @@ def _apply_windows_export_dacl_snapshot(snapshot, temp_path):
             raise OSError("Captured Windows export DACL has no DACL")
         dacl_security_information = 0x00000004
         protected_dacl = 0x80000000
+        protected = bool(control.value & 0x1000)
         # Restore the captured DACL without allowing the staged parent to
         # recompute inheritance and add readers beyond the snapshot.
         security_information = dacl_security_information | protected_dacl
@@ -1357,9 +1360,90 @@ def _apply_windows_export_dacl_snapshot(snapshot, temp_path):
         )
         if error:
             raise ctypes.WinError(error)
+        return protected
     finally:
         kernel32.LocalFree(descriptor)
 
+
+def _restore_windows_export_dacl_inheritance(path, protected, baseline_snapshot=None):
+    """Restore an unprotected destination's DACL inheritance after publish.
+
+    Staged files stay protected so the parent cannot add reader grants before
+    validation. Once the file is published, an originally unprotected target
+    must become inheritable again so later parent ACE changes propagate. The
+    baseline DACL captured before staging is required: the protected DACL has
+    its formerly inherited entries converted to explicit ones, and passing
+    that copy back would leave duplicate grants behind after parent changes.
+    """
+    if os.name != "nt" or protected is None or protected:
+        return
+    if not baseline_snapshot:
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    pointer = ctypes.POINTER(ctypes.c_void_p)
+    convert = advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW
+    convert.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        pointer,
+        ctypes.POINTER(wintypes.ULONG),
+    ]
+    convert.restype = wintypes.BOOL
+    advapi32.GetSecurityDescriptorDacl.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(wintypes.BOOL),
+        pointer,
+        ctypes.POINTER(wintypes.BOOL),
+    ]
+    advapi32.GetSecurityDescriptorDacl.restype = wintypes.BOOL
+    advapi32.SetNamedSecurityInfoW.argtypes = [
+        wintypes.LPWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    advapi32.SetNamedSecurityInfoW.restype = wintypes.DWORD
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+
+    descriptor = ctypes.c_void_p()
+    if not convert(str(baseline_snapshot), 1, ctypes.byref(descriptor), None):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        present = wintypes.BOOL()
+        defaulted = wintypes.BOOL()
+        dacl = ctypes.c_void_p()
+        if not advapi32.GetSecurityDescriptorDacl(
+            descriptor,
+            ctypes.byref(present),
+            ctypes.byref(dacl),
+            ctypes.byref(defaulted),
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if not present.value or not dacl.value:
+            return
+        dacl_security_information = 0x00000004
+        unprotected_dacl = 0x20000000
+        error = advapi32.SetNamedSecurityInfoW(
+            str(path),
+            1,  # SE_FILE_OBJECT
+            dacl_security_information | unprotected_dacl,
+            None,
+            None,
+            dacl,
+            None,
+        )
+        if error:
+            raise ctypes.WinError(error)
+    finally:
+        kernel32.LocalFree(descriptor)
 
 def _restrict_windows_export_dacl(temp_path):
     """Lock a new staged Windows export to its owner until publication."""
@@ -1798,6 +1882,8 @@ def handle_save_message(self, json_path):
                             "> Export target permissions changed during export; not overwriting it."
                         )
                         return
+                windows_dacl_protected = None
+                windows_dacl_baseline = None
                 if existing_stat is not None:
                     try:
                         _verify_staged_file(
@@ -1825,7 +1911,17 @@ def handle_save_message(self, json_path):
                             replacement_file_mode(existing_stat, temp_stat),
                             temp_fd=fd_owned,
                         )
-                        _copy_windows_export_dacl(export_path, temp_path)
+                        windows_dacl_protected = _copy_windows_export_dacl(
+                            export_path, temp_path
+                        )
+                        windows_dacl_baseline = next(
+                            (
+                                value
+                                for kind, value in existing_security_snapshot or ()
+                                if kind == "windows"
+                            ),
+                            None,
+                        )
                         _copy_windows_export_integrity_label(
                             export_path, temp_path
                         )
@@ -1853,7 +1949,12 @@ def handle_save_message(self, json_path):
                         _apply_staged_mode(
                             temp_path, creation_mode, temp_fd=fd_owned
                         )
-                        _copy_windows_export_dacl(creation_probe, temp_path)
+                        windows_dacl_protected = _copy_windows_export_dacl(
+                            creation_probe, temp_path
+                        )
+                        windows_dacl_baseline = _windows_export_dacl_snapshot(
+                            creation_probe
+                        )
                     except OSError as exc:
                         self.display_message(
                             "> Export target permissions or ACL could not be "
@@ -1895,6 +1996,11 @@ def handle_save_message(self, json_path):
                     os.replace(temp_path, export_path)
                     temp_path = None
                     export_committed = True
+                    _restore_windows_export_dacl_inheritance(
+                        export_path,
+                        windows_dacl_protected,
+                        windows_dacl_baseline,
+                    )
                     adopt_exported(file_identity)
                 except BaseException:
                     # Ctrl-C can land after replace committed but before adoption.

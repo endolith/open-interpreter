@@ -229,7 +229,7 @@ def test_handle_load_message_resets_async_lifecycle_and_closes_queue(tmp_path):
     """%load_message revokes async approvals and settles the old output queue."""
     import asyncio
 
-    import janus
+    janus = pytest.importorskip("janus")
 
     from interpreter.core.async_core import AsyncInterpreter
 
@@ -2047,23 +2047,40 @@ def test_save_message_restricts_stage_before_destination_security_descriptor(
     real_dump = json.dump
 
     def record_dump(value, file, *args, **kwargs):
-        events.append("dump")
+        events.append(("dump",))
         return real_dump(value, file, *args, **kwargs)
+
+    def copy_dacl(existing, temp):
+        events.append(("windows_dacl", existing, temp))
+        return False
+
+    def restore_inheritance(target, protected, baseline=None):
+        events.append(("restore_inheritance", target, protected, target == str(path)))
 
     with mock.patch.object(
         magic_commands,
         "_restrict_windows_export_dacl",
-        side_effect=lambda temp: events.append("restrict_dacl"),
+        side_effect=lambda temp: events.append(("restrict_dacl", temp)),
     ), mock.patch.object(
         magic_commands,
         "_copy_windows_export_dacl",
-        side_effect=lambda existing, temp: events.append("windows_dacl"),
+        side_effect=copy_dacl,
+    ), mock.patch.object(
+        magic_commands,
+        "_restore_windows_export_dacl_inheritance",
+        side_effect=restore_inheritance,
     ), mock.patch.object(
         magic_commands.json, "dump", side_effect=record_dump
     ):
         magic_commands.handle_save_message(interpreter, str(path))
 
-    assert events == ["restrict_dacl", "dump", "windows_dacl"]
+    assert [event[0] for event in events] == [
+        "restrict_dacl",
+        "dump",
+        "windows_dacl",
+        "restore_inheritance",
+    ]
+    assert events[3][1:] == (str(path), False, True)
     assert json.loads(path.read_text(encoding="utf-8")) == interpreter.messages
 
 
@@ -2264,6 +2281,102 @@ def test_copy_windows_export_dacl_reports_win32_failures(monkeypatch, failure_st
     else:
         kernel32.LocalFree.assert_called_once()
 
+
+@pytest.mark.parametrize("protected", [True, False])
+def test_restore_windows_export_dacl_inheritance_uses_baseline_dacl(
+    monkeypatch, protected
+):
+    """Published files restore inheritance from the pre-staging baseline DACL."""
+    import ctypes
+
+    advapi32 = mock.MagicMock()
+    kernel32 = mock.MagicMock()
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.return_value = 1
+    advapi32.GetSecurityDescriptorDacl.return_value = 1
+    advapi32.SetNamedSecurityInfoW.return_value = 0
+    baseline = "O:BAG:SYD:AI(A;ID;FA;;;WD)"
+    descriptor = 99
+
+    def convert(snapshot, revision, descriptor_arg, size):
+        assert snapshot == baseline
+        assert revision == 1
+        descriptor_arg._obj.value = descriptor
+        return 1
+
+    def get_dacl(descriptor_arg, present_ref, dacl_ref, defaulted_ref):
+        assert descriptor_arg.value == descriptor
+        present_ref._obj.value = True
+        dacl_ref._obj.value = 4321
+        defaulted_ref._obj.value = False
+        return 1
+
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.side_effect = convert
+    advapi32.GetSecurityDescriptorDacl.side_effect = get_dacl
+    monkeypatch.setattr(magic_commands.os, "name", "nt")
+    monkeypatch.setattr(
+        ctypes,
+        "WinDLL",
+        lambda *args, **kwargs: advapi32 if "advapi" in args[0] else kernel32,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        ctypes, "WinError", lambda code: OSError(f"win32 {code}"), raising=False
+    )
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: 0, raising=False)
+
+    magic_commands._restore_windows_export_dacl_inheritance(
+        "published", protected, baseline
+    )
+
+    if protected:
+        advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.assert_not_called()
+        advapi32.SetNamedSecurityInfoW.assert_not_called()
+        kernel32.LocalFree.assert_not_called()
+    else:
+        advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.assert_called_once()
+        advapi32.GetSecurityDescriptorDacl.assert_called_once()
+        advapi32.SetNamedSecurityInfoW.assert_called_once()
+        args = advapi32.SetNamedSecurityInfoW.call_args.args
+        assert args[0] == "published"
+        assert args[2] == (0x4 | 0x20000000)
+        assert args[5].value == 4321
+        kernel32.LocalFree.assert_called_once()
+
+
+def test_restore_windows_export_dacl_inheritance_reports_win32_failures(monkeypatch):
+    """Failed publish-time inheritance restoration reports the Win32 error and frees descriptors."""
+    import ctypes
+
+    advapi32 = mock.MagicMock()
+    kernel32 = mock.MagicMock()
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.return_value = 1
+    advapi32.GetSecurityDescriptorDacl.return_value = 1
+    advapi32.SetNamedSecurityInfoW.return_value = 5
+
+    def get_dacl(descriptor, present_ref, dacl_ref, defaulted_ref):
+        present_ref._obj.value = True
+        dacl_ref._obj.value = 4321
+        defaulted_ref._obj.value = False
+        return 1
+
+    advapi32.GetSecurityDescriptorDacl.side_effect = get_dacl
+    monkeypatch.setattr(magic_commands.os, "name", "nt")
+    monkeypatch.setattr(
+        ctypes,
+        "WinDLL",
+        lambda *args, **kwargs: advapi32 if "advapi" in args[0] else kernel32,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        ctypes, "WinError", lambda code: OSError(f"win32 {code}"), raising=False
+    )
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: 0, raising=False)
+
+    with pytest.raises(OSError, match="win32 5"):
+        magic_commands._restore_windows_export_dacl_inheritance(
+            "published", False, "O:BAG:SYD:AI(A;ID;FA;;;WD)"
+        )
+    kernel32.LocalFree.assert_called_once()
 
 def test_copy_selinux_export_label_preserves_context(monkeypatch):
     """An existing SELinux label is copied onto the staged replacement and verified."""
@@ -2529,6 +2642,45 @@ def test_save_message_preserves_no_read_up_integrity_label(tmp_path):
         magic_commands._windows_export_integrity_label_snapshot(str(path))
         == expected_label
     )
+
+
+@pytest.mark.windows_ci
+def test_save_message_restores_inherited_windows_dacl(tmp_path):
+    """A published export still follows later inherited ACE removals from its parent."""
+    if sys.platform != "win32":
+        pytest.skip("requires Windows DACL inheritance")
+    import subprocess
+
+    parent = tmp_path / "share"
+    parent.mkdir()
+    subprocess.run(
+        ["icacls", str(parent), "/grant:r", "*S-1-1-0:(OI)(CI)(RX)"],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    path = parent / "export.json"
+    path.write_text("old", encoding="utf-8")
+    before = magic_commands._windows_export_dacl_snapshot(str(path))
+    assert "WD" in before
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+
+    magic_commands.handle_save_message(interpreter, str(path))
+
+    assert "WD" in magic_commands._windows_export_dacl_snapshot(str(path))
+    subprocess.run(
+        ["icacls", str(parent), "/remove:g", "*S-1-1-0"],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    after = magic_commands._windows_export_dacl_snapshot(str(path))
+    assert "WD" not in after
+    assert json.loads(path.read_text(encoding="utf-8")) == interpreter.messages
 
 
 def test_handle_auto_run_unknown_and_disable(capsys):
@@ -4821,6 +4973,11 @@ def test_save_message_reports_windows_temp_stat_failure_during_cleanup(
     )
     monkeypatch.setattr(
         magic_commands, "_copy_windows_export_dacl", lambda *_args: None
+    )
+    monkeypatch.setattr(
+        magic_commands,
+        "_windows_export_dacl_snapshot",
+        lambda _path: "O:BAG:SYD:AI(A;;FA;;;OW)",
     )
 
     with pytest.raises(OSError, match="replace failed"):

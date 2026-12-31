@@ -42,6 +42,7 @@ from ..terminal_interface.magic_commands import (
     _reject_windows_encrypted_snapshot,
     _remove_export_acl,
     _require_safe_publication_directory,
+    _restore_windows_export_dacl_inheritance,
     _restrict_windows_export_dacl,
     _selinux_export_label,
     _verify_staged_file,
@@ -258,7 +259,7 @@ def _preserve_conversation_permissions(
         )
     except OSError:
         pass
-    _copy_windows_export_dacl(existing_path, temp_path)
+    return _copy_windows_export_dacl(existing_path, temp_path)
 
 
 # Slug segment before `__` + date (sanitized in code; navigator stays readable).
@@ -2486,6 +2487,8 @@ class OpenInterpreter:
             existing_stat = None
             existing_identity = None
             existing_security_snapshot = None
+            windows_dacl_protected = None
+            windows_dacl_baseline = None
             if on_disk is not None and os.path.lexists(final_path):
                 try:
                     _reject_windows_encrypted_replacement(final_path)
@@ -2501,6 +2504,9 @@ class OpenInterpreter:
                     existing_security_snapshot = _export_security_snapshot(final_path)
                     _reject_windows_encrypted_snapshot(
                         existing_security_snapshot, final_path
+                    )
+                    windows_dacl_baseline = _windows_dacl_from_security_snapshot(
+                        existing_security_snapshot
                     )
                 except OSError as exc:
                     self._discard_deferred_conversation_save(key)
@@ -2571,22 +2577,35 @@ class OpenInterpreter:
                         "not overwriting it."
                     )
                 if existing_stat is not None:
-                    _preserve_conversation_permissions(
+                    windows_dacl_protected = _preserve_conversation_permissions(
                         final_path,
                         tmp_path,
                         existing_stat,
                         file_stat,
                         temp_fd=staged_fd,
                     )
+                    if not _conversation_policy_matches(
+                        final_path,
+                        existing_identity,
+                        existing_stat,
+                        existing_security_snapshot,
+                    ):
+                        raise OSError(
+                            "Conversation file permissions changed during save; "
+                            "not overwriting it."
+                        )
                 if self._conversation_file_version_at(final_path) != expected_version:
                     raise OSError(
                         "Conversation file contents changed during save; "
                         "not overwriting it."
                     )
                 if existing_stat is None and source_windows_dacl:
-                    _apply_windows_export_dacl_snapshot(
-                        source_windows_dacl, tmp_path
+                    windows_dacl_protected = (
+                        _apply_windows_export_dacl_snapshot(
+                            source_windows_dacl, tmp_path
+                        )
                     )
+                    windows_dacl_baseline = source_windows_dacl
                 _require_safe_publication_directory(
                     os.path.realpath(os.path.dirname(final_path))
                 )
@@ -2594,12 +2613,27 @@ class OpenInterpreter:
                 staged_security_policy = _capture_conversation_security_policy(
                     tmp_path
                 )
+                if existing_stat is not None and not _conversation_policy_matches(
+                    final_path,
+                    existing_identity,
+                    existing_stat,
+                    existing_security_snapshot,
+                ):
+                    raise OSError(
+                        "Conversation file permissions changed during save; "
+                        "not overwriting it."
+                    )
                 if os.name == "nt":
                     os.close(staged_fd)
                     staged_fd = None
                 try:
                     os.replace(tmp_path, final_path)
                     tmp_path = None
+                    _restore_windows_export_dacl_inheritance(
+                        final_path,
+                        windows_dacl_protected,
+                        windows_dacl_baseline,
+                    )
                     self._discard_deferred_conversation_save(key)
                     self._advance_conversation_save_generation(
                         final_path, lifecycle=lifecycle
@@ -2732,9 +2766,20 @@ class OpenInterpreter:
             destination_stat.st_ino,
         ) != source_identity:
             return False
-        # A separate hardlink to the source is a distinct directory entry and
-        # must still collide; a case-only alias has a single link count.
-        return getattr(destination_stat, "st_nlink", 1) == 1
+        # A separate hardlink with another case spelling is a distinct
+        # directory entry and must still collide. A case-insensitive alias is
+        # not a directory entry of its own, regardless of the source's other
+        # hardlinks, so distinguish the two by exact directory-entry names.
+        try:
+            with os.scandir(os.path.dirname(old_path)) as entries:
+                names = {entry.name for entry in entries}
+        except OSError:
+            return False
+        old_present = old_name in names
+        new_present = new_name in names
+        if old_present and new_present:
+            return False
+        return old_present or new_present
 
     def rename_conversation_file_from_llm_title(
         self, use_full_transcript=False, manual_title=None
@@ -3912,6 +3957,8 @@ class OpenInterpreter:
                                             existing_identity = None
                                             existing_stat = None
                                             existing_security_snapshot = None
+                                            windows_dacl_protected = None
+                                            windows_dacl_baseline = None
                                             if os.path.lexists(final_path):
                                                 _reject_windows_encrypted_replacement(
                                                     final_path
@@ -3941,6 +3988,11 @@ class OpenInterpreter:
                                                 _reject_windows_encrypted_snapshot(
                                                     existing_security_snapshot,
                                                     final_path,
+                                                )
+                                                windows_dacl_baseline = (
+                                                    _windows_dacl_from_security_snapshot(
+                                                        existing_security_snapshot
+                                                    )
                                                 )
                                                 source_dacl = (
                                                     _windows_dacl_from_security_snapshot(
@@ -4063,20 +4115,38 @@ class OpenInterpreter:
                                                 "during save; not overwriting it."
                                             )
                                         if existing_stat is not None:
-                                            _preserve_conversation_permissions(
-                                                permission_source_path,
-                                                tmp_path,
-                                                existing_stat,
-                                                file_stat,
-                                                temp_fd=staged_fd,
+                                            windows_dacl_protected = (
+                                                _preserve_conversation_permissions(
+                                                    permission_source_path,
+                                                    tmp_path,
+                                                    existing_stat,
+                                                    file_stat,
+                                                    temp_fd=staged_fd,
+                                                )
                                             )
+                                            if not _conversation_policy_matches(
+                                                permission_source_path,
+                                                existing_identity,
+                                                existing_stat,
+                                                existing_security_snapshot,
+                                            ):
+                                                raise OSError(
+                                                    "Conversation file permissions "
+                                                    "changed during save; not "
+                                                    "overwriting it."
+                                                )
                                         elif (
                                             not first_save
                                             and self._conversation_source_windows_dacl
                                         ):
-                                            _apply_windows_export_dacl_snapshot(
-                                                self._conversation_source_windows_dacl,
-                                                tmp_path,
+                                            windows_dacl_protected = (
+                                                _apply_windows_export_dacl_snapshot(
+                                                    self._conversation_source_windows_dacl,
+                                                    tmp_path,
+                                                )
+                                            )
+                                            windows_dacl_baseline = (
+                                                self._conversation_source_windows_dacl
                                             )
                                         _require_safe_publication_directory(
                                             os.path.realpath(
@@ -4091,11 +4161,30 @@ class OpenInterpreter:
                                                 tmp_path
                                             )
                                         )
+                                        if (
+                                            existing_stat is not None
+                                            and not _conversation_policy_matches(
+                                                permission_source_path,
+                                                existing_identity,
+                                                existing_stat,
+                                                existing_security_snapshot,
+                                            )
+                                        ):
+                                            raise OSError(
+                                                "Conversation file permissions "
+                                                "changed during save; not "
+                                                "overwriting it."
+                                            )
                                         if os.name == "nt":
                                             os.close(staged_fd)
                                             staged_fd = None
                                         try:
                                             os.replace(tmp_path, final_path)
+                                            _restore_windows_export_dacl_inheritance(
+                                                final_path,
+                                                windows_dacl_protected,
+                                                windows_dacl_baseline,
+                                            )
                                             (
                                                 committed_filename,
                                                 committed_directory,
