@@ -432,6 +432,15 @@ class SubprocessLanguage(BaseLanguage):
             return run_if_current(callback)
         return admission.dispatch(callback)
 
+    def _restart_process_and_clear_output(self):
+        """Restart the process and drop queued output from the replaced one."""
+        self.start_process()
+        while True:
+            try:
+                self.output_queue.get_nowait()
+            except queue.Empty:
+                break
+
     def _discard_partially_written_submission(
         self, admission, *, in_flight=False
     ):
@@ -443,15 +452,16 @@ class SubprocessLanguage(BaseLanguage):
         An in-flight blocking writer has not activated its admission yet, so
         it uses runtime ownership directly instead of requiring an active token.
         """
+        restart_process = self._restart_process_and_clear_output
         if admission is None:
-            self.start_process()
+            restart_process()
             return True
         if in_flight:
             run_if_inflight = getattr(
                 admission, "run_if_inflight_submission", None
             )
             if callable(run_if_inflight):
-                if run_if_inflight(self.start_process):
+                if run_if_inflight(restart_process):
                     return True
                 # The terminal refused the restart because a successor now
                 # owns the language slot. The predecessor is detached, but its
@@ -471,13 +481,13 @@ class SubprocessLanguage(BaseLanguage):
                 return False
         run_if_active = getattr(admission, "run_if_active", None)
         if run_if_active is not None:
-            return run_if_active(self.start_process)
+            return run_if_active(restart_process)
         run_if_current = getattr(admission, "run_if_current", None)
         if run_if_current is not None:
-            return run_if_current(self.start_process)
+            return run_if_current(restart_process)
         dispatch = getattr(admission, "dispatch", None)
         if dispatch is not None:
-            return dispatch(self.start_process)
+            return dispatch(restart_process)
         return False
 
     def _admission_lock(self, admission):

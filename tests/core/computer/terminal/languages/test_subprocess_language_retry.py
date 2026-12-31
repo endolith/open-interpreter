@@ -13,6 +13,7 @@ which is why it had no test.
 import errno
 import os
 import queue
+import shutil
 import sys
 import threading
 import time
@@ -984,6 +985,9 @@ def test_write_submission_interrupt_after_partial_write_discards_process(monkeyp
     lang = _language()
     stdin = _Stdin()
     lang.process = SimpleNamespace(stdin=stdin)
+    lang.output_queue.put(
+        {"type": "console", "format": "output", "content": "cancelled_payload"}
+    )
     lang.start_process = mock.Mock()
     writes = iter([2, KeyboardInterrupt()])
 
@@ -1014,6 +1018,70 @@ def test_write_submission_interrupt_after_partial_write_discards_process(monkeyp
         lang._write_submission("long code\n", Admission())
 
     lang.start_process.assert_called_once_with()
+    assert lang.output_queue.empty()
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="requires bash")
+@pytest.mark.timeout(30)
+def test_cancelled_partial_write_clears_stale_output_before_next_command(monkeypatch):
+    """Cancelling a partly written block leaves the next command only its own output."""
+    from interpreter.core.computer.terminal.languages import subprocess_language
+    from interpreter.core.computer.terminal.languages.shell import Shell
+
+    lang = Shell()
+    lang.start_process()
+    real_write = subprocess_language.os.write
+    write_calls = []
+
+    class Admission:
+        def _is_current_locked(self):
+            return True
+
+        def is_current(self):
+            return True
+
+        def run_if_inflight_submission(self, callback):
+            callback()
+            return True
+
+        def run_if_active(self, callback):
+            callback()
+            return True
+
+        def run_if_current(self, callback):
+            callback()
+            return True
+
+    def partial_then_interrupt(fd, data):
+        if not write_calls:
+            write_calls.append(True)
+            return real_write(fd, bytes(data)[:4])
+        raise KeyboardInterrupt
+
+    try:
+        lang.output_queue.put(
+            {"type": "console", "format": "output", "content": "cancelled_payload"}
+        )
+        monkeypatch.setattr(
+            subprocess_language.os, "write", partial_then_interrupt
+        )
+        with pytest.raises(KeyboardInterrupt):
+            lang._write_submission("echo should_not_run", Admission())
+        monkeypatch.setattr(subprocess_language.os, "write", real_write)
+
+        assert lang.output_queue.empty()
+        output = "\n".join(
+            str(chunk.get("content", ""))
+            for chunk in lang.run("echo next_payload")
+            if chunk.get("type") == "console"
+            and chunk.get("format") == "output"
+        )
+        assert "next_payload" in output
+        assert "cancelled_payload" not in output
+        assert "should_not_run" not in output
+    finally:
+        monkeypatch.setattr(subprocess_language.os, "write", real_write)
+        lang.terminate()
 
 
 def test_write_submission_interrupt_during_first_write_discards_inflight(monkeypatch):
