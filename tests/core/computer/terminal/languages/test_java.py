@@ -299,6 +299,30 @@ def test_java_staging_uses_ascii_fallback_for_unrepresentable_locale_path(
         directory.cleanup()
 
 
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows Java paths use Unicode")
+def test_java_staging_ignores_unavailable_utf8_locale(tmp_path, monkeypatch):
+    """An uninstalled requested locale falls back to the C launcher encoding."""
+    from interpreter.core.computer.terminal.languages import java as java_module
+
+    nonascii = tmp_path / "café"
+    nonascii.mkdir()
+    monkeypatch.setenv("LC_ALL", "open-interpreter-missing.UTF-8")
+    monkeypatch.setenv("TMPDIR", str(nonascii))
+    monkeypatch.delenv("TEMP", raising=False)
+    monkeypatch.delenv("TMP", raising=False)
+    monkeypatch.setattr(java_module.tempfile, "gettempdir", lambda: str(nonascii))
+
+    assert java_module._java_launcher_path_encoding() == "ascii"
+    directory = java_module._create_java_staging_directory()
+    try:
+        absolute = os.path.abspath(directory.name)
+        absolute.encode("ascii")
+        assert os.pathsep not in absolute
+    finally:
+        directory.cleanup()
+
+
 def test_java_staging_rejects_unrepresentable_final_fallback(monkeypatch, tmp_path):
     """The implicit TemporaryDirectory fallback is checked for launcher encoding too."""
     from types import SimpleNamespace as NS
