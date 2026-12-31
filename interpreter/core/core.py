@@ -4208,6 +4208,16 @@ class OpenInterpreter:
                                                         cached_windows_label,
                                                         tmp_path,
                                                     )
+                                                cached_selinux_label = getattr(
+                                                    self,
+                                                    "_conversation_source_selinux_label",
+                                                    None,
+                                                )
+                                                if cached_selinux_label:
+                                                    _apply_selinux_export_label(
+                                                        cached_selinux_label,
+                                                        tmp_path,
+                                                    )
                                             # When the live source vanished, the
                                             # cached DACL/labels belong to a file
                                             # that may since have lost grants.

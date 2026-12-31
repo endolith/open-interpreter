@@ -10300,10 +10300,10 @@ def test_deferred_replay_refuses_unknown_windows_policy_when_source_moved(
     assert any("security policy is unknown" in notice for notice in notices)
 
 
-def test_streaming_save_skips_stale_selinux_label_when_source_moved(
+def test_streaming_save_applies_cached_selinux_label_on_recovery(
     tmp_path, monkeypatch
 ):
-    """Recovery does not apply a captured SELinux label after its source vanishes."""
+    """Recovery reapplies the transcript's SELinux label before writing bytes."""
     oi = OpenInterpreter(conversation_history=True, offline=True)
     oi.conversation_history_path = str(tmp_path)
     oi.display_message = lambda _message: None
@@ -10346,14 +10346,15 @@ def test_streaming_save_skips_stale_selinux_label_when_source_moved(
     ), mock.patch("interpreter.core.core.respond", fake_respond):
         list(oi._streaming_chat(message="hi", display=False))
 
-    assert events == [("dump", None, None)]
+    assert [event[0] for event in events] == ["selinux", "dump"]
+    assert events[0][1] == captured_label
     assert any(entry.name != "moved.json" for entry in tmp_path.iterdir())
 
 
-def test_streaming_save_does_not_apply_captured_selinux_label_on_recovery(
+def test_streaming_save_refuses_recovery_when_selinux_label_cannot_be_applied(
     tmp_path, monkeypatch
 ):
-    """Recovery leaves stale captured SELinux labels unused when the source moved."""
+    """Recovery refuses publication when the cached SELinux label cannot be applied."""
     oi = OpenInterpreter(conversation_history=True, offline=True)
     oi.conversation_history_path = str(tmp_path)
     oi.display_message = lambda _message: None
@@ -10388,12 +10389,13 @@ def test_streaming_save_does_not_apply_captured_selinux_label_on_recovery(
         "interpreter.core.core._apply_selinux_export_label", reject_label
     )
     with mock.patch("interpreter.core.core.respond", fake_respond):
-        list(oi._streaming_chat(message="hi", display=False))
+        with pytest.raises(OSError, match="selinux label denied"):
+            list(oi._streaming_chat(message="hi", display=False))
 
-    assert applied_labels == []
+    assert applied_labels == [captured_label]
     assert json.loads(moved.read_text(encoding="utf-8")) == []
     sibling = tmp_path / oi.conversation_filename
-    assert sibling.is_file()
+    assert not sibling.exists()
 
 
 def test_deferred_replay_retains_selinux_label_when_source_moved(
