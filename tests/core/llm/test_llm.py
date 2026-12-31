@@ -3957,3 +3957,44 @@ def test_load_ollama_aux_missing_model_after_switch_skips_state_cleanup():
 
     assert llm.model == "ollama/other"
     interp.computer.ai._warm_up_ollama.assert_not_called()
+
+
+def test_ollama_warmup_request_prefers_live_context_and_max_tokens():
+    """Limits changed during Ollama discovery take precedence over discovered ones."""
+    llm = Llm(_interp())
+    llm.model = "ollama/model"
+    llm._is_loaded = True
+    llm.supports_functions = False
+    llm.supports_vision = False
+    llm.context_window = 4096
+    llm.max_tokens = 1024
+    captured = {}
+
+    def capture_params(_llm, params):
+        captured["params"] = params
+        return iter(())
+
+    limits_token = llm_module._OLLAMA_LOADING_LIMITS.set(
+        ("ollama/model", 8192, 1638)
+    )
+    ping_token = llm_module._OLLAMA_WARMUP_PING.set(True)
+    try:
+        with mock.patch(
+            "interpreter.core.llm.llm.run_text_llm", side_effect=capture_params
+        ), mock.patch(
+            "interpreter.core.llm.llm.convert_to_openai_messages",
+            side_effect=lambda msgs, system_message=None, **kwargs: (
+                ([{"role": "system", "content": system_message}]
+                 if system_message is not None else [])
+                + list(msgs)
+            ),
+        ), mock.patch(
+            "interpreter.core.llm.llm.tt.trim",
+            side_effect=lambda msgs, **kwargs: msgs,
+        ):
+            list(llm.run(_MESSAGES))
+    finally:
+        llm_module._OLLAMA_WARMUP_PING.reset(ping_token)
+        llm_module._OLLAMA_LOADING_LIMITS.reset(limits_token)
+
+    assert captured["params"]["max_tokens"] == 1024

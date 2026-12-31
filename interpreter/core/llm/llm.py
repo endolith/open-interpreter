@@ -553,14 +553,14 @@ class Llm:
         loading_limits = _OLLAMA_LOADING_LIMITS.get()
         if loading_limits is not None and loading_limits[0] == self.model:
             context_window = (
-                loading_limits[1]
-                if loading_limits[1] is not None
-                else self.context_window
+                self.context_window
+                if self.context_window is not None
+                else loading_limits[1]
             )
             configured_max_tokens = (
-                loading_limits[2]
-                if loading_limits[2] is not None
-                else self.max_tokens
+                self.max_tokens
+                if self.max_tokens is not None
+                else loading_limits[2]
             )
         else:
             context_window = self.context_window
