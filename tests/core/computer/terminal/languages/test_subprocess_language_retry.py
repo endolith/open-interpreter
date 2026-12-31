@@ -1326,9 +1326,10 @@ def test_real_windows_blocking_cancel_quarantines_full_pipe_with_inherited_reade
     from interpreter.core.computer.terminal.languages.shell import Shell
 
     pid_path = tmp_path / "child.pid"
+    pid_literal = str(pid_path).replace("\\", "\\\\").replace("'", "\\'")
     code = (
         "import os,time;"
-        f"open({str(pid_path)!r},'w').write(str(os.getpid()));"
+        f"open('{pid_literal}','w').write(str(os.getpid()));"
         "time.sleep(30)"
     )
     command = f'"{sys.executable}" -c "{code}"\r\n'
@@ -3493,3 +3494,22 @@ def test_echo_filter_installation_interrupt_rolls_back_only_queued_record(
     assert list(lang._echoed_input_counts) == [2]
     assert lang.done.is_set()
     assert stdin.writes == []
+
+
+def test_inflight_cancel_stops_process_when_successor_owns_language():
+    """A cancelled writer stops a detached predecessor when restart is refused."""
+    lang = _language()
+    lang.process = SimpleNamespace(terminate=mock.Mock(), wait=mock.Mock())
+
+    class DetachedAdmission:
+        def run_if_inflight_submission(self, callback):
+            return False
+
+    assert (
+        lang._discard_partially_written_submission(
+            DetachedAdmission(), in_flight=True
+        )
+        is False
+    )
+    lang.process.terminate.assert_called_once_with()
+    lang.process.wait.assert_called_once_with(timeout=1)
