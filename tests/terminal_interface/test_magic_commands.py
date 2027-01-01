@@ -1634,14 +1634,14 @@ def test_save_message_reconciles_active_identity_if_replace_is_interrupted(tmp_p
     assert list(tmp_path.glob(".tmp-*")) == []
 
 
-def test_save_message_retries_new_export_dacl_after_restore_failure(tmp_path):
-    """A new export whose first restore fails retries before adoption."""
+def test_save_message_recovers_when_retried_export_dacl_succeeds(tmp_path):
+    """A restore failure followed by a successful retry and adoption saves normally."""
     interpreter = _export_stub()
     adopt = interpreter._adopt_exported_conversation_identity
     path = tmp_path / "new-export.json"
     restored = []
 
-    def restore(target, protected, baseline=None):
+    def restore(target, protected, baseline=None, handle=None):
         restored.append((target, protected, baseline))
         if len(restored) == 1:
             raise OSError("restore failed")
@@ -1651,8 +1651,7 @@ def test_save_message_retries_new_export_dacl_after_restore_failure(tmp_path):
         "_restore_windows_export_dacl_inheritance",
         side_effect=restore,
     ):
-        with pytest.raises(OSError, match="restore failed"):
-            magic_commands.handle_save_message(interpreter, str(path))
+        magic_commands.handle_save_message(interpreter, str(path))
 
     assert len(restored) == 2
     assert restored[0] == restored[1]
@@ -1661,6 +1660,33 @@ def test_save_message_retries_new_export_dacl_after_restore_failure(tmp_path):
     assert json.loads(path.read_text(encoding="utf-8")) == interpreter.messages
     assert list(tmp_path.glob(".tmp-*")) == []
     assert list(tmp_path.glob(".oi-mode-*")) == []
+
+
+def test_save_message_reports_retry_export_dacl_failure_with_original_error(tmp_path):
+    """A failed retry keeps the original restore error and reports the second failure."""
+    interpreter = _export_stub()
+    path = tmp_path / "new-export.json"
+    restored = []
+
+    def restore(target, protected, baseline=None, handle=None):
+        restored.append((target, protected, baseline))
+        raise OSError(f"restore failed {len(restored)}")
+
+    with mock.patch.object(
+        magic_commands,
+        "_restore_windows_export_dacl_inheritance",
+        side_effect=restore,
+    ):
+        with pytest.raises(OSError, match="restore failed 1") as exc_info:
+            magic_commands.handle_save_message(interpreter, str(path))
+
+    notes = getattr(exc_info.value, "__notes__", [])
+    assert any("restore failed 2" in note for note in notes)
+    assert any(
+        "restore failed 2" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+        if call.args
+    )
 
 
 def test_save_message_retries_existing_export_dacl_after_interrupted_replace(tmp_path):
@@ -1676,7 +1702,7 @@ def test_save_message_retries_existing_export_dacl_after_interrupted_replace(tmp
         real_replace(source, destination)
         raise KeyboardInterrupt
 
-    def restore(target, protected, baseline=None):
+    def restore(target, protected, baseline=None, handle=None):
         restored.append((target, protected, baseline))
 
     with mock.patch.object(
@@ -2274,7 +2300,7 @@ def test_save_message_restricts_stage_before_destination_security_descriptor(
         events.append(("windows_dacl", existing, temp))
         return False
 
-    def restore_inheritance(target, protected, baseline=None):
+    def restore_inheritance(target, protected, baseline=None, handle=None):
         events.append(("restore_inheritance", target, protected, target == str(path)))
 
     with mock.patch.object(
@@ -2597,6 +2623,107 @@ def test_restore_windows_export_dacl_inheritance_reports_win32_failures(monkeypa
             "published", False, "O:BAG:SYD:AI(A;ID;FA;;;WD)"
         )
     kernel32.LocalFree.assert_called_once()
+
+
+def test_restore_windows_export_dacl_inheritance_uses_retained_handle(monkeypatch):
+    """Publication restores inheritance through the retained handle, not a denied path reopen."""
+    import ctypes
+
+    advapi32 = mock.MagicMock()
+    kernel32 = mock.MagicMock()
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.return_value = 1
+    advapi32.SetSecurityInfo.return_value = 0
+    advapi32.SetNamedSecurityInfoW.side_effect = AssertionError(
+        "published path must not be reopened"
+    )
+
+    def get_dacl(descriptor, present_ref, dacl_ref, defaulted_ref):
+        present_ref._obj.value = True
+        dacl_ref._obj.value = 4321
+        defaulted_ref._obj.value = False
+        return 1
+
+    advapi32.GetSecurityDescriptorDacl.side_effect = get_dacl
+    monkeypatch.setattr(magic_commands.os, "name", "nt")
+    monkeypatch.setattr(
+        ctypes,
+        "WinDLL",
+        lambda *args, **kwargs: advapi32 if "advapi" in args[0] else kernel32,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        ctypes, "WinError", lambda code: OSError(f"win32 {code}"), raising=False
+    )
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: 0, raising=False)
+
+    magic_commands._restore_windows_export_dacl_inheritance(
+        "published",
+        False,
+        "O:BAG:SYD:AI(A;ID;FA;;;WD)",
+        handle=901,
+    )
+
+    args = advapi32.SetSecurityInfo.call_args.args
+    assert args[0] == 901
+    assert args[1] == 1
+    assert args[2] == (0x4 | 0x20000000)
+    assert args[5].value == 4321
+    advapi32.SetNamedSecurityInfoW.assert_not_called()
+    kernel32.LocalFree.assert_called_once()
+
+
+def test_open_windows_export_dacl_retainer_keeps_write_dac_and_closes(monkeypatch):
+    """The staged file retains WRITE_DAC before restriction and the handle is closed."""
+    import ctypes
+
+    kernel32 = mock.MagicMock()
+    kernel32.CreateFileW.return_value = 901
+    kernel32.CloseHandle.return_value = 1
+    monkeypatch.setattr(magic_commands.os, "name", "nt")
+    monkeypatch.setattr(
+        ctypes,
+        "WinDLL",
+        lambda *args, **kwargs: kernel32,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        ctypes, "WinError", lambda code: OSError(f"win32 {code}"), raising=False
+    )
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: 0, raising=False)
+
+    handle = magic_commands._open_windows_export_dacl_retainer("staged")
+    assert handle == 901
+    args = kernel32.CreateFileW.call_args.args
+    assert args[0] == "staged"
+    assert args[1] == 0x00040000
+    assert args[2] == 0x00000001 | 0x00000002 | 0x00000004
+    assert args[4] == 3
+
+    magic_commands._close_windows_export_dacl_retainer(handle)
+    kernel32.CloseHandle.assert_called_once_with(901)
+
+
+def test_open_windows_export_dacl_retainer_rejects_invalid_handle(monkeypatch):
+    """A failed WRITE_DAC open refuses publication instead of falling back to a path reopen."""
+    import ctypes
+
+    kernel32 = mock.MagicMock()
+    kernel32.CreateFileW.return_value = -1
+    monkeypatch.setattr(magic_commands.os, "name", "nt")
+    monkeypatch.setattr(
+        ctypes,
+        "WinDLL",
+        lambda *args, **kwargs: kernel32,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        ctypes, "WinError", lambda code: OSError(f"win32 {code}"), raising=False
+    )
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: 5, raising=False)
+
+    with pytest.raises(OSError, match="win32 5"):
+        magic_commands._open_windows_export_dacl_retainer("staged")
+
 
 def test_copy_selinux_export_label_preserves_context(monkeypatch):
     """An existing SELinux label is copied onto the staged replacement and verified."""
@@ -2921,6 +3048,55 @@ def test_save_message_restores_inherited_windows_dacl(
     after = magic_commands._windows_export_dacl_snapshot(str(path))
     assert "WD" not in after
     assert json.loads(path.read_text(encoding="utf-8")) == interpreter.messages
+
+
+@pytest.mark.windows_ci
+def test_save_message_restores_inheritance_without_published_path_write_dac(tmp_path):
+    """A replacement restores inheritance even when its DACL denies WriteDac on the path."""
+    if sys.platform != "win32":
+        pytest.skip("requires Windows DACL inheritance")
+    import subprocess
+
+    parent = tmp_path / "share"
+    parent.mkdir()
+    subprocess.run(
+        ["icacls", str(parent), "/grant:r", "*S-1-1-0:(OI)(CI)(RX)"],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    path = parent / "export.json"
+    path.write_text("old", encoding="utf-8")
+    whoami = subprocess.run(
+        ["whoami", "/user", "/fo", "csv", "/nh"],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    sid = whoami.stdout.strip().split(",")[-1].strip().strip('"')
+    subprocess.run(
+        ["icacls", str(path), "/deny", f"*{sid}:(WDAC)"],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    interpreter = OpenInterpreter(conversation_history=False, offline=True)
+    interpreter.display_message = mock.Mock()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "new"}]
+
+    magic_commands.handle_save_message(interpreter, str(path))
+
+    assert json.loads(path.read_text(encoding="utf-8")) == interpreter.messages
+    assert "WD" in magic_commands._windows_export_dacl_snapshot(str(path))
+    assert not any(
+        "could not be restored" in str(call.args[0])
+        for call in interpreter.display_message.call_args_list
+        if call.args
+    )
+
 
 def test_handle_auto_run_unknown_and_disable(capsys):
     """%auto_run reports unknown arguments and disables an already-enabled flag."""
@@ -5177,6 +5353,38 @@ def test_save_message_cleans_new_export_when_staged_policy_interrupted(
     assert list(tmp_path.glob(".tmp-*")) == []
     assert list(tmp_path.glob(".oi-mode-*")) == []
     assert list(tmp_path.glob("*.reserve")) == []
+
+
+def test_save_message_refuses_export_when_windows_dacl_retainer_fails(
+    tmp_path, monkeypatch
+):
+    """Failure to retain WRITE_DAC refuses publication before writing the transcript."""
+    interpreter = _export_stub()
+    path = tmp_path / "export.json"
+    real_os = magic_commands.os
+
+    class FakeOS:
+        name = "nt"
+
+        def __getattr__(self, name):
+            return getattr(real_os, name)
+
+    monkeypatch.setattr(magic_commands, "os", FakeOS())
+    monkeypatch.setattr(
+        magic_commands,
+        "_open_windows_export_dacl_retainer",
+        mock.Mock(side_effect=OSError("write dac denied")),
+    )
+
+    magic_commands.handle_save_message(interpreter, str(path))
+
+    assert not path.exists()
+    assert list(tmp_path.glob(".tmp-*")) == []
+    assert any(
+        "write dac denied" in call.args[0]
+        for call in interpreter.display_message.call_args_list
+        if call.args
+    )
 
 
 def test_save_message_reports_windows_temp_stat_failure_during_cleanup(
