@@ -61,7 +61,7 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
         self._control_read_fd = None
         self._control_write_fd = None
         self._control_fd = None
-        self._control_printf = "builtin printf"
+        self._control_printf = "command printf"
         self._control_handler_ready = threading.Event()
         self._control_handler_ready_token = None
         self._monitor_stop = None
@@ -121,11 +121,11 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
         self._control_read_fd = read_fd
         self._control_write_fd = write_fd
         self._control_fd = write_fd
-        # Resolve an absolute binary so disabling or shadowing Bash's printf
-        # and builtin builtins cannot suppress the completion record.
+        # Resolve an absolute binary or use `command printf` so disabling or
+        # shadowing Bash's printf builtin cannot suppress the completion record.
         printf_path = shutil.which("printf")
         self._control_printf = (
-            shlex.quote(printf_path) if printf_path else "builtin printf"
+            shlex.quote(printf_path) if printf_path else "command printf"
         )
         self.binary_stdio = True
         popen_kwargs["pass_fds"] = (write_fd,)
@@ -275,7 +275,7 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
         )
         abort_gate = (
             'if [[ -n "${BASH_SOURCE[0]:-}" ]]; then return 130; '
-            'else trap - DEBUG; set +T; builtin true; fi'
+            'else trap - DEBUG; set +T; command true; fi'
         )
         abort_handler = (
             'if [[ -n "${__oi_block_completed:-}" ]]; then :\n'
@@ -331,7 +331,7 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
                 + suffix
             )
             + "'\n"
-            "builtin export -n __oi_payload\n"
+            "command export -n __oi_payload\n"
             'if [[ "$__oi_prev_functrace" != 1 ]]; then '
             "set -T; __oi_functrace_temporarily_set=1; fi\n"
             # Bash 4.1 introduced `{name}` descriptor allocation. Find a free
@@ -339,14 +339,14 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
             # Bash 3.2 (macOS /bin/bash) can run the same wrapper. Scan from
             # the low end so a caller's high descriptor (such as fd 199) is
             # left alone.
-            'for __oi_fd in {10..199}; do '
-            'if { : >&$__oi_fd; } 2>/dev/null; then continue; fi; '
+            'for ((__oi_fd=10; __oi_fd<=199; __oi_fd++)); do '
+            'if ( : >&$__oi_fd ) 2>/dev/null; then continue; fi; '
             '__oi_payload_fd=$__oi_fd; break; done\n'
             "unset __oi_fd\n"
             'if [[ -z "${__oi_payload_fd:-}" ]]; then '
             "echo 'Open Interpreter: no free payload descriptor' >&2; "
             'else eval "exec $__oi_payload_fd<<<\\"\\$__oi_payload\\""; '
-            'builtin source /dev/fd/"$__oi_payload_fd"; fi\n'
+            'command source /dev/fd/"$__oi_payload_fd"; fi\n'
             + outer_control
         )
 

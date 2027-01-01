@@ -2733,9 +2733,9 @@ def test_bash_preserves_caller_urg_handler_changes(live_bash):
         (
             "r",
             "R",
-            'cat("READY\\n"); while(TRUE){}',
-            'cat("AFTER_ROOT\\n")',
-            "AFTER_ROOT",
+            'saved <- 42; cat("READY\\n"); while(TRUE){}',
+            'cat(saved, "AFTER_ROOT\\n")',
+            "42 AFTER_ROOT",
         ),
     ],
 )
@@ -2780,6 +2780,68 @@ def test_stop_interrupts_root_owned_repl_loop(
             if chunk.get("format") == "output"
         )
         assert expected in output
+    finally:
+        language.terminate()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="root interrupt test uses POSIX SIGINT")
+def test_javascript_stop_with_delayed_reader_preserves_bindings(monkeypatch):
+    """A delayed completion reader must not let stop send Node a second SIGINT."""
+    import shutil
+
+    if shutil.which("node") is None:
+        pytest.skip("node not installed")
+
+    from interpreter.core.terminal.languages.javascript import JavaScript
+
+    language = JavaScript()
+    language.start_process()
+    try:
+        list(language.run('saved = 42; console.log("SAVED")', check_in_interval=0))
+        ready = threading.Event()
+        delay_active = threading.Event()
+        reader_delayed = threading.Event()
+        delayed = False
+        errors = []
+        original_ready = language._stream_ready_for_read
+
+        def delayed_ready(fd, timeout=0.1):
+            nonlocal delayed
+            if delay_active.is_set() and not delayed:
+                delayed = True
+                reader_delayed.set()
+                time.sleep(0.5)
+            return original_ready(fd, timeout=timeout)
+
+        monkeypatch.setattr(language, "_stream_ready_for_read", delayed_ready)
+
+        def consume():
+            try:
+                for chunk in language.run(
+                    'console.log("READY"); while(true){}', check_in_interval=0
+                ):
+                    if "READY" in str(chunk.get("content", "")):
+                        ready.set()
+                        delay_active.set()
+            except BaseException as exc:
+                errors.append(exc)
+
+        thread = threading.Thread(target=consume)
+        thread.start()
+        assert ready.wait(5), "Node loop never reported readiness"
+        assert reader_delayed.wait(2), "reader never entered delayed read"
+        assert language.stop() is True
+        thread.join(3)
+        assert not thread.is_alive()
+        assert errors == []
+        assert language.done.is_set()
+
+        output = "\n".join(
+            str(chunk.get("content", ""))
+            for chunk in language.run('console.log("AFTER", saved)', check_in_interval=0)
+            if chunk.get("format") == "output"
+        )
+        assert "AFTER 42" in output
     finally:
         language.terminate()
 
@@ -3105,6 +3167,9 @@ def test_bash_interrupt_rechecks_completion_under_state_lock(monkeypatch):
     language.process = proc
     language._active_run = True
     language._active_run_token = token
+    language._control_channel_active = True
+    language._control_handler_ready_token = token
+    language._control_handler_ready.set()
     done = threading.Event()
     lock_held = threading.Event()
     attempted = threading.Event()
@@ -3813,7 +3878,7 @@ def test_terminal_delayed_rejection_does_not_override_newer_execution():
 
 @pytest.mark.skipif(os.name != "posix", reason="Bash check-ins require the POSIX control channel")
 def test_bash_source_builtin_survives_caller_source_function_and_alias(live_bash):
-    """The wrapper must use builtin source, not a caller-defined source/alias."""
+    """The wrapper must resolve source without callers' functions or aliases."""
     language = Bash()
     language.interpreter = _interpreter()
     language.check_in_interval = 0
@@ -3870,10 +3935,40 @@ def test_bash_control_wrapper_uses_portable_payload_descriptor():
     script = Bash()._control_block_script("echo OK\n")
     assert "{__oi_payload_fd}" not in script
     assert "__oi_payload_fd" in script
-    assert "builtin source /dev/fd/" in script
+    assert "command source /dev/fd/" in script
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Bash check-ins require the POSIX control channel")
+@pytest.mark.skipif(os.name != "posix", reason="Bash check-ins require the POSIX control channel")
+@pytest.mark.parametrize(
+    "setup,after,expected",
+    [
+        ("set +B", "echo BRACE_OFF_OK", "BRACE_OFF_OK"),
+        ("set -o posix", "echo POSIX_OK", "POSIX_OK"),
+        ("enable -n builtin", "echo BUILTIN_DISABLED_OK", "BUILTIN_DISABLED_OK"),
+    ],
+)
+def test_bash_control_wrapper_survives_caller_shell_modes(
+    live_bash, setup, after, expected
+):
+    """The wrapper must keep working after brace expansion, POSIX, or builtin settings change."""
+    language = Bash()
+    language.interpreter = _interpreter()
+    language.check_in_interval = 0
+    try:
+        list(language.run(f"{setup}; echo PREPARED"))
+        chunks = list(language.run(after))
+        output = "\n".join(
+            str(chunk.get("content", ""))
+            for chunk in chunks
+            if chunk.get("format") == "output"
+        )
+        assert expected in output
+        assert "no free payload descriptor" not in output
+    finally:
+        language.terminate()
+
+
 def test_bash_payload_preserves_low_caller_descriptor(live_bash, tmp_path):
     """The free-fd scan must not overwrite a caller-opened low descriptor."""
     destination = tmp_path / "fd20.txt"

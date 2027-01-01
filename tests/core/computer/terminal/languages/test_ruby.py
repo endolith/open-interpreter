@@ -774,6 +774,33 @@ def test_ruby_posix_interrupt_cleans_child_when_completion_wins(monkeypatch):
     assert 30 in killed
 
 
+def test_ruby_posix_interrupt_stops_before_sigint_when_capture_fails(monkeypatch):
+    """A failed child capture must not send SIGINT without known cleanup targets."""
+    import threading
+
+    def denied(pid):
+        raise psutil.AccessDenied(pid)
+
+    monkeypatch.setattr(psutil, "Process", denied)
+    monkeypatch.setattr("interpreter.core.terminal.languages.ruby.os.name", "posix")
+    kills = []
+    monkeypatch.setattr(
+        "interpreter.core.terminal.languages.ruby.os.kill",
+        lambda pid, sig: kills.append((pid, sig)),
+    )
+    ruby = Ruby()
+    proc = SimpleNamespace(pid=4321, poll=lambda: None)
+    token = object()
+    ruby.process = proc
+    ruby._active_run = True
+    ruby._active_run_token = token
+    done = threading.Event()
+
+    assert ruby._capture_block_targets(proc, {20: 2.0}) is None
+    assert ruby._interrupt_block(proc, token, {20: 2.0}, done) is False
+    assert kills == []
+
+
 def test_ruby_kill_captured_targets_treats_missing_child_as_exited(monkeypatch):
     """A captured child that no longer exists counts as successfully cleaned."""
     def missing(pid):

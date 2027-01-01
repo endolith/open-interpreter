@@ -275,7 +275,7 @@ class Ruby(SubprocessLanguage):
                 if child.pid not in protected
             ]
         except Exception:
-            return []
+            return None
 
     def _kill_captured_targets(self, captured, timeout=2):
         """Kill captured children by identity even if ``done`` is already set."""
@@ -350,6 +350,8 @@ class Ruby(SubprocessLanguage):
                     return False
                 if captured is None:
                     captured = self._capture_block_targets(proc, preserve_pids)
+                    if captured is None:
+                        return False
                 try:
                     os.kill(proc.pid, signal.SIGINT)
                 except ProcessLookupError:

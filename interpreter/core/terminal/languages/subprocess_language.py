@@ -38,6 +38,7 @@ class SubprocessLanguage(BaseLanguage):
     # REPLs that evaluate a block inside the root process (rather than a child)
     # must interrupt the root itself to stop a tight loop.
     root_interrupt = False
+    root_interrupt_repeat = True
 
     def __init__(self):
         self.start_cmd = []
@@ -615,6 +616,8 @@ class SubprocessLanguage(BaseLanguage):
             # including earlier same-console jobs the baseline protects.
             return False
         deadline = time.monotonic() + 2
+        sent_signal = False
+        repeat_interrupt = getattr(self, "root_interrupt_repeat", True)
         while time.monotonic() < deadline:
             if done is not None and done.is_set():
                 return True
@@ -630,15 +633,37 @@ class SubprocessLanguage(BaseLanguage):
                     return True
                 if not self._owns_active_run(proc, run_token):
                     return False
-                try:
-                    if os.name == "posix":
-                        os.kill(proc.pid, signal.SIGINT)
+                if not sent_signal or repeat_interrupt:
+                    try:
+                        if os.name == "posix":
+                            os.kill(proc.pid, signal.SIGINT)
+                        else:
+                            proc.send_signal(signal.CTRL_BREAK_EVENT)
+                    except ProcessLookupError:
+                        return True
+                    except (OSError, ValueError):
+                        return False
+                    sent_signal = True
+            if not repeat_interrupt and sent_signal:
+                while time.monotonic() < deadline:
+                    if done is not None and done.is_set():
+                        return True
+                    if proc.poll() is not None:
+                        return True
+                    with self._state_lock:
+                        if not self._owns_active_run(proc, run_token):
+                            return False
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    if done is not None:
+                        if done.wait(timeout=min(0.1, remaining)):
+                            return True
                     else:
-                        proc.send_signal(signal.CTRL_BREAK_EVENT)
-                except ProcessLookupError:
-                    return True
-                except (OSError, ValueError):
-                    return False
+                        time.sleep(min(0.05, remaining))
+                return proc.poll() is not None or (
+                    done is not None and done.is_set()
+                )
             if done is not None and done.wait(timeout=0.1):
                 return True
         return proc.poll() is not None or (done is not None and done.is_set())
