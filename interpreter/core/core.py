@@ -29,6 +29,7 @@ from ..terminal_interface.magic_commands import (
     _apply_windows_export_dacl_snapshot,
     _apply_windows_integrity_label_snapshot,
     _clear_macos_staged_acl,
+    _close_windows_export_dacl_retainer,
     _conversation_rename_state,
     _copy_export_acl,
     _copy_macos_export_acl,
@@ -37,6 +38,7 @@ from ..terminal_interface.magic_commands import (
     _copy_windows_export_integrity_label,
     _export_acl_names,
     _export_security_snapshot,
+    _open_windows_export_dacl_retainer,
     _preserve_staged_ownership,
     _reject_windows_encrypted_replacement,
     _reject_windows_encrypted_snapshot,
@@ -2617,9 +2619,30 @@ class OpenInterpreter:
                 dir=tempfile_directory(os.path.dirname(final_path)),
             )
             staged_fd = fd
+            windows_dacl_handle = None
+
+            def restore_windows_inheritance():
+                restore_kwargs = (
+                    {"handle": windows_dacl_handle}
+                    if windows_dacl_handle is not None
+                    else {}
+                )
+                _restore_windows_export_dacl_inheritance(
+                    final_path,
+                    windows_dacl_protected,
+                    windows_dacl_baseline,
+                    **restore_kwargs,
+                )
+
             try:
                 try:
                     file_stat = os.fstat(fd)
+                    if os.name == "nt" and windows_dacl_baseline:
+                        # Retain DACL access before a restrictive destination
+                        # DACL is copied onto the staged inode.
+                        windows_dacl_handle = (
+                            _open_windows_export_dacl_retainer(tmp_path)
+                        )
                     # Keep staged bytes private while serializing; reader
                     # grants are copied only after the destination policy is
                     # revalidated so a refused replacement cannot expose them.
@@ -2713,17 +2736,19 @@ class OpenInterpreter:
                         "Conversation file permissions changed during save; "
                         "not overwriting it."
                     )
+                restore_error = None
+                recovered = False
                 if os.name == "nt":
                     os.close(staged_fd)
                     staged_fd = None
                 try:
                     os.replace(tmp_path, final_path)
                     tmp_path = None
-                    _restore_windows_export_dacl_inheritance(
-                        final_path,
-                        windows_dacl_protected,
-                        windows_dacl_baseline,
-                    )
+                    try:
+                        restore_windows_inheritance()
+                    except OSError as exc:
+                        restore_error = exc
+                        raise
                     self._discard_deferred_conversation_save(key)
                     self._advance_conversation_save_generation(
                         final_path, lifecycle=lifecycle
@@ -2739,7 +2764,7 @@ class OpenInterpreter:
                             directory=committed_directory,
                             security_policy=staged_security_policy,
                         )
-                except BaseException:
+                except BaseException as exc:
                     # Ctrl-C can land after replace published but before
                     # selector adoption. Reconcile while the reservation is
                     # still held so the queued snapshot cannot replay over a
@@ -2748,16 +2773,24 @@ class OpenInterpreter:
                         self._conversation_file_identity_at(final_path)
                         == new_identity
                     ):
+                        retry_error = None
                         try:
-                            _restore_windows_export_dacl_inheritance(
-                                final_path,
-                                windows_dacl_protected,
-                                windows_dacl_baseline,
+                            restore_windows_inheritance()
+                        except BaseException as retry_exc:
+                            retry_error = retry_exc
+                        if retry_error is not None:
+                            diagnostic = (
+                                "Windows DACL inheritance could not be restored "
+                                f"after publication: {retry_error}"
                             )
-                        except BaseException:
-                            # The original interruption already owns the error;
-                            # reconciliation still adopts the published file.
-                            pass
+                            self.display_message(
+                                "> Saved the conversation file, but "
+                                f"{diagnostic}"
+                            )
+                            try:
+                                exc.add_note(diagnostic)
+                            except AttributeError:
+                                pass
                         self._discard_deferred_conversation_save(key)
                         if attached:
                             (
@@ -2772,7 +2805,14 @@ class OpenInterpreter:
                                 directory=committed_directory,
                                 security_policy=staged_security_policy,
                             )
-                    raise
+                        if (
+                            isinstance(exc, OSError)
+                            and exc is restore_error
+                            and retry_error is None
+                        ):
+                            recovered = True
+                    if not recovered:
+                        raise
             finally:
                 if staged_fd is not None:
                     try:
@@ -2780,6 +2820,14 @@ class OpenInterpreter:
                     except OSError:
                         pass
                     staged_fd = None
+                if windows_dacl_handle is not None:
+                    try:
+                        _close_windows_export_dacl_retainer(
+                            windows_dacl_handle
+                        )
+                    except OSError:
+                        pass
+                    windows_dacl_handle = None
                 if tmp_path is not None and os.path.exists(tmp_path):
                     try:
                         os.unlink(tmp_path)
@@ -4068,6 +4116,7 @@ class OpenInterpreter:
                                         ),
                                     )
                                     staged_fd = fd
+                                    windows_dacl_handle = None
                                     try:
                                         try:
                                             file_stat = os.fstat(fd)
@@ -4150,6 +4199,18 @@ class OpenInterpreter:
                                                     existing_stat,
                                                     existing_security_snapshot,
                                                 ) = inherited_policy
+                                            if (
+                                                os.name == "nt"
+                                                and windows_dacl_baseline
+                                            ):
+                                                # Retain DACL access before a
+                                                # restrictive source DACL is
+                                                # copied onto the staged inode.
+                                                windows_dacl_handle = (
+                                                    _open_windows_export_dacl_retainer(
+                                                        tmp_path
+                                                    )
+                                                )
                                             # Keep the staged transcript private
                                             # until the destination policy is
                                             # revalidated before publication.
@@ -4304,13 +4365,29 @@ class OpenInterpreter:
                                         if os.name == "nt":
                                             os.close(staged_fd)
                                             staged_fd = None
-                                        try:
-                                            os.replace(tmp_path, final_path)
+
+                                        def restore_windows_inheritance():
+                                            restore_kwargs = (
+                                                {"handle": windows_dacl_handle}
+                                                if windows_dacl_handle is not None
+                                                else {}
+                                            )
                                             _restore_windows_export_dacl_inheritance(
                                                 final_path,
                                                 windows_dacl_protected,
                                                 windows_dacl_baseline,
+                                                **restore_kwargs,
                                             )
+
+                                        restore_error = None
+                                        recovered = False
+                                        try:
+                                            os.replace(tmp_path, final_path)
+                                            try:
+                                                restore_windows_inheritance()
+                                            except OSError as exc:
+                                                restore_error = exc
+                                                raise
                                             (
                                                 committed_filename,
                                                 committed_directory,
@@ -4339,18 +4416,24 @@ class OpenInterpreter:
                                                 )
                                                 == file_identity
                                             ):
+                                                retry_error = None
                                                 try:
-                                                    _restore_windows_export_dacl_inheritance(
-                                                        final_path,
-                                                        windows_dacl_protected,
-                                                        windows_dacl_baseline,
+                                                    restore_windows_inheritance()
+                                                except BaseException as retry_exc:
+                                                    retry_error = retry_exc
+                                                if retry_error is not None:
+                                                    diagnostic = (
+                                                        "Windows DACL inheritance could not be restored "
+                                                        f"after publication: {retry_error}"
                                                     )
-                                                except BaseException:
-                                                    # The original interruption
-                                                    # already owns the error;
-                                                    # reconciliation still adopts
-                                                    # the published file.
-                                                    pass
+                                                    self.display_message(
+                                                        "> Saved the conversation file, but "
+                                                        f"{diagnostic}"
+                                                    )
+                                                    try:
+                                                        exc.add_note(diagnostic)
+                                                    except AttributeError:
+                                                        pass
                                                 (
                                                     committed_filename,
                                                     committed_directory,
@@ -4367,9 +4450,16 @@ class OpenInterpreter:
                                                     final_path
                                                 )
                                                 committed = True
+                                                if (
+                                                    isinstance(exc, OSError)
+                                                    and exc is restore_error
+                                                    and retry_error is None
+                                                ):
+                                                    recovered = True
                                             if isinstance(exc, KeyboardInterrupt):
                                                 exc.rename_committed = committed
-                                            raise
+                                            if not recovered:
+                                                raise
                                     finally:
                                         if staged_fd is not None:
                                             try:
@@ -4377,6 +4467,14 @@ class OpenInterpreter:
                                             except OSError:
                                                 pass
                                             staged_fd = None
+                                        if windows_dacl_handle is not None:
+                                            try:
+                                                _close_windows_export_dacl_retainer(
+                                                    windows_dacl_handle
+                                                )
+                                            except OSError:
+                                                pass
+                                            windows_dacl_handle = None
                                         if os.path.exists(tmp_path):
                                             os.unlink(tmp_path)
                                 except BaseException:

@@ -3521,8 +3521,8 @@ def test_streaming_chat_reconciles_interrupt_after_atomic_replace(tmp_path):
     assert not list(tmp_path.glob("*.tmp"))
 
 
-def test_streaming_chat_reapplies_dacl_after_failed_restore(tmp_path):
-    """A restore failure after replace retries against the published transcript."""
+def test_streaming_chat_recovers_after_failed_restore_retry(tmp_path):
+    """A recovered restore failure lets streaming chat finish without raising."""
     oi = OpenInterpreter(conversation_history=True, offline=True)
     oi.conversation_history_path = str(tmp_path)
     name = "untitled__January_01_2025_12-00-00.json"
@@ -3536,7 +3536,7 @@ def test_streaming_chat_reapplies_dacl_after_failed_restore(tmp_path):
     oi.display_message = lambda _message: None
     restored = []
 
-    def restore(target, protected, baseline=None):
+    def restore(target, protected, baseline=None, handle=None):
         restored.append((target, protected, baseline))
         if len(restored) == 1:
             raise OSError("restore failed")
@@ -3548,9 +3548,9 @@ def test_streaming_chat_reapplies_dacl_after_failed_restore(tmp_path):
         "interpreter.core.core._restore_windows_export_dacl_inheritance",
         side_effect=restore,
     ):
-        with pytest.raises(OSError, match="restore failed"):
-            list(oi._streaming_chat(message="hi", display=False))
+        responses = list(oi._streaming_chat(message="hi", display=False))
 
+    assert any(item.get("content") == "new" for item in responses)
     assert len(restored) == 2
     assert restored[0] == restored[1]
     assert restored[0][0] == str(path)
@@ -3581,7 +3581,7 @@ def test_deferred_replay_reapplies_dacl_after_failed_restore(tmp_path):
     key = _queue_deferred_save(oi, path, completed=True)
     restored = []
 
-    def restore(target, protected, baseline=None):
+    def restore(target, protected, baseline=None, handle=None):
         restored.append((target, protected, baseline))
         if len(restored) == 1:
             raise OSError("restore failed")
@@ -3600,6 +3600,108 @@ def test_deferred_replay_reapplies_dacl_after_failed_restore(tmp_path):
         path.stat().st_dev,
         path.stat().st_ino,
     )
+    assert json.loads(path.read_text(encoding="utf-8")) == oi.messages
+
+
+def test_deferred_replay_preserves_restore_error_and_reports_retry_failure(tmp_path):
+    """A failed retry keeps the original restore error and reports the second failure."""
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    notices = []
+    oi.display_message = notices.append
+    name = "chat__January_01_2025_12-00-00.json"
+    path = tmp_path / name
+    path.write_text(
+        json.dumps([{"role": "user", "type": "message", "content": "old"}]),
+        encoding="utf-8",
+    )
+    oi.conversation_filename = name
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(path))
+    oi.messages = [{"role": "user", "type": "message", "content": "queued"}]
+    key = _queue_deferred_save(oi, path, completed=True)
+    restored = []
+
+    def restore(target, protected, baseline=None, handle=None):
+        restored.append((target, protected, baseline))
+        raise OSError(f"restore failed {len(restored)}")
+
+    with mock.patch(
+        "interpreter.core.core._restore_windows_export_dacl_inheritance",
+        side_effect=restore,
+    ):
+        oi._flush_deferred_conversation_save(key)
+
+    assert len(restored) == 2
+    assert any("restore failed 1" in notice for notice in notices)
+    assert any("restore failed 2" in notice for notice in notices)
+    assert oi.conversation_filename == name
+    assert json.loads(path.read_text(encoding="utf-8")) == oi.messages
+
+
+def test_deferred_replay_uses_and_closes_windows_dacl_retainer(tmp_path, monkeypatch):
+    """Deferred saves pass the retained WRITE_DAC handle and close it after publish."""
+    from interpreter.core import core as core_module
+
+    oi = OpenInterpreter(conversation_history=True, offline=True)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+    name = "chat__January_01_2025_12-00-00.json"
+    path = tmp_path / name
+    path.write_text(
+        json.dumps([{"role": "user", "type": "message", "content": "old"}]),
+        encoding="utf-8",
+    )
+    oi.conversation_filename = name
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(path))
+    oi.messages = [{"role": "user", "type": "message", "content": "queued"}]
+    key = _queue_deferred_save(oi, path, completed=True)
+    real_os = core_module.os
+
+    class FakeOS:
+        name = "nt"
+
+        def __getattr__(self, name):
+            return getattr(real_os, name)
+
+    opened = []
+    closed = []
+    restored = []
+
+    def open_retainer(target):
+        opened.append(target)
+        return 777
+
+    def close_retainer(handle):
+        closed.append(handle)
+
+    def restore(target, protected, baseline=None, handle=None):
+        restored.append((target, protected, baseline, handle))
+
+    monkeypatch.setattr(
+        core_module,
+        "_windows_dacl_from_security_snapshot",
+        lambda _snapshot: "baseline",
+    )
+    monkeypatch.setattr(core_module, "os", FakeOS())
+    monkeypatch.setattr(
+        core_module, "_open_windows_export_dacl_retainer", open_retainer
+    )
+    monkeypatch.setattr(
+        core_module, "_close_windows_export_dacl_retainer", close_retainer
+    )
+    monkeypatch.setattr(
+        core_module, "_restore_windows_export_dacl_inheritance", restore
+    )
+
+    oi._flush_deferred_conversation_save(key)
+
+    assert len(opened) == 1
+    assert closed == [777]
+    assert len(restored) == 1
+    target, _protected, baseline, handle = restored[0]
+    assert target == str(path)
+    assert baseline == "baseline"
+    assert handle == 777
     assert json.loads(path.read_text(encoding="utf-8")) == oi.messages
 
 
@@ -6337,7 +6439,7 @@ def test_sibling_save_preserves_established_windows_dacl_before_dump(tmp_path):
         events.append(("windows_dacl", existing, temp))
         return False
 
-    def record_restore(path, protected, baseline=None):
+    def record_restore(path, protected, baseline=None, handle=None):
         events.append(
             ("windows_restore", path, protected, os.path.exists(path), baseline)
         )
@@ -6515,7 +6617,7 @@ def test_deferred_replay_after_reset_keeps_staged_owner_only_windows_dacl(
     def record_restrict(temp):
         events.append(("restrict", None, temp))
 
-    def record_restore(path, protected, baseline=None):
+    def record_restore(path, protected, baseline=None, handle=None):
         restored.append((path, protected, os.path.exists(path), baseline))
 
     def record_dump(value, handle, *args, **kwargs):

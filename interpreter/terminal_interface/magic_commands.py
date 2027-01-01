@@ -1368,7 +1368,72 @@ def _apply_windows_export_dacl_snapshot(snapshot, temp_path):
         kernel32.LocalFree(descriptor)
 
 
-def _restore_windows_export_dacl_inheritance(path, protected, baseline_snapshot=None):
+def _open_windows_export_dacl_retainer(path):
+    """Keep READ_CONTROL and WRITE_DAC access across DACL restriction and replace.
+
+    Opening the published path after replace can be denied by the restrictive
+    DACL copied onto the staged file. Retaining a handle opened while the file
+    still grants its owner access lets publication restore inheritability
+    without depending on the destination path's final permissions.
+    """
+    if os.name != "nt":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    if not hasattr(ctypes, "WinDLL"):
+        return None
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create_file = kernel32.CreateFileW
+    create_file.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    create_file.restype = wintypes.HANDLE
+    read_control = 0x00020000
+    write_dac = 0x00040000
+    desired_access = read_control | write_dac
+    share_all = 0x00000001 | 0x00000002 | 0x00000004
+    open_existing = 3
+    handle = create_file(
+        str(path),
+        desired_access,
+        share_all,
+        None,
+        open_existing,
+        0x00000080,
+        None,
+    )
+    invalid_handle = ctypes.c_void_p(-1).value
+    if handle in (None, 0, -1, invalid_handle):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return handle
+
+
+def _close_windows_export_dacl_retainer(handle):
+    """Close a retainer opened by _open_windows_export_dacl_retainer."""
+    if handle is None or os.name != "nt":
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    if not hasattr(ctypes, "WinDLL"):
+        return
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = [wintypes.HANDLE]
+    close_handle.restype = wintypes.BOOL
+    close_handle(handle)
+
+
+def _restore_windows_export_dacl_inheritance(
+    path, protected, baseline_snapshot=None, handle=None
+):
     """Restore an unprotected destination's DACL inheritance after publish.
 
     Staged files stay protected so the parent cannot add reader grants before
@@ -1377,6 +1442,8 @@ def _restore_windows_export_dacl_inheritance(path, protected, baseline_snapshot=
     baseline DACL captured before staging is required: the protected DACL has
     its formerly inherited entries converted to explicit ones, and passing
     that copy back would leave duplicate grants behind after parent changes.
+    ``handle`` is the WRITE_DAC handle opened before the restrictive DACL was
+    copied; using it avoids reopening the published path with final permissions.
     """
     if os.name != "nt" or protected is None or protected:
         return
@@ -1403,16 +1470,28 @@ def _restore_windows_export_dacl_inheritance(path, protected, baseline_snapshot=
         ctypes.POINTER(wintypes.BOOL),
     ]
     advapi32.GetSecurityDescriptorDacl.restype = wintypes.BOOL
-    advapi32.SetNamedSecurityInfoW.argtypes = [
-        wintypes.LPWSTR,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-    ]
-    advapi32.SetNamedSecurityInfoW.restype = wintypes.DWORD
+    if handle is not None:
+        advapi32.SetSecurityInfo.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ]
+        advapi32.SetSecurityInfo.restype = wintypes.DWORD
+    else:
+        advapi32.SetNamedSecurityInfoW.argtypes = [
+            wintypes.LPWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ]
+        advapi32.SetNamedSecurityInfoW.restype = wintypes.DWORD
     kernel32.LocalFree.argtypes = [ctypes.c_void_p]
     kernel32.LocalFree.restype = ctypes.c_void_p
 
@@ -1434,15 +1513,27 @@ def _restore_windows_export_dacl_inheritance(path, protected, baseline_snapshot=
             return
         dacl_security_information = 0x00000004
         unprotected_dacl = 0x20000000
-        error = advapi32.SetNamedSecurityInfoW(
-            str(path),
-            1,  # SE_FILE_OBJECT
-            dacl_security_information | unprotected_dacl,
-            None,
-            None,
-            dacl,
-            None,
-        )
+        security_information = dacl_security_information | unprotected_dacl
+        if handle is not None:
+            error = advapi32.SetSecurityInfo(
+                handle,
+                1,  # SE_FILE_OBJECT
+                security_information,
+                None,
+                None,
+                dacl,
+                None,
+            )
+        else:
+            error = advapi32.SetNamedSecurityInfoW(
+                str(path),
+                1,  # SE_FILE_OBJECT
+                security_information,
+                None,
+                None,
+                dacl,
+                None,
+            )
         if error:
             raise ctypes.WinError(error)
     finally:
@@ -1846,6 +1937,7 @@ def handle_save_message(self, json_path):
                 "> Export directory changed during export; not overwriting it."
             )
             return
+        windows_dacl_handle = None
         try:
             fd, temp_path = tempfile.mkstemp(
                 prefix=".tmp-",
@@ -1853,6 +1945,19 @@ def handle_save_message(self, json_path):
                 dir=tempfile_directory(export_directory),
             )
             fd_owned = fd
+            if os.name == "nt":
+                try:
+                    # Retain WRITE_DAC before copying a restrictive target DACL
+                    # so publication can restore inheritance by handle.
+                    windows_dacl_handle = _open_windows_export_dacl_retainer(
+                        temp_path
+                    )
+                except OSError as exc:
+                    self.display_message(
+                        "> Export target permissions or ACL could not be "
+                        f"preserved; not overwriting it: {exc}"
+                    )
+                    return
             if os.name != "nt" and hasattr(os, "O_DIRECTORY"):
                 try:
                     # Track the directory where mkstemp actually placed the
@@ -2109,6 +2214,21 @@ def handle_save_message(self, json_path):
                             expected_lifecycle=export_lifecycle,
                         )
 
+                def restore_windows_inheritance():
+                    restore_kwargs = (
+                        {"handle": windows_dacl_handle}
+                        if windows_dacl_handle is not None
+                        else {}
+                    )
+                    _restore_windows_export_dacl_inheritance(
+                        export_path,
+                        windows_dacl_protected,
+                        windows_dacl_baseline,
+                        **restore_kwargs,
+                    )
+
+                restore_error = None
+                recovered = False
                 try:
                     if not export_directory_is_unchanged():
                         release_via_pinned_directory = True
@@ -2124,13 +2244,13 @@ def handle_save_message(self, json_path):
                     os.replace(temp_path, export_path)
                     temp_path = None
                     export_committed = True
-                    _restore_windows_export_dacl_inheritance(
-                        export_path,
-                        windows_dacl_protected,
-                        windows_dacl_baseline,
-                    )
+                    try:
+                        restore_windows_inheritance()
+                    except OSError as exc:
+                        restore_error = exc
+                        raise
                     adopt_exported(file_identity)
-                except BaseException:
+                except BaseException as exc:
                     # Ctrl-C can land after replace committed but before adoption.
                     # Reconcile while the destination reservation is still held,
                     # only if the staged inode is actually the destination.
@@ -2145,19 +2265,34 @@ def handle_save_message(self, json_path):
                                 destination_stat.st_ino,
                             ) == staged_identity:
                                 export_committed = True
+                                retry_error = None
                                 try:
-                                    _restore_windows_export_dacl_inheritance(
-                                        export_path,
-                                        windows_dacl_protected,
-                                        windows_dacl_baseline,
+                                    restore_windows_inheritance()
+                                except BaseException as retry_exc:
+                                    retry_error = retry_exc
+                                if retry_error is not None:
+                                    diagnostic = (
+                                        "Windows DACL inheritance could not be "
+                                        "restored after publication: "
+                                        f"{retry_error}"
                                     )
-                                except BaseException:
-                                    # The original interruption already owns the
-                                    # error; reconciliation still adopts the
-                                    # completed export.
-                                    pass
+                                    self.display_message(
+                                        f"> Exported messages to {export_path}, "
+                                        f"but {diagnostic}"
+                                    )
+                                    try:
+                                        exc.add_note(diagnostic)
+                                    except AttributeError:
+                                        pass
                                 adopt_exported(staged_identity)
-                    raise
+                                if (
+                                    isinstance(exc, OSError)
+                                    and exc is restore_error
+                                    and retry_error is None
+                                ):
+                                    recovered = True
+                    if not recovered:
+                        raise
         finally:
             if fd_owned is not None:
                 try:
@@ -2165,6 +2300,12 @@ def handle_save_message(self, json_path):
                 except OSError:
                     pass
                 fd_owned = None
+            if windows_dacl_handle is not None:
+                try:
+                    _close_windows_export_dacl_retainer(windows_dacl_handle)
+                except OSError:
+                    pass
+                windows_dacl_handle = None
             temp_name = (
                 os.path.basename(temp_path) if temp_path is not None else None
             )
