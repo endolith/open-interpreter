@@ -1763,6 +1763,38 @@ def test_check_in_uses_one_route_snapshot_for_redaction_and_request(monkeypatch)
     assert "example-private-client" in seen["messages"][1]["content"]
 
 
+def test_side_channel_retries_with_dummy_key_before_streaming(monkeypatch):
+    """An unauthenticated local route retries once with a dummy key before output."""
+    import litellm
+    from interpreter.core.llm.utils import side_channel
+
+    calls = []
+
+    def fake_completion(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            raise litellm.exceptions.AuthenticationError(
+                "API key required", model="local/test", llm_provider="openai"
+            )
+        return iter(
+            [{"model": "local/test", "choices": [{"delta": {"content": "wait"}}]}]
+        )
+
+    monkeypatch.setattr(
+        side_channel,
+        "build_side_channel_params",
+        lambda *args, **kwargs: {"model": "local/test", "messages": []},
+    )
+    monkeypatch.setattr(litellm, "completion", fake_completion)
+
+    result = check_in.complete_side_channel(_interpreter(), [], timeout=1)
+
+    assert result == "wait"
+    assert len(calls) == 2
+    assert "api_key" not in calls[0]
+    assert calls[1]["api_key"] == "x"
+
+
 def test_side_channel_loads_unloaded_route_before_building_request(monkeypatch):
     """A direct Terminal check-in must initialize route fields before sending."""
     import litellm
@@ -2676,6 +2708,51 @@ def test_ruby_stop_during_startup_does_not_dereference_none():
         release.set()
         thread.join(5)
     assert errors == []
+
+
+def test_startup_failure_releases_stop_failed_reservation():
+    """A failed startup that was never submitted must release its run reservation."""
+    from interpreter.core.terminal.languages.subprocess_language import (
+        SubprocessLanguage,
+    )
+
+    language = SubprocessLanguage()
+    started = threading.Event()
+    release = threading.Event()
+    errors = []
+    chunks = []
+
+    def slow_start():
+        started.set()
+        assert release.wait(5)
+        raise RuntimeError("startup failed")
+
+    language.start_process = slow_start
+
+    def consume():
+        try:
+            chunks.extend(language.run("echo hi", check_in_interval=0))
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=consume)
+    thread.start()
+    try:
+        assert started.wait(2)
+        assert language.stop() is False
+        assert language._stop_failed is True
+    finally:
+        release.set()
+        thread.join(5)
+
+    assert errors == []
+    assert "startup failed" in "\n".join(
+        str(chunk.get("content", "")) for chunk in chunks
+    )
+    assert language._active_run is False
+    assert language._active_run_token is None
+    assert language._stop_failed is False
+    assert language.execution_needs_stop() is False
 
 
 def test_windows_console_root_interrupt_refuses_preserved_jobs(monkeypatch):
@@ -3965,6 +4042,47 @@ def test_bash_control_wrapper_survives_caller_shell_modes(
         )
         assert expected in output
         assert "no free payload descriptor" not in output
+    finally:
+        language.terminate()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Bash check-ins require the POSIX control channel")
+def test_bash_direct_malformed_recipient_output_does_not_abort(live_bash):
+    """Malformed recipient frames are plain output for direct language callers."""
+    language = Bash()
+    language.check_in_interval = 0
+    try:
+        chunks = list(
+            language.run(
+                "printf '@@@RECIPIENT:user@@@END\\n'; echo AFTER",
+                check_in_interval=0,
+            )
+        )
+        output = "\n".join(
+            str(chunk.get("content", ""))
+            for chunk in chunks
+            if chunk.get("format") == "output"
+        )
+        assert "AFTER" in output
+    finally:
+        language.terminate()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Bash check-ins require the POSIX control channel")
+def test_bash_payload_descriptor_can_be_reused_by_user_code(live_bash, tmp_path):
+    """The wrapper must close its internal descriptor before user code reuses it."""
+    destination = tmp_path / "fd11.txt"
+    language = Bash()
+    language.interpreter = _interpreter()
+    language.check_in_interval = 0
+    try:
+        list(
+            language.run(
+                f"exec 11>{shlex.quote(str(destination))}; echo FIRST >&11"
+            )
+        )
+        list(language.run("echo SECOND >&11"))
+        assert destination.read_text() == "FIRST\nSECOND\n"
     finally:
         language.terminate()
 

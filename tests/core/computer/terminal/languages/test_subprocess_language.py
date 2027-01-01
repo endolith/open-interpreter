@@ -389,6 +389,12 @@ def test_join_stream_threads_reports_an_unfinished_reader():
     assert lang.stream_threads[0].timeout == 5
 
 
+def test_check_in_visible_output_excludes_malformed_recipient_frame():
+    """A malformed recipient frame must not raise or enter check-in context."""
+    lang = EchoLanguage()
+    assert lang._check_in_visible_output("@@@RECIPIENT:user@@@END\n") == ""
+
+
 def test_run_warns_when_a_reader_is_still_alive_after_exit():
     """run() must not present a possibly incomplete drain as complete."""
 

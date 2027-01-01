@@ -318,6 +318,10 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
             # for an early return/exit from the payload.
             + self._ansi_c_quote(
                 "unset __oi_block_completed __oi_completion_emitted\n"
+                # Close the sourcing descriptor before user code so a caller
+                # can safely reuse it; outer_control remains the fallback when
+                # the sourced payload never starts.
+                'eval "exec $__oi_payload_fd<&-"; unset __oi_payload_fd\n'
                 # Bash suppresses an inherited DEBUG trap inside a sourced
                 # stream unless function tracing is enabled. Enable it just
                 # for source entry, then restore the caller's setting before

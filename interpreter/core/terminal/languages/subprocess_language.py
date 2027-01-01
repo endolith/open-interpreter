@@ -772,7 +772,12 @@ class SubprocessLanguage(BaseLanguage):
         """Keep only output that normal chat would send to the assistant."""
         if not isinstance(content, str):
             return ""
-        recipient, parsed = parse_for_recipient(content)
+        try:
+            recipient, parsed = parse_for_recipient(content)
+        except (IndexError, ValueError):
+            # A malformed recipient frame is ordinary output as far as the
+            # display is concerned, but it must not enter check-in context.
+            return ""
         if recipient is not None:
             if recipient != "assistant":
                 return ""
@@ -1076,6 +1081,20 @@ class SubprocessLanguage(BaseLanguage):
             command_text = code
             code = self.preprocess_code(code)
         except:
+            lock = getattr(self, "_state_lock", None)
+            if lock is None:
+                if getattr(self, "_active_run_token", None) is run_owner:
+                    self._active_run = False
+                    self._active_run_token = None
+                    self._active_block_baseline = None
+                    self._stop_failed = False
+            else:
+                with lock:
+                    if getattr(self, "_active_run_token", None) is run_owner:
+                        self._active_run = False
+                        self._active_run_token = None
+                        self._active_block_baseline = None
+                        self._stop_failed = False
             yield {
                 "type": "console",
                 "format": "output",
@@ -1260,12 +1279,12 @@ class SubprocessLanguage(BaseLanguage):
             if output is not None:
                 last_output_at = max(last_output_at, time.monotonic())
                 if output.get("type") == "console" and output.get("format") == "output":
-                    content = self._check_in_visible_output(output.get("content"))
-                    if (
-                        content
-                        and check_in_interval > 0
-                        and not preserved_output_possible
-                    ):
+                    content = ""
+                    if check_in_interval > 0 and not preserved_output_possible:
+                        content = self._check_in_visible_output(
+                            output.get("content")
+                        )
+                    if content:
                         # Each output item is one complete logical line, even for
                         # languages whose line_postprocessor strips the newline
                         # (R). Classify this line before applying the tail bound,

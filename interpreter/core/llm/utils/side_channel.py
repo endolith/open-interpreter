@@ -226,7 +226,6 @@ def complete_side_channel(interpreter, messages, *, timeout=None):
                 pass
 
     def _read_stream():
-        stream = None
         try:
             if route is None:
                 params = build_side_channel_params(interpreter, messages)
@@ -234,25 +233,45 @@ def complete_side_channel(interpreter, messages, *, timeout=None):
                 params = build_side_channel_params(
                     interpreter, messages, route=route
                 )
-            if cancelled.is_set():
-                return
-            params.setdefault("timeout", timeout)
-            params.setdefault("max_retries", 0)
-            stream = litellm.completion(**params)
-            stream_holder["stream"] = stream
-            if cancelled.is_set():
-                return
-            for chunk in stream:
+            tried_dummy_key = False
+            while True:
                 if cancelled.is_set():
-                    break
-                chunks.put(("chunk", chunk))
-            if not cancelled.is_set():
-                chunks.put(("done", None))
+                    return
+                params.setdefault("timeout", timeout)
+                params.setdefault("max_retries", 0)
+                streamed = False
+                try:
+                    stream = litellm.completion(**params)
+                    stream_holder["stream"] = stream
+                    if cancelled.is_set():
+                        return
+                    for chunk in stream:
+                        if cancelled.is_set():
+                            break
+                        streamed = True
+                        chunks.put(("chunk", chunk))
+                    if not cancelled.is_set():
+                        chunks.put(("done", None))
+                    return
+                except litellm.exceptions.AuthenticationError:
+                    # Local OpenAI-compatible endpoints may ignore keys but
+                    # LiteLLM still requires one. Mirror normal chat's single
+                    # dummy-key retry, but only before any output was streamed.
+                    if (
+                        "api_key" in params
+                        or tried_dummy_key
+                        or streamed
+                        or cancelled.is_set()
+                    ):
+                        raise
+                    params["api_key"] = "x"
+                    tried_dummy_key = True
+                finally:
+                    _close_stream()
+                    stream_holder.pop("stream", None)
         except BaseException as exc:
             if not cancelled.is_set():
                 chunks.put(("error", exc))
-        finally:
-            _close_stream()
 
     threading.Thread(target=_read_stream, daemon=True).start()
     deadline = time.monotonic() + timeout

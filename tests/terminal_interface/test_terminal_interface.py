@@ -1071,7 +1071,10 @@ def test_check_in_segmented_output_with_remaining_budget_one(capsys):
         list(terminal_interface(interpreter, "run"))
 
     block = FakeBlock.instances[-1]
-    assert 'bbbb' not in block.printed[1]
+    assert block.printed[0] == "aaaa"
+    assert block.printed[1] == ti.truncate_output(
+        "bbbb", max_output_chars=1, add_scrollbars=False
+    )
 
 
 def test_check_in_status_clear_uses_physical_columns_after_shrink(
