@@ -1839,7 +1839,7 @@ class OpenInterpreter:
             return None
         if not absolute:
             return None
-        return canonical_filesystem_path(absolute)
+        return os.path.normcase(canonical_filesystem_path(absolute))
 
     def _forget_stranded_rename_reservation(self, reservation_path):
         """Drop a cleanup record once its sentinel is gone or no longer ours."""
@@ -2709,7 +2709,11 @@ class OpenInterpreter:
         final_path = os.path.join(source_directory, os.path.basename(final_path))
         with self._conversation_lock:
             current_filename = self.conversation_filename
-            if self.offline or self._conversation_title_upgraded:
+            if (
+                self.offline
+                or not self.conversation_history
+                or self._conversation_title_upgraded
+            ):
                 return
             if not current_filename or not os.fspath(current_filename).endswith(
                 ".json"

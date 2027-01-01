@@ -8821,6 +8821,79 @@ def test_title_acknowledgment_follows_trusted_successor_autosave(tmp_path):
     assert acknowledged == str(title_path)
 
 
+def test_deferred_replay_skips_auto_title_when_history_is_disabled(tmp_path):
+    """Disabling history before a deferred replay prevents a model title request."""
+    oi = OpenInterpreter(conversation_history=True, offline=False)
+    oi.conversation_history_path = str(tmp_path)
+    oi.display_message = lambda _message: None
+    name = "untitled__January_01_2025_12-00-00.json"
+    path = tmp_path / name
+    old_messages = [{"role": "user", "type": "message", "content": "old"}]
+    path.write_text(json.dumps({"messages": old_messages}), encoding="utf-8")
+    oi.conversation_filename = name
+    oi._conversation_filename_auto_allocated = True
+    oi._conversation_recorded_opening_words = "First"
+    oi._conversation_filename_opening_is_user = True
+    oi.messages = [
+        {"role": "user", "type": "message", "content": "First"},
+        {"role": "assistant", "type": "message", "content": "One"},
+        {"role": "user", "type": "message", "content": "Second"},
+    ]
+    oi._conversation_file_identity = oi._conversation_file_identity_at(str(path))
+    key = _queue_deferred_save(oi, path, completed=True)
+    oi.conversation_history = False
+
+    with mock.patch.object(
+        oi, "_run_llm_for_conversation_title_slug", return_value="Leaked_title"
+    ) as title_call:
+        oi._flush_deferred_conversation_save(key)
+
+    title_call.assert_not_called()
+    assert oi.conversation_filename == name
+    assert json.loads(path.read_text(encoding="utf-8")) == oi.messages
+    assert list(tmp_path.glob("Leaked_title*")) == []
+
+
+def test_title_move_keys_are_case_consistent_on_case_insensitive_filesystems(
+    tmp_path, monkeypatch
+):
+    """Case-only export aliases find a title move recorded with another spelling."""
+    from interpreter.core import core as core_module
+    from interpreter.terminal_interface import magic_commands
+
+    monkeypatch.setattr(
+        core_module.os.path, "normcase", lambda value: value.lower()
+    )
+    actual_old = tmp_path / "CHAT__January_01_2025_12-00-00.json"
+    old_alias = str(tmp_path / "chat__January_01_2025_12-00-00.json")
+    export_alias = str(actual_old)
+    title_path = tmp_path / "Trip_planning__January_01_2025_12-00-00.json"
+    actual_old.write_text(json.dumps({"messages": []}), encoding="utf-8")
+    identity = (
+        actual_old.stat().st_dev,
+        actual_old.stat().st_ino,
+    )
+    os.replace(actual_old, title_path)
+    oi = OpenInterpreter(conversation_history=True, offline=False)
+    oi.conversation_history_path = str(tmp_path)
+    oi._set_conversation_filename(title_path.name, identity, directory=str(tmp_path))
+    lifecycle = oi._conversation_lifecycle
+    oi._record_conversation_title_rename(old_alias, str(title_path), identity)
+
+    assert oi._conversation_reservation_key(old_alias) == (
+        oi._conversation_reservation_key(export_alias)
+    )
+    acknowledged = magic_commands._export_acknowledgment_path(
+        oi,
+        export_alias,
+        True,
+        exported_identity=identity,
+        export_lifecycle=lifecycle,
+    )
+
+    assert acknowledged == str(title_path)
+
+
 def test_manual_rename_discards_superseded_deferred_save(tmp_path):
     """Moving a file must not re-key a queued snapshot newer writer superseded."""
     oi = OpenInterpreter(conversation_history=True, offline=False)
