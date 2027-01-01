@@ -8,6 +8,8 @@ not lose or split output at the block boundary.
 """
 
 import os
+import shlex
+import sys
 import time
 
 import pytest
@@ -343,3 +345,32 @@ def test_premature_control_eof_stops_waiting_and_reports_it(bash):
     assert elapsed < 3
     assert "before-close" in text
     assert "control descriptor closed" in text.lower() or "output stream stopped unexpectedly" in text.lower()
+
+
+def test_exec_replacement_closing_control_descriptor_is_not_killed(bash):
+    """An `exec` replacement may close inherited fds and still finish its work."""
+    executable = shlex.quote(sys.executable)
+    started = time.monotonic()
+    chunks = list(
+        bash.run(
+            f"exec {executable} -c "
+            "'import os,time;os.closerange(3,256);time.sleep(0.3);"
+            "print(\"finished\")'"
+        )
+    )
+    elapsed = time.monotonic() - started
+    text = "".join(
+        chunk.get("content", "") for chunk in chunks if isinstance(chunk.get("content"), str)
+    )
+    assert elapsed < 3
+    assert "finished" in text
+
+
+def test_restarted_shell_resets_tracked_cwd_before_preprocessing(bash, tmp_path):
+    """A replacement Bash must not inherit the dead shell's tracked directory."""
+    bash.cwd = tmp_path.as_posix()
+    bash.start_process()
+
+    assert os.path.realpath(bash.cwd) == os.path.realpath(os.getcwd())
+    processed = bash.preprocess_code(f'cd "{tmp_path.as_posix()}" && pwd')
+    assert "cd " in processed

@@ -49,6 +49,32 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
         self._monitor_stop = None
         self._last_preprocessed_body = None
 
+    def start_process(self):
+        super().start_process()
+        # A replacement shell starts in the parent process's directory, not the
+        # directory tracked for the shell that just died. Reset before the next
+        # block is preprocessed so a needed `cd` is not stripped as redundant.
+        self.cwd = os.getcwd()
+
+    def _process_is_replaced(self, process):
+        """Whether the child PID now runs a different executable.
+
+        A shell block can use `exec` to replace Bash with another program while
+        the process stays alive. That program may legitimately close inherited
+        descriptors, including the control pipe; closing the pipe is only a
+        loss of Bash's channel when the process is still Bash itself.
+        """
+        pid = getattr(process, "pid", None)
+        if not pid:
+            return False
+        try:
+            import psutil
+
+            executable = psutil.Process(pid).exe()
+            return os.path.realpath(executable) != os.path.realpath(self.start_cmd[0])
+        except Exception:
+            return False
+
     def _prepare_popen(self, env, popen_kwargs):
         self._control_channel_active = False
         self._control_fd = None
@@ -244,6 +270,7 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
         completed = False
         control_eof_at = None
         control_closed = False
+        control_replaced = False
         selector = None
 
         def unregister(fd):
@@ -389,6 +416,7 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
                         close_control()
                         if not completed:
                             control_eof_at = time.monotonic()
+                            control_replaced = self._process_is_replaced(process)
                     else:
                         control_buffer += data
                         while b"\0" in control_buffer:
@@ -411,6 +439,7 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
                 if (
                     control_eof_at is not None
                     and not completed
+                    and not control_replaced
                     and process.poll() is None
                     and time.monotonic() - control_eof_at >= 0.25
                 ):
