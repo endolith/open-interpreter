@@ -188,3 +188,11 @@ def test_max_output_chars_of_one_is_rejected():
     with pytest.raises(ValueError, match="positive integer"):
         truncate_output("", max_output_chars=0)
 
+
+
+def test_one_char_limit_allocates_zero_characters_to_each_end():
+    """A limit of one allocates no retained head or tail, only the separator."""
+    result = truncate_output("abc", max_output_chars=1)
+
+    assert result.split("smaller steps.\n\n", 1)[1] == "\n[...]\n"
+    assert "abc" not in result

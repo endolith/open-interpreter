@@ -277,11 +277,12 @@ In the interactive mode, you can use the below commands to enhance your experien
 - `%auto_run [true/false]`: Toggle whether code runs without confirmation. Without arguments or with `true` it enters auto_run mode. With `false` it exits auto_run mode.
 - `%reset`: Resets the current session's conversation.
 - `%undo`: Removes the previous user message and the AI's response from the message history.
-- `%save_message [path]`: Saves messages to a specified JSON path. If no path is provided, it defaults to 'messages.json'.
+- `%save_message [path]`: Saves messages to a specified JSON path. If no path is provided, it defaults to 'messages.json'. On POSIX systems, refuses to save into a directory writable by group or others unless the sticky bit is set; choose a private directory or enable sticky-bit protection.
 - `%load_message [path]`: Loads messages from a specified JSON path. If no path is provided, it defaults to 'messages.json'.
 - `%tokens [prompt]`: (_Experimental_) Calculate the tokens that will be sent with the next prompt as context and estimate their cost. Optionally calculate the tokens and estimated cost of a `prompt` if one is provided. Relies on [LiteLLM's `cost_per_token()` method](https://docs.litellm.ai/docs/completion/token_usage#2-cost_per_token) for estimated costs.
 - `%jupyter`: Export the conversation to a Jupyter notebook file.
 - `%markdown [path]`: Export the conversation to a specified Markdown path. If no path is provided, it will be saved to the Downloads folder with a generated conversation name.
+- `%rename [title]`: Rename the saved conversation JSON on disk. With no title, the model generates one from the available transcript (up to 250,000 characters); this requires a model call and is unavailable when `offline=True`. With text, that title is sanitized into a filename, truncated to 80 characters, and may be shortened further to fit the filesystem limit; it works offline without calling the model. Requires conversation history to be enabled and acts on the current history file; `%load_message` clears the file association whereas a standalone `%save_message` does not establish it.
 - `%info`: Show system and interpreter information.
 - `%help`: Show the help message.
 

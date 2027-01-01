@@ -8,10 +8,11 @@ Magic commands can be used to control the interpreter's behavior in interactive 
 - `%verbose [true/false]`: Toggle verbose mode. Without arguments or with 'true', it enters verbose mode. With 'false', it exits verbose mode.
 - `%reset`: Reset the current session.
 - `%undo`: Remove previous messages and its response from the message history.
-- `%save_message [path]`: Saves messages to a specified JSON path. If no path is provided, it defaults to 'messages.json'.
+- `%save_message [path]`: Saves messages to a specified JSON path. If no path is provided, it defaults to 'messages.json'. On POSIX systems, refuses to save into a directory writable by group or others unless the sticky bit is set; choose a private directory or enable sticky-bit protection.
 - `%load_message [path]`: Loads messages from a specified JSON path. If no path is provided, it defaults to 'messages.json'.
 - `%tokens [prompt]`: EXPERIMENTAL: Calculate the tokens used by the next request based on the current conversation's messages and estimate the cost of that request; optionally provide a prompt to also calculate the tokens used by that prompt and the total amount of tokens that will be sent with the next request.
 - `%info`: Show system and interpreter information.
 - `%help`: Show this help message.
 - `%jupyter`: Export the current session to a Jupyter notebook file (.ipynb) to the Downloads folder.
 - `%markdown [path]`: Export the conversation to a specified Markdown path. If no path is provided, it will be saved to the Downloads folder with a generated conversation name.
+- `%rename [title]`: Rename the current saved conversation JSON on disk. Requires conversation history to be enabled and acts on the current history file, not on a file loaded with `%load_message` or exported to a different path with `%save_message`. With no title, the model generates one from the available transcript (up to 250,000 characters); this requires a model call and is unavailable when `offline=True`. With text, that title is sanitized into a filename, truncated to 80 characters, and may be shortened further to fit the filesystem limit; it works offline without calling the model.

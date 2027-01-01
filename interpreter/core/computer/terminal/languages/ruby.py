@@ -17,7 +17,10 @@ class Ruby(SubprocessLanguage):
         Wrap in a tryCatch for better error handling 
         Add end of execution marker
         """
+        return self.prepare_code(code)[0]
 
+    def prepare_code(self, code):
+        """Return processed Ruby code and how many echoed input lines to filter."""
         lines = code.split("\n")
         processed_lines = []
 
@@ -38,14 +41,15 @@ ensure
   puts "##end_of_execution##\\n"
 end
 """
-        self.code_line_count = len(processed_code.split("\n"))
         #print(processed_code)
-        return processed_code
+        return processed_code, self.echoed_input_line_count(processed_code)
+
+    def echoed_input_line_count(self, processed_code):
+        """Return the number of echoed lines for a Ruby submission."""
+        return len(processed_code.split("\n"))
 
     def line_postprocessor(self, line):
-        # If the line count attribute is set and non-zero, decrement and skip the line
-        if hasattr(self, "code_line_count") and self.code_line_count > 0:
-            self.code_line_count -= 1
+        if self._consume_echoed_input_line():
             return None
         if "nil" in line:
            return None

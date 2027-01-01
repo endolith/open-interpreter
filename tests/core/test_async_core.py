@@ -663,6 +663,24 @@ class TestAsyncInputLifecycle(TestCase):
 
         self.assertEqual(self.interpreter.messages, [])
 
+    def test_command_removal_preserves_transcript_list_identity(self):
+        """Consuming a command keeps the transcript object active streams guard.
+
+        A pending-code stream compares the live transcript by identity before it
+        executes code. Removing the trailing ``go`` command must mutate that
+        transcript rather than replacing it with a copy.
+        """
+        transcript = self.interpreter.messages
+
+        self._feed(
+            {"role": "user", "type": "command", "start": True},
+            {"type": "command", "content": "stop"},
+            {"type": "command", "end": True},
+        )
+
+        self.assertIs(self.interpreter.messages, transcript)
+        self.assertEqual(transcript, [])
+
     def test_failed_approval_stays_silent_without_an_output_queue(self):
         """A refused go emits nothing and raises nothing when no queue exists.
 
@@ -852,6 +870,45 @@ class TestAsyncRespondApproval(TestCase):
             confirmation_digest(self._confirmation_payload()),
         )
         self.assertTrue(any(c.get("content") == "ok" for c in put_chunks))
+
+    def test_confirmation_does_not_clear_another_workers_approval_event(self):
+        """A successor confirmation installs its own wakeup event without clearing a revoked one."""
+        import threading
+
+        revoked_event = threading.Event()
+        revoked_event.set()
+        self.interpreter._approval_event = revoked_event
+        confirmation = {
+            "type": "confirmation",
+            "role": "computer",
+            "content": self._confirmation_payload(),
+        }
+
+        def fake_store():
+            """Yield one confirmation so respond parks waiting for approval."""
+            yield confirmation
+
+        with mock.patch.object(self.interpreter, "_respond_and_store", fake_store):
+            worker = threading.Thread(target=self.interpreter.respond, daemon=True)
+            worker.start()
+            try:
+                wait_until(
+                    lambda: self.interpreter.pending_confirmation is not None
+                    and complete_message
+                    in [
+                        call.args[0]
+                        for call in self.mock_q.put.call_args_list
+                    ],
+                    "respond() never parked on its own approval event",
+                    fail=self.fail,
+                )
+                self.assertIsNot(self.interpreter._approval_event, revoked_event)
+                self.assertTrue(revoked_event.is_set())
+                self.assertFalse(self.interpreter._approval_event.is_set())
+            finally:
+                self.interpreter._cancel_pending_approval()
+                worker.join(timeout=5)
+                self.assertFalse(worker.is_alive())
 
     def test_respond_stops_when_approval_denied(self):
         """Denied approval must not run code after the confirmation chunk."""
@@ -3001,12 +3058,45 @@ class TestAsyncInputCommandGaps(TestCase):
             ],
         )
 
-    def test_end_chunk_starts_a_respond_thread_with_run_code_none(self):
-        """An end chunk spawns Thread(target=respond, args=(None,)) and starts it.
+    def test_end_chunk_installs_missing_queue_before_output_consumer(self):
+        """An output consumer creating the queue after capture still gets the turn."""
+        import asyncio
 
-        run_code begins as None so respond() defaults it to auto_run; dropping
-        the target or the args would spawn a thread that never responds, or one
-        bound to the wrong flag.
+        interpreter = AsyncInterpreter()
+        interpreter.messages = [
+            {"role": "user", "type": "message", "content": "turn"}
+        ]
+        interpreter.respond_thread = None
+        interpreter.output_queue = None
+        created = []
+
+        def clear_stop_event():
+            if interpreter.output_queue is None:
+                queue = janus.Queue()
+                interpreter.output_queue = queue
+                created.append(queue)
+
+        interpreter.stop_event.clear = clear_stop_event
+        with mock.patch(
+            "interpreter.core.async_core.threading.Thread"
+        ) as thread_cls:
+            asyncio.run(
+                interpreter.input({"role": "user", "type": "message", "end": True})
+            )
+
+        queue = interpreter.output_queue
+        assert queue is not None
+        assert created == []
+        assert thread_cls.call_args.kwargs["args"][2] is queue
+        thread_cls.return_value.start.assert_called_once_with()
+
+    def test_end_chunk_starts_a_respond_thread_with_run_code_none(self):
+        """An end chunk spawns respond with run_code untouched plus captured state.
+
+        run_code begins as None so respond() defaults it to auto_run; the
+        captured conversation lifecycle and output queue bind the worker to the
+        turn that accepted the end frame. Dropping any argument would let a
+        stale frame run against a replacement conversation.
         """
         import asyncio
 
@@ -3026,7 +3116,14 @@ class TestAsyncInputCommandGaps(TestCase):
         # Bound methods are recreated per attribute access, so compare by equality
         # (same function and instance) rather than identity.
         self.assertEqual(kwargs["target"], self.interpreter.respond)
-        self.assertEqual(kwargs["args"], (None,))
+        self.assertEqual(
+            kwargs["args"],
+            (
+                None,
+                getattr(self.interpreter, "_conversation_lifecycle", None),
+                self.interpreter.output_queue,
+            ),
+        )
         thread_cls.return_value.start.assert_called_once_with()
 
 
@@ -3139,3 +3236,385 @@ class TestConfirmationDigestValues(TestCase):
             confirmation_digest({"format": "", "content": ""}),
         )
 
+
+
+def test_provider_failure_keeps_stop_command_for_end_frame():
+    """A stop command received during a failed provider run is still dispatched by the next end frame."""
+    import asyncio
+
+    interpreter = AsyncInterpreter()
+    interpreter.auto_run = True
+    interpreter.conversation_history = False
+    interpreter.offline = True
+    interpreter.output_queue = mock.MagicMock()
+    interpreter.output_queue.sync_q = mock.MagicMock()
+
+    def feed(*chunks):
+        async def run():
+            for chunk in chunks:
+                await interpreter.input(chunk)
+
+        asyncio.run(run())
+
+    def provider(_messages):
+        yield {
+            "role": "assistant",
+            "type": "message",
+            "content": "partial reply",
+        }
+        feed({"role": "user", "type": "command", "start": True})
+        feed({"type": "command", "content": "stop"})
+        raise RuntimeError("provider failed")
+
+    interpreter.llm.run = provider
+    feed({"role": "user", "type": "message", "start": True})
+    feed({"type": "message", "content": "hello"})
+    feed({"type": "message", "end": True})
+    interpreter.respond_thread.join(timeout=5)
+    assert not interpreter.respond_thread.is_alive()
+
+    assert interpreter.stop_event.is_set() is False
+    assert interpreter.messages[-1]["type"] == "command"
+    assert interpreter.messages[-1]["content"] == "stop"
+    assert "partial reply" not in repr(interpreter.messages)
+    errors = [
+        call.args[0].get("content", "")
+        for call in interpreter.output_queue.sync_q.put.call_args_list
+        if call.args[0].get("type") == "error"
+    ]
+    assert errors and "provider failed" in errors[0]
+
+    feed({"type": "command", "end": True})
+
+    assert interpreter.stop_event.is_set() is True
+    assert all(message.get("type") != "command" for message in interpreter.messages)
+
+
+def test_reset_revokes_old_lifecycle_channels_and_pending_state():
+    """Reset releases old approvals, parked delivery, and the previous output queue."""
+    interpreter = AsyncInterpreter()
+    old_owner = object()
+    old_queue = janus.Queue()
+    interpreter.output_queue = old_queue
+    interpreter.unsent_messages.append({"type": "message", "content": "old"})
+    interpreter._conversation_lifecycle = object()
+    interpreter._approval_lifecycle = interpreter._conversation_lifecycle
+    interpreter._confirmation_lifecycle = interpreter._conversation_lifecycle
+    interpreter._approval_owner = old_owner
+    interpreter._confirmation_owner = old_owner
+    interpreter._approval_granted = True
+    interpreter._approval_event.clear()
+    interpreter.pending_confirmation = {"code": "old"}
+    interpreter.pending_confirmation_digest = "digest"
+
+    interpreter.reset()
+
+    assert interpreter.output_queue is not old_queue
+    assert interpreter.unsent_messages == type(interpreter.unsent_messages)()
+    assert interpreter._approval_granted is False
+    assert interpreter._approval_owner is None
+    assert interpreter._approval_lifecycle is None
+    assert interpreter._approval_event.is_set()
+    assert interpreter.pending_confirmation is None
+    assert interpreter.pending_confirmation_digest is None
+    assert interpreter._confirmation_owner is None
+    assert interpreter._confirmation_lifecycle is None
+
+
+def test_ownerless_respond_and_store_retries_legacy_signatures():
+    """Ownerless responses retry older respond entry points and re-raise unrelated errors."""
+    interpreter = AsyncInterpreter()
+
+    def make_respond(calls, behavior):
+        def respond_stub(**kwargs):
+            calls.append(kwargs)
+            result = behavior(len(calls), kwargs)
+            if isinstance(result, BaseException):
+                raise result
+            return result
+
+        return respond_stub
+
+    lifecycle = object()
+    calls = []
+    interpreter._respond_and_store = make_respond(
+        calls,
+        lambda attempt, kwargs: (
+            TypeError("unexpected keyword argument 'conversation_lifecycle'")
+            if attempt == 1
+            else "legacy"
+        ),
+    )
+    assert interpreter._ownerless_respond_and_store(lifecycle) == "legacy"
+    assert calls == [
+        {"stream_owner": None, "conversation_lifecycle": lifecycle},
+        {"stream_owner": None},
+    ]
+
+    calls = []
+    interpreter._respond_and_store = make_respond(
+        calls,
+        lambda attempt, kwargs: (
+            TypeError("unexpected keyword argument 'conversation_lifecycle'")
+            if attempt == 1
+            else TypeError("unexpected keyword argument 'stream_owner'")
+            if attempt == 2
+            else "legacy"
+        ),
+    )
+    assert interpreter._ownerless_respond_and_store(lifecycle) == "legacy"
+    assert calls == [
+        {"stream_owner": None, "conversation_lifecycle": lifecycle},
+        {"stream_owner": None},
+        {},
+    ]
+
+    calls = []
+    interpreter._respond_and_store = make_respond(
+        calls,
+        lambda attempt, kwargs: TypeError(
+            "unexpected keyword argument 'conversation_lifecycle'"
+            if attempt == 1
+            else "different failure"
+        ),
+    )
+    with pytest.raises(TypeError, match="different failure"):
+        interpreter._ownerless_respond_and_store(lifecycle)
+
+    calls = []
+    interpreter._respond_and_store = make_respond(
+        calls,
+        lambda attempt, kwargs: (
+            TypeError("unexpected keyword argument 'stream_owner'")
+            if attempt == 1
+            else "old"
+        ),
+    )
+    assert interpreter._ownerless_respond_and_store(None) == "old"
+    assert calls == [{"stream_owner": None}, {}]
+
+    interpreter._respond_and_store = mock.Mock(side_effect=TypeError("broken argument"))
+    with pytest.raises(TypeError, match="broken argument"):
+        interpreter._ownerless_respond_and_store(None)
+
+
+def test_end_chunk_preserves_legacy_respond_override_compatibility():
+    """An override with the merge-base respond(run_code=None) signature still runs."""
+    import asyncio
+
+    seen = []
+
+    class LegacyAsyncInterpreter(AsyncInterpreter):
+        def respond(self, run_code=None):
+            seen.append(run_code)
+
+    interpreter = LegacyAsyncInterpreter()
+    interpreter.messages = [
+        {"role": "user", "type": "message", "content": "turn"}
+    ]
+    interpreter.respond_thread = None
+
+    asyncio.run(
+        interpreter.input({"role": "user", "type": "message", "end": True})
+    )
+    interpreter.respond_thread.join(timeout=5)
+
+    assert not interpreter.respond_thread.is_alive()
+    assert seen == [None]
+
+
+def test_end_chunk_falls_back_to_full_args_when_signature_unavailable(monkeypatch):
+    """Uninspectable respond callables still receive lifecycle and queue arguments."""
+    import asyncio
+
+    received = []
+
+    class ModernAsyncInterpreter(AsyncInterpreter):
+        def respond(self, *args):
+            received.append(args)
+
+    interpreter = ModernAsyncInterpreter()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "turn"}]
+    interpreter.respond_thread = None
+
+    def unavailable_signature(_callable):
+        raise ValueError("signature unavailable")
+
+    monkeypatch.setattr(
+        "interpreter.core.async_core.inspect.signature",
+        unavailable_signature,
+    )
+    asyncio.run(
+        interpreter.input({"role": "user", "type": "message", "end": True})
+    )
+    interpreter.respond_thread.join(timeout=5)
+
+    assert not interpreter.respond_thread.is_alive()
+    assert len(received) == 1
+    assert len(received[0]) == 3
+
+
+def test_respond_thread_start_interrupt_retains_started_worker(monkeypatch):
+    """A KeyboardInterrupt after the worker starts still exposes it for joining."""
+    import asyncio
+    import interpreter.core.async_core as async_core
+
+    started = threading.Event()
+    release = threading.Event()
+
+    class GatedInterpreter(AsyncInterpreter):
+        def respond(self, *args):
+            started.set()
+            release.wait(timeout=5)
+
+    class InterruptingThread(threading.Thread):
+        def start(self):
+            super().start()
+            started.wait(timeout=5)
+            raise KeyboardInterrupt
+
+    class ThreadingProxy:
+        def __getattr__(self, name):
+            return getattr(threading, name)
+
+        def Thread(self, *args, **kwargs):
+            return InterruptingThread(*args, **kwargs)
+
+    interpreter = GatedInterpreter()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "turn"}]
+    interpreter.respond_thread = None
+    monkeypatch.setattr(async_core, "threading", ThreadingProxy())
+
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            asyncio.run(
+                interpreter.input({"role": "user", "type": "message", "end": True})
+            )
+        assert interpreter.respond_thread is not None
+        assert interpreter.respond_thread.is_alive()
+    finally:
+        release.set()
+        if interpreter.respond_thread is not None:
+            interpreter.respond_thread.join(timeout=5)
+
+
+def test_respond_thread_start_interrupt_before_launch_retains_unstarted_handle(monkeypatch):
+    """An interrupted launch keeps its handle without joining a thread that never began."""
+    import asyncio
+    import interpreter.core.async_core as async_core
+
+    class UnstartedThread:
+        def __init__(self, *args, **kwargs):
+            self.ident = None
+
+        def start(self):
+            raise KeyboardInterrupt
+
+        def is_alive(self):
+            return False
+
+    class ThreadingProxy:
+        def __getattr__(self, name):
+            return getattr(threading, name)
+
+        def Thread(self, *args, **kwargs):
+            return UnstartedThread(*args, **kwargs)
+
+    interpreter = AsyncInterpreter()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "turn"}]
+    interpreter.respond_thread = None
+    monkeypatch.setattr(async_core, "threading", ThreadingProxy())
+
+    with pytest.raises(KeyboardInterrupt):
+        asyncio.run(
+            interpreter.input({"role": "user", "type": "message", "end": True})
+        )
+
+    assert interpreter.respond_thread is not None
+    assert interpreter.respond_thread.ident is None
+    interpreter.messages.append({"role": "user", "type": "command", "content": "stop"})
+    asyncio.run(interpreter.input({"role": "user", "type": "message", "end": True}))
+
+
+def test_respond_thread_is_published_before_worker_body_runs(monkeypatch):
+    """A started worker sees its handle before start() returns to the launcher."""
+    import asyncio
+    import interpreter.core.async_core as async_core
+
+    started = threading.Event()
+    observed = []
+
+    class ObservingInterpreter(AsyncInterpreter):
+        def respond(self, *args):
+            observed.append(self.respond_thread)
+            started.set()
+
+    class WaitingThread(threading.Thread):
+        def start(self):
+            super().start()
+            started.wait(timeout=5)
+
+    class ThreadingProxy:
+        def __getattr__(self, name):
+            return getattr(threading, name)
+
+        def Thread(self, *args, **kwargs):
+            return WaitingThread(*args, **kwargs)
+
+    interpreter = ObservingInterpreter()
+    interpreter.messages = [{"role": "user", "type": "message", "content": "turn"}]
+    interpreter.respond_thread = None
+    monkeypatch.setattr(async_core, "threading", ThreadingProxy())
+
+    asyncio.run(interpreter.input({"role": "user", "type": "message", "end": True}))
+    interpreter.respond_thread.join(timeout=5)
+
+    assert observed == [interpreter.respond_thread]
+    assert not interpreter.respond_thread.is_alive()
+
+
+def test_explicit_stale_lifecycle_does_not_bind_replacement_default_queue():
+    """A stale explicit lifecycle neither creates nor receives the replacement queue."""
+    interpreter = AsyncInterpreter()
+    stale_lifecycle = object()
+    interpreter._conversation_lifecycle = object()
+    replacement = mock.MagicMock(sync_q=mock.MagicMock())
+    interpreter.output_queue = replacement
+
+    interpreter.respond(
+        run_code=mock.Mock(), conversation_lifecycle=stale_lifecycle
+    )
+
+    assert interpreter.output_queue is replacement
+    replacement.sync_q.put.assert_not_called()
+
+    interpreter.output_queue = None
+    interpreter.respond(
+        run_code=mock.Mock(), conversation_lifecycle=stale_lifecycle
+    )
+    assert interpreter.output_queue is None
+
+
+def test_explicit_stale_lifecycle_delivers_cancellation_to_supplied_queue():
+    """A caller-supplied queue still receives stale-turn cancellation frames."""
+    interpreter = AsyncInterpreter()
+    stale_lifecycle = object()
+    interpreter._conversation_lifecycle = object()
+    replacement = mock.MagicMock(sync_q=mock.MagicMock())
+    original = mock.MagicMock(sync_q=mock.MagicMock())
+    interpreter.output_queue = replacement
+
+    interpreter.respond(
+        run_code=mock.Mock(),
+        conversation_lifecycle=stale_lifecycle,
+        output_queue=original,
+    )
+
+    payloads = [
+        call.args[0] for call in original.sync_q.put.call_args_list
+    ]
+    assert [payload["content"] for payload in payloads] == [
+        "cancelled",
+        "complete",
+    ]
+    replacement.sync_q.put.assert_not_called()

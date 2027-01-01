@@ -9,10 +9,12 @@ through TestClient.websocket_connect.
 
 import asyncio
 import json
+import threading
 import time
 from unittest import mock
 
 import pytest
+import janus
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
@@ -506,3 +508,816 @@ def test_unacked_fresh_output_survives_disconnect(ws_pair, monkeypatch):
     assert any(
         m.get("content") == "hello" for m in interp.unsent_messages
     ), "unacknowledged fresh output must be parked for the next connection"
+
+
+def test_cancel_after_override_consumes_output_parks_completed_frame(
+    ws_pair, monkeypatch
+):
+    """A disconnect-cancelled sender keeps the frame its completed override read consumed."""
+    client, interp, _ = ws_pair
+    delattr(interp, "output")
+    frame = {"role": "assistant", "type": "message", "content": "consumed"}
+
+    class SubclassOutputInterpreter(AsyncInterpreter):
+        async def output(self):
+            return await super().output()
+
+    interp.__class__ = SubclassOutputInterpreter
+    import interpreter.core.async_core as async_core
+
+    real_wait = async_core.asyncio.wait
+    parked_in_wait = threading.Event()
+
+    async def wait_after_task_completes(tasks, *args, **kwargs):
+        if len(tasks) == 1 and kwargs.get("timeout") == 0.05:
+            while not all(task.done() for task in tasks):
+                await real_wait(tasks, timeout=0.05)
+            parked_in_wait.set()
+            await asyncio.sleep(3600)
+        return await real_wait(tasks, *args, **kwargs)
+
+    class AsyncioProxy:
+        def __getattr__(self, name):
+            return getattr(asyncio, name)
+
+        def wait(self, tasks, *args, **kwargs):
+            return wait_after_task_completes(tasks, *args, **kwargs)
+
+    monkeypatch.setattr(async_core, "asyncio", AsyncioProxy())
+    with client.websocket_connect("/") as ws:
+        _handshake(ws)
+        deadline = time.time() + 5
+        while interp.output_queue is None and time.time() < deadline:
+            time.sleep(0.01)
+        assert interp.output_queue is not None
+        interp.output_queue.sync_q.put(frame)
+        deadline = time.time() + 5
+        while not parked_in_wait.is_set() and time.time() < deadline:
+            time.sleep(0.01)
+        assert parked_in_wait.is_set()
+    assert frame in interp.unsent_messages
+
+
+def test_cancel_during_reset_settlement_parks_successor_frame(ws_pair, monkeypatch):
+    """A successor frame consumed by an override survives cancellation during reset settlement."""
+    import asyncio as asyncio_mod
+
+    client, interp, _ = ws_pair
+    interp.require_acknowledge = True
+    interp.computer.terminate = mock.Mock()
+    delattr(interp, "output")
+    fresh = {
+        "role": "assistant",
+        "type": "message",
+        "content": "fresh successor",
+    }
+    consumed = threading.Event()
+
+    class SubclassOutputInterpreter(AsyncInterpreter):
+        async def output(self):
+            frame = await super().output()
+            if frame is fresh:
+                consumed.set()
+            return frame
+
+    interp.__class__ = SubclassOutputInterpreter
+    ack_gate = asyncio_mod.Event()
+    ack_wait = threading.Event()
+    poll_entered = threading.Event()
+    allow_poll = threading.Event()
+    real_wait = asyncio_mod.wait
+    real_sleep = asyncio_mod.sleep
+
+    async def gated_sleep(delay):
+        if delay == 0.0001:
+            ack_wait.set()
+            await ack_gate.wait()
+        else:
+            await real_sleep(delay)
+
+    async def wait_after_consumption(tasks, *args, **kwargs):
+        if len(tasks) == 1 and kwargs.get("timeout") == 0.05:
+            if not poll_entered.is_set():
+                poll_entered.set()
+                while not allow_poll.is_set():
+                    await asyncio_mod.sleep(0.01)
+        return await real_wait(tasks, *args, **kwargs)
+
+    class AsyncioProxy:
+        def __getattr__(self, name):
+            return getattr(asyncio_mod, name)
+
+        def wait(self, tasks, *args, **kwargs):
+            return wait_after_consumption(tasks, *args, **kwargs)
+
+    import interpreter.core.async_core as async_core
+
+    monkeypatch.setattr(async_core, "asyncio", AsyncioProxy())
+    monkeypatch.setattr(asyncio_mod, "sleep", gated_sleep)
+    with client.websocket_connect("/") as ws:
+        _handshake(ws)
+        deadline = time.time() + 5
+        while interp.output_queue is None and time.time() < deadline:
+            time.sleep(0.01)
+        assert interp.output_queue is not None
+        assert poll_entered.wait(5)
+
+        interp.reset()
+        interp.output_queue.sync_q.put(fresh)
+        assert consumed.wait(5)
+        allow_poll.set()
+        assert ack_wait.wait(5)
+
+    assert fresh in interp.unsent_messages
+
+
+def test_subclass_output_override_bypasses_channel_internal(ws_pair):
+    """An AsyncInterpreter subclass output override is awaited instead of bypassed."""
+    client, interp, _ = ws_pair
+
+    calls = 0
+
+    class SubclassOutputInterpreter(AsyncInterpreter):
+        async def output(self):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return {"role": "assistant", "content": "subclass"}
+            await asyncio.sleep(3600)
+
+    del interp.output
+    interp.__class__ = SubclassOutputInterpreter
+    interp._output_with_channel = mock.AsyncMock(
+        side_effect=AssertionError("channel internal bypassed subclass output")
+    )
+    with client.websocket_connect("/") as ws:
+        ws.send_text(json.dumps({"auth": "not-checked-without-api-key"}))
+        messages = [ws.receive_json(), ws.receive_json()]
+        assert {"auth": True} in messages
+        assert any(message.get("content") == "subclass" for message in messages)
+
+
+def test_overlapping_output_overrides_keep_source_metadata_local(ws_pair):
+    """Concurrent override reads must not mistake each other's frame for a reset."""
+    client, interp, _ = ws_pair
+    del interp.output
+    release_reads = threading.Event()
+    readers = 0
+    frame = {"role": "assistant", "type": "message", "content": "shared frame"}
+
+    class SubclassOutputInterpreter(AsyncInterpreter):
+        async def output(self):
+            nonlocal readers
+            readers += 1
+            while not release_reads.is_set():
+                await asyncio.sleep(0.01)
+            return dict(frame)
+
+    interp.__class__ = SubclassOutputInterpreter
+    with client.websocket_connect("/") as first_ws, client.websocket_connect(
+        "/"
+    ) as second_ws:
+        _handshake(first_ws)
+        _handshake(second_ws)
+        deadline = time.monotonic() + 5
+        while readers < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert readers == 2
+        release_reads.set()
+        assert first_ws.receive_json() == frame
+        assert second_ws.receive_json() == frame
+
+
+def test_reset_during_output_retrieval_drops_stale_channel_frame(ws_pair):
+    """Output obtained before a channel switch is not delivered after the reset."""
+    client, interp, _ = ws_pair
+    stale_queue = object()
+    fresh_queue = janus.Queue()
+    interp.output_queue = stale_queue
+    calls = 0
+
+    async def output_with_channel(settled_reset_serial=None):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            interp.output_queue = fresh_queue
+            return (
+                {"role": "assistant", "type": "message", "content": "stale"},
+                stale_queue,
+            )
+        if calls == 2:
+            return (
+                {"role": "assistant", "type": "message", "content": "fresh"},
+                fresh_queue,
+            )
+        await asyncio.sleep(3600)
+
+    # The ws_pair fixture installs instance output(); remove it so send_output
+    # takes the channel-aware branch that preserves the retrieved queue.
+    delattr(interp, "output")
+    interp._output_with_channel = output_with_channel
+    with client.websocket_connect("/") as ws:
+        ws.send_text(json.dumps({"auth": "not-checked-without-api-key"}))
+        first = ws.receive_json()
+        second = ws.receive_json()
+        messages = [first, second]
+        assert {"auth": True} in messages
+        delivered = [m for m in messages if m != {"auth": True}]
+        assert delivered == [
+            {"role": "assistant", "type": "message", "content": "fresh"}
+        ]
+
+
+
+def test_parked_output_retry_does_not_send_after_lifecycle_change(ws_pair, monkeypatch):
+    """A retry sleeps across reset without sending the parked frame on a second attempt."""
+    import interpreter.core.async_core as async_core
+
+    client, interp, _ = ws_pair
+    stale = {"role": "assistant", "type": "message", "content": "stale parked"}
+    interp.unsent_messages.append(stale)
+    rotated = threading.Event()
+    calls = {"stale": 0}
+    real_dumps = async_core.json.dumps
+
+    def fail_then_rotate(value, *args, **kwargs):
+        if value is stale:
+            calls["stale"] += 1
+            if calls["stale"] == 1:
+                with interp._conversation_lock:
+                    interp._conversation_lifecycle = object()
+                    interp.unsent_messages.clear()
+                rotated.set()
+                raise RuntimeError("send interrupted")
+        return real_dumps(value, *args, **kwargs)
+
+    monkeypatch.setattr(async_core.json, "dumps", fail_then_rotate)
+    with client.websocket_connect("/") as ws:
+        _handshake(ws)
+        assert rotated.wait(5)
+        time.sleep(0.05)
+
+    assert calls["stale"] == 1
+    assert stale not in interp.unsent_messages
+
+
+def test_reset_interrupts_pending_output_override_before_successor(ws_pair):
+    """A reset settles terminal frames while a subclass override waits on the old queue."""
+    client, interp, _ = ws_pair
+    delattr(interp, "output")
+
+    class SubclassOutputInterpreter(AsyncInterpreter):
+        async def output(self):
+            return await super().output()
+
+    interp.__class__ = SubclassOutputInterpreter
+    with client.websocket_connect("/") as ws:
+        _handshake(ws)
+        deadline = time.time() + 5
+        while interp.output_queue is None and time.time() < deadline:
+            time.sleep(0.01)
+        assert interp.output_queue is not None
+
+        interp.reset()
+        first = ws.receive_json()
+        second = ws.receive_json()
+        assert [first, second] == [
+            {"role": "server", "type": "status", "content": "cancelled"},
+            {"role": "server", "type": "status", "content": "complete"},
+        ]
+
+        fresh = {
+            "role": "assistant",
+            "type": "message",
+            "content": "fresh successor",
+        }
+        interp.output_queue.sync_q.put(fresh)
+        assert ws.receive_json() == fresh
+
+
+def test_reset_during_output_override_read_delivers_fresh_successor(ws_pair):
+    """A successor frame retrieved by an override during reset is delivered."""
+    client, interp, _ = ws_pair
+    delattr(interp, "output")
+
+    class SubclassOutputInterpreter(AsyncInterpreter):
+        async def output(self):
+            return await super().output()
+
+    interp.__class__ = SubclassOutputInterpreter
+    with client.websocket_connect("/") as ws:
+        _handshake(ws)
+        deadline = time.time() + 5
+        while interp.output_queue is None and time.time() < deadline:
+            time.sleep(0.01)
+        assert interp.output_queue is not None
+
+        interp.reset()
+        fresh = {
+            "role": "assistant",
+            "type": "message",
+            "content": "fresh successor",
+        }
+        interp.output_queue.sync_q.put(fresh)
+        first = ws.receive_json()
+        second = ws.receive_json()
+        assert [first["content"], second["content"]] == [
+            "cancelled",
+            "complete",
+        ]
+        assert ws.receive_json() == fresh
+
+
+def test_reset_during_successor_override_processing_delivers_frame(ws_pair):
+    """Reset must not cancel a successor frame already consumed by an override."""
+    client, interp, _ = ws_pair
+    delattr(interp, "output")
+    obtained = threading.Event()
+    fresh = {
+        "role": "assistant",
+        "type": "message",
+        "content": "fresh successor",
+    }
+
+    class SubclassOutputInterpreter(AsyncInterpreter):
+        async def output(self):
+            frame = await super().output()
+            if frame is fresh:
+                obtained.set()
+                await asyncio.sleep(0.2)
+            return frame
+
+    interp.__class__ = SubclassOutputInterpreter
+    with client.websocket_connect("/") as ws:
+        _handshake(ws)
+        deadline = time.time() + 5
+        while interp.output_queue is None and time.time() < deadline:
+            time.sleep(0.01)
+        assert interp.output_queue is not None
+
+        interp.reset()
+        interp.output_queue.sync_q.put(fresh)
+        assert obtained.wait(5)
+        first = ws.receive_json()
+        second = ws.receive_json()
+        assert [first["content"], second["content"]] == [
+            "cancelled",
+            "complete",
+        ]
+        assert ws.receive_json() == fresh
+
+
+def test_override_settles_reset_before_read_captures_baseline(ws_pair):
+    """Reset just before an override read still emits the terminal frames."""
+    from collections import deque
+
+    client, interp, _ = ws_pair
+    delattr(interp, "output")
+    interp.computer.terminate = mock.Mock()
+
+    class SubclassOutputInterpreter(AsyncInterpreter):
+        async def output(self):
+            return await super().output()
+
+    interp.__class__ = SubclassOutputInterpreter
+    triggered = threading.Event()
+
+    class ResetOnCheckDeque(deque):
+        def __len__(self):
+            if (
+                not triggered.is_set()
+                and getattr(interp, "_conversation_reset_serial", 0) >= 1
+            ):
+                triggered.set()
+                interp.reset()
+            return super().__len__()
+
+    interp.unsent_messages = ResetOnCheckDeque()
+    with client.websocket_connect("/") as ws:
+        _handshake(ws)
+        deadline = time.time() + 5
+        while interp.output_queue is None and time.time() < deadline:
+            time.sleep(0.01)
+        assert interp.output_queue is not None
+
+        interp.reset()
+        first = ws.receive_json()
+        second = ws.receive_json()
+        assert [first["content"], second["content"]] == [
+            "cancelled",
+            "complete",
+        ]
+        assert triggered.wait(5)
+        third = ws.receive_json()
+        fourth = ws.receive_json()
+        assert [third["content"], fourth["content"]] == [
+            "cancelled",
+            "complete",
+        ]
+
+
+def test_reset_after_output_override_retrieval_drops_stale_frame(ws_pair):
+    """A frame retrieved by an override before reset is discarded after it."""
+    client, interp, _ = ws_pair
+    delattr(interp, "output")
+    obtained = threading.Event()
+    calls = 0
+
+    class SubclassOutputInterpreter(AsyncInterpreter):
+        async def output(self):
+            nonlocal calls
+            calls += 1
+            frame = await super().output()
+            if calls == 1:
+                obtained.set()
+                await asyncio.sleep(0.5)
+            return frame
+
+    interp.__class__ = SubclassOutputInterpreter
+    with client.websocket_connect("/") as ws:
+        _handshake(ws)
+        deadline = time.time() + 5
+        while interp.output_queue is None and time.time() < deadline:
+            time.sleep(0.01)
+        assert interp.output_queue is not None
+        stale = {
+            "role": "assistant",
+            "type": "message",
+            "content": "stale predecessor",
+        }
+        interp.output_queue.sync_q.put(stale)
+        assert obtained.wait(5)
+
+        interp.reset()
+        first = ws.receive_json()
+        second = ws.receive_json()
+        assert [first, second] == [
+            {"role": "server", "type": "status", "content": "cancelled"},
+            {"role": "server", "type": "status", "content": "complete"},
+        ]
+
+        fresh = {
+            "role": "assistant",
+            "type": "message",
+            "content": "fresh successor",
+        }
+        interp.output_queue.sync_q.put(fresh)
+        assert ws.receive_json() == fresh
+
+
+def test_reset_notifies_client_and_drops_blocked_provider_output(ws_pair):
+    """A reset during blocked provider work tells the client and excludes stale output."""
+    client, interp, _ = ws_pair
+    # Use the real transport output path and input method; the fixture replaces
+    # both to keep unrelated websocket tests inert.
+    delattr(interp, "output")
+    delattr(interp, "input")
+    # Queue/lifecycle behavior is under test; language shutdown is irrelevant.
+    interp.computer.terminate = mock.Mock()
+    provider_started = threading.Event()
+    release_provider = threading.Event()
+
+    def blocked_response(*args, **kwargs):
+        def chunks():
+            provider_started.set()
+            assert release_provider.wait(5)
+            yield {
+                "role": "assistant",
+                "type": "message",
+                "content": "stale old turn",
+            }
+
+        return chunks()
+
+    with mock.patch.object(
+        interp, "_respond_and_store", side_effect=blocked_response
+    ):
+        with client.websocket_connect("/") as ws:
+            _handshake(ws)
+            asyncio.run(interp.input({"role": "user", "type": "message", "end": True}))
+            assert provider_started.wait(5)
+
+            interp.reset()
+            first = ws.receive_json()
+            second = ws.receive_json()
+            assert [first, second] == [
+                {"role": "server", "type": "status", "content": "cancelled"},
+                {"role": "server", "type": "status", "content": "complete"},
+            ]
+
+            release_provider.set()
+            worker = interp.respond_thread
+            assert worker is not None
+            worker.join(5)
+            assert not worker.is_alive()
+
+            fresh = {
+                "role": "assistant",
+                "type": "message",
+                "content": "fresh successor",
+            }
+            interp.output_queue.sync_q.put(fresh)
+            assert ws.receive_json() == fresh
+
+
+def test_reset_wakes_detached_queue_before_blocking_teardown(ws_pair):
+    """Successor output reaches the sender while runtime teardown is blocked."""
+    client, interp, _ = ws_pair
+    delattr(interp, "output")
+    teardown_started = threading.Event()
+    release_teardown = threading.Event()
+
+    def blocked_terminate():
+        teardown_started.set()
+        assert release_teardown.wait(5)
+
+    interp.computer.terminate = mock.Mock(side_effect=blocked_terminate)
+    with client.websocket_connect("/") as ws:
+        _handshake(ws)
+        deadline = time.time() + 5
+        while interp.output_queue is None and time.time() < deadline:
+            time.sleep(0.01)
+        assert interp.output_queue is not None
+
+        reset_thread = threading.Thread(target=interp.reset)
+        reset_thread.start()
+        try:
+            assert teardown_started.wait(5)
+            first = ws.receive_json()
+            second = ws.receive_json()
+            assert [first, second] == [
+                {"role": "server", "type": "status", "content": "cancelled"},
+                {"role": "server", "type": "status", "content": "complete"},
+            ]
+            fresh = {
+                "role": "assistant",
+                "type": "message",
+                "content": "fresh while teardown blocked",
+            }
+            interp.output_queue.sync_q.put(fresh)
+            assert ws.receive_json() == fresh
+            assert reset_thread.is_alive()
+        finally:
+            release_teardown.set()
+            reset_thread.join(5)
+        assert not reset_thread.is_alive()
+
+
+def test_reset_wakes_all_detached_queue_waiters_before_blocking_teardown():
+    """Every async getter parked on a detached queue receives a reset sentinel."""
+    from interpreter.core.async_core import _OUTPUT_QUEUE_RESET
+
+    async def scenario():
+        detached = janus.Queue()
+
+        async def wait_for_output():
+            return await detached.async_q.get()
+
+        waiters = [asyncio.create_task(wait_for_output()) for _ in range(2)]
+        deadline = time.monotonic() + 5
+        while (
+            getattr(detached, "_async_not_empty_waiting", 0) < 2
+            and time.monotonic() < deadline
+        ):
+            await asyncio.sleep(0.01)
+        assert detached._async_not_empty_waiting == 2
+
+        AsyncInterpreter._wake_detached_output_queue(detached)
+        assert await asyncio.wait_for(asyncio.gather(*waiters), 2) == [
+            _OUTPUT_QUEUE_RESET,
+            _OUTPUT_QUEUE_RESET,
+        ]
+        detached.close()
+        await detached.wait_closed()
+
+    asyncio.run(scenario())
+
+
+def test_reset_during_ack_wait_settles_before_successor_output(ws_pair, monkeypatch):
+    """Reset observed after an acknowledgement wait still settles the old turn."""
+    import asyncio as asyncio_mod
+
+    client, interp, _ = ws_pair
+    interp.require_acknowledge = True
+    interp.acknowledged_outputs.clear()
+    interp.unsent_messages.clear()
+    interp.computer.terminate = mock.Mock()
+    delattr(interp, "output")
+    delattr(interp, "input")
+    ack_wait_started = threading.Event()
+    release_ack_wait = threading.Event()
+    real_sleep = asyncio_mod.sleep
+
+    async def gated_sleep(delay):
+        if delay == 0.0001:
+            ack_wait_started.set()
+            while not release_ack_wait.is_set():
+                await real_sleep(0.001)
+            await real_sleep(0)
+        else:
+            await real_sleep(delay)
+
+    monkeypatch.setattr(asyncio_mod, "sleep", gated_sleep)
+    with client.websocket_connect("/") as ws:
+        _handshake(ws)
+        for _ in range(500):
+            if interp.output_queue is not None:
+                break
+            time.sleep(0.01)
+        assert interp.output_queue is not None
+        stale = {
+            "role": "assistant",
+            "type": "message",
+            "content": "stale old turn",
+        }
+        interp.output_queue.sync_q.put(stale)
+        assert ws.receive_json()["content"] == "stale old turn"
+        assert ack_wait_started.wait(5)
+
+        interp.reset()
+        fresh = {
+            "role": "assistant",
+            "type": "message",
+            "content": "fresh successor",
+        }
+        interp.output_queue.sync_q.put(fresh)
+        release_ack_wait.set()
+
+        settled = [ws.receive_json(), ws.receive_json()]
+        assert [message["content"] for message in settled] == [
+            "cancelled",
+            "complete",
+        ]
+        assert ws.receive_json()["content"] == "fresh successor"
+
+
+def test_reset_before_channel_selection_settles_without_successor(ws_pair):
+    """Reset between settlement and queue selection still ends the old turn."""
+    client, interp, _ = ws_pair
+    delattr(interp, "output")
+    delattr(interp, "input")
+    interp.computer.terminate = mock.Mock()
+    original = interp._output_with_channel
+    calls = 0
+
+    async def reset_before_select(settled_reset_serial=None):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            # The first reset settled; reset again in the gap before the
+            # sender selects the replacement queue.
+            interp.reset()
+        return await original(settled_reset_serial=settled_reset_serial)
+
+    interp._output_with_channel = reset_before_select
+    with client.websocket_connect("/") as ws:
+        _handshake(ws)
+        interp.reset()
+        settled_first = [ws.receive_json(), ws.receive_json()]
+        settled_second = [ws.receive_json(), ws.receive_json()]
+        assert settled_first == [
+            {"role": "server", "type": "status", "content": "cancelled"},
+            {"role": "server", "type": "status", "content": "complete"},
+        ]
+        assert settled_second == settled_first
+        assert calls >= 3
+
+
+def test_reset_terminal_frames_retry_before_successor_after_send_failure(ws_pair):
+    """A failed reset terminal send is retried before successor output."""
+    from starlette.websockets import WebSocket
+
+    client, interp, _ = ws_pair
+    delattr(interp, "output")
+    delattr(interp, "input")
+    interp.computer.terminate = mock.Mock()
+    real_send_text = WebSocket.send_text
+    failures = {"remaining": 20}
+
+    async def flaky_send_text(self, data):
+        payload = json.loads(data)
+        if payload.get("content") == "cancelled" and failures["remaining"] > 0:
+            failures["remaining"] -= 1
+            raise RuntimeError("transient terminal send failure")
+        return await real_send_text(self, data)
+
+    with client.websocket_connect("/") as ws:
+        _handshake(ws)
+        for _ in range(500):
+            if interp.output_queue is not None:
+                break
+            time.sleep(0.01)
+        assert interp.output_queue is not None
+        with mock.patch.object(WebSocket, "send_text", flaky_send_text):
+            interp.reset()
+            fresh = {
+                "role": "assistant",
+                "type": "message",
+                "content": "fresh successor",
+            }
+            interp.output_queue.sync_q.put(fresh)
+            first = ws.receive_json()
+            second = ws.receive_json()
+            assert [first["content"], second["content"]] == ["cancelled", "complete"]
+            assert ws.receive_json() == fresh
+            assert failures["remaining"] == 0
+
+
+def test_queue_free_override_drops_frame_when_reset_follows_retrieval(ws_pair):
+    """A queue-free output override cannot deliver stale output after reset."""
+    client, interp, _ = ws_pair
+    delattr(interp, "output")
+    obtained = threading.Event()
+    calls = 0
+
+    class QueueFreeOutputInterpreter(AsyncInterpreter):
+        async def output(self):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                obtained.set()
+                await asyncio.sleep(0.2)
+                return {
+                    "role": "assistant",
+                    "type": "message",
+                    "content": "stale queue-free frame",
+                }
+            await asyncio.sleep(3600)
+
+    interp.__class__ = QueueFreeOutputInterpreter
+    with client.websocket_connect("/") as ws:
+        _handshake(ws)
+        assert obtained.wait(5)
+        interp.reset()
+        first = ws.receive_json()
+        second = ws.receive_json()
+        assert [first, second] == [
+            {"role": "server", "type": "status", "content": "cancelled"},
+            {"role": "server", "type": "status", "content": "complete"},
+        ]
+        time.sleep(0.35)
+        assert all(
+            message.get("content") != "stale queue-free frame"
+            for message in interp.unsent_messages
+        )
+
+
+def test_queue_free_override_retry_rejected_after_reset(ws_pair):
+    """A failed queue-free frame retry cannot resend across a reset."""
+    from starlette.websockets import WebSocket
+
+    client, interp, _ = ws_pair
+    delattr(interp, "output")
+    first_attempt = threading.Event()
+    allow_return = threading.Event()
+    calls = 0
+    delivery_attempts = 0
+    start_serial = getattr(interp, "_conversation_reset_serial", 0)
+    real_send_text = WebSocket.send_text
+
+    class QueueFreeOutputInterpreter(AsyncInterpreter):
+        async def output(self):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                while not allow_return.is_set():
+                    await asyncio.sleep(0.005)
+                return {
+                    "role": "assistant",
+                    "type": "message",
+                    "content": "stale queue-free retry",
+                }
+            await asyncio.sleep(3600)
+
+    async def fail_until_reset(self, data):
+        nonlocal delivery_attempts
+        payload = json.loads(data)
+        if payload.get("content") == "stale queue-free retry":
+            delivery_attempts += 1
+            first_attempt.set()
+            while (
+                getattr(interp, "_conversation_reset_serial", 0) == start_serial
+            ):
+                await asyncio.sleep(0.005)
+            raise RuntimeError("send interrupted")
+        return await real_send_text(self, data)
+
+    interp.__class__ = QueueFreeOutputInterpreter
+    with client.websocket_connect("/") as ws:
+        _handshake(ws)
+        with mock.patch.object(WebSocket, "send_text", fail_until_reset):
+            allow_return.set()
+            assert first_attempt.wait(5)
+            interp.reset()
+            first = ws.receive_json()
+            second = ws.receive_json()
+            assert [first, second] == [
+                {"role": "server", "type": "status", "content": "cancelled"},
+                {"role": "server", "type": "status", "content": "complete"},
+            ]
+            time.sleep(0.2)
+    assert delivery_attempts == 1
+    assert all(
+        message.get("content") != "stale queue-free retry"
+        for message in interp.unsent_messages
+    )

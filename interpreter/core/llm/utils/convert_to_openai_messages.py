@@ -21,6 +21,7 @@ def convert_to_openai_messages(
     vision=False,
     shrink_images=True,
     interpreter=None,
+    auxiliary=False,
 ):
     """
     Converts LMC messages into OpenAI messages
@@ -28,6 +29,10 @@ def convert_to_openai_messages(
     Stored `reasoning_content` is passed through when present. Only thinking
     providers emit it; others are expected to ignore unknown message fields.
     The DeepSeek backfill is gated separately in llm.py.
+
+    ``auxiliary`` marks one-off requests such as conversation titles. Their
+    user message is the prompt itself, not a turn typed by the user, so the
+    configured user-message template must not wrap it.
     """
     new_messages = []
 
@@ -68,9 +73,13 @@ def convert_to_openai_messages(
                 "role"
             ]  # This should never be `computer`, right?
 
-            if message["role"] == "user" and (
-                index == last_user_message_index
-                or interpreter.always_apply_user_message_template
+            if (
+                message["role"] == "user"
+                and not auxiliary
+                and (
+                    index == last_user_message_index
+                    or interpreter.always_apply_user_message_template
+                )
             ):
                 # Only add the template for the last message?
                 new_message["content"] = interpreter.user_message_template.replace(

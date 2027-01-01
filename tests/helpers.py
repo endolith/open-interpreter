@@ -9,6 +9,7 @@ import os
 import platform
 import shutil
 import sys
+import threading
 import types
 
 import pytest
@@ -289,3 +290,49 @@ def end_test_conversations(state) -> None:
         _remove_test_conversations(_test_interpreters, before, history_dir)
     finally:
         del _test_interpreters[already_tracked:]
+
+
+class ObservingRLock:
+    """RLock wrapper that records when another thread tries to acquire it."""
+
+    def __init__(self):
+        self._lock = threading.RLock()
+        self.attempted = threading.Event()
+        self._depth = 0
+        self._owner = None
+
+    def acquire(self, blocking=True, timeout=-1):
+        thread_id = threading.get_ident()
+        if self._depth and self._owner != thread_id:
+            self.attempted.set()
+        if timeout == -1:
+            acquired = self._lock.acquire(blocking)
+        else:
+            acquired = self._lock.acquire(blocking, timeout)
+        if acquired:
+            if self._depth == 0:
+                self._owner = thread_id
+            self._depth += 1
+        return acquired
+
+    def release(self):
+        thread_id = threading.get_ident()
+        if self._owner != thread_id or self._depth <= 0:
+            # Delegate invalid releases so the underlying RLock raises its
+            # usual RuntimeError without corrupting our bookkeeping.
+            self._lock.release()
+            return
+        # Update ownership while the underlying lock is still held: a waiter
+        # must observe the new owner's depth rather than the previous one's.
+        self._depth -= 1
+        if self._depth == 0:
+            self._owner = None
+        self._lock.release()
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.release()
+        return False

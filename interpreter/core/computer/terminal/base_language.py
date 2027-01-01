@@ -1,3 +1,6 @@
+import contextlib
+
+
 class BaseLanguage:
     """
 
@@ -13,6 +16,13 @@ class BaseLanguage:
     stop (Halts code execution, but does not terminate state)
     terminate (Terminates state)
     """
+
+    def _admission_context(self, admission):
+        """Enter the outer launch's nested-run scope while preparing code."""
+        nested = getattr(admission, "nested_run_context", None)
+        if callable(nested):
+            return nested()
+        return contextlib.nullcontext()
 
     def run(self, code):
         """

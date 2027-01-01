@@ -225,3 +225,21 @@ def test_emit_images_defaults_true():
     """emit_images defaults to True."""
     computer = _make_computer()
     assert computer.emit_images is True
+
+
+def test_save_skills_suppression_state_is_not_serialized():
+    """A JSON round trip during suppression does not leave stale suppression state."""
+    from interpreter.core.computer.utils.save_skills import suppress_save_skills
+
+    computer = _make_computer()
+    with suppress_save_skills(computer):
+        state = computer._oi_save_skills_suppression
+        snapshot = computer.to_dict()
+        computer.load_dict(snapshot)
+        assert "_oi_save_skills_suppression" not in snapshot
+        assert computer._oi_save_skills_suppression is state
+        assert state.count == 1
+    assert computer.save_skills is True
+    with suppress_save_skills(computer):
+        assert computer.save_skills is False
+    assert computer.save_skills is True

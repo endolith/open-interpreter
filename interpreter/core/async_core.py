@@ -1,5 +1,8 @@
 import asyncio
+import contextlib
+import contextvars
 import hashlib
+import inspect
 import json
 import os
 import shutil
@@ -19,6 +22,18 @@ from starlette.websockets import WebSocketState
 from .core import OpenInterpreter
 
 last_start_time = 0
+
+try:
+    from janus import AsyncQueueShutDown as _JanusAsyncQueueShutDown
+    from janus import SyncQueueShutDown as _JanusSyncQueueShutDown
+except ImportError:
+
+    class _JanusAsyncQueueShutDown(Exception):
+        pass
+
+    class _JanusSyncQueueShutDown(Exception):
+        pass
+
 
 try:
     import janus
@@ -42,6 +57,14 @@ except:
 
 
 complete_message = {"role": "server", "type": "status", "content": "complete"}
+cancelled_message = {"role": "server", "type": "status", "content": "cancelled"}
+_RESPOND_LIFECYCLE_UNSET = object()
+_OUTPUT_QUEUE_UNSET = object()
+_OUTPUT_QUEUE_RESET = object()
+_ANY_WORKER = object()
+_DETACHED_QUEUE_CLEANUP_TASKS = set()
+_DETACHED_QUEUE_CLEANUP_LOCK = threading.Lock()
+_OUTPUT_SOURCE_HOLDER = contextvars.ContextVar("_OUTPUT_SOURCE_HOLDER", default=None)
 
 LOCAL_ORIGIN_HOSTS = frozenset({"127.0.0.1", "localhost", "[::1]"})
 
@@ -94,9 +117,16 @@ class AsyncInterpreter(OpenInterpreter):
         self.stop_event = threading.Event()
         self.output_queue = None
         self.unsent_messages = deque()
+        self._reset_detached_output_queue_local = threading.local()
         self._respond_iterator = None
+        self._respond_iterator_owner = None
+        self._respond_iterator_lifecycle = None
         self._approval_event = threading.Event()
         self._approval_granted = False
+        self._approval_owner = None
+        self._confirmation_owner = None
+        self._approval_lifecycle = None
+        self._confirmation_lifecycle = None
         self.pending_confirmation = None
         self.pending_confirmation_digest = None
         self.id = os.getenv("INTERPRETER_ID", datetime.now().timestamp())
@@ -112,28 +142,263 @@ class AsyncInterpreter(OpenInterpreter):
         # For the 01. This lets the OAI compatible server accumulate context before responding.
         self.context_mode = False
 
-    def _clear_pending_confirmation(self):
-        self.pending_confirmation = None
-        self.pending_confirmation_digest = None
+    def _conversation_reset_locked(self, previous_lifecycle):
+        """Revoke old-lifecycle approvals and channels at the lifecycle swap."""
+        super()._conversation_reset_locked(previous_lifecycle)
+        current_lifecycle = getattr(self, "_conversation_lifecycle", None)
+        if self._approval_lifecycle is not current_lifecycle:
+            self._approval_granted = False
+            self._approval_owner = None
+            self._approval_lifecycle = None
+            self._approval_event.set()
+        if self._confirmation_lifecycle is not current_lifecycle:
+            self.pending_confirmation = None
+            self.pending_confirmation_digest = None
+            self._confirmation_owner = None
+            self._confirmation_lifecycle = None
+        previous_queue = self.output_queue
+        # Parked frames belong to the conversation being replaced and must not
+        # lead a reconnecting client into the new turn.
+        self.unsent_messages.clear()
+        if previous_queue is None:
+            return None
+        try:
+            # Allocate the replacement channel before any new turn can admit
+            # output. Closing the old channel cancels a sender parked in
+            # await output(), so it reconnects instead of staying bound to the
+            # detached turn or forwarding an old complete frame.
+            self.output_queue = janus.Queue()
+            local_state = getattr(self, "_reset_detached_output_queue_local", None)
+            stack = (
+                getattr(local_state, "stack", None) if local_state is not None else None
+            )
+            if stack:
+                stack[-1][0] = previous_queue
+            # Wake a sender parked on the detached channel before base reset starts
+            # blocking runtime teardown. The sender can then settle the old turn and
+            # read successor output from the replacement queue while teardown runs;
+            # the finalizer below still closes the channel if reset fails early.
+            self._wake_detached_output_queue(previous_queue)
+            # Close the detached channel in the hook itself. Callers may be
+            # interrupted during the return handoff or before they close the
+            # returned queue; closing here keeps that interrupt window safe.
+            self._close_detached_output_queue(previous_queue)
+            if stack:
+                stack[-1][1] = True
+        except BaseException:
+            # Direct callers of this hook do not run reset()'s finalizer, so an
+            # interrupt after the swap must still wake and close the old channel.
+            # Only close it when the replacement actually became current.
+            if self.output_queue is not previous_queue:
+                try:
+                    self._close_detached_output_queue(previous_queue)
+                    if stack:
+                        stack[-1][1] = True
+                except BaseException:
+                    pass
+            raise
+        return None
 
-    def _cancel_pending_approval(self):
-        self._approval_granted = False
-        self._approval_event.set()
+    @staticmethod
+    def _wake_detached_output_queue(queue):
+        if queue is None:
+            return
+        try:
+            # Janus close() does not wake getters parked on async_q.get(),
+            # so hand each waiter a sentinel before closing the detached
+            # queue; output() then reconnects to the replacement queue. A
+            # single put notifies only one condition waiter, leaving other
+            # connected clients parked until close().
+            waiter_counts = []
+            for attribute in (
+                "_async_not_empty_waiting",
+                "_sync_not_empty_waiting",
+            ):
+                count = getattr(queue, attribute, 0)
+                if isinstance(count, int) and count > 0:
+                    waiter_counts.append(count)
+            wake_count = max(waiter_counts, default=1)
+            for _ in range(wake_count):
+                queue.sync_q.put(_OUTPUT_QUEUE_RESET)
+        except Exception:
+            pass
 
-    def _reset_respond_iterator(self):
-        self._respond_iterator = None
-        self._clear_pending_confirmation()
+    @staticmethod
+    def _close_detached_output_queue(queue):
+        if queue is None:
+            return
+        AsyncInterpreter._wake_detached_output_queue(queue)
+        try:
+            # Janus 2's close() is shutdown(immediate=True), which drains the
+            # sentinel before a parked getter can read it. A non-immediate
+            # shutdown wakes the getter and keeps queued items readable first.
+            shutdown = getattr(type(queue), "shutdown", None)
+            if callable(shutdown):
+                shutdown(queue, immediate=False)
+            else:
+                queue.close()
+        except Exception:
+            pass
+        try:
+            # shutdown()/close() wakes blocked getters, but Janus keeps notifier
+            # tasks in queue._pending until the event loop drains them. resets
+            # are synchronous and can come from another thread, so finish that
+            # cleanup on the queue's own loop instead of dropping the tasks.
+            wait_closed = getattr(queue, "wait_closed", None)
+            loop = getattr(queue, "_loop", None)
+            if (
+                callable(wait_closed)
+                and loop is not None
+                and loop.is_running()
+                and not loop.is_closed()
+            ):
+                async def finish_queue_cleanup():
+                    try:
+                        await wait_closed()
+                    except Exception:
+                        pass
+
+                def schedule_cleanup():
+                    task = loop.create_task(finish_queue_cleanup())
+                    with _DETACHED_QUEUE_CLEANUP_LOCK:
+                        _DETACHED_QUEUE_CLEANUP_TASKS.add(task)
+
+                    def discard(task):
+                        with _DETACHED_QUEUE_CLEANUP_LOCK:
+                            _DETACHED_QUEUE_CLEANUP_TASKS.discard(task)
+
+                    task.add_done_callback(discard)
+
+                loop.call_soon_threadsafe(schedule_cleanup)
+        except Exception:
+            pass
+
+    def _park_unsent_output(self, payload, source_queue=None):
+        """Park output only while its channel is still the live one."""
+        lock = getattr(self, "_conversation_lock", None)
+        with lock or contextlib.nullcontext():
+            if source_queue is not None and self.output_queue is not source_queue:
+                return False
+            self.unsent_messages.append(payload)
+            return True
+
+    def reset(self):
+        # Captured for subclasses/tests that replace OpenInterpreter.reset()
+        # without running the lifecycle hook. Each invocation also keeps its
+        # detached queue on a per-thread stack so overlapping resets never
+        # close or clear another call's queue.
+        local_state = getattr(self, "_reset_detached_output_queue_local", None)
+        if local_state is None:
+            local_state = self._reset_detached_output_queue_local = (
+                threading.local()
+            )
+        stack = getattr(local_state, "stack", None)
+        if stack is None:
+            stack = local_state.stack = []
+        detached_frame = [None, False]
+        stack.append(detached_frame)
+        previous_queue = self.output_queue
+        previous_approval_owner = self._approval_owner
+        previous_confirmation_owner = self._confirmation_owner
+        queue_to_close = None
+        try:
+            queue_to_close = super().reset()
+            if queue_to_close is None:
+                with self._conversation_lock:
+                    if (
+                        previous_approval_owner is not None
+                        and self._approval_owner is previous_approval_owner
+                    ):
+                        self._approval_granted = False
+                        self._approval_owner = None
+                        self._approval_lifecycle = None
+                        self._approval_event.set()
+                    if (
+                        previous_confirmation_owner is not None
+                        and self._confirmation_owner is previous_confirmation_owner
+                    ):
+                        self._clear_pending_confirmation(
+                            owner=previous_confirmation_owner
+                        )
+                    if (
+                        previous_queue is not None
+                        and self.output_queue is previous_queue
+                    ):
+                        self.output_queue = janus.Queue()
+                        queue_to_close = previous_queue
+            return queue_to_close
+        finally:
+            # The lifecycle hook detaches the queue before runtime shutdown.
+            # Wake and close it even if shutdown raises, so no connected sender
+            # stays parked on the old channel, then preserve that exception.
+            detached_queue = detached_frame[0]
+            hook_closed = detached_frame[1]
+            if detached_queue is not None and not hook_closed:
+                queue_to_close = detached_queue
+            elif (
+                not hook_closed
+                and queue_to_close is None
+                and previous_queue is not None
+                and self.output_queue is not previous_queue
+            ):
+                queue_to_close = previous_queue
+            stack.pop()
+            if not hook_closed:
+                self._close_detached_output_queue(queue_to_close)
+
+    def _clear_pending_confirmation(self, owner=_ANY_WORKER):
+        lock = getattr(self, "_conversation_lock", None)
+        with lock or contextlib.nullcontext():
+            if owner is not _ANY_WORKER and self._confirmation_owner is not owner:
+                return False
+            self.pending_confirmation = None
+            self.pending_confirmation_digest = None
+            self._confirmation_owner = None
+            self._confirmation_lifecycle = None
+            return True
+
+    def _cancel_pending_approval(self, owner=_ANY_WORKER):
+        lock = getattr(self, "_conversation_lock", None)
+        with lock or contextlib.nullcontext():
+            if owner is not _ANY_WORKER and self._approval_owner is not owner:
+                return False
+            self._approval_granted = False
+            self._approval_lifecycle = None
+            self._approval_event.set()
+            return True
+
+    def _reset_respond_iterator(self, owner=_ANY_WORKER):
+        lock = getattr(self, "_conversation_lock", None)
+        with lock or contextlib.nullcontext():
+            if owner is _ANY_WORKER:
+                self._respond_iterator = None
+                self._respond_iterator_owner = None
+                self._respond_iterator_lifecycle = None
+                self._approval_owner = None
+                self._approval_lifecycle = None
+                self._clear_pending_confirmation()
+                return
+            if self._respond_iterator_owner is owner:
+                self._respond_iterator = None
+                self._respond_iterator_owner = None
+                self._respond_iterator_lifecycle = None
+            if self._approval_owner is owner:
+                self._approval_owner = None
+                self._approval_lifecycle = None
+            self._clear_pending_confirmation(owner=owner)
 
     def _approve_pending_confirmation(self, digest: Optional[str] = None) -> bool:
-        if self.pending_confirmation is None:
-            return False
+        lock = getattr(self, "_conversation_lock", None)
+        with lock or contextlib.nullcontext():
+            if self.pending_confirmation is None:
+                return False
 
-        if digest is not None and digest != self.pending_confirmation_digest:
-            return False
+            if digest is not None and digest != self.pending_confirmation_digest:
+                return False
 
-        self._approval_granted = True
-        self._approval_event.set()
-        return True
+            self._approval_granted = True
+            self._approval_event.set()
+            return True
 
     async def input(self, chunk):
         """
@@ -141,6 +406,7 @@ class AsyncInterpreter(OpenInterpreter):
         When it hits an "end" flag, calls interpreter.respond().
         """
 
+        conversation_lock = getattr(self, "_conversation_lock", None)
         if "start" in chunk:
             # If the user is starting something, the interpreter should stop.
             # Command blocks (e.g. go/stop) must not tear down a thread waiting on approval.
@@ -152,24 +418,41 @@ class AsyncInterpreter(OpenInterpreter):
                 self.stop_event.set()
                 self._cancel_pending_approval()
                 self.respond_thread.join()
-            self.accumulate(chunk)
+            with conversation_lock or contextlib.nullcontext():
+                self.accumulate(chunk)
         elif "content" in chunk:
-            self.accumulate(chunk)
+            with conversation_lock or contextlib.nullcontext():
+                self.accumulate(chunk)
         elif "end" in chunk:
             # If the user is done talking, the interpreter should respond.
 
             run_code = None  # Will later default to auto_run unless the user makes a command here
 
-            # But first, process any commands.
-            if self.messages[-1].get("type") == "command":
-                command = self.messages[-1]["content"]
-                self.messages = self.messages[:-1]
+            # But first, process any commands. Serialize the check-and-pop
+            # with provider rollback, which rewrites this transcript under the
+            # same conversation lock.
+            command = None
+            with conversation_lock or contextlib.nullcontext():
+                conversation_lifecycle = getattr(
+                    self, "_conversation_lifecycle", None
+                )
+                conversation_output_queue = self.output_queue
+                if self.messages and self.messages[-1].get("type") == "command":
+                    command = self.messages[-1]["content"]
+                    self.messages.pop()
+                elif conversation_output_queue is None:
+                    # Install the turn's queue before a consumer can create a
+                    # different one. The final identity check then rejects only
+                    # an actual reset/load rotation, not a normal first output.
+                    conversation_output_queue = janus.Queue()
+                    self.output_queue = conversation_output_queue
 
+            if command is not None:
                 if command == "stop":
                     # Any start flag would have stopped it a moment ago, but to be sure:
                     self.stop_event.set()
                     self._cancel_pending_approval()
-                    if self.respond_thread is not None:
+                    if self.respond_thread is not None and self.respond_thread.is_alive():
                         self.respond_thread.join()
                     return
                 if command == "go" or command.startswith("go:"):
@@ -205,18 +488,179 @@ class AsyncInterpreter(OpenInterpreter):
                     return
 
             self.stop_event.clear()
-            self._reset_respond_iterator()
-            self.respond_thread = threading.Thread(
-                target=self.respond, args=(run_code,)
+            with conversation_lock or contextlib.nullcontext():
+                # The end frame was captured with the conversation it was
+                # dispatched against. A reset/load since inspection must not
+                # launch the old frame on the replacement or reset its iterator.
+                if getattr(self, "_conversation_lifecycle", None) is not (
+                    conversation_lifecycle
+                ):
+                    return
+                if self.output_queue is not conversation_output_queue:
+                    return
+                self._reset_respond_iterator()
+                if conversation_output_queue is None:
+                    conversation_output_queue = janus.Queue()
+                    self.output_queue = conversation_output_queue
+            respond_args = (
+                run_code,
+                conversation_lifecycle,
+                conversation_output_queue,
             )
-            self.respond_thread.start()
+            try:
+                respond_signature = inspect.signature(self.respond)
+            except (TypeError, ValueError):
+                pass
+            else:
+                try:
+                    respond_signature.bind(*respond_args)
+                except TypeError:
+                    # Subclasses written before the lifecycle and queue
+                    # parameters still receive the merge-base run_code turn.
+                    respond_args = (run_code,)
+            respond_thread = threading.Thread(
+                target=self.respond,
+                args=respond_args,
+            )
+            with conversation_lock or contextlib.nullcontext():
+                # Re-check at the actual launch point, after Thread creation.
+                if getattr(self, "_conversation_lifecycle", None) is not (
+                    conversation_lifecycle
+                ):
+                    return
+                if self.output_queue is not conversation_output_queue:
+                    return
+                # Publish the handle before start(): the worker can run
+                # respond() before start() returns, and restored commands need
+                # to see the same thread to stop or serialise against. Retain
+                # it after an interrupted start too; joins guard against a
+                # thread whose OS launch never happened.
+                self.respond_thread = respond_thread
+                respond_thread.start()
+
+    async def _output_with_channel(self, settled_reset_serial=None):
+        while True:
+            conversation_lock = getattr(self, "_conversation_lock", None)
+            with conversation_lock or contextlib.nullcontext():
+                if (
+                    settled_reset_serial is not None
+                    and getattr(self, "_conversation_reset_serial", 0)
+                    != settled_reset_serial
+                ):
+                    # A reset landed after the sender settled its previous
+                    # serial but before selecting the channel to wait on.
+                    # Surface it now instead of blocking on the replacement.
+                    return _OUTPUT_QUEUE_RESET, self.output_queue
+                queue = self.output_queue
+                if queue is None:
+                    queue = self.output_queue = janus.Queue()
+            try:
+                output = await queue.async_q.get()
+            except (RuntimeError, _JanusAsyncQueueShutDown):
+                if queue is not self.output_queue:
+                    continue
+                raise
+            if output is _OUTPUT_QUEUE_RESET:
+                # Surface the reset to transports that must settle the old
+                # turn for their client. Plain output() callers retry on the
+                # replacement channel below.
+                return output, queue
+            if queue is not self.output_queue:
+                # Reset detached this turn's queue. Drop anything already
+                # queued on it and surface the reset so the websocket sender
+                # can settle the old turn before reading the replacement.
+                return _OUTPUT_QUEUE_RESET, queue
+            return output, queue
 
     async def output(self):
-        if self.output_queue == None:
-            self.output_queue = janus.Queue()
-        return await self.output_queue.async_q.get()
+        while True:
+            output, _queue = await self._output_with_channel()
+            if output is _OUTPUT_QUEUE_RESET:
+                continue
+            # Remember which channel produced this frame so websocket overrides
+            # can distinguish a revoked predecessor frame from replacement-turn
+            # output after a reset. The holder is task-local so overlapping
+            # override reads cannot overwrite each other's metadata.
+            source_holder = _OUTPUT_SOURCE_HOLDER.get()
+            if source_holder is not None:
+                source_holder["queue"] = _queue
+            return output
 
-    def respond(self, run_code=None):
+    def _ownerless_respond_and_store(self, conversation_lifecycle=None):
+        """Start an ownerless stored response without adopting another turn's token."""
+        kwargs = {"stream_owner": None}
+        if conversation_lifecycle is not None:
+            kwargs["conversation_lifecycle"] = conversation_lifecycle
+        try:
+            return self._respond_and_store(**kwargs)
+        except TypeError as exc:
+            message = str(exc)
+            if conversation_lifecycle is not None and "conversation_lifecycle" in message:
+                try:
+                    return self._respond_and_store(stream_owner=None)
+                except TypeError as fallback_exc:
+                    if "stream_owner" not in str(fallback_exc):
+                        raise
+            elif "stream_owner" not in message:
+                raise
+        # Both keyword shapes are unsupported: fall back to the original
+        # no-argument hook, still without adopting an existing response token.
+        return self._respond_and_store()
+
+    def respond(
+        self,
+        run_code=None,
+        conversation_lifecycle=_RESPOND_LIFECYCLE_UNSET,
+        output_queue=_OUTPUT_QUEUE_UNSET,
+    ):
+        conversation_lock = getattr(self, "_conversation_lock", None)
+        if (
+            conversation_lifecycle is _RESPOND_LIFECYCLE_UNSET
+            or output_queue is _OUTPUT_QUEUE_UNSET
+        ):
+            with conversation_lock or contextlib.nullcontext():
+                if conversation_lifecycle is _RESPOND_LIFECYCLE_UNSET:
+                    stream_lifecycle = getattr(
+                        self, "_conversation_lifecycle", None
+                    )
+                else:
+                    stream_lifecycle = conversation_lifecycle
+                    if (
+                        output_queue is _OUTPUT_QUEUE_UNSET
+                        and getattr(self, "_conversation_lifecycle", None)
+                        is not stream_lifecycle
+                    ):
+                        # A stale worker must not create or attach to the
+                        # replacement conversation's default output queue.
+                        return
+                if output_queue is _OUTPUT_QUEUE_UNSET:
+                    if self.output_queue is None:
+                        self.output_queue = janus.Queue()
+                    output_queue = self.output_queue
+        else:
+            stream_lifecycle = conversation_lifecycle
+        worker = object()
+        worker_iterator = None
+
+        def stream_is_current():
+            return (
+                getattr(self, "_conversation_lifecycle", None) is stream_lifecycle
+            )
+
+        def settle_cancelled_turn():
+            if output_queue is not None:
+                for payload in (cancelled_message, complete_message):
+                    try:
+                        output_queue.sync_q.put(payload)
+                    except (
+                        RuntimeError,
+                        _JanusAsyncQueueShutDown,
+                        _JanusSyncQueueShutDown,
+                    ):
+                        # Reset closes the detached channel; a parked sender
+                        # was already cancelled, so no terminal frame is needed.
+                        pass
+
         for attempt in range(5):  # 5 attempts
             try:
                 if run_code is None:
@@ -224,20 +668,59 @@ class AsyncInterpreter(OpenInterpreter):
 
                 sent_chunks = False
 
-                if self._respond_iterator is None:
-                    self._respond_iterator = iter(self._respond_and_store())
+                with conversation_lock or contextlib.nullcontext():
+                    if not stream_is_current():
+                        self._cancel_pending_approval(worker)
+                        self._reset_respond_iterator(worker)
+                        settle_cancelled_turn()
+                        return
+
+                    if (
+                        self._respond_iterator_lifecycle is not None
+                        and self._respond_iterator_lifecycle is not stream_lifecycle
+                    ):
+                        revoked_owner = self._respond_iterator_owner
+                        self._respond_iterator = None
+                        self._respond_iterator_owner = None
+                        self._respond_iterator_lifecycle = None
+                        if revoked_owner is not None:
+                            self._cancel_pending_approval(revoked_owner)
+                            self._reset_respond_iterator(revoked_owner)
+
+                    if self._respond_iterator is None:
+                        respond_source = self._ownerless_respond_and_store(
+                            stream_lifecycle
+                        )
+                        worker_iterator = iter(respond_source)
+                        self._respond_iterator = worker_iterator
+                        self._respond_iterator_owner = worker
+                        self._respond_iterator_lifecycle = stream_lifecycle
+                    elif self._respond_iterator_owner is None:
+                        self._respond_iterator_owner = worker
+                        self._respond_iterator_lifecycle = stream_lifecycle
+                        worker_iterator = self._respond_iterator
+                    elif self._respond_iterator_owner is worker:
+                        worker_iterator = self._respond_iterator
+                    else:
+                        return
 
                 while True:
                     if self.stop_event.is_set():
-                        self._cancel_pending_approval()
-                        self._reset_respond_iterator()
+                        self._cancel_pending_approval(worker)
+                        self._reset_respond_iterator(worker)
                         return
 
                     try:
-                        chunk_og = next(self._respond_iterator)
+                        chunk_og = next(worker_iterator)
                     except StopIteration:
-                        self._reset_respond_iterator()
+                        self._reset_respond_iterator(worker)
                         break
+
+                    if not stream_is_current():
+                        self._cancel_pending_approval(worker)
+                        self._reset_respond_iterator(worker)
+                        settle_cancelled_turn()
+                        return
 
                     chunk = (
                         chunk_og.copy()
@@ -247,39 +730,63 @@ class AsyncInterpreter(OpenInterpreter):
                         if run_code:
                             run_code = False
                         elif not self.auto_run:
-                            self.pending_confirmation = chunk["content"]
-                            self.pending_confirmation_digest = confirmation_digest(
-                                chunk["content"]
-                            )
-                            chunk["confirmation_id"] = self.pending_confirmation_digest
+                            with conversation_lock or contextlib.nullcontext():
+                                if not stream_is_current():
+                                    self._cancel_pending_approval(worker)
+                                    self._reset_respond_iterator(worker)
+                                    settle_cancelled_turn()
+                                    return
+                                self.pending_confirmation = chunk["content"]
+                                self.pending_confirmation_digest = confirmation_digest(
+                                    chunk["content"]
+                                )
+                                self._confirmation_owner = worker
+                                self._confirmation_lifecycle = stream_lifecycle
+                                self._approval_owner = worker
+                                self._approval_lifecycle = stream_lifecycle
+                                chunk["confirmation_id"] = (
+                                    self.pending_confirmation_digest
+                                )
 
-                            if self.print:
-                                print("\n")
-                            if self.debug:
-                                print("Interpreter produced this chunk:", chunk)
+                                if self.print:
+                                    print("\n")
+                                if self.debug:
+                                    print("Interpreter produced this chunk:", chunk)
 
-                            self.output_queue.sync_q.put(chunk)
-                            sent_chunks = True
+                                output_queue.sync_q.put(chunk)
+                                sent_chunks = True
 
-                            self._approval_granted = False
-                            self._approval_event.clear()
-                            self.output_queue.sync_q.put(complete_message)
-                            self._approval_event.wait()
+                                self._approval_granted = False
+                                # Each confirmation owns its wakeup event. A
+                                # successor worker installs a fresh event rather
+                                # than clearing a revoked worker's already-set
+                                # event before that worker resumes.
+                                approval_event = threading.Event()
+                                self._approval_event = approval_event
+                                output_queue.sync_q.put(complete_message)
+                            approval_event.wait()
 
-                            if not self._approval_granted:
-                                # The turn was already marked complete above, before
-                                # parking on the approval. Sending a second one here
-                                # would land as the first frame of whatever the
-                                # client sends next.
-                                self._reset_respond_iterator()
-                                return
+                            with conversation_lock or contextlib.nullcontext():
+                                approved = (
+                                    stream_is_current()
+                                    and self._approval_owner is worker
+                                    and self._approval_granted
+                                )
+                                if not approved:
+                                    # The turn was already marked complete above,
+                                    # before parking on the approval. Sending a
+                                    # second one here would land as the first
+                                    # frame of whatever the client sends next.
+                                    self._cancel_pending_approval(worker)
+                                    self._reset_respond_iterator(worker)
+                                    return
 
-                            self._clear_pending_confirmation()
+                                self._clear_pending_confirmation(worker)
                             continue
 
                     if self.stop_event.is_set():
-                        self._cancel_pending_approval()
-                        self._reset_respond_iterator()
+                        self._cancel_pending_approval(worker)
+                        self._reset_respond_iterator(worker)
                         return
 
                     if self.print:
@@ -308,8 +815,14 @@ class AsyncInterpreter(OpenInterpreter):
                     if self.debug:
                         print("Interpreter produced this chunk:", chunk)
 
-                    self.output_queue.sync_q.put(chunk)
+                    output_queue.sync_q.put(chunk)
                     sent_chunks = True
+
+                if not stream_is_current():
+                    self._cancel_pending_approval(worker)
+                    self._reset_respond_iterator(worker)
+                    settle_cancelled_turn()
+                    return
 
                 if not sent_chunks:
                     print("ERROR. NO CHUNKS SENT. TRYING AGAIN.")
@@ -321,41 +834,75 @@ class AsyncInterpreter(OpenInterpreter):
                         "Can you respond?",
                         "Please reply.",
                     ]
-                    self.messages.append(
-                        {
-                            "role": "user",
-                            "type": "message",
-                            "content": messages[attempt % len(messages)],
-                        }
-                    )
+                    with conversation_lock or contextlib.nullcontext():
+                        if not stream_is_current():
+                            self._cancel_pending_approval(worker)
+                            self._reset_respond_iterator(worker)
+                            settle_cancelled_turn()
+                            return
+                        self.messages.append(
+                            {
+                                "role": "user",
+                                "type": "message",
+                                "content": messages[attempt % len(messages)],
+                            }
+                        )
                     time.sleep(1)
                 else:
-                    self.output_queue.sync_q.put(complete_message)
+                    output_queue.sync_q.put(complete_message)
                     if self.debug:
                         print("\nServer response complete.\n")
                     return
 
             except Exception as e:
+                if not stream_is_current():
+                    self._cancel_pending_approval(worker)
+                    self._reset_respond_iterator(worker)
+                    settle_cancelled_turn()
+                    return
                 error = traceback.format_exc() + "\n" + str(e)
                 error_message = {
                     "role": "server",
                     "type": "error",
                     "content": traceback.format_exc() + "\n" + str(e),
                 }
-                self.output_queue.sync_q.put(error_message)
-                self.output_queue.sync_q.put(complete_message)
-                print("\n\n--- SENT ERROR: ---\n\n")
-                print(error)
-                print("\n\n--- (ERROR ABOVE WAS SENT) ---\n\n")
+                try:
+                    output_queue.sync_q.put(error_message)
+                    output_queue.sync_q.put(complete_message)
+                    print("\n\n--- SENT ERROR: ---\n\n")
+                    print(error)
+                    print("\n\n--- (ERROR ABOVE WAS SENT) ---\n\n")
+                finally:
+                    # A failed worker must release its iterator even if the
+                    # terminal frame could not be published. Owner-scoped
+                    # cleanup leaves any successor worker untouched.
+                    with conversation_lock or contextlib.nullcontext():
+                        self._cancel_pending_approval(worker)
+                        self._reset_respond_iterator(worker)
                 return
 
+            except BaseException:
+                # Ctrl-C can escape next(), the approval wait, or another
+                # blocking call without entering the Exception handler above.
+                # Release only this worker's iterator/approval so any successor
+                # keeps its own state.
+                with conversation_lock or contextlib.nullcontext():
+                    self._cancel_pending_approval(worker)
+                    self._reset_respond_iterator(worker)
+                raise
+
+        if not stream_is_current():
+            self._cancel_pending_approval(worker)
+            self._reset_respond_iterator(worker)
+            settle_cancelled_turn()
+            return
         error_message = {
             "role": "server",
             "type": "error",
             "content": "No chunks sent or unknown error.",
         }
-        self.output_queue.sync_q.put(error_message)
-        self.output_queue.sync_q.put(complete_message)
+        output_queue.sync_q.put(error_message)
+        output_queue.sync_q.put(complete_message)
         raise Exception("No chunks sent or unknown error.")
 
     def accumulate(self, chunk):
@@ -667,43 +1214,420 @@ def create_router(async_interpreter):
                         print("\n\n--- (ERROR ABOVE) ---\n\n")
 
             async def send_output():
+                def park_output(payload, source_queue=None, reset_serial=None):
+                    helper = getattr(async_interpreter, "_park_unsent_output", None)
+                    lock = getattr(
+                        async_interpreter, "_conversation_lock", None
+                    ) or contextlib.nullcontext()
+                    if callable(helper):
+                        if reset_serial is None:
+                            return helper(payload, source_queue)
+                        with lock:
+                            if (
+                                getattr(
+                                    async_interpreter,
+                                    "_conversation_reset_serial",
+                                    0,
+                                )
+                                != reset_serial
+                            ):
+                                return False
+                            return helper(payload, source_queue)
+                    with lock:
+                        if (
+                            source_queue is not None
+                            and async_interpreter.output_queue is not source_queue
+                        ):
+                            return False
+                        if reset_serial is not None and getattr(
+                            async_interpreter,
+                            "_conversation_reset_serial",
+                            0,
+                        ) != reset_serial:
+                            return False
+                        async_interpreter.unsent_messages.append(payload)
+                        return True
+
+                settled_reset_serial = getattr(
+                    async_interpreter, "_conversation_reset_serial", 0
+                )
+
+                async def deliver_terminal_reset_frames():
+                    """Deliver cancelled and complete frames for a pending reset.
+
+                    A frame that reached the socket but missed its acknowledgement
+                    still settled the client. A frame whose send failed keeps the
+                    reset obligation owned by this sender until retried or the
+                    socket disconnects, so successor output cannot overtake it.
+                    """
+                    cancelled_delivered = False
+                    while True:
+                        if websocket.client_state != WebSocketState.CONNECTED:
+                            return False
+                        if not cancelled_delivered:
+                            delivered = []
+                            await send_message(
+                                dict(cancelled_message), delivered=delivered
+                            )
+                            if delivered:
+                                cancelled_delivered = True
+                            else:
+                                continue
+                        if websocket.client_state != WebSocketState.CONNECTED:
+                            return False
+                        delivered = []
+                        await send_message(dict(complete_message), delivered=delivered)
+                        if delivered:
+                            return True
+
+                def retire_output_task(task):
+                    """Cancel an obsolete override read without blocking reset."""
+                    task.cancel()
+
+                    def consume(done):
+                        if done.cancelled():
+                            return
+                        try:
+                            done.exception()
+                        except BaseException:
+                            pass
+
+                    task.add_done_callback(consume)
+
+                async def await_override_output():
+                    """Await an output() override while remaining reset-aware.
+
+                    A custom override may be blocked on the old queue, so poll
+                    the reset serial and cancel the revoked read instead of
+                    holding reset frames behind it until the replacement turn
+                    provides output. A frame whose recorded source queue is the
+                    replacement channel is successor output and must survive;
+                    frames from a detached queue belong to the revoked
+                    lifecycle and are dropped.
+                    """
+                    no_recorded_queue = object()
+                    conversation_lock = getattr(
+                        async_interpreter, "_conversation_lock", None
+                    )
+                    with conversation_lock or contextlib.nullcontext():
+                        start_serial = getattr(
+                            async_interpreter, "_conversation_reset_serial", 0
+                        )
+                        start_queue = getattr(
+                            async_interpreter, "output_queue", None
+                        )
+                        pending_reset = start_serial != settled_reset_serial
+                    if pending_reset:
+                        # Reset landed after the previous settle point but
+                        # before this read captured its baseline. Surface it so
+                        # terminal reset frames are not skipped.
+                        return _OUTPUT_QUEUE_RESET, None
+                    source_holder = {"queue": no_recorded_queue}
+                    source_token = _OUTPUT_SOURCE_HOLDER.set(source_holder)
+                    try:
+                        task = asyncio.ensure_future(async_interpreter.output())
+                        try:
+                            while not task.done():
+                                current_serial = getattr(
+                                    async_interpreter,
+                                    "_conversation_reset_serial",
+                                    0,
+                                )
+                                if current_serial != start_serial:
+                                    recorded_queue = source_holder["queue"]
+                                    with (
+                                        conversation_lock
+                                        or contextlib.nullcontext()
+                                    ):
+                                        current_queue = getattr(
+                                            async_interpreter,
+                                            "output_queue",
+                                            None,
+                                        )
+                                    if (
+                                        recorded_queue is not no_recorded_queue
+                                        and current_queue is not None
+                                        and recorded_queue is current_queue
+                                    ):
+                                        # The override already consumed a frame
+                                        # from the replacement channel. Let its
+                                        # post-processing finish so the fresh
+                                        # frame is delivered after reset settles.
+                                        await asyncio.wait({task}, timeout=0.05)
+                                        continue
+                                    retire_output_task(task)
+                                    return _OUTPUT_QUEUE_RESET, None
+                                await asyncio.wait({task}, timeout=0.05)
+                            output = task.result()
+                        except asyncio.CancelledError:
+                            if not task.done():
+                                retire_output_task(task)
+                            else:
+                                try:
+                                    completed_output = task.result()
+                                except BaseException:
+                                    completed_output = None
+                                else:
+                                    if completed_output is not _OUTPUT_QUEUE_RESET:
+                                        recorded_queue = source_holder["queue"]
+                                        with (
+                                            conversation_lock
+                                            or contextlib.nullcontext()
+                                        ):
+                                            current_serial = getattr(
+                                                async_interpreter,
+                                                "_conversation_reset_serial",
+                                                0,
+                                            )
+                                            current_queue = getattr(
+                                                async_interpreter,
+                                                "output_queue",
+                                                None,
+                                            )
+                                        if recorded_queue is no_recorded_queue:
+                                            still_current = (
+                                                current_serial == start_serial
+                                                and (
+                                                    start_queue is None
+                                                    or current_queue is start_queue
+                                                )
+                                            )
+                                        else:
+                                            still_current = (
+                                                current_queue is not None
+                                                and recorded_queue is current_queue
+                                            )
+                                        if still_current:
+                                            park_output(
+                                                completed_output, current_queue
+                                            )
+                            raise
+                        recorded_queue = source_holder["queue"]
+                        with conversation_lock or contextlib.nullcontext():
+                            current_serial = getattr(
+                                async_interpreter,
+                                "_conversation_reset_serial",
+                                0,
+                            )
+                            current_queue = getattr(
+                                async_interpreter, "output_queue", None
+                            )
+                        if recorded_queue is no_recorded_queue:
+                            if current_serial != start_serial or (
+                                start_queue is not None
+                                and current_queue is not start_queue
+                            ):
+                                return _OUTPUT_QUEUE_RESET, None
+                            return output, current_queue
+                        if (
+                            current_queue is not None
+                            and recorded_queue is current_queue
+                        ):
+                            # Replacement queue output is fresh even when a
+                            # reset changed the serial during the read.
+                            return output, recorded_queue
+                        return _OUTPUT_QUEUE_RESET, None
+                    finally:
+                        _OUTPUT_SOURCE_HOLDER.reset(source_token)
+
+                async def settle_reset():
+                    """Settle a reset that happened while delivery was in flight.
+
+                    The detached queue's sentinel wakes an idle reader, but a
+                    sender awaiting delivery returns to the replacement queue
+                    instead. Compare the reset token it was sending under with
+                    the current one so reset is still observable, and advance
+                    the settled serial only after the terminal frames are sent.
+                    """
+                    nonlocal settled_reset_serial
+                    saw_reset = False
+                    while True:
+                        current_serial = getattr(
+                            async_interpreter, "_conversation_reset_serial", 0
+                        )
+                        if current_serial == settled_reset_serial:
+                            return saw_reset
+                        saw_reset = True
+                        if not await deliver_terminal_reset_frames():
+                            settled_reset_serial = getattr(
+                                async_interpreter, "_conversation_reset_serial", 0
+                            )
+                            return True
+                        settled_reset_serial = current_serial
+
                 while True:
                     if websocket.client_state != WebSocketState.CONNECTED:
                         return
                     try:
+                        if await settle_reset():
+                            continue
                         # First, try to send any unsent messages
-                        while async_interpreter.unsent_messages:
+                        conversation_lock = getattr(
+                            async_interpreter, "_conversation_lock", None
+                        )
+                        reset_settled = False
+                        while True:
                             # send_message returns False without awaiting when the
                             # socket is gone, so a disconnected client with a
                             # stuck message would otherwise spin this loop forever
                             # and starve the event loop (blocking new connections).
                             if websocket.client_state != WebSocketState.CONNECTED:
                                 return
-                            output = async_interpreter.unsent_messages[0]
+                            with conversation_lock or contextlib.nullcontext():
+                                if not async_interpreter.unsent_messages:
+                                    output = None
+                                    sent_lifecycle = None
+                                else:
+                                    output = async_interpreter.unsent_messages[0]
+                                    sent_lifecycle = getattr(
+                                        async_interpreter,
+                                        "_conversation_lifecycle",
+                                        None,
+                                    )
+                            if output is None:
+                                break
                             if async_interpreter.debug:
                                 print("This was unsent, sending it again:", output)
 
-                            success = await send_message(output)
+                            success = await send_message(
+                                output, source_lifecycle=sent_lifecycle
+                            )
+                            if await settle_reset():
+                                reset_settled = True
+                                break
                             if success:
-                                async_interpreter.unsent_messages.popleft()
+                                # A reset can clear the parked queue (or enqueue a
+                                # replacement turn) while the acknowledgement is in
+                                # flight. Only pop the exact frame/lifecycle we sent.
+                                with conversation_lock or contextlib.nullcontext():
+                                    if (
+                                        getattr(
+                                            async_interpreter,
+                                            "_conversation_lifecycle",
+                                            None,
+                                        )
+                                        is sent_lifecycle
+                                        and async_interpreter.unsent_messages
+                                        and (
+                                            async_interpreter.unsent_messages[0]
+                                            is output
+                                        )
+                                    ):
+                                        async_interpreter.unsent_messages.popleft()
 
+                        if reset_settled:
+                            continue
                         # If we've sent all unsent messages, get a new output
-                        if not async_interpreter.unsent_messages:
-                            output = await async_interpreter.output()
+                        with conversation_lock or contextlib.nullcontext():
+                            has_unsent = bool(async_interpreter.unsent_messages)
+                        if not has_unsent:
+                            with conversation_lock or contextlib.nullcontext():
+                                retrieval_reset_serial = getattr(
+                                    async_interpreter,
+                                    "_conversation_reset_serial",
+                                    0,
+                                )
+                            if (
+                                "output" not in vars(async_interpreter)
+                                and getattr(type(async_interpreter), "output", None)
+                                is AsyncInterpreter.output
+                                and callable(
+                                    getattr(
+                                        async_interpreter,
+                                        "_output_with_channel",
+                                        None,
+                                    )
+                                )
+                            ):
+                                output, source_queue = (
+                                    await async_interpreter._output_with_channel(
+                                        settled_reset_serial=settled_reset_serial
+                                    )
+                                )
+                            else:
+                                output, source_queue = await await_override_output()
+                            if output is _OUTPUT_QUEUE_RESET:
+                                # The old turn's queue detached during reset.
+                                # Settle it for this client before consuming
+                                # anything from the successor channel, and do
+                                # not park a terminal frame for a later turn.
+                                if not await settle_reset() and (
+                                    websocket.client_state
+                                    == WebSocketState.CONNECTED
+                                ):
+                                    await deliver_terminal_reset_frames()
+                                continue
+                            def park_retrieved_output():
+                                """Keep an unconfirmed retrieved frame for retry."""
+                                if source_queue is None:
+                                    # A queue-free override can return a frame
+                                    # without the channel identity that reset
+                                    # uses to discard stale output. Compare the
+                                    # lifecycle serial so only a frame still
+                                    # owned by this retrieval is parked.
+                                    return park_output(
+                                        output,
+                                        reset_serial=retrieval_reset_serial,
+                                    )
+                                return park_output(output, source_queue)
+
                             try:
-                                success = await send_message(output)
+                                if await settle_reset():
+                                    with (
+                                        conversation_lock
+                                        or contextlib.nullcontext()
+                                    ):
+                                        current_reset_serial = getattr(
+                                            async_interpreter,
+                                            "_conversation_reset_serial",
+                                            0,
+                                        )
+                                        current_queue = getattr(
+                                            async_interpreter,
+                                            "output_queue",
+                                            None,
+                                        )
+                                    if source_queue is not None:
+                                        if current_queue is not source_queue:
+                                            continue
+                                    elif (
+                                        current_reset_serial
+                                        != retrieval_reset_serial
+                                    ):
+                                        # A queue-free override can return a
+                                        # frame without the channel identity
+                                        # that reset uses to discard stale
+                                        # output. Compare the lifecycle serial
+                                        # instead so that frame cannot arrive
+                                        # after the terminal frames.
+                                        continue
+                                success = await send_message(
+                                    output,
+                                    source_queue,
+                                    source_reset_serial=(
+                                        retrieval_reset_serial
+                                        if source_queue is None
+                                        else None
+                                    ),
+                                )
                             except asyncio.CancelledError:
-                                # Cancelled mid-delivery (e.g. the client went
-                                # away while awaiting acknowledgement): delivery
-                                # is unconfirmed and this fresh output lives
-                                # nowhere else, so park it for the next
-                                # connection instead of dropping it. Queued
-                                # outputs need no such guard — they stay in
-                                # the deque until a confirmed send pops them.
-                                async_interpreter.unsent_messages.append(output)
+                                # Cancelled during reset settlement or delivery
+                                # (e.g. the client went away while awaiting
+                                # terminal-frame acknowledgement): park only an
+                                # unconfirmed frame still owned by this
+                                # retrieval; reset has dropped old lifecycles.
+                                park_retrieved_output()
                                 raise
+                            try:
+                                reset_during_delivery = await settle_reset()
+                            except asyncio.CancelledError:
+                                if not success:
+                                    park_retrieved_output()
+                                raise
+                            if reset_during_delivery:
+                                continue
                             if not success:
-                                async_interpreter.unsent_messages.append(output)
+                                park_retrieved_output()
                                 if async_interpreter.debug:
                                     print(
                                         f"Added message to unsent_messages queue after failed attempts: {output}"
@@ -716,15 +1640,24 @@ def create_router(async_interpreter):
                             "type": "error",
                             "content": error,
                         }
-                        async_interpreter.unsent_messages.append(error_message)
-                        async_interpreter.unsent_messages.append(complete_message)
+                        park_output(error_message)
+                        park_output(complete_message)
                         print("\n\n--- ERROR (will be sent when possible): ---\n\n")
                         print(error)
                         print(
                             "\n\n--- (ERROR ABOVE WILL BE SENT WHEN POSSIBLE) ---\n\n"
                         )
 
-            async def send_message(output):
+            lifecycle_unset = object()
+
+            async def send_message(
+                output,
+                source_queue=None,
+                source_lifecycle=lifecycle_unset,
+                delivered=None,
+                source_reset_serial=None,
+            ):
+                retry_lock = getattr(async_interpreter, "_conversation_lock", None)
                 if isinstance(output, dict) and "id" in output:
                     id = output["id"]
                 else:
@@ -740,12 +1673,45 @@ def create_router(async_interpreter):
 
                     if websocket.client_state != WebSocketState.CONNECTED:
                         return False
+                    if (
+                        source_queue is not None
+                        or source_lifecycle is not lifecycle_unset
+                        or source_reset_serial is not None
+                    ):
+                        with retry_lock or contextlib.nullcontext():
+                            if (
+                                source_queue is not None
+                                and async_interpreter.output_queue is not source_queue
+                            ):
+                                return False
+                            if (
+                                source_lifecycle is not lifecycle_unset
+                                and getattr(
+                                    async_interpreter,
+                                    "_conversation_lifecycle",
+                                    None,
+                                )
+                                is not source_lifecycle
+                            ):
+                                return False
+                            if (
+                                source_reset_serial is not None
+                                and getattr(
+                                    async_interpreter,
+                                    "_conversation_reset_serial",
+                                    0,
+                                )
+                                != source_reset_serial
+                            ):
+                                return False
 
                     try:
                         # print("sending:", output)
 
                         if isinstance(output, bytes):
                             await websocket.send_bytes(output)
+                            if delivered is not None:
+                                delivered.append(True)
                             return True  # Haven't set up ack for this
                         else:
                             if async_interpreter.require_acknowledge:
@@ -753,6 +1719,8 @@ def create_router(async_interpreter):
                             if async_interpreter.debug:
                                 print("Sending this over the websocket:", output)
                             await websocket.send_text(json.dumps(output))
+                            if delivered is not None:
+                                delivered.append(True)
 
                         if async_interpreter.require_acknowledge:
                             acknowledged = False
@@ -830,8 +1798,13 @@ def create_router(async_interpreter):
                 "type": "error",
                 "content": error,
             }
-            async_interpreter.unsent_messages.append(error_message)
-            async_interpreter.unsent_messages.append(complete_message)
+            park = getattr(async_interpreter, "_park_unsent_output", None)
+            if callable(park):
+                park(error_message)
+                park(complete_message)
+            else:
+                async_interpreter.unsent_messages.append(error_message)
+                async_interpreter.unsent_messages.append(complete_message)
             print("\n\n--- ERROR (will be sent when possible): ---\n\n")
             print(error)
             print("\n\n--- (ERROR ABOVE WILL BE SENT WHEN POSSIBLE) ---\n\n")
@@ -996,7 +1969,10 @@ def create_router(async_interpreter):
     async def openai_compatible_generator(run_code, model):
         if run_code:
             print("Running code.\n")
-            for i, chunk in enumerate(async_interpreter._respond_and_store()):
+            lifecycle = getattr(async_interpreter, "_conversation_lifecycle", None)
+            for i, chunk in enumerate(
+                async_interpreter._ownerless_respond_and_store(lifecycle)
+            ):
                 if "content" in chunk:
                     print(chunk["content"], end="")  # Sorry! Shitty display for now
                 if "start" in chunk:
@@ -1185,7 +2161,7 @@ def create_router(async_interpreter):
                 if last_message.content == "{START}":
                     if async_interpreter.messages[-1]["content"] == "{START}":
                         # Remove that {START} message that would have just been added
-                        async_interpreter.messages = async_interpreter.messages[:-1]
+                        async_interpreter.messages.pop()
                     last_start_time = time.time()
                     if (
                         async_interpreter.messages
@@ -1206,7 +2182,7 @@ def create_router(async_interpreter):
                 if last_message.content == "{START}":
                     # This just sometimes happens I guess
                     # Remove that {START} message that would have just been added
-                    async_interpreter.messages = async_interpreter.messages[:-1]
+                    async_interpreter.messages.pop()
                     return
 
         async_interpreter.stop_event.set()

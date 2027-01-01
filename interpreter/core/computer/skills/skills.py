@@ -8,6 +8,7 @@ from pathlib import Path
 
 from ....terminal_interface.utils.oi_dir import oi_dir
 from ..utils.recipient_utils import format_to_recipient
+from ..utils.save_skills import suppress_save_skills
 
 element = None
 element_box = None
@@ -102,11 +103,7 @@ class Skills:
         if not self.computer.import_skills:
             return
 
-        previous_save_skills_setting = self.computer.save_skills
-
-        self.computer.save_skills = False
-
-        try:
+        with suppress_save_skills(self.computer):
             # Make sure it's not over 100mb
             total_size = 0
             for path, dirs, files in os.walk(self.path):
@@ -119,15 +116,36 @@ class Skills:
                     f"Skills at path {self.path} can't exceed 100mb. Try deleting some."
                 )
 
+            from ...utils.run_capabilities import supports_submission_callback
+            from ..terminal.terminal import _SETUP_NOT_SUBMITTED
+
             code_to_run = ""
             for file in glob.glob(os.path.join(self.path, "*.py")):
                 with open(file, "r") as f:
                     code_to_run += f.read() + "\n"
 
+            if not code_to_run:
+                return True
+
             if self.computer.interpreter.debug:
                 print("IMPORTING SKILLS:\n", code_to_run)
 
-            output = self.computer.run("python", code_to_run)
+            supports_submission = supports_submission_callback(self.computer.run)
+
+            def run_skill_code(code):
+                if not supports_submission:
+                    # Legacy run callables have no acceptance signal to wait
+                    # for; preserve their normal-return success semantics.
+                    return self.computer.run("python", code), True
+                submitted = []
+                output = self.computer.run(
+                    "python", code, _on_submit=lambda: submitted.append(True)
+                )
+                return output, bool(submitted)
+
+            output, submitted = run_skill_code(code_to_run)
+            if not submitted:
+                return _SETUP_NOT_SUBMITTED
 
             if "traceback" in str(output).lower():
                 # Import them individually
@@ -139,14 +157,15 @@ class Skills:
                         print(self.path)
                         print("IMPORTING SKILL:\n", code_to_run)
 
-                    output = self.computer.run("python", code_to_run)
+                    output, submitted = run_skill_code(code_to_run)
+                    if not submitted:
+                        return _SETUP_NOT_SUBMITTED
 
                     if "traceback" in str(output).lower():
                         print(
                             f"Skill at {file} might be broken— it produces a traceback when run."
                         )
-        finally:
-            self.computer.save_skills = previous_save_skills_setting
+            return True
 
 
 class NewSkill:

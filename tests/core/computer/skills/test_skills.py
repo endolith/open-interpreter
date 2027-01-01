@@ -136,14 +136,79 @@ def test_import_skills_runs_python_files(tmp_path):
         import_skills=True,
         save_skills=True,
         interpreter=SimpleNamespace(debug=False),
+    )
+    run = mock.Mock(
+        side_effect=lambda language, code, _on_submit=None: _on_submit() or []
+    )
+    computer.run = run
+    skills = Skills(computer)
+    skills.path = str(skills_dir)
+    assert skills.import_skills() is True
+    run.assert_called_once_with(
+        "python", skill_file.read_text() + "\n", _on_submit=mock.ANY
+    )
+    assert computer.save_skills is True
+
+
+def test_import_skills_preserves_legacy_run_without_callback_support(tmp_path):
+    """Legacy run callables are called without _on_submit and succeed on return."""
+    skills_dir = tmp_path / "skills"
+    skills_dir.mkdir()
+    (skills_dir / "skill.py").write_text("x = 1", encoding="utf-8")
+    calls = []
+
+    def legacy_run(language, code):
+        calls.append((language, code))
+        return []
+
+    computer = SimpleNamespace(
+        import_skills=True,
+        save_skills=True,
+        interpreter=SimpleNamespace(debug=False),
+        run=legacy_run,
+    )
+    skills = Skills(computer)
+    skills.path = str(skills_dir)
+    assert skills.import_skills() is True
+    assert calls == [("python", "x = 1\n")]
+
+
+def test_import_skills_empty_directory_is_a_successful_noop(tmp_path):
+    """An empty skills directory succeeds without dispatching Python code."""
+    skills_dir = tmp_path / "skills"
+    skills_dir.mkdir()
+    computer = SimpleNamespace(
+        import_skills=True,
+        save_skills=True,
+        interpreter=SimpleNamespace(debug=False),
         run=mock.Mock(return_value=[]),
     )
     skills = Skills(computer)
     skills.path = str(skills_dir)
-    skills.import_skills()
-    computer.run.assert_called_once_with("python",
-                                         skill_file.read_text() + "\n")
-    assert computer.save_skills is True
+    assert skills.import_skills() is True
+    computer.run.assert_not_called()
+
+
+def test_import_skills_returns_not_submitted_when_dispatch_is_rejected(tmp_path):
+    """A rejected skills dispatch stays incomplete so the initializer can retry."""
+    from interpreter.core.computer.terminal.terminal import _SETUP_NOT_SUBMITTED
+
+    skills_dir = tmp_path / "skills"
+    skills_dir.mkdir()
+    (skills_dir / "skill.py").write_text("x = 1", encoding="utf-8")
+
+    def rejected_run(language, code, _on_submit=None):
+        return []
+
+    computer = SimpleNamespace(
+        import_skills=True,
+        save_skills=True,
+        interpreter=SimpleNamespace(debug=False),
+        run=rejected_run,
+    )
+    skills = Skills(computer)
+    skills.path = str(skills_dir)
+    assert skills.import_skills() is _SETUP_NOT_SUBMITTED
 
 
 def test_import_skills_skips_when_disabled():
@@ -250,12 +315,14 @@ def test_import_skills_retries_individually_after_a_traceback(tmp_path, capsys):
     (skills_dir / "good.py").write_text("x = 1")
     (skills_dir / "bad.py").write_text("raise ValueError('nope')")
 
-    def fake_run(language, code):
+    def fake_run(language, code, _on_submit=None):
         """Traceback exactly when the code being run contains the broken line.
 
         Responding to the argument rather than a fixed side_effect list keeps the
         test independent of glob order, which is filesystem-dependent.
         """
+        if _on_submit is not None:
+            _on_submit()
         return (
             "Traceback (most recent call last)"
             if "raise ValueError" in code
@@ -546,9 +613,11 @@ def test_import_skills_retries_files_individually_on_traceback(tmp_path, capsys)
     (skills_dir / "good.py").write_text("x = 1")
     (skills_dir / "bad.py").write_text("raise Boom")
 
-    def fake_run(language, code):
+    def fake_run(language, code, _on_submit=None):
         """Only the bad file's code reports a traceback, whatever runs first."""
         assert language == "python"
+        if _on_submit is not None:
+            _on_submit()
         return "Traceback: Boom" if "raise Boom" in code else "ok"
 
     computer = _enabled_computer(

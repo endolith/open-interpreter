@@ -273,11 +273,12 @@ Trong chế độ tương tác, bạn có thể dùng các lệnh sau để cả
 - `%auto_run [true/false]`: Bật/tắt việc chạy mã không cần xác nhận. Không có tham số hoặc với `true` thì vào chế độ auto_run. Với `false` thì thoát chế độ auto_run.
 - `%reset`: Đặt lại cuộc trò chuyện của phiên hiện tại.
 - `%undo`: Xóa tin nhắn người dùng trước đó và phản hồi của AI khỏi lịch sử tin nhắn.
-- `%save_message [path]`: Lưu tin nhắn vào đường dẫn JSON chỉ định. Nếu không có đường dẫn, mặc định là `messages.json`.
+- `%save_message [path]`: Lưu tin nhắn vào đường dẫn JSON chỉ định. Nếu không có đường dẫn, mặc định là `messages.json`. Trên hệ thống POSIX, không cho phép lưu vào thư mục mà nhóm hoặc người khác có quyền ghi trừ khi đặt sticky bit; hãy chọn thư mục riêng tư hoặc bật bảo vệ sticky bit.
 - `%load_message [path]`: Tải tin nhắn từ đường dẫn JSON chỉ định. Nếu không có đường dẫn, mặc định là `messages.json`.
 - `%tokens [prompt]`: (_Thử nghiệm_) Tính số token sẽ được gửi cùng prompt tiếp theo làm ngữ cảnh và ước tính chi phí. Tùy chọn tính token và chi phí ước tính của `prompt` nếu được cung cấp. Dựa vào [phương thức `cost_per_token()` của LiteLLM](https://docs.litellm.ai/docs/completion/token_usage#2-cost_per_token) để ước tính chi phí.
 - `%jupyter`: Xuất cuộc trò chuyện ra tệp Jupyter notebook.
 - `%markdown [path]`: Xuất cuộc trò chuyện ra đường dẫn Markdown chỉ định. Nếu không có đường dẫn, sẽ lưu vào thư mục Downloads với tên cuộc trò chuyện được tạo tự động.
+- `%rename [tiêu đề]`: Đổi tên tệp JSON cuộc trò chuyện đã lưu trên đĩa. Nếu không có tiêu đề, mô hình tạo tiêu đề từ bản ghi có sẵn (tối đa 250.000 ký tự của cuộc trò chuyện hiện tại); thao tác này cần gọi mô hình và không khả dụng khi `offline` là True. Yêu cầu bật lịch sử trò chuyện và thao tác trên tệp lịch sử hiện tại; `%load_message` xóa liên kết tệp còn `%save_message` độc lập không thiết lập liên kết đó. Khi có văn bản, tiêu đề được làm sạch thành tên tệp, cắt còn 80 ký tự và có thể bị rút ngắn thêm cho vừa giới hạn hệ thống tệp; hoạt động offline mà không cần gọi mô hình.
 - `%info`: Hiển thị thông tin hệ thống và interpreter.
 - `%help`: Hiển thị thông báo trợ giúp.
 
