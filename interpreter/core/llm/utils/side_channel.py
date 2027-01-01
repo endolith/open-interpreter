@@ -55,8 +55,14 @@ def summarize_history(
     return "\n".join(parts)[-max_total_chars:]
 
 
-def build_side_channel_params(interpreter, messages):
-    """Build a LiteLLM completion request for the interpreter's active route."""
+def snapshot_side_channel_route(interpreter):
+    """Capture the active route once for redaction and the provider request.
+
+    Loading a route can rewrite the wire model and credentials, so initialize
+    it before taking the snapshot. The returned mapping is a plain value: callers
+    can decide whether to sanitize and build the request from the same route
+    even if interpreter settings change in between.
+    """
     llm = interpreter.llm
     # Normal chat calls LLM.load() before sending; direct Terminal execution
     # bypasses that path. Regional aliases and provider flags wire identity and
@@ -65,26 +71,48 @@ def build_side_channel_params(interpreter, messages):
         load = getattr(llm, "load", None)
         if callable(load):
             load()
-    model = llm.wire_model_name() if hasattr(llm, "wire_model_name") else llm.model
+    model = (
+        llm.wire_model_name()
+        if hasattr(llm, "wire_model_name")
+        else getattr(llm, "model", None)
+    )
+    wire_provider = llm.wire_provider() if hasattr(llm, "wire_provider") else None
+    request_headers = getattr(llm, "request_headers", None)
+    headers = request_headers() if callable(request_headers) else None
+    return {
+        "model": model,
+        "wire_provider": wire_provider,
+        "api_key": getattr(llm, "api_key", None),
+        "api_base": getattr(llm, "api_base", None),
+        "api_version": getattr(llm, "api_version", None),
+        "headers": headers,
+        "sanitize_model": getattr(llm, "model", ""),
+        "sanitize_setting": getattr(llm, "sanitize_secrets", "auto"),
+        "is_opencode_go": bool(getattr(llm, "_is_opencode_go", False))
+        or str(model or "").lower().startswith("opencode_go/"),
+    }
+
+
+def build_side_channel_params(interpreter, messages, route=None):
+    """Build a LiteLLM completion request for the interpreter's active route."""
+    if route is None:
+        route = snapshot_side_channel_route(interpreter)
     params = {
         "messages": messages,
-        "model": model,
+        "model": route.get("model"),
         "stream": True,
         "temperature": 0,
     }
-    wire_provider = llm.wire_provider() if hasattr(llm, "wire_provider") else None
-    if wire_provider:
-        params["custom_llm_provider"] = wire_provider
-    if getattr(llm, "api_key", None):
-        params["api_key"] = llm.api_key
-    if getattr(llm, "api_base", None):
-        params["api_base"] = llm.api_base
-    if getattr(llm, "api_version", None):
-        params["api_version"] = llm.api_version
-    request_headers = getattr(llm, "request_headers", None)
-    headers = request_headers() if callable(request_headers) else None
-    if headers:
-        params["extra_headers"] = headers
+    if route.get("wire_provider"):
+        params["custom_llm_provider"] = route["wire_provider"]
+    if route.get("api_key"):
+        params["api_key"] = route["api_key"]
+    if route.get("api_base"):
+        params["api_base"] = route["api_base"]
+    if route.get("api_version"):
+        params["api_version"] = route["api_version"]
+    if route.get("headers"):
+        params["extra_headers"] = route["headers"]
     return params
 
 
@@ -102,14 +130,19 @@ def complete_side_channel(interpreter, messages, *, timeout=None):
         timeout = SIDE_CHANNEL_TOTAL_TIMEOUT_SECONDS
     timeout = max(0.0, float(timeout))
     llm = interpreter.llm
-    requested_model = (
-        llm.wire_model_name()
-        if hasattr(llm, "wire_model_name")
-        else getattr(llm, "model", None)
-    )
-    is_opencode_go = bool(getattr(llm, "_is_opencode_go", False)) or str(
-        requested_model or ""
-    ).lower().startswith("opencode_go/")
+    route = getattr(messages, "_side_channel_route", None)
+    if route is not None:
+        requested_model = route.get("model")
+        is_opencode_go = bool(route.get("is_opencode_go"))
+    else:
+        requested_model = (
+            llm.wire_model_name()
+            if hasattr(llm, "wire_model_name")
+            else getattr(llm, "model", None)
+        )
+        is_opencode_go = bool(getattr(llm, "_is_opencode_go", False)) or str(
+            requested_model or ""
+        ).lower().startswith("opencode_go/")
     expected_model = requested_model if is_opencode_go else None
 
     chunks = queue.Queue()
@@ -143,7 +176,12 @@ def complete_side_channel(interpreter, messages, *, timeout=None):
     def _read_stream():
         stream = None
         try:
-            params = build_side_channel_params(interpreter, messages)
+            if route is None:
+                params = build_side_channel_params(interpreter, messages)
+            else:
+                params = build_side_channel_params(
+                    interpreter, messages, route=route
+                )
             if cancelled.is_set():
                 return
             params.setdefault("timeout", timeout)

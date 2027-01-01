@@ -770,6 +770,7 @@ def test_terminal_interface_caps_output_across_check_ins_and_keeps_status_epheme
     assert block.printed[0] == "A" * 80
     assert "Output truncated" in block.printed[1]
     assert "B" * 80 not in block.printed[1]
+    assert block.printed[1].endswith("B" * 10 + "\n[...]\n" + "B" * 10)
     captured = capsys.readouterr().out
     assert "\r  working 1" in captured
     assert "\n  working 1" not in captured

@@ -223,7 +223,29 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
             "__oi_prev_functrace __oi_installed_sig_trap __oi_current_sig_trap "
             "__oi_prev_errexit __oi_abort_gate\n"
         )
-        suffix = "\n__oi_status=$?\n" + emit_completion + cleanup
+        suffix = (
+            "\n__oi_status=$?\n"
+            # The block is executed through an internal `source`; a caller's
+            # RETURN hook must not run at that wrapper boundary. Save the
+            # current hook, clear it before source returns, and restore it
+            # after source in outer_control. User functions and sourced files
+            # inside the payload still see the hook while they run.
+            '__oi_saved_return_trap="$(trap -p RETURN)"\n'
+            "trap - RETURN\n"
+            + emit_completion
+            + cleanup
+        )
+        restore_return = (
+            'if [[ -z "${__oi_saved_return_trap+x}" ]]; then\n'
+            '  __oi_saved_return_trap="$(trap -p RETURN)"\n'
+            "  trap - RETURN\n"
+            "fi\n"
+            'if [[ -n "$__oi_saved_return_trap" ]]; then '
+            'eval "$__oi_saved_return_trap"; else trap - RETURN; fi\n'
+            "unset __oi_saved_return_trap\n"
+            'if [[ -n "${__oi_functrace_temporarily_set:-}" ]]; then '
+            "set +T; unset __oi_functrace_temporarily_set; fi\n"
+        )
         outer_control = (
             "__oi_status=$?\n"
             '__oi_restore_errexit=${__oi_prev_errexit:-0}\n'
@@ -234,7 +256,8 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
             + '  if [[ "$__oi_restore_errexit" == 1 ]]; then set -e; fi\n'
             "  unset __oi_restore_errexit\n"
             "fi\n"
-            "unset __oi_completion_emitted\n"
+            + restore_return
+            + "unset __oi_completion_emitted\n"
         )
         abort_gate = (
             'if [[ -n "${BASH_SOURCE[0]:-}" ]]; then return 130; '
@@ -245,6 +268,9 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
             'if [[ -z "${BASH_SOURCE[0]:-}" ]]; then '
             f'trap ":" {sig}; return 0; fi\n'
             "__oi_aborted=1; __oi_outer_control=1; set +e\n"
+            'if [[ -z "${__oi_saved_return_trap+x}" ]]; then '
+            '__oi_saved_return_trap="$(trap -p RETURN)"; fi\n'
+            "trap - RETURN\n"
             'if [[ -n "${FUNCNAME[0]:-}" ]]; then '
             'set -T; trap "$__oi_abort_gate" DEBUG; fi\n'
             "return 130"
@@ -274,12 +300,22 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
             # for an early return/exit from the payload.
             + self._ansi_c_quote(
                 "unset __oi_block_completed __oi_completion_emitted\n"
+                # Bash suppresses an inherited DEBUG trap inside a sourced
+                # stream unless function tracing is enabled. Enable it just
+                # for source entry, then restore the caller's setting before
+                # user code runs; DEBUG stays active for the payload while
+                # user functions keep the caller's inheritance behavior.
+                'if [[ "$__oi_prev_functrace" == 1 ]]; then set -T; '
+                "else set +T; fi\n"
+                "unset __oi_functrace_temporarily_set\n"
                 f"{self._control_printf} 'ready\\000' >&{self._control_fd}\n"
                 + body
                 + suffix
             )
             + "'\n"
             "builtin export -n __oi_payload\n"
+            'if [[ "$__oi_prev_functrace" != 1 ]]; then '
+            "set -T; __oi_functrace_temporarily_set=1; fi\n"
             "source /dev/fd/199 199<<<\"$__oi_payload\"\n"
             + outer_control
         )
@@ -312,7 +348,11 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
 
     def _interrupt_block(self, proc, run_token, preserve_pids, done):
         """Kill block children, then interrupt Bash itself via its abort signal."""
-        if os.name != "posix":
+        if proc is None:
+            return False
+        if os.name != "posix" or not self._control_channel_active:
+            # The marker fallback has no in-band abort trap, and the base
+            # descendant-only path must not signal the shell itself.
             return super()._interrupt_block(
                 proc, run_token, preserve_pids, done
             )

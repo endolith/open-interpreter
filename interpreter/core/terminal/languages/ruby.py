@@ -269,6 +269,8 @@ class Ruby(SubprocessLanguage):
         session, so stop only current-block children and leave the interpreter
         protected.
         """
+        if proc is None:
+            return False
         if os.name != "posix":
             return super()._interrupt_block(
                 proc, run_token, preserve_pids, done

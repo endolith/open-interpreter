@@ -578,6 +578,25 @@ class SubprocessLanguage(BaseLanguage):
             preserve_pids, done, proc=proc, run_token=run_token
         )
 
+    def _has_any_preserved_descendant(self, proc, preserve_pids):
+        """Whether any earlier-block descendant still exists under ``proc``.
+
+        Windows console control events target a whole process group, so unlike
+        the selective per-PID kill path they cannot exclude preserved jobs.
+        Enumeration failures are conservative: refuse the group signal rather
+        than risk terminating an earlier job.
+        """
+        if proc is None or not preserve_pids:
+            return False
+        try:
+            import psutil
+
+            root = psutil.Process(proc.pid)
+            descendants = root.children(recursive=True)
+            return bool(self._protected_descendant_pids(descendants, preserve_pids))
+        except Exception:
+            return True
+
     def _interrupt_root_block(self, proc, run_token, preserve_pids, done):
         """Interrupt work evaluated in the REPL process itself.
 
@@ -588,6 +607,12 @@ class SubprocessLanguage(BaseLanguage):
         confirms completion through EOF/done and is restarted by the next run.
         """
         if proc is None:
+            return False
+        if os.name != "posix" and self._has_any_preserved_descendant(
+            proc, preserve_pids
+        ):
+            # CTRL_BREAK_EVENT reaches every process in the console group,
+            # including earlier same-console jobs the baseline protects.
             return False
         deadline = time.monotonic() + 2
         while time.monotonic() < deadline:

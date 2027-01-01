@@ -5,6 +5,11 @@ use strict qw(refs subs);
 use warnings;
 $| = 1;
 
+# stop() resends SIGINT until the reader sees the completion marker. Once the
+# eval has finished, a delayed signal must not hit Perl's default disposition
+# and terminate the persistent session; the eval installs its own handler.
+$SIG{INT} = 'IGNORE';
+
 # Persistent Perl REPL for Open Interpreter execute blocks.
 # Blocks end with __OI_END__ on its own line (injected by perl.py preprocess_code).
 

@@ -1708,6 +1708,61 @@ def test_check_in_wait_interval_zero_disables_future_check_ins(
     assert len(captured) == 1
 
 
+def test_check_in_uses_one_route_snapshot_for_redaction_and_request(monkeypatch):
+    """A model change after prompt building must not redirect the request route."""
+    import litellm
+
+    seen = {}
+
+    def fake_completion(**params):
+        seen.update(params)
+        return [{"choices": [{"delta": {"content": "wait"}}]}]
+
+    llm = SimpleNamespace(
+        model="local/test",
+        sanitize_secrets="auto",
+        _is_loaded=True,
+        api_key=None,
+        api_base=None,
+        wire_model_name=lambda: "local/test",
+        wire_provider=lambda: None,
+    )
+    interpreter = SimpleNamespace(
+        messages=[
+            {
+                "role": "user",
+                "type": "message",
+                "content": "APP_CLIENT_ID=example-private-client",
+            }
+        ],
+        llm=llm,
+    )
+    original_build = check_in.build_check_in_messages
+
+    def build_then_switch_model(*args, **kwargs):
+        messages = original_build(*args, **kwargs)
+        llm.model = "openai/gpt-4"
+        llm.wire_model_name = lambda: "openai/gpt-4"
+        return messages
+
+    monkeypatch.setattr(check_in, "build_check_in_messages", build_then_switch_model)
+    monkeypatch.setattr(litellm, "completion", fake_completion)
+    result = check_in.request_check_in(
+        interpreter,
+        command="echo hi",
+        language="bash",
+        output_since_last="APP_CLIENT_ID=example-private-client",
+        output_truncated=False,
+        elapsed=10,
+        silent=5,
+        metrics={},
+        check_number=1,
+    )
+    assert result["decision"] == "wait"
+    assert seen["model"] == "local/test"
+    assert "example-private-client" in seen["messages"][1]["content"]
+
+
 def test_side_channel_loads_unloaded_route_before_building_request(monkeypatch):
     """A direct Terminal check-in must initialize route fields before sending."""
     import litellm
@@ -2468,6 +2523,176 @@ def test_bash_stop_restores_caller_debug_hook_and_function_tracing(live_bash):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Bash check-ins require the POSIX control channel")
+def test_bash_source_wrapper_does_not_run_return_hook_at_block_boundary(live_bash):
+    """An internal source must not fire a caller's RETURN trap after each block."""
+    language = Bash()
+    language.interpreter = _interpreter()
+    language.check_in_interval = 0
+    try:
+        list(language.run("set -T; trap 'echo RETURN_HOOK' RETURN; echo READY"))
+        chunks = list(language.run("f(){ :; }; f; echo BODY"))
+        output = "\n".join(
+            str(chunk.get("content"))
+            for chunk in chunks
+            if chunk.get("format") == "output"
+        )
+        assert output.count("RETURN_HOOK") == 1
+        assert "BODY" in output
+        clean = list(language.run("echo CLEAN"))
+        clean_output = "\n".join(
+            str(chunk.get("content"))
+            for chunk in clean
+            if chunk.get("format") == "output"
+        )
+        assert "RETURN_HOOK" not in clean_output
+        assert "CLEAN" in clean_output
+    finally:
+        language.terminate()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Bash check-ins require the POSIX control channel")
+def test_bash_source_wrapper_preserves_debug_hook_for_payload(live_bash):
+    """An inherited DEBUG trap must still fire on payload commands."""
+    language = Bash()
+    language.interpreter = _interpreter()
+    language.check_in_interval = 0
+    try:
+        list(
+            language.run(
+                "trap 'case \"$BASH_COMMAND\" in \"echo PAYLOAD_A\") echo HOOK_A;; esac' DEBUG"
+            )
+        )
+        chunks = list(language.run("echo PAYLOAD_A"))
+        output = "\n".join(
+            str(chunk.get("content"))
+            for chunk in chunks
+            if chunk.get("format") == "output"
+        )
+        assert "HOOK_A" in output
+        assert output.index("HOOK_A") < output.index("PAYLOAD_A")
+        tracing = list(
+            language.run(
+                "case $- in *T*) echo TRACE_ON;; *) echo TRACE_OFF;; esac"
+            )
+        )
+        tracing_output = "\n".join(
+            str(chunk.get("content"))
+            for chunk in tracing
+            if chunk.get("format") == "output"
+        )
+        assert "TRACE_OFF" in tracing_output
+    finally:
+        language.terminate()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Bash check-ins require the POSIX control channel")
+def test_bash_without_control_channel_does_not_signal_root(monkeypatch):
+    """Marker-fallback Bash must not receive the abort signal used by the control channel."""
+    import interpreter.core.terminal.languages.bash as bash_module
+
+    language = Bash()
+    language._control_channel_active = False
+    token = object()
+    proc = SimpleNamespace(pid=12345, poll=lambda: None)
+    language.process = proc
+    language._active_run = True
+    language._active_run_token = token
+    done = threading.Event()
+    done.set()
+    kills = []
+    monkeypatch.setattr(bash_module.os, "kill", lambda *args: kills.append(args))
+    monkeypatch.setattr(
+        language,
+        "_signal_block_descendants_once",
+        lambda *args, **kwargs: (True, []),
+    )
+    assert language._interrupt_block(proc, token, {}, done) is True
+    assert kills == []
+    assert proc.poll() is None
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Bash startup test uses a POSIX Bash instance")
+def test_bash_stop_during_startup_does_not_dereference_none(live_bash):
+    """Stopping before start_process assigns a handle must cancel without raising."""
+    language = Bash()
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_start():
+        started.set()
+        assert release.wait(5)
+        raise RuntimeError("released")
+
+    language.start_process = slow_start
+    errors = []
+
+    def consume():
+        try:
+            list(language.run("echo hi", check_in_interval=0))
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=consume)
+    thread.start()
+    try:
+        assert started.wait(2)
+        assert language.process is None
+        assert language.stop() is False
+    finally:
+        release.set()
+        thread.join(5)
+    assert errors == []
+
+
+def test_ruby_stop_during_startup_does_not_dereference_none():
+    """Ruby's stop override must handle a process handle that is still unset."""
+    from interpreter.core.terminal.languages.ruby import Ruby
+
+    language = Ruby()
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_start():
+        started.set()
+        assert release.wait(5)
+        raise RuntimeError("released")
+
+    language.start_process = slow_start
+    errors = []
+
+    def consume():
+        try:
+            list(language.run("1", check_in_interval=0))
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=consume)
+    thread.start()
+    try:
+        assert started.wait(2)
+        assert language.process is None
+        assert language.stop() is False
+    finally:
+        release.set()
+        thread.join(5)
+    assert errors == []
+
+
+def test_windows_console_root_interrupt_refuses_preserved_jobs(monkeypatch):
+    """Windows root interrupt must not send a group signal when earlier jobs exist."""
+    import interpreter.core.terminal.languages.subprocess_language as sl
+    from interpreter.core.terminal.languages.cmd import Cmd
+    from interpreter.core.terminal.languages.powershell import PowerShell
+
+    monkeypatch.setattr(sl.os, "name", "nt")
+    proc = SimpleNamespace(pid=12345, poll=lambda: None)
+    done = threading.Event()
+    for language in (object.__new__(Cmd), object.__new__(PowerShell)):
+        language._has_any_preserved_descendant = lambda proc, preserve: True
+        assert language._interrupt_root_block(proc, object(), {99: 1.0}, done) is False
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Bash check-ins require the POSIX control channel")
 def test_bash_preserves_caller_urg_handler_changes(live_bash):
     """Setting a URG handler in one block survives into later blocks."""
     language = Bash()
@@ -2936,7 +3161,10 @@ def test_bash_interrupt_skips_descendant_cleanup_after_completion(
     import interpreter.core.terminal.languages.bash as bash_module
 
     language = Bash()
+    language._control_channel_active = True
     token = object()
+    language._control_handler_ready_token = token
+    language._control_handler_ready.set()
     proc = SimpleNamespace(pid=12345, poll=lambda: None)
     language.process = proc
     language._active_run = True

@@ -10,8 +10,19 @@ import json
 import math
 import re
 import time
+from contextvars import ContextVar
 
-from ..llm.utils.side_channel import complete_side_channel, summarize_history
+from ..llm.utils.side_channel import (
+    complete_side_channel,
+    snapshot_side_channel_route,
+    summarize_history,
+)
+
+_ACTIVE_ROUTE = ContextVar("check_in_active_route", default=None)
+
+
+class _CheckInMessages(list):
+    """Message list carrying the route snapshot used to redact it."""
 
 DEFAULT_CHECK_IN_INTERVAL = 120.0
 MIN_CHECK_IN_INTERVAL = 5.0
@@ -289,9 +300,14 @@ def _redact_for_interpreter(interpreter, text):
     """
     from ..llm.utils.sanitize_secrets import redact_text, should_sanitize_for_model
 
-    llm = getattr(interpreter, "llm", None)
-    model = getattr(llm, "model", "") if llm is not None else ""
-    setting = getattr(llm, "sanitize_secrets", "auto") if llm is not None else "auto"
+    route = _ACTIVE_ROUTE.get()
+    if route is not None:
+        model = route.get("sanitize_model", "")
+        setting = route.get("sanitize_setting", "auto")
+    else:
+        llm = getattr(interpreter, "llm", None)
+        model = getattr(llm, "model", "") if llm is not None else ""
+        setting = getattr(llm, "sanitize_secrets", "auto") if llm is not None else "auto"
     if not should_sanitize_for_model(model, setting):
         return text
     return redact_text(text, announce=False)
@@ -338,10 +354,16 @@ def build_check_in_messages(
         f"Process tree: {format_metrics(metrics)}\n\n"
         f"New output since the previous check-in:\n{output_text}"
     )
-    return [
-        {"role": "system", "type": "message", "content": _CHECK_IN_SYSTEM_PROMPT},
-        {"role": "user", "type": "message", "content": context},
-    ]
+    messages = _CheckInMessages(
+        [
+            {"role": "system", "type": "message", "content": _CHECK_IN_SYSTEM_PROMPT},
+            {"role": "user", "type": "message", "content": context},
+        ]
+    )
+    route = _ACTIVE_ROUTE.get()
+    if route is not None:
+        messages._side_channel_route = route
+    return messages
 
 
 def parse_check_in_response(response):
@@ -397,17 +419,27 @@ def request_check_in(
 ):
     """Ask the model for a decision; any failure becomes a harmless wait."""
     try:
-        messages = build_check_in_messages(
-            interpreter,
-            command=command,
-            language=language,
-            output_since_last=output_since_last,
-            output_truncated=output_truncated,
-            elapsed=elapsed,
-            silent=silent,
-            metrics=metrics,
-            check_number=check_number,
-        )
+        route = snapshot_side_channel_route(interpreter)
+        token = _ACTIVE_ROUTE.set(route)
+        try:
+            messages = build_check_in_messages(
+                interpreter,
+                command=command,
+                language=language,
+                output_since_last=output_since_last,
+                output_truncated=output_truncated,
+                elapsed=elapsed,
+                silent=silent,
+                metrics=metrics,
+                check_number=check_number,
+            )
+        finally:
+            _ACTIVE_ROUTE.reset(token)
+        if isinstance(messages, list) and route is not None:
+            try:
+                messages._side_channel_route = route
+            except (AttributeError, TypeError):
+                pass
         response = complete_side_channel(interpreter, messages)
         decision, interval = parse_check_in_response(response)
         return {"decision": decision, "interval": interval, "error": None}
