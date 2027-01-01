@@ -265,3 +265,83 @@ def test_overlapping_skill_import_and_render_preserve_save_skills(tmp_path):
         import_future.result(timeout=0)
 
     assert computer.save_skills is True
+
+
+def test_skill_import_finishing_during_paused_render_keeps_saving_disabled(tmp_path):
+    """Rendering stays active after import finishes, so saving stays off until it returns."""
+    import threading
+
+    from interpreter.core.computer.skills.skills import Skills
+
+    skills_dir = tmp_path / "skills"
+    skills_dir.mkdir()
+    (skills_dir / "skill.py").write_text("x = 1", encoding="utf-8")
+    import_started = threading.Event()
+    release_import = threading.Event()
+    render_started = threading.Event()
+    release_render = threading.Event()
+
+    def run(language, code, _on_submit=None, display=False):
+        if _on_submit is not None:
+            import_started.set()
+            assert release_import.wait(5)
+            _on_submit()
+            return []
+        render_started.set()
+        assert release_render.wait(5)
+        return [{"format": "output", "content": "rendered"}]
+
+    computer = SimpleNamespace(
+        import_skills=True,
+        save_skills=True,
+        interpreter=SimpleNamespace(debug=False),
+        run=run,
+    )
+    skills = Skills(computer)
+    skills.path = str(skills_dir)
+    import_future = Future()
+    render_future = Future()
+
+    def import_in_thread():
+        """Capture importer failures instead of losing them in a daemon thread."""
+        try:
+            import_future.set_result(skills.import_skills())
+        except BaseException as exc:
+            import_future.set_exception(exc)
+
+    interpreter = SimpleNamespace(computer=computer, verbose=False, debug=False)
+
+    def render_in_thread():
+        """Capture rendering failures instead of losing them in a daemon thread."""
+        try:
+            render_future.set_result(
+                render_message(interpreter, "Answer: {{1+1}}")
+            )
+        except BaseException as exc:
+            render_future.set_exception(exc)
+
+    importer = threading.Thread(target=import_in_thread, daemon=True)
+    renderer = threading.Thread(target=render_in_thread, daemon=True)
+    importer.start()
+    try:
+        assert import_started.wait(5)
+        assert computer.save_skills is False
+        renderer.start()
+        assert render_started.wait(5)
+
+        release_import.set()
+        importer.join(5)
+        assert not importer.is_alive()
+        import_future.result(timeout=0)
+        # Import ended while rendering still holds its own suppression.
+        assert computer.save_skills is False
+    finally:
+        release_import.set()
+        release_render.set()
+        importer.join(5)
+        renderer.join(5)
+        assert not importer.is_alive()
+        assert not renderer.is_alive()
+
+    assert render_future.result(timeout=0) == "Answer: rendered"
+    assert computer.save_skills is True
