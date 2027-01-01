@@ -186,6 +186,17 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
         previous DEBUG hook and function-tracing setting.
         """
         sig = _ABORT_SIGNAL_NAME
+
+        def trap_snapshot(var, trap_name):
+            """Capture a trap definition without letting DEBUG output enter it."""
+            return (
+                "case $- in *T*) __oi_trap_snapshot_functrace=1; set +T;; "
+                "*) __oi_trap_snapshot_functrace=0;; esac\n"
+                f'{var}="$(trap -p {trap_name})"\n'
+                'if [[ "$__oi_trap_snapshot_functrace" == 1 ]]; then set -T; fi\n'
+                "unset __oi_trap_snapshot_functrace\n"
+            )
+
         emit_completion = (
             "__oi_block_completed=1\n"
             "__oi_completion_emitted=1\n"
@@ -194,8 +205,8 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
         )
         cleanup = (
             "unset __oi_payload\n"
-            f'__oi_current_sig_trap="$(trap -p {sig})"\n'
-            'if [[ -n "${__oi_aborted:-}" ]]; then\n'
+            + trap_snapshot("__oi_current_sig_trap", sig)
+            + 'if [[ -n "${__oi_aborted:-}" ]]; then\n'
             f'  if [[ -n "$__oi_prev_sig_trap" ]]; then eval "$__oi_prev_sig_trap"; '
             f"else trap - {sig}; fi\n"
             'elif [[ "$__oi_current_sig_trap" == "$__oi_installed_sig_trap" ]]; then\n'
@@ -230,15 +241,15 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
             # current hook, clear it before source returns, and restore it
             # after source in outer_control. User functions and sourced files
             # inside the payload still see the hook while they run.
-            '__oi_saved_return_trap="$(trap -p RETURN)"\n'
-            "trap - RETURN\n"
+            + trap_snapshot("__oi_saved_return_trap", "RETURN")
+            + "trap - RETURN\n"
             + emit_completion
             + cleanup
         )
         restore_return = (
             'if [[ -z "${__oi_saved_return_trap+x}" ]]; then\n'
-            '  __oi_saved_return_trap="$(trap -p RETURN)"\n'
-            "  trap - RETURN\n"
+            + trap_snapshot("__oi_saved_return_trap", "RETURN")
+            + "  trap - RETURN\n"
             "fi\n"
             'if [[ -n "$__oi_saved_return_trap" ]]; then '
             'eval "$__oi_saved_return_trap"; else trap - RETURN; fi\n'
@@ -248,6 +259,9 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
         )
         outer_control = (
             "__oi_status=$?\n"
+            'if [[ -n "${__oi_payload_fd:-}" ]]; then '
+            "exec {__oi_payload_fd}<&-; fi\n"
+            "unset __oi_payload_fd\n"
             '__oi_restore_errexit=${__oi_prev_errexit:-0}\n'
             'if [[ -z "${__oi_completion_emitted:-}" || '
             '-n "${__oi_outer_control:-}" ]]; then\n'
@@ -264,16 +278,19 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
             'else trap - DEBUG; set +T; builtin true; fi'
         )
         abort_handler = (
-            'if [[ -n "${__oi_block_completed:-}" ]]; then return 0; fi\n'
-            'if [[ -z "${BASH_SOURCE[0]:-}" ]]; then '
-            f'trap ":" {sig}; return 0; fi\n'
+            'if [[ -n "${__oi_block_completed:-}" ]]; then :\n'
+            'elif [[ -z "${BASH_SOURCE[0]:-}" ]]; then '
+            f'trap ":" {sig}\n'
+            "else\n"
             "__oi_aborted=1; __oi_outer_control=1; set +e\n"
-            'if [[ -z "${__oi_saved_return_trap+x}" ]]; then '
-            '__oi_saved_return_trap="$(trap -p RETURN)"; fi\n'
+            'if [[ -z "${__oi_saved_return_trap+x}" ]]; then\n'
+            + trap_snapshot("__oi_saved_return_trap", "RETURN")
+            + "fi\n"
             "trap - RETURN\n"
             'if [[ -n "${FUNCNAME[0]:-}" ]]; then '
             'set -T; trap "$__oi_abort_gate" DEBUG; fi\n'
-            "return 130"
+            "return 130\n"
+            "fi"
         )
         return (
             f"__oi_abort_gate='{abort_gate}'\n"
@@ -284,12 +301,13 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
             f'else trap - {sig}; fi\n'
             '  unset __oi_sig_trap_pending __oi_saved_sig_trap\n'
             'fi\n'
-            f'__oi_prev_sig_trap="$(trap -p {sig})"\n'
-            '__oi_prev_debug_trap="$(trap -p DEBUG)"\n'
-            'case $- in *T*) __oi_prev_functrace=1;; *) __oi_prev_functrace=0;; esac\n'
-            f'trap "$__oi_abort_handler" {sig}\n'
-            f'__oi_installed_sig_trap="$(trap -p {sig})"\n'
-            "__oi_payload=$'"
+            + trap_snapshot("__oi_prev_sig_trap", sig)
+            + trap_snapshot("__oi_prev_debug_trap", "DEBUG")
+            + 'case $- in *T*) __oi_prev_functrace=1;; '
+            "*) __oi_prev_functrace=0;; esac\n"
+            + f'trap "$__oi_abort_handler" {sig}\n'
+            + trap_snapshot("__oi_installed_sig_trap", sig)
+            + "__oi_payload=$'"
             # The completion flag keeps signals ignored through wrapper setup
             # after the previous block; the sourced payload clears it before
             # running the user's code. Readiness is emitted from inside the
@@ -316,7 +334,8 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
             "builtin export -n __oi_payload\n"
             'if [[ "$__oi_prev_functrace" != 1 ]]; then '
             "set -T; __oi_functrace_temporarily_set=1; fi\n"
-            "source /dev/fd/199 199<<<\"$__oi_payload\"\n"
+            'exec {__oi_payload_fd}<<<"$__oi_payload"\n'
+            'source /dev/fd/"$__oi_payload_fd"\n'
             + outer_control
         )
 

@@ -291,6 +291,36 @@ def format_metrics(metrics):
     )
 
 
+def _redaction_route(interpreter):
+    """Return the route that currently governs check-in redaction."""
+    route = _ACTIVE_ROUTE.get()
+    if route is not None:
+        return route
+    llm = getattr(interpreter, "llm", None)
+    return {
+        "sanitize_model": getattr(llm, "model", "") if llm is not None else "",
+        "sanitize_setting": (
+            getattr(llm, "sanitize_secrets", "auto") if llm is not None else "auto"
+        ),
+    }
+
+
+def _route_requires_redaction(route):
+    from ..llm.utils.sanitize_secrets import should_sanitize_for_model
+
+    return should_sanitize_for_model(
+        route.get("sanitize_model", ""), route.get("sanitize_setting", "auto")
+    )
+
+
+def _redact_for_route(route, text):
+    from ..llm.utils.sanitize_secrets import redact_text
+
+    if not _route_requires_redaction(route):
+        return text
+    return redact_text(text, announce=False)
+
+
 def _redact_for_interpreter(interpreter, text):
     """Redact provider-bound text, failing closed when sanitization is required.
 
@@ -298,24 +328,24 @@ def _redact_for_interpreter(interpreter, text):
     substitute the raw command or output. The caller turns this exception into
     a harmless wait decision.
     """
-    from ..llm.utils.sanitize_secrets import redact_text, should_sanitize_for_model
-
-    route = _ACTIVE_ROUTE.get()
-    if route is not None:
-        model = route.get("sanitize_model", "")
-        setting = route.get("sanitize_setting", "auto")
-    else:
-        llm = getattr(interpreter, "llm", None)
-        model = getattr(llm, "model", "") if llm is not None else ""
-        setting = getattr(llm, "sanitize_secrets", "auto") if llm is not None else "auto"
-    if not should_sanitize_for_model(model, setting):
-        return text
-    return redact_text(text, announce=False)
+    return _redact_for_route(_redaction_route(interpreter), text)
 
 
 def redact_check_in_text(interpreter, text):
     """Redact check-in output before any length bound removes its prefix."""
     return _redact_for_interpreter(interpreter, text)
+
+
+def redact_check_in_output(interpreter, text):
+    """Classify and redact one captured line under the current route.
+
+    Returns ``(text, classified_sanitizing)``. A later sending route that
+    requires sanitization may only use lines classified under a sanitizing
+    route: an unredacted local line can lose its assignment prefix to the tail
+    bound before the sanitizer runs.
+    """
+    route = _redaction_route(interpreter)
+    return _redact_for_route(route, text), _route_requires_redaction(route)
 
 
 def build_check_in_messages(
@@ -416,10 +446,19 @@ def request_check_in(
     silent,
     metrics,
     check_number,
+    output_since_last_classifications=None,
 ):
     """Ask the model for a decision; any failure becomes a harmless wait."""
     try:
         route = snapshot_side_channel_route(interpreter)
+        if output_since_last_classifications is not None and _route_requires_redaction(
+            route
+        ):
+            output_since_last = "".join(
+                text
+                for text, classified_sanitizing in output_since_last_classifications
+                if classified_sanitizing
+            )
         token = _ACTIVE_ROUTE.set(route)
         try:
             messages = build_check_in_messages(

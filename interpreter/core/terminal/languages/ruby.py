@@ -259,6 +259,51 @@ class Ruby(SubprocessLanguage):
             except Exception:
                 return False, []
 
+    def _capture_block_targets(self, proc, preserve_pids):
+        """Capture current-block children before SIGINT can publish completion."""
+        if proc is None or preserve_pids is None:
+            return []
+        try:
+            import psutil
+
+            root = psutil.Process(proc.pid)
+            descendants = root.children(recursive=True)
+            protected = self._protected_descendant_pids(descendants, preserve_pids)
+            return [
+                (child.pid, child.create_time())
+                for child in descendants
+                if child.pid not in protected
+            ]
+        except Exception:
+            return []
+
+    def _kill_captured_targets(self, captured, timeout=2):
+        """Kill captured children by identity even if ``done`` is already set."""
+        if not captured:
+            return True
+        try:
+            import psutil
+
+            targets = []
+            for pid, created_at in captured:
+                try:
+                    target = psutil.Process(pid)
+                    if abs(target.create_time() - created_at) < 1.0:
+                        targets.append(target)
+                except psutil.Error:
+                    pass
+            if not targets:
+                return True
+            for target in reversed(targets):
+                try:
+                    target.kill()
+                except psutil.Error:
+                    pass
+            _gone, alive = psutil.wait_procs(targets, timeout=timeout)
+            return not alive
+        except Exception:
+            return False
+
     def _interrupt_block(self, proc, run_token, preserve_pids, done):
         """Interrupt Ruby work running in the root irb process on POSIX.
 
@@ -276,30 +321,48 @@ class Ruby(SubprocessLanguage):
                 proc, run_token, preserve_pids, done
             )
         deadline = time.monotonic() + 2
+        captured = None
+        cleanup_ok = True
         while time.monotonic() < deadline:
             if done is not None and done.is_set():
-                return True
+                if captured is None:
+                    return True
+                return self._kill_captured_targets(captured)
             if proc.poll() is not None:
-                return True
+                return self._kill_captured_targets(captured) if captured else True
             with self._state_lock:
                 if done is not None and done.is_set():
-                    return True
+                    if captured is None:
+                        return True
+                    return self._kill_captured_targets(captured)
                 if not self._owns_active_run(proc, run_token):
                     return False
+                if captured is None:
+                    captured = self._capture_block_targets(proc, preserve_pids)
                 try:
                     os.kill(proc.pid, signal.SIGINT)
                 except ProcessLookupError:
-                    return True
+                    return self._kill_captured_targets(captured) if captured else True
                 except OSError:
                     return False
+            if captured:
+                cleanup_ok = self._kill_captured_targets(captured)
             ownership_ok, _targets = self._signal_block_descendants_once(
                 preserve_pids, proc, run_token, done=done
             )
             if not ownership_ok:
                 return False
             if done is not None and done.wait(timeout=0.1):
-                return True
-        return proc.poll() is not None or (done is not None and done.is_set())
+                if captured:
+                    cleanup_ok = self._kill_captured_targets(captured)
+                return cleanup_ok
+        if proc.poll() is not None:
+            return self._kill_captured_targets(captured) if captured else True
+        if done is not None and done.is_set():
+            if captured:
+                cleanup_ok = self._kill_captured_targets(captured)
+            return cleanup_ok
+        return False
 
     def terminate(self, preserve_pids=None):
         """Stop irb; the base teardown runs the Windows wrapper-tree hook."""

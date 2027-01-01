@@ -1185,7 +1185,8 @@ class SubprocessLanguage(BaseLanguage):
         check_in_number = 0
         check_in_total = 0
         check_in_entries = []
-        output_since_check = ""
+        output_since_check_entries = []
+        output_since_check_retained_chars = 0
         output_since_check_chars = 0
         output_redaction_error = None
 
@@ -1245,19 +1246,44 @@ class SubprocessLanguage(BaseLanguage):
                         # (R). Classify this line before applying the tail bound,
                         # and do no capture at all when check-ins are disabled.
                         try:
-                            captured = check_in.redact_check_in_text(
-                                interpreter, content
+                            captured, classified_sanitizing = (
+                                check_in.redact_check_in_output(interpreter, content)
                             )
                         except Exception as exc:
                             captured = ""
+                            classified_sanitizing = False
                             output_redaction_error = type(exc).__name__
                         if captured:
                             if not captured.endswith(("\n", "\r")):
                                 captured += "\n"
                             output_since_check_chars += len(captured)
-                            output_since_check = (
-                                output_since_check + captured
-                            )[-check_in.MAX_CHECK_IN_OUTPUT_CHARS :]
+                            output_since_check_entries.append(
+                                (captured, classified_sanitizing)
+                            )
+                            output_since_check_retained_chars += len(captured)
+                            while (
+                                output_since_check_retained_chars
+                                > check_in.MAX_CHECK_IN_OUTPUT_CHARS
+                                and output_since_check_entries
+                            ):
+                                first_text, first_flag = output_since_check_entries[0]
+                                overflow = (
+                                    output_since_check_retained_chars
+                                    - check_in.MAX_CHECK_IN_OUTPUT_CHARS
+                                )
+                                if len(first_text) <= overflow:
+                                    output_since_check_entries.pop(0)
+                                    output_since_check_retained_chars -= len(
+                                        first_text
+                                    )
+                                else:
+                                    output_since_check_entries[0] = (
+                                        first_text[overflow:],
+                                        first_flag,
+                                    )
+                                    output_since_check_retained_chars = (
+                                        check_in.MAX_CHECK_IN_OUTPUT_CHARS
+                                    )
                 yield output
             elif done.is_set() or self._process_is_dead():
                 lock = getattr(self, "_state_lock", None)
@@ -1538,9 +1564,13 @@ class SubprocessLanguage(BaseLanguage):
                 idle_since = max(last_output_at, last_check_in_at)
                 if now - idle_since >= check_in_interval:
                     check_in_number += 1
-                    snapshot_output = output_since_check
+                    snapshot_entries = output_since_check_entries
+                    snapshot_output = "".join(
+                        text for text, _classified in snapshot_entries
+                    )
                     snapshot_chars = output_since_check_chars
-                    output_since_check = ""
+                    output_since_check_entries = []
+                    output_since_check_retained_chars = 0
                     output_since_check_chars = 0
 
                     # Incomplete reader-buffered lines are deliberately not
@@ -1565,6 +1595,7 @@ class SubprocessLanguage(BaseLanguage):
                         "command": command_text,
                         "language": self.name,
                         "output_since_last": snapshot_output,
+                        "output_since_last_classifications": snapshot_entries,
                         "output_truncated": snapshot_chars > len(snapshot_output),
                         "elapsed": pending_info["elapsed"],
                         "silent": pending_info["silent"],

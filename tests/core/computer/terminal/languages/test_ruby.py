@@ -725,3 +725,50 @@ def test_ruby_posix_interrupt_passes_completion_event_to_descendant_signal(
 
     assert ruby._interrupt_block(proc, token, None, done) is True
     assert captured == [done]
+
+
+def test_ruby_posix_interrupt_cleans_child_when_completion_wins(monkeypatch):
+    """Captured block children are killed even if SIGINT publishes completion first."""
+    import threading
+
+    done = threading.Event()
+    killed = []
+
+    class FakeChild:
+        pid = 30
+
+        def create_time(self):
+            return 3.0
+
+        def kill(self):
+            killed.append(self.pid)
+
+    child = FakeChild()
+
+    def fake_process(pid):
+        if pid == 4321:
+            return SimpleNamespace(children=lambda recursive=True: [child])
+        return child
+
+    def fake_signal(preserve_pids, proc, run_token, done=None):
+        done.set()
+        return True, []
+
+    monkeypatch.setattr(psutil, "Process", fake_process)
+    monkeypatch.setattr(
+        psutil, "wait_procs", lambda procs, timeout=2: ([], [])
+    )
+    monkeypatch.setattr("interpreter.core.terminal.languages.ruby.os.name", "posix")
+    monkeypatch.setattr(
+        "interpreter.core.terminal.languages.ruby.os.kill", lambda pid, sig: None
+    )
+    ruby = Ruby()
+    proc = SimpleNamespace(pid=4321, poll=lambda: None)
+    token = object()
+    ruby.process = proc
+    ruby._active_run = True
+    ruby._active_run_token = token
+    monkeypatch.setattr(ruby, "_signal_block_descendants_once", fake_signal)
+
+    assert ruby._interrupt_block(proc, token, {20: 2.0}, done) is True
+    assert 30 in killed

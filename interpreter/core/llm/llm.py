@@ -1,4 +1,5 @@
 import os
+import threading
 
 os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
 import sys
@@ -413,6 +414,8 @@ class Llm:
         # including plain dashscope/ where the prefix is the wire name.
         self._dashscope_wire_model = None
         self._is_loaded = False
+        # Guards route/redaction settings snapshots against settings updates.
+        self._route_lock = threading.RLock()
 
         # Sanitize secrets (API keys, passwords) from messages before sending to API LLMs.
         # "auto" = sanitize for remote models, skip for local (ollama/local/jan). "on"/"off" override.

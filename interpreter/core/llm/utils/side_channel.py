@@ -55,41 +55,83 @@ def summarize_history(
     return "\n".join(parts)[-max_total_chars:]
 
 
+def _copy_llm_settings(llm):
+    """Copy the LLM settings mapping once so a route cannot mix two updates."""
+    state = getattr(llm, "__dict__", None)
+    if isinstance(state, dict):
+        try:
+            return dict(state)
+        except Exception:
+            pass
+    return {
+        name: getattr(llm, name, None)
+        for name in (
+            "model",
+            "_is_opencode_go",
+            "_dashscope_wire_model",
+            "api_key",
+            "api_base",
+            "api_version",
+            "extra_headers",
+            "sanitize_secrets",
+        )
+    }
+
+
 def snapshot_side_channel_route(interpreter):
     """Capture the active route once for redaction and the provider request.
 
     Loading a route can rewrite the wire model and credentials, so initialize
-    it before taking the snapshot. The returned mapping is a plain value: callers
-    can decide whether to sanitize and build the request from the same route
-    even if interpreter settings change in between.
+    it before taking the snapshot. The settings mapping is copied under the
+    same lock used for server settings updates, and every wire field is derived
+    from that copy: an update during snapshot construction can therefore never
+    pair a remote wire model with a local model's redaction policy. The returned
+    mapping is a plain value, so later settings changes cannot affect it either.
     """
     llm = interpreter.llm
-    # Normal chat calls LLM.load() before sending; direct Terminal execution
-    # bypasses that path. Regional aliases and provider flags wire identity and
-    # credentials during load, so initialize a still-unloaded route first.
-    if not getattr(llm, "_is_loaded", True):
-        load = getattr(llm, "load", None)
-        if callable(load):
-            load()
-    model = (
-        llm.wire_model_name()
-        if hasattr(llm, "wire_model_name")
-        else getattr(llm, "model", None)
-    )
-    wire_provider = llm.wire_provider() if hasattr(llm, "wire_provider") else None
-    request_headers = getattr(llm, "request_headers", None)
-    headers = request_headers() if callable(request_headers) else None
+    lock = getattr(llm, "_route_lock", None)
+    if lock is None:
+        from contextlib import nullcontext
+
+        lock = nullcontext()
+    with lock:
+        # Normal chat calls LLM.load() before sending; direct Terminal execution
+        # bypasses that path. Regional aliases and provider flags wire identity and
+        # credentials during load, so initialize a still-unloaded route first.
+        if not getattr(llm, "_is_loaded", True):
+            load = getattr(llm, "load", None)
+            if callable(load):
+                load()
+        state = _copy_llm_settings(llm)
+        conversation_id = getattr(interpreter, "conversation_id", None)
+
+    model = state.get("model") or ""
+    is_opencode_go = bool(state.get("_is_opencode_go", False)) or str(
+        model
+    ).lower().startswith("opencode_go/")
+    dashscope_wire_model = state.get("_dashscope_wire_model")
+    if dashscope_wire_model:
+        wire_model = dashscope_wire_model
+    elif is_opencode_go and "/" in str(model):
+        wire_model = str(model).split("/", 1)[1]
+    else:
+        wire_model = model
+    wire_provider = "openai" if dashscope_wire_model or is_opencode_go else None
+    extra_headers = state.get("extra_headers")
+    headers = dict(extra_headers) if extra_headers else {}
+    if is_opencode_go and conversation_id is not None:
+        headers.setdefault("x-opencode-session", conversation_id)
+    headers = headers or None
     return {
-        "model": model,
+        "model": wire_model,
         "wire_provider": wire_provider,
-        "api_key": getattr(llm, "api_key", None),
-        "api_base": getattr(llm, "api_base", None),
-        "api_version": getattr(llm, "api_version", None),
+        "api_key": state.get("api_key"),
+        "api_base": state.get("api_base"),
+        "api_version": state.get("api_version"),
         "headers": headers,
-        "sanitize_model": getattr(llm, "model", ""),
-        "sanitize_setting": getattr(llm, "sanitize_secrets", "auto"),
-        "is_opencode_go": bool(getattr(llm, "_is_opencode_go", False))
-        or str(model or "").lower().startswith("opencode_go/"),
+        "sanitize_model": model,
+        "sanitize_setting": state.get("sanitize_secrets", "auto"),
+        "is_opencode_go": is_opencode_go,
     }
 
 

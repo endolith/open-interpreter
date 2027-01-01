@@ -3541,3 +3541,193 @@ def test_bash_allexport_does_not_export_internal_payload(live_bash):
     assert "CLEAN" in output
     assert "AFTER" in output
     assert "ALLEXPORT_ON" in output
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Bash check-ins require the POSIX control channel")
+def test_bash_trap_snapshot_ignores_inherited_debug_hook_output(live_bash):
+    """Function tracing must not let DEBUG output corrupt saved trap definitions."""
+    language = Bash()
+    language.interpreter = _interpreter()
+    language.check_in_interval = 0
+    try:
+        list(
+            language.run(
+                "set -eT; saved=KEEP; trap 'echo TRACE' DEBUG; echo READY"
+            )
+        )
+        chunks = list(language.run("echo VALUE=$saved"))
+        assert language.process.poll() is None
+        output = "\n".join(
+            str(chunk.get("content", ""))
+            for chunk in chunks
+            if chunk.get("format") == "output"
+        )
+        assert "VALUE=KEEP" in output
+        following = list(language.run("echo STILL_ALIVE"))
+        following_output = "\n".join(
+            str(chunk.get("content", ""))
+            for chunk in following
+            if chunk.get("format") == "output"
+        )
+        assert "STILL_ALIVE" in following_output
+    finally:
+        language.terminate()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Bash check-ins require the POSIX control channel")
+def test_bash_completed_block_with_errexit_survives_late_abort_signal(live_bash):
+    """A late abort at top level must not fail a return builtin under set -e."""
+    import interpreter.core.terminal.languages.bash as bash_module
+
+    language = Bash()
+    language.interpreter = _interpreter()
+    language.check_in_interval = 0
+    try:
+        list(language.run("set -e; saved=ALIVE; echo READY"))
+        os.kill(language.process.pid, bash_module._ABORT_SIGNAL)
+        time.sleep(0.1)
+        assert language.process.poll() is None
+        chunks = list(language.run("echo $saved"))
+        output = "\n".join(
+            str(chunk.get("content", ""))
+            for chunk in chunks
+            if chunk.get("format") == "output"
+        )
+        assert "ALIVE" in output
+    finally:
+        language.terminate()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Bash check-ins require the POSIX control channel")
+def test_bash_payload_uses_unused_descriptor(live_bash, tmp_path):
+    """The internal payload descriptor must not overwrite a caller descriptor."""
+    destination = tmp_path / "fd199.txt"
+    language = Bash()
+    language.interpreter = _interpreter()
+    language.check_in_interval = 0
+    try:
+        list(language.run(f"exec 199>{shlex.quote(str(destination))}"))
+        chunks = list(language.run("echo OK >&199"))
+        assert destination.read_text() == "OK\n"
+        assert all(
+            "Bad file descriptor" not in str(chunk.get("content", ""))
+            for chunk in chunks
+        )
+    finally:
+        language.terminate()
+
+
+def test_route_snapshot_uses_one_settings_state_during_update(monkeypatch):
+    """An update cannot change route fields while the settings snapshot is built."""
+    from interpreter.core.llm.utils import side_channel
+
+    llm = SimpleNamespace(
+        model="local/test",
+        sanitize_secrets="auto",
+        _is_loaded=True,
+        api_key=None,
+        api_base=None,
+        _route_lock=threading.RLock(),
+    )
+    interpreter = SimpleNamespace(
+        messages=[], llm=llm, conversation_id="conversation-1"
+    )
+    entered = threading.Event()
+    release = threading.Event()
+    updated = threading.Event()
+    original_copy = side_channel._copy_llm_settings
+
+    def slow_copy(obj):
+        entered.set()
+        assert release.wait(2)
+        return original_copy(obj)
+
+    monkeypatch.setattr(side_channel, "_copy_llm_settings", slow_copy)
+    route = {}
+
+    def take_snapshot():
+        route.update(side_channel.snapshot_side_channel_route(interpreter))
+
+    def update_settings():
+        with llm._route_lock:
+            llm.model = "openai/gpt-4"
+            llm.sanitize_secrets = "auto"
+        updated.set()
+
+    snapshot_thread = threading.Thread(target=take_snapshot)
+    update_thread = threading.Thread(target=update_settings)
+    snapshot_thread.start()
+    try:
+        assert entered.wait(2)
+        update_thread.start()
+        time.sleep(0.05)
+        assert not updated.is_set(), "settings update escaped the route snapshot lock"
+        release.set()
+        snapshot_thread.join(2)
+        update_thread.join(2)
+    finally:
+        release.set()
+        snapshot_thread.join(2)
+        update_thread.join(2)
+    assert route["model"] == "local/test"
+    assert route["sanitize_model"] == "local/test"
+
+
+@pytest.mark.parametrize(
+    "send_model,sanitize_setting,expected_present",
+    [
+        ("local/test", "auto", True),
+        ("openai/gpt-4o", "off", True),
+        ("openai/gpt-4o", "auto", False),
+    ],
+)
+def test_check_in_filters_output_not_classified_under_sanitizing_route(
+    monkeypatch, send_model, sanitize_setting, expected_present
+):
+    """A route switch to sanitization omits raw local lines whose prefix may be gone."""
+    import litellm
+
+    seen = {}
+
+    def fake_completion(**params):
+        seen.update(params)
+        return [{"choices": [{"delta": {"content": "wait"}}]}]
+
+    secret_line = "APP_CLIENT_ID=example-private-client\n"
+    llm = SimpleNamespace(
+        model="local/test",
+        sanitize_secrets="auto",
+        _is_loaded=True,
+        api_key=None,
+        api_base=None,
+        api_version=None,
+        extra_headers=None,
+        _dashscope_wire_model=None,
+        _is_opencode_go=False,
+    )
+    interpreter = SimpleNamespace(
+        messages=[], llm=llm, conversation_id="conversation-2"
+    )
+    captured, classified_sanitizing = check_in.redact_check_in_output(
+        interpreter, secret_line
+    )
+    assert captured == secret_line
+    assert classified_sanitizing is False
+    llm.model = send_model
+    llm.sanitize_secrets = sanitize_setting
+    monkeypatch.setattr(litellm, "completion", fake_completion)
+    result = check_in.request_check_in(
+        interpreter,
+        command="echo hi",
+        language="bash",
+        output_since_last=captured,
+        output_since_last_classifications=[(captured, classified_sanitizing)],
+        output_truncated=False,
+        elapsed=10,
+        silent=5,
+        metrics={},
+        check_number=1,
+    )
+    assert result["decision"] == "wait"
+    content = seen["messages"][1]["content"]
+    assert ("example-private-client" in content) is expected_present

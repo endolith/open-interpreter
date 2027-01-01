@@ -87,26 +87,24 @@ def test_shell_cmd_stop_interrupts_builtin_loop(interpreter):
     shell.start_process()
     chunks = []
     errors = []
+    ready = threading.Event()
 
     def consume():
         try:
-            chunks.extend(
-                shell.run(
-                    "for /L %i in (1,1,100000000) do @rem",
-                    check_in_interval=0,
-                )
-            )
+            for chunk in shell.run(
+                "for /L %i in (1,1,100000000) do @if %i==1 echo READY",
+                check_in_interval=0,
+            ):
+                chunks.append(chunk)
+                if "READY" in str(chunk.get("content", "")):
+                    ready.set()
         except BaseException as exc:
             errors.append(exc)
 
     thread = threading.Thread(target=consume)
     try:
         thread.start()
-        deadline = time.monotonic() + 10
-        while shell.process is None or shell.done.is_set():
-            assert time.monotonic() < deadline
-            time.sleep(0.05)
-        time.sleep(0.5)
+        assert ready.wait(10), "cmd loop never emitted its readiness marker"
         assert shell.stop() is True
         thread.join(10)
         assert not thread.is_alive(), "stop left the cmd loop running"
