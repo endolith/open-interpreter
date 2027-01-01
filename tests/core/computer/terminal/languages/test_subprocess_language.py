@@ -423,3 +423,37 @@ def test_run_warns_when_a_reader_is_still_alive_after_exit():
 
     assert "output reader was still running" in output
     assert lang.process is None
+
+
+def test_run_waits_for_exit_code_when_eof_precedes_poll(monkeypatch):
+    """EOF before Windows reaps the process must still report the exit code."""
+
+    class DelayedPollProcess:
+        def __init__(self):
+            self.calls = 0
+            self.stdin = mock.Mock()
+
+        def poll(self):
+            self.calls += 1
+            return 3 if self.calls >= 3 else None
+
+    lang = EchoLanguage()
+    fake_process = DelayedPollProcess()
+    lang.process = fake_process
+    lang.output_queue.put(
+        {"type": "console", "format": "output", "content": "bye\\n"}
+    )
+    lang.done.set()
+    lang.terminate = mock.Mock()
+    monkeypatch.setattr(
+        "interpreter.core.terminal.languages.subprocess_language.time.sleep",
+        lambda _seconds: None,
+    )
+
+    chunks = list(lang.run("anything"))
+    output = "".join(
+        chunk["content"] for chunk in chunks if chunk.get("format") == "output"
+    )
+    assert "bye" in output
+    assert "exited with code 3" in output
+    assert lang.process is None

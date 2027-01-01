@@ -1302,6 +1302,22 @@ class SubprocessLanguage(BaseLanguage):
                 # a fatal syntax error, a crash). Report what happened, then
                 # drop the dead handle so the next run starts a fresh process.
                 returncode = self._poll_process()
+                if (
+                    returncode is None
+                    and done.is_set()
+                    and not self._end_marker_seen
+                    and getattr(self, "_stream_error", None) is None
+                    and self.process is not None
+                ):
+                    # Pipe EOF can arrive just before Windows reports the exit
+                    # code from poll(). Give the process a brief moment to be
+                    # reaped so the exit diagnostic is not dropped.
+                    exit_deadline = time.monotonic() + 2
+                    while time.monotonic() < exit_deadline:
+                        if self._process_is_dead():
+                            returncode = self._poll_process()
+                            break
+                        time.sleep(0.01)
                 if returncode is not None:
                     dead_process = self.process
                     self._stop_stream_threads()
