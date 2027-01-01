@@ -21,6 +21,38 @@ class EchoLanguage(SubprocessLanguage):
         return "##done##" in line
 
 
+def test_handle_stream_output_rejects_a_closed_fd_stream():
+    """A closed stream must not be polled or read through a possibly reused fd."""
+    import os
+    import threading
+
+    read_fd, write_fd = os.pipe()
+
+    class ClosedStream:
+        closed = True
+        encoding = "utf-8"
+
+        def fileno(self):
+            return read_fd
+
+    lang = EchoLanguage()
+    thread = threading.Thread(
+        target=lang.handle_stream_output,
+        args=(ClosedStream(), False),
+        daemon=True,
+    )
+    thread.start()
+    try:
+        os.write(write_fd, b"must stay unread\n")
+        thread.join(1)
+        assert not thread.is_alive()
+        assert lang.output_queue.empty()
+        assert os.read(read_fd, 100) == b"must stay unread\n"
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+
+
 def test_handle_stream_output_puts_console_chunks():
     """handle_stream_output() enqueues console output and signals completion at end markers."""
     lang = EchoLanguage()
@@ -357,6 +389,12 @@ def test_join_stream_threads_reports_an_unfinished_reader():
     assert lang.stream_threads[0].timeout == 5
 
 
+def test_check_in_visible_output_excludes_malformed_recipient_frame():
+    """A malformed recipient frame must not raise or enter check-in context."""
+    lang = EchoLanguage()
+    assert lang._check_in_visible_output("@@@RECIPIENT:user@@@END\n") == ""
+
+
 def test_run_warns_when_a_reader_is_still_alive_after_exit():
     """run() must not present a possibly incomplete drain as complete."""
 
@@ -390,4 +428,38 @@ def test_run_warns_when_a_reader_is_still_alive_after_exit():
     output = "\n".join(str(chunk.get("content")) for chunk in chunks)
 
     assert "output reader was still running" in output
+    assert lang.process is None
+
+
+def test_run_waits_for_exit_code_when_eof_precedes_poll(monkeypatch):
+    """EOF before Windows reaps the process must still report the exit code."""
+
+    class DelayedPollProcess:
+        def __init__(self):
+            self.calls = 0
+            self.stdin = mock.Mock()
+
+        def poll(self):
+            self.calls += 1
+            return 3 if self.calls >= 3 else None
+
+    lang = EchoLanguage()
+    fake_process = DelayedPollProcess()
+    lang.process = fake_process
+    lang.output_queue.put(
+        {"type": "console", "format": "output", "content": "bye\\n"}
+    )
+    lang.done.set()
+    lang.terminate = mock.Mock()
+    monkeypatch.setattr(
+        "interpreter.core.terminal.languages.subprocess_language.time.sleep",
+        lambda _seconds: None,
+    )
+
+    chunks = list(lang.run("anything"))
+    output = "".join(
+        chunk["content"] for chunk in chunks if chunk.get("format") == "output"
+    )
+    assert "bye" in output
+    assert "exited with code 3" in output
     assert lang.process is None

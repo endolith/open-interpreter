@@ -1,4 +1,5 @@
 import os
+import threading
 
 os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
 import sys
@@ -195,6 +196,10 @@ _OPENCODE_GO_VISION_MODELS = frozenset(
 _MODELS_DEV_URL = "https://models.dev/api.json"
 _MODELS_DEV_PROVIDER = "opencode-go"
 _MODELS_DEV_TIMEOUT = 5.0
+# Ollama's model metadata requests can otherwise block an unloaded route's
+# snapshot while it holds the route lock, starving later check-ins and settings
+# updates.
+_OLLAMA_LOAD_TIMEOUT = 30.0
 
 # Context and output limits for the Go catalog, from models.dev (retrieved
 # 2026-09-29). Only consulted when the live catalog cannot be reached, so a
@@ -413,6 +418,8 @@ class Llm:
         # including plain dashscope/ where the prefix is the wire name.
         self._dashscope_wire_model = None
         self._is_loaded = False
+        # Guards route/redaction settings snapshots against settings updates.
+        self._route_lock = threading.RLock()
 
         # Sanitize secrets (API keys, passwords) from messages before sending to API LLMs.
         # "auto" = sanitize for remote models, skip for local (ollama/local/jan). "on"/"off" override.
@@ -1249,7 +1256,9 @@ Continuing...
             names = []
             try:
                 # List out all downloaded ollama models. Will fail if ollama isn't installed
-                response = requests.get(f"{api_base}/api/tags")
+                response = requests.get(
+                    f"{api_base}/api/tags", timeout=_OLLAMA_LOAD_TIMEOUT
+                )
                 if response.ok:
                     data = response.json()
                     names = [
@@ -1268,12 +1277,18 @@ Continuing...
             # Download model if not already installed
             if model_name not in names:
                 self.interpreter.display_message(f"\nDownloading {model_name}...\n")
-                requests.post(f"{api_base}/api/pull", json={"name": model_name})
+                requests.post(
+                    f"{api_base}/api/pull",
+                    json={"name": model_name},
+                    timeout=_OLLAMA_LOAD_TIMEOUT,
+                )
 
             # Get context window if not set
             if self.context_window == None:
                 response = requests.post(
-                    f"{api_base}/api/show", json={"name": model_name}
+                    f"{api_base}/api/show",
+                    json={"name": model_name},
+                    timeout=_OLLAMA_LOAD_TIMEOUT,
                 )
                 model_info = response.json().get("model_info", {})
                 context_length = None

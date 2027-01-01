@@ -1141,7 +1141,9 @@ def create_router(async_interpreter):
             return JSONResponse({"error": str(e)}, status_code=500)
 
     @router.post("/settings")
-    async def set_settings(payload: Dict[str, Any]):
+    def set_settings(payload: Dict[str, Any]):
+        # Synchronous so waiting for a route lock never blocks the event loop;
+        # FastAPI runs def handlers in its worker threadpool.
         # Validate the whole payload before applying any of it, so a key that is
         # refused cannot leave the keys in front of it already written.
         for key, value in payload.items():
@@ -1186,13 +1188,22 @@ def create_router(async_interpreter):
                     {"error": f"Setting {key} not found"}, status_code=404
                 )
 
-        for key, value in payload.items():
-            print("Updating settings...")
-            if key in NESTED_SERVER_SETTINGS:
-                for sub_key, sub_value in value.items():
-                    setattr(getattr(async_interpreter, key), sub_key, sub_value)
-            else:
-                setattr(async_interpreter, key, value)
+        route_lock = getattr(
+            getattr(async_interpreter, "llm", None), "_route_lock", None
+        )
+        if route_lock is not None:
+            route_lock.acquire()
+        try:
+            for key, value in payload.items():
+                print("Updating settings...")
+                if key in NESTED_SERVER_SETTINGS:
+                    for sub_key, sub_value in value.items():
+                        setattr(getattr(async_interpreter, key), sub_key, sub_value)
+                else:
+                    setattr(async_interpreter, key, value)
+        finally:
+            if route_lock is not None:
+                route_lock.release()
 
         return {"status": "success"}
 

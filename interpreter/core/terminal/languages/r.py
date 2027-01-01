@@ -7,6 +7,8 @@ from .subprocess_language import SubprocessLanguage
 class R(SubprocessLanguage):
     file_extension = "r"
     name = "R"
+    root_interrupt = True
+    root_interrupt_repeat = False
 
     def __init__(self):
         super().__init__()
@@ -47,6 +49,8 @@ tryCatch({{
 {processed_code}
 }}, error=function(e){{
     cat("##execution_error##\\n", conditionMessage(e), "\\n");
+}}, interrupt=function(e){{
+    cat("Interrupted\\n");
 }})
 cat("##end_of_execution##\\n");
 """

@@ -1,9 +1,13 @@
+import os
 import shutil
+from types import SimpleNamespace
 from unittest import mock
 
+import psutil
 import pytest
 
 from interpreter.core.terminal.languages.ruby import Ruby
+from interpreter.core.terminal.languages.subprocess_language import SubprocessLanguage
 
 
 def test_ruby_preprocess_code_wraps_in_begin_rescue():
@@ -21,12 +25,6 @@ def test_ruby_line_postprocessor_skips_echoed_code():
     ruby = Ruby()
     ruby.preprocess_code("puts 1")
     assert ruby.line_postprocessor("ignored") is None
-
-
-def test_ruby_line_postprocessor_before_preprocess_keeps_banner_output():
-    """Early reader output does not fail before Ruby has set code_line_count."""
-    ruby = Ruby()
-    assert ruby.line_postprocessor("banner\n") == "banner\n"
 
 
 def test_ruby_line_postprocessor_filters_nil():
@@ -125,14 +123,31 @@ def test_ruby_terminate_kills_the_cmd_wrapper_tree_on_windows(monkeypatch):
     """Killing cmd.exe alone leaves the batch-launched irb running.
 
     cmd.exe does not terminate the program it launched, so terminate() must
-    taskkill the tree before the base implementation reaps the wrapper.
+    taskkill the tree and verify both the wrapper and its tracked descendants
+    are gone before reporting success.
     """
     calls = []
+    exited = False
 
     def fake_run(argv, **kwargs):
         calls.append(argv)
         return mock.Mock(returncode=0)
 
+    def fake_poll():
+        return 0 if exited else None
+
+    def fake_wait(*args, **kwargs):
+        nonlocal exited
+        exited = True
+        return 0
+
+    child = SimpleNamespace(pid=555, create_time=lambda: 1.0)
+    monkeypatch.setattr(
+        psutil,
+        "Process",
+        lambda pid: SimpleNamespace(children=lambda recursive=False: [child]),
+    )
+    monkeypatch.setattr(psutil, "wait_procs", lambda procs, timeout=2: ([], []))
     monkeypatch.setattr(
         "interpreter.core.terminal.languages.ruby.subprocess.run", fake_run
     )
@@ -142,6 +157,8 @@ def test_ruby_terminate_kills_the_cmd_wrapper_tree_on_windows(monkeypatch):
     ruby.start_cmd = ["cmd.exe", "/d", "/c", r"C:\Ruby\bin\irb.cmd"]
     ruby._launched_through_cmd = True
     ruby.process = mock.Mock(pid=4321)
+    ruby.process.poll.side_effect = fake_poll
+    ruby.process.wait.side_effect = fake_wait
 
     ruby.terminate()
 
@@ -152,6 +169,168 @@ def test_ruby_terminate_kills_the_cmd_wrapper_tree_on_windows(monkeypatch):
         "/PID",
         "4321",
     ]
+
+
+def test_ruby_taskkill_requires_success_and_descendants_exited(monkeypatch):
+    """taskkill cannot report success from wrapper exit alone."""
+    child = SimpleNamespace(pid=555, create_time=lambda: 1.0)
+    monkeypatch.setattr(
+        psutil,
+        "Process",
+        lambda pid: SimpleNamespace(children=lambda recursive=False: [child]),
+    )
+    monkeypatch.setattr(
+        "interpreter.core.terminal.languages.ruby.subprocess.run",
+        lambda *args, **kwargs: mock.Mock(returncode=1),
+    )
+    ruby = Ruby()
+    ruby._launched_through_cmd = True
+    ruby.process = mock.Mock(pid=4321)
+    ruby.process.poll.return_value = None
+
+    assert ruby._taskkill_windows_tree() is False
+
+
+def test_ruby_taskkill_is_attempted_when_descendant_inspection_fails(monkeypatch):
+    """Explicit teardown still attempts the whole tree if psutil enumeration fails."""
+    calls = []
+    exited = False
+
+    def fake_run(argv, **kwargs):
+        calls.append(argv)
+        return mock.Mock(returncode=0)
+
+    def fake_wait(*args, **kwargs):
+        nonlocal exited
+        exited = True
+        return 0
+
+    monkeypatch.setattr(psutil, "Process", lambda _pid: (_ for _ in ()).throw(RuntimeError("inspect failed")))
+    monkeypatch.setattr(
+        "interpreter.core.terminal.languages.ruby.subprocess.run", fake_run
+    )
+    ruby = Ruby()
+    ruby._launched_through_cmd = True
+    ruby.process = mock.Mock(pid=4321, poll=lambda: 0 if exited else None)
+    ruby.process.wait.side_effect = fake_wait
+
+    assert ruby._taskkill_windows_tree() is False
+    assert calls and calls[0][1:3] == ["/T", "/F"]
+
+
+def test_ruby_snapshot_keeps_earlier_background_jobs(monkeypatch):
+    """The cmd-wrapped baseline protects earlier jobs but not the irb chain."""
+    class FakeChild:
+        def __init__(self, pid, cmdline, create_time=1.0):
+            self.pid = pid
+            self._cmdline = cmdline
+            self._create_time = create_time
+
+        def cmdline(self):
+            return self._cmdline
+
+        def create_time(self):
+            return self._create_time
+
+    irb = FakeChild(10, ["cmd.exe", "/c", "irb.cmd"])
+    actual_irb = FakeChild(11, ["ruby.exe", r"C:\Ruby\bin\irb"], create_time=1.5)
+    job = FakeChild(20, ["sleep", "600"], create_time=2.0)
+    job_with_irb_arg = FakeChild(
+        30, ["ruby", "-e", "puts 'irb'; sleep 600"], create_time=3.0
+    )
+    job_with_irb_path = FakeChild(
+        40, ["ruby", "/tmp/irb_job.rb"], create_time=4.0
+    )
+    job_with_irb_filename_arg = FakeChild(
+        50, ["ruby", "job.rb", "/tmp/irb"], create_time=5.0
+    )
+    monkeypatch.setattr(
+        psutil,
+        "Process",
+        lambda pid: SimpleNamespace(
+            children=lambda recursive=False: [irb]
+            if not recursive
+            else [
+                irb,
+                actual_irb,
+                job,
+                job_with_irb_arg,
+                job_with_irb_path,
+                job_with_irb_filename_arg,
+            ]
+        ),
+    )
+    monkeypatch.setattr("interpreter.core.terminal.languages.ruby.os.name", "nt")
+    ruby = Ruby()
+    ruby._launched_through_cmd = True
+    ruby.process = mock.Mock(pid=4321)
+
+    assert ruby._snapshot_descendants() == {20: 2.0, 30: 3.0, 40: 4.0, 50: 5.0}
+
+
+def test_ruby_irb_process_matching_checks_argument_position():
+    """Only the loaded script position can identify irb, not a trailing argument."""
+    class FakeChild:
+        def __init__(self, cmdline):
+            self._cmdline = cmdline
+
+        def cmdline(self):
+            return self._cmdline
+
+    assert Ruby._is_irb_process(FakeChild(["ruby.exe", r"C:\Ruby\bin\irb"]))
+    assert Ruby._is_irb_process(FakeChild(["cmd.exe", "/c", "irb.cmd"]))
+    assert not Ruby._is_irb_process(FakeChild(["ruby", "job.rb", "/tmp/irb"]))
+    assert not Ruby._is_irb_process(
+        FakeChild(["ruby", "-e", "sleep 600", "/tmp/irb"])
+    )
+
+
+def test_ruby_selective_kill_honors_preserve_pids(monkeypatch):
+    """A model kill must not invoke taskkill /T over protected background jobs."""
+    calls = []
+
+    def guard():
+        return False
+
+    monkeypatch.setattr(
+        SubprocessLanguage,
+        "_kill_process_group",
+        lambda self, preserve_pids=None, abort_if=None: calls.append(
+            (preserve_pids, abort_if)
+        )
+        or "base",
+    )
+    monkeypatch.setattr(
+        "interpreter.core.terminal.languages.ruby.subprocess.run",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("taskkill")),
+    )
+    monkeypatch.setattr("interpreter.core.terminal.languages.ruby.os.name", "nt")
+    ruby = Ruby()
+    ruby._launched_through_cmd = True
+    ruby.process = mock.Mock(pid=4321)
+
+    result = ruby._kill_process_group(preserve_pids={20: 2.0}, abort_if=guard)
+
+    assert result == "base"
+    assert calls == [({20: 2.0}, guard)]
+
+
+def test_ruby_windows_wrapper_kill_honors_abort_if(monkeypatch):
+    """An aborted model kill must not invoke taskkill over the wrapper tree."""
+    calls = []
+    monkeypatch.setattr(
+        "interpreter.core.terminal.languages.ruby.subprocess.run",
+        lambda *args, **kwargs: calls.append(args) or mock.Mock(returncode=0),
+    )
+    monkeypatch.setattr("interpreter.core.terminal.languages.ruby.os.name", "nt")
+    ruby = Ruby()
+    ruby._launched_through_cmd = True
+    ruby.process = mock.Mock(pid=4321)
+
+    result = ruby._kill_process_group(preserve_pids=None, abort_if=lambda: True)
+
+    assert result is None
+    assert calls == []
 
 
 def test_ruby_terminate_skips_taskkill_off_windows(monkeypatch):
@@ -343,3 +522,302 @@ def test_ruby_later_blocks_keep_their_first_output_line(monkeypatch):
         ruby.terminate()
     assert "A" in output[0] and "B" in output[0]
     assert "C" in output[1] and "D" in output[1]
+
+
+@pytest.mark.skipif(
+    os.name != "posix",
+    reason="Windows stop preserves the cmd-wrapped irb and cannot interrupt a root loop",
+)
+def test_ruby_stop_interrupts_root_loop_and_keeps_session(monkeypatch):
+    """Stopping a Ruby loop inside irb must complete without reserving forever."""
+    import threading
+    import time
+
+    if shutil.which("irb") is None:
+        pytest.skip("irb not installed; Ruby REPL coverage needs it")
+    monkeypatch.setenv("INTERPRETER_ACTIVE_LINE_DETECTION", "false")
+    ruby = Ruby()
+    ruby.start_process()
+    list(ruby.run("saved_value = 42", check_in_interval=0))
+    chunks = []
+    errors = []
+    ready = threading.Event()
+
+    def consume():
+        try:
+            for chunk in ruby.run('puts "RUBY_READY"\nloop {}', check_in_interval=0):
+                chunks.append(chunk)
+                if "RUBY_READY" in str(chunk.get("content", "")):
+                    ready.set()
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=consume)
+    thread.start()
+    try:
+        assert ready.wait(3), "the Ruby loop never reported readiness"
+        assert ruby.stop() is True
+        thread.join(3)
+        assert not thread.is_alive()
+        assert errors == []
+        assert ruby.done.is_set()
+
+        following = list(ruby.run("puts saved_value", check_in_interval=0))
+        output = "\n".join(
+            str(chunk.get("content"))
+            for chunk in following
+            if chunk.get("format") == "output"
+        )
+        assert "42" in output
+    finally:
+        ruby.terminate()
+
+
+def test_ruby_session_banner_before_first_block_is_discarded():
+    """A startup banner arriving before the first run must not crash the reader."""
+    ruby = Ruby()
+    assert ruby.line_postprocessor("Switch to inspect mode.\n") is None
+
+
+def test_ruby_command_output_matching_session_banner_survives(monkeypatch):
+    """Command output equal to the startup banner must remain visible."""
+    if shutil.which("irb") is None:
+        pytest.skip("irb not installed; Ruby REPL coverage needs it")
+    monkeypatch.setenv("INTERPRETER_ACTIVE_LINE_DETECTION", "false")
+    ruby = Ruby()
+    ruby.start_process()
+    try:
+        output = "".join(
+            str(chunk.get("content"))
+            for chunk in ruby.run('puts "Switch to inspect mode."')
+        )
+    finally:
+        ruby.terminate()
+    assert "Switch to inspect mode." in output
+
+
+def test_ruby_windows_stop_protects_irb_chain_and_kills_current_children(monkeypatch):
+    """Windows stop kills current children under irb while sparing its chain."""
+    class FakeChild:
+        def __init__(self, pid, cmdline, create_time=1.0, children=()):
+            self.pid = pid
+            self._cmdline = cmdline
+            self._create_time = create_time
+            self._children = list(children)
+            self.killed = False
+
+        def cmdline(self):
+            return self._cmdline
+
+        def name(self):
+            return self._cmdline[0]
+
+        def create_time(self):
+            return self._create_time
+
+        def kill(self):
+            self.killed = True
+
+        def children(self, recursive=True):
+            return self._children if recursive else list(self._children)
+
+    earlier_nested = FakeChild(21, ["tail", "-f"], create_time=2.0)
+    earlier = FakeChild(
+        20, ["sleep", "600"], create_time=2.0, children=[earlier_nested]
+    )
+    current = FakeChild(30, ["sleep", "600"], create_time=3.0)
+    ruby_child = FakeChild(
+        11,
+        ["ruby.exe", r"C:\Ruby\bin\irb"],
+        children=[earlier, current],
+    )
+    irb = FakeChild(10, ["cmd.exe", "/c", "irb.cmd"], children=[ruby_child])
+    descendants = [irb, ruby_child, earlier, earlier_nested, current]
+    monkeypatch.setattr(
+        psutil,
+        "Process",
+        lambda pid: SimpleNamespace(children=lambda recursive=True: descendants),
+    )
+    monkeypatch.setattr("interpreter.core.terminal.languages.ruby.os.name", "nt")
+    ruby = Ruby()
+    ruby._launched_through_cmd = True
+    ruby.process = SimpleNamespace(pid=4321, poll=lambda: None)
+    token = object()
+    ruby._active_run = True
+    ruby._active_run_token = token
+
+    ok, targets = ruby._signal_block_descendants_once(
+        {20: 2.0}, ruby.process, token
+    )
+
+    assert ok is True
+    assert [target.pid for target in targets] == [30]
+    assert current.killed is True
+    assert irb.killed is False
+    assert ruby_child.killed is False
+    assert earlier.killed is False
+    assert earlier_nested.killed is False
+
+
+def test_ruby_windows_signal_skips_completed_block(monkeypatch):
+    """A completed block must not have remaining Windows children killed."""
+    import threading
+
+    killed = []
+
+    class FakeChild:
+        pid = 30
+
+        def kill(self):
+            killed.append(self.pid)
+
+    monkeypatch.setattr(
+        psutil,
+        "Process",
+        lambda pid: SimpleNamespace(
+            children=lambda recursive=True: [FakeChild()]
+        ),
+    )
+    monkeypatch.setattr("interpreter.core.terminal.languages.ruby.os.name", "nt")
+    ruby = Ruby()
+    ruby._launched_through_cmd = True
+    ruby.process = SimpleNamespace(pid=4321, poll=lambda: None)
+    token = object()
+    ruby._active_run = True
+    ruby._active_run_token = token
+    done = threading.Event()
+    done.set()
+
+    ok, targets = ruby._signal_block_descendants_once(
+        {20: 2.0}, ruby.process, token, done=done
+    )
+
+    assert ok is True
+    assert targets == []
+    assert killed == []
+
+
+def test_ruby_posix_interrupt_passes_completion_event_to_descendant_signal(
+    monkeypatch,
+):
+    """Ruby's POSIX interrupt must let the descendant helper see completion."""
+    import threading
+
+    captured = []
+    done = threading.Event()
+
+    def fake_signal(preserve_pids, proc, run_token, done=None):
+        captured.append(done)
+        done.set()
+        return True, []
+
+    monkeypatch.setattr("interpreter.core.terminal.languages.ruby.os.name", "posix")
+    monkeypatch.setattr(
+        "interpreter.core.terminal.languages.ruby.os.kill", lambda pid, sig: None
+    )
+    ruby = Ruby()
+    proc = SimpleNamespace(pid=4321, poll=lambda: None)
+    token = object()
+    ruby.process = proc
+    ruby._active_run = True
+    ruby._active_run_token = token
+    monkeypatch.setattr(ruby, "_signal_block_descendants_once", fake_signal)
+
+    assert ruby._interrupt_block(proc, token, None, done) is True
+    assert captured == [done]
+
+
+def test_ruby_posix_interrupt_cleans_child_when_completion_wins(monkeypatch):
+    """Captured block children are killed even if SIGINT publishes completion first."""
+    import threading
+
+    done = threading.Event()
+    killed = []
+
+    class FakeChild:
+        pid = 30
+
+        def create_time(self):
+            return 3.0
+
+        def kill(self):
+            killed.append(self.pid)
+
+    child = FakeChild()
+
+    def fake_process(pid):
+        if pid == 4321:
+            return SimpleNamespace(children=lambda recursive=True: [child])
+        return child
+
+    def fake_signal(preserve_pids, proc, run_token, done=None):
+        done.set()
+        return True, []
+
+    monkeypatch.setattr(psutil, "Process", fake_process)
+    monkeypatch.setattr(
+        psutil, "wait_procs", lambda procs, timeout=2: ([], [])
+    )
+    monkeypatch.setattr("interpreter.core.terminal.languages.ruby.os.name", "posix")
+    monkeypatch.setattr(
+        "interpreter.core.terminal.languages.ruby.os.kill", lambda pid, sig: None
+    )
+    ruby = Ruby()
+    proc = SimpleNamespace(pid=4321, poll=lambda: None)
+    token = object()
+    ruby.process = proc
+    ruby._active_run = True
+    ruby._active_run_token = token
+    monkeypatch.setattr(ruby, "_signal_block_descendants_once", fake_signal)
+
+    assert ruby._interrupt_block(proc, token, {20: 2.0}, done) is True
+    assert 30 in killed
+
+
+def test_ruby_posix_interrupt_stops_before_sigint_when_capture_fails(monkeypatch):
+    """A failed child capture must not send SIGINT without known cleanup targets."""
+    import threading
+
+    def denied(pid):
+        raise psutil.AccessDenied(pid)
+
+    monkeypatch.setattr(psutil, "Process", denied)
+    monkeypatch.setattr("interpreter.core.terminal.languages.ruby.os.name", "posix")
+    kills = []
+    monkeypatch.setattr(
+        "interpreter.core.terminal.languages.ruby.os.kill",
+        lambda pid, sig: kills.append((pid, sig)),
+    )
+    ruby = Ruby()
+    proc = SimpleNamespace(pid=4321, poll=lambda: None)
+    token = object()
+    ruby.process = proc
+    ruby._active_run = True
+    ruby._active_run_token = token
+    done = threading.Event()
+
+    assert ruby._capture_block_targets(proc, {20: 2.0}) is None
+    assert ruby._interrupt_block(proc, token, {20: 2.0}, done) is False
+    assert kills == []
+
+
+def test_ruby_kill_captured_targets_treats_missing_child_as_exited(monkeypatch):
+    """A captured child that no longer exists counts as successfully cleaned."""
+    def missing(pid):
+        raise psutil.NoSuchProcess(pid)
+
+    monkeypatch.setattr(psutil, "Process", missing)
+    ruby = Ruby()
+
+    assert ruby._kill_captured_targets([(123, 1.0)]) is True
+
+
+def test_ruby_kill_captured_targets_reports_inspection_failure(monkeypatch):
+    """AccessDenied while inspecting a captured child must not imply cleanup."""
+    def denied(pid):
+        raise psutil.AccessDenied(pid)
+
+    monkeypatch.setattr(psutil, "Process", denied)
+    ruby = Ruby()
+
+    assert ruby._kill_captured_targets([(123, 1.0)]) is False

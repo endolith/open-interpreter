@@ -188,3 +188,12 @@ def test_max_output_chars_of_one_is_rejected():
     with pytest.raises(ValueError, match="positive integer"):
         truncate_output("", max_output_chars=0)
 
+
+
+def test_limit_one_does_not_retain_the_payload():
+    """A remaining budget of one must not use a zero-length tail slice of the whole input."""
+    data = "0123456789"
+    result = truncate_output(data, max_output_chars=1)
+    assert result.startswith("Output truncated")
+    assert data not in result
+    assert result.endswith("\n[...]\n")

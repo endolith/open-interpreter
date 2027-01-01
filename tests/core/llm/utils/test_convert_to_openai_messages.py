@@ -2034,3 +2034,45 @@ def test_execute_call_rebuilds_a_paired_rejected_call(interpreter):
         "without a matching call" in str(message.get("content", ""))
         for message in processed
     )
+
+
+def test_history_keeps_check_in_interval_in_execute_arguments(interpreter):
+    """Executed commands with a model-selected check-in interval keep it in history."""
+    interpreter.llm = SimpleNamespace(
+        model="opencode_go/deepseek-v4.1-flash", _is_opencode_go=True
+    )
+    messages = [
+        {
+            "role": "assistant",
+            "type": "code",
+            "format": "bash",
+            "content": "sleep 30",
+            "check_in_interval": 30,
+        }
+    ]
+
+    result = convert_to_openai_messages(
+        messages, function_calling=True, interpreter=interpreter
+    )
+
+    args_text = result[0]["tool_calls"][0]["function"]["arguments"]
+    assert json.loads(args_text)["check_in_interval"] == 30
+    assert args_text.index('"code"') < args_text.index('"language"')
+
+
+def test_legacy_function_call_history_keeps_check_in_interval(interpreter):
+    """Legacy function_call history also preserves check_in_interval."""
+    messages = [
+        {
+            "role": "assistant",
+            "type": "code",
+            "format": "bash",
+            "content": "sleep 30",
+            "check_in_interval": 0,
+        }
+    ]
+    result = convert_to_openai_messages(
+        messages, function_calling=True, interpreter=interpreter
+    )
+    args = json.loads(result[0]["function_call"]["arguments"])
+    assert args["check_in_interval"] == 0

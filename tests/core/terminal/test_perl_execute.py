@@ -1,5 +1,9 @@
+import os
+import select
 import shutil
+import signal
 import subprocess
+import time
 import unittest
 from pathlib import Path
 
@@ -81,6 +85,56 @@ class TestPerlReplScript(unittest.TestCase):
         text = out.decode("utf-8", errors="replace")
         self.assertNotIn("secret", text)
         proc.stdin.close()
+
+    def _read_until(self, proc, marker, timeout=10):
+        deadline = time.monotonic() + timeout
+        collected = b""
+        while marker not in collected:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self.fail(f"timed out waiting for {marker!r}: {collected!r}")
+            ready, _, _ = select.select([proc.stdout], [], [], remaining)
+            if not ready:
+                continue
+            chunk = os.read(proc.stdout.fileno(), 4096)
+            if not chunk:
+                break
+            collected += chunk
+        return collected.decode("utf-8", errors="replace")
+
+    @unittest.skipUnless(os.name == "posix", "SIGINT test uses POSIX signals")
+    def test_sigint_between_blocks_does_not_terminate_session(self):
+        """A delayed SIGINT must leave the REPL alive and its variables intact."""
+        proc = subprocess.Popen(
+            ["perl", str(REPL_PATH)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+        )
+        try:
+            proc.stdin.write(b'$saved = 7;\n__OI_END__\n')
+            proc.stdin.flush()
+            first = self._read_until(proc, b"##end_of_execution##")
+            self.assertIn("##end_of_execution##", first)
+            os.kill(proc.pid, signal.SIGINT)
+            time.sleep(0.1)
+            self.assertIsNone(proc.poll(), "SIGINT outside eval terminated the REPL")
+            proc.stdin.write(b'print "$saved\n";\n__OI_END__\n')
+            proc.stdin.flush()
+            second = self._read_until(proc, b"##end_of_execution##")
+            self.assertIn("7", second)
+            self.assertIn("##end_of_execution##", second)
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=5)
+            if proc.stdin:
+                proc.stdin.close()
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
 
 
 @unittest.skipUnless(shutil.which("perl"), "perl not installed")

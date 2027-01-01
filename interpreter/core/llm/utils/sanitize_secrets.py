@@ -10,6 +10,7 @@ to reliably redact env-style NAME=VALUE lines whose names end in _KEY, _SECRET, 
 """
 
 import re
+import threading
 
 # The library's full default set includes:
 #
@@ -35,6 +36,10 @@ PLUGINS_EXCLUDED_FOR_SANITIZE = frozenset({
 _FINE_GRAINED_GITHUB_TOKEN_RE = re.compile(
     r"github_pat_[A-Za-z0-9]{22}_[A-Za-z0-9]{59}"
 )
+# detect_secrets.transient_settings mutates process-global detector
+# configuration; serialize scans so a check-in redaction cannot swap plugins
+# underneath the chat sanitizer (or vice versa).
+_REDACT_LOCK = threading.Lock()
 
 
 def _get_sanitize_plugins_config():
@@ -68,6 +73,50 @@ def _is_local_model(model: str) -> bool:
     return False
 
 
+def find_secrets(text: str) -> set:
+    """Return secret values detected in text using the normal sanitizer detectors."""
+    if not text or not isinstance(text, str):
+        return set()
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    from detect_secrets.core.scan import scan_line
+    from detect_secrets.settings import transient_settings
+
+    from .env_secret_detector import EnvSecretDetector
+    _env_detector = EnvSecretDetector()
+
+    secrets_found = set(_FINE_GRAINED_GITHUB_TOKEN_RE.findall(text))
+    with _REDACT_LOCK:
+        config = {"plugins_used": _get_sanitize_plugins_config()}
+        with transient_settings(config):
+            from detect_secrets.core.plugins import util as _plugins_util
+            _plugins_util.get_mapping_from_secret_type_to_class.cache_clear()
+            for line in text.split("\n"):
+                for secret in scan_line(line):
+                    if getattr(secret, "secret_value", None):
+                        secrets_found.add(secret.secret_value)
+                for value in _env_detector.analyze_string(line):
+                    secrets_found.add(value)
+    return secrets_found
+
+
+def redact_text_with_secrets(text: str, secrets, announce: bool = True) -> str:
+    """Replace known and detected secret values in text with [REDACTED]."""
+    if not text or not isinstance(text, str):
+        return text
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    secrets_found = {s for s in (secrets or ()) if s}
+    if not secrets_found:
+        return text
+
+    result = text
+    for s in sorted(secrets_found, key=len, reverse=True):
+        result = result.replace(s, "[REDACTED]")
+    if not announce:
+        return result
+    disclaimer = "[Secret values in the output below were redacted before being sent to you; the original content is not literal.]\n\n"
+    return disclaimer + result
+
+
 def redact_text(text: str, announce: bool = True) -> str:
     """
     Use bc-detect-secrets and token-format patterns to find and redact secrets in text.
@@ -82,35 +131,9 @@ def redact_text(text: str, announce: bool = True) -> str:
     """
     if not text or not isinstance(text, str):
         return text
-    text = text.replace("\r\n", "\n").replace("\r", "\n")
-    from detect_secrets.core.scan import scan_line
-    from detect_secrets.settings import transient_settings
-
-    from .env_secret_detector import EnvSecretDetector
-    _env_detector = EnvSecretDetector()
-
-    config = {"plugins_used": _get_sanitize_plugins_config()}
-    secrets_found = set(_FINE_GRAINED_GITHUB_TOKEN_RE.findall(text))
-    with transient_settings(config):
-        from detect_secrets.core.plugins import util as _plugins_util
-        _plugins_util.get_mapping_from_secret_type_to_class.cache_clear()
-        for line in text.split("\n"):
-            for secret in scan_line(line):
-                if getattr(secret, "secret_value", None):
-                    secrets_found.add(secret.secret_value)
-            for value in _env_detector.analyze_string(line):
-                secrets_found.add(value)
-
-    if not secrets_found:
-        return text
-
-    result = text
-    for s in sorted(secrets_found, key=len, reverse=True):
-        result = result.replace(s, "[REDACTED]")
-    if not announce:
-        return result
-    disclaimer = "[Secret values in the output below were redacted before being sent to you; the original content is not literal.]\n\n"
-    return disclaimer + result
+    return redact_text_with_secrets(
+        text, find_secrets(text), announce=announce
+    )
 
 
 # Backwards-compatible private name: the message sanitiser and tests use it.

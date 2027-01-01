@@ -3213,3 +3213,32 @@ class TestConfirmationDigestValues(TestCase):
             confirmation_digest({"format": "", "content": ""}),
         )
 
+
+
+def test_settings_handler_is_synchronous_for_route_lock_waits():
+    """POST /settings must not block the event loop while waiting on the route lock."""
+    import inspect
+
+    from interpreter.core.async_core import create_router
+
+    # The router closes over the interpreter/server; inspect the registered
+    # endpoint function directly rather than spinning up a server for this.
+    router = create_router(
+        type(
+            "FakeInterpreter",
+            (),
+            {
+                "auto_run": True,
+                "verbose": False,
+                "llm": type("FakeLlm", (), {"model": "gpt-4o-mini"})(),
+                "messages": [],
+            },
+        )()
+    )
+    route = next(
+        route
+        for route in router.routes
+        if getattr(route, "path", None) == "/settings"
+        and "POST" in getattr(route, "methods", set())
+    )
+    assert not inspect.iscoroutinefunction(route.endpoint)

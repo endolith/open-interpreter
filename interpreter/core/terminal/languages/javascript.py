@@ -7,6 +7,8 @@ from .subprocess_language import SubprocessLanguage
 class JavaScript(SubprocessLanguage):
     file_extension = "js"
     name = "JavaScript"
+    root_interrupt = True
+    root_interrupt_repeat = False
 
     def __init__(self):
         super().__init__()

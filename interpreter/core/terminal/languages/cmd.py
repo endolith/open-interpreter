@@ -8,6 +8,10 @@ from .subprocess_language import SubprocessLanguage
 class Cmd(CwdTrackingMixin, SubprocessLanguage):
     file_extension = "bat"
     name = "cmd"
+    # The shell runs in its own Windows console process group, so Ctrl+C no
+    # longer reaches it. Interrupt the root through the group so builtin loops
+    # (which have no child process) can stop without killing the session.
+    root_interrupt = True
     execute_tool_hint = "Windows cmd.exe — set VAR=value, use %VAR%; not bash/PowerShell syntax. One command per line for readability."
     # `cd /d X` is cmd's change-drive form; `;` is not a cmd separator.
     cd_option_prefixes = ("/d",)
