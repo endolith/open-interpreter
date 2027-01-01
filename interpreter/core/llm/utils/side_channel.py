@@ -60,7 +60,17 @@ def _copy_llm_settings(llm):
     state = getattr(llm, "__dict__", None)
     if isinstance(state, dict):
         try:
-            return dict(state)
+            copied = dict(state)
+            if "model" not in copied:
+                try:
+                    model = getattr(llm, "model", None)
+                except Exception:
+                    model = None
+                if model is None:
+                    model = copied.get("_model")
+                if model is not None:
+                    copied["model"] = model
+            return copied
         except Exception:
             pass
     return {

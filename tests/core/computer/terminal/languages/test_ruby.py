@@ -772,3 +772,25 @@ def test_ruby_posix_interrupt_cleans_child_when_completion_wins(monkeypatch):
 
     assert ruby._interrupt_block(proc, token, {20: 2.0}, done) is True
     assert 30 in killed
+
+
+def test_ruby_kill_captured_targets_treats_missing_child_as_exited(monkeypatch):
+    """A captured child that no longer exists counts as successfully cleaned."""
+    def missing(pid):
+        raise psutil.NoSuchProcess(pid)
+
+    monkeypatch.setattr(psutil, "Process", missing)
+    ruby = Ruby()
+
+    assert ruby._kill_captured_targets([(123, 1.0)]) is True
+
+
+def test_ruby_kill_captured_targets_reports_inspection_failure(monkeypatch):
+    """AccessDenied while inspecting a captured child must not imply cleanup."""
+    def denied(pid):
+        raise psutil.AccessDenied(pid)
+
+    monkeypatch.setattr(psutil, "Process", denied)
+    ruby = Ruby()
+
+    assert ruby._kill_captured_targets([(123, 1.0)]) is False

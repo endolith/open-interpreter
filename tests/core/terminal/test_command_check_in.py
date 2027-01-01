@@ -3731,3 +3731,231 @@ def test_check_in_filters_output_not_classified_under_sanitizing_route(
     assert result["decision"] == "wait"
     content = seen["messages"][1]["content"]
     assert ("example-private-client" in content) is expected_present
+
+
+def test_route_snapshot_preserves_public_model_from_real_llm():
+    """A real Llm stores model in _model; the route snapshot must expose model."""
+    from interpreter.core.llm.llm import Llm
+    from interpreter.core.llm.utils import side_channel
+
+    llm = Llm(
+        SimpleNamespace(
+            toolbox=SimpleNamespace(vision=SimpleNamespace(query=None))
+        )
+    )
+    llm._is_loaded = True
+    llm.model = "openai/gpt-4o-mini"
+    interpreter = SimpleNamespace(messages=[], llm=llm, conversation_id="conv")
+    route = side_channel.snapshot_side_channel_route(interpreter)
+    assert route["model"] == "openai/gpt-4o-mini"
+    assert route["sanitize_model"] == "openai/gpt-4o-mini"
+
+    llm.model = "opencode_go/glm-5"
+    llm._is_opencode_go = True
+    llm._is_loaded = True
+    route = side_channel.snapshot_side_channel_route(interpreter)
+    assert route["model"] == "glm-5"
+    assert route["sanitize_model"] == "opencode_go/glm-5"
+
+
+def test_terminal_delayed_rejection_does_not_override_newer_execution():
+    """A rejected stream must not restore an older token over a newer command."""
+
+    class FakeLanguage:
+        name = "fake"
+
+        def __init__(self):
+            self.owner = None
+            self.tokens = {}
+            self.rejection_calls = {}
+            self.stopped = []
+
+        def run(self, code, execution_token=None):
+            self.tokens[code] = execution_token
+            if code == "B":
+                yield {
+                    "type": "console",
+                    "format": "output",
+                    "content": "refused",
+                }
+                return
+            self.owner = execution_token
+            try:
+                yield {"type": "console", "format": "output", "content": code}
+            finally:
+                if self.owner is execution_token:
+                    self.owner = None
+
+        def take_rejected_execution(self, run_token=None):
+            count = self.rejection_calls.get(run_token, 0) + 1
+            self.rejection_calls[run_token] = count
+            return run_token is self.tokens.get("B") and count >= 2
+
+        def stop(self, run_token=None):
+            self.stopped.append(run_token)
+
+    terminal = Terminal(_interpreter())
+    language = FakeLanguage()
+    terminal._active_languages["fake"] = language
+    owner = terminal._streaming_run("fake", "A")
+    next(owner)
+    rejected = terminal._streaming_run("fake", "B")
+    next(rejected)
+    newer = terminal._streaming_run("fake", "C")
+    next(newer)
+    newer_token = language.tokens["C"]
+
+    rejected.close()
+    newer.close()
+
+    assert newer_token in language.stopped
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Bash check-ins require the POSIX control channel")
+def test_bash_source_builtin_survives_caller_source_function_and_alias(live_bash):
+    """The wrapper must use builtin source, not a caller-defined source/alias."""
+    language = Bash()
+    language.interpreter = _interpreter()
+    language.check_in_interval = 0
+    try:
+        chunks = list(
+            language.run(
+                "source() { echo FUNCTION_HIJACK; }; echo DEFINED_FUNCTION"
+            )
+        )
+        output = "\n".join(
+            str(chunk.get("content", ""))
+            for chunk in chunks
+            if chunk.get("format") == "output"
+        )
+        assert "DEFINED_FUNCTION" in output
+
+        chunks = list(language.run("echo AFTER_FUNCTION=kept"))
+        output = "\n".join(
+            str(chunk.get("content", ""))
+            for chunk in chunks
+            if chunk.get("format") == "output"
+        )
+        assert "AFTER_FUNCTION=kept" in output
+        assert "FUNCTION_HIJACK" not in output
+
+        chunks = list(
+            language.run(
+                "shopt -s expand_aliases\n"
+                "alias source='echo ALIAS_HIJACK'\n"
+                "echo DEFINED_ALIAS"
+            )
+        )
+        output = "\n".join(
+            str(chunk.get("content", ""))
+            for chunk in chunks
+            if chunk.get("format") == "output"
+        )
+        assert "DEFINED_ALIAS" in output
+
+        chunks = list(language.run("echo AFTER_ALIAS=kept"))
+        output = "\n".join(
+            str(chunk.get("content", ""))
+            for chunk in chunks
+            if chunk.get("format") == "output"
+        )
+        assert "AFTER_ALIAS=kept" in output
+        assert "ALIAS_HIJACK" not in output
+    finally:
+        language.terminate()
+
+
+def test_bash_control_wrapper_uses_portable_payload_descriptor():
+    """The wrapper must not require Bash 4.1-only {name} fd allocation."""
+    script = Bash()._control_block_script("echo OK\n")
+    assert "{__oi_payload_fd}" not in script
+    assert "__oi_payload_fd" in script
+    assert "builtin source /dev/fd/" in script
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Bash check-ins require the POSIX control channel")
+def test_bash_payload_preserves_low_caller_descriptor(live_bash, tmp_path):
+    """The free-fd scan must not overwrite a caller-opened low descriptor."""
+    destination = tmp_path / "fd20.txt"
+    language = Bash()
+    language.interpreter = _interpreter()
+    language.check_in_interval = 0
+    try:
+        list(language.run(f"exec 20>{shlex.quote(str(destination))}"))
+        chunks = list(language.run("echo LOW >&20"))
+        assert destination.read_text() == "LOW\n"
+        assert all(
+            "Bad file descriptor" not in str(chunk.get("content", ""))
+            for chunk in chunks
+        )
+    finally:
+        language.terminate()
+
+
+def test_bash_terminate_joins_monitor_without_holding_state_lock():
+    """Bash.terminate must release _state_lock before joining the monitor."""
+    language = Bash()
+    stop_event = threading.Event()
+    monitor_done = threading.Event()
+    monitor_acquired_lock = threading.Event()
+
+    def monitor():
+        stop_event.wait(1)
+        with language._state_lock:
+            monitor_done.set()
+
+    thread = threading.Thread(target=monitor, daemon=True)
+    language._control_channel_active = True
+    language._monitor_stop = stop_event
+    language.stream_threads = [thread]
+    thread.start()
+
+    def probe_lock():
+        if language._state_lock.acquire(timeout=0.2):
+            language._state_lock.release()
+            monitor_acquired_lock.set()
+
+    caller = threading.Thread(
+        target=lambda: (language.terminate(), probe_lock()), daemon=True
+    )
+    caller.start()
+    caller.join(1)
+    assert not caller.is_alive()
+    assert monitor_done.is_set()
+    assert monitor_acquired_lock.is_set()
+    thread.join(1)
+    assert not thread.is_alive()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Bash check-ins require the POSIX control channel")
+def test_bash_dead_process_cleanup_releases_state_lock_before_terminate(live_bash):
+    """Dead-process cleanup must not hold _state_lock while joining monitor."""
+    language = Bash()
+    language.interpreter = _interpreter()
+    language.check_in_interval = 0
+    original_terminate = language.terminate
+    lock_available = []
+
+    def probing_terminate(*args, **kwargs):
+        acquired = []
+
+        def probe():
+            ok = language._state_lock.acquire(timeout=0.2)
+            acquired.append(ok)
+            if ok:
+                language._state_lock.release()
+
+        thread = threading.Thread(target=probe, daemon=True)
+        thread.start()
+        thread.join()
+        lock_available.append(acquired[0] if acquired else False)
+        return original_terminate(*args, **kwargs)
+
+    language.terminate = probing_terminate
+    try:
+        list(language.run("echo BYE; exit 7"))
+        assert lock_available
+        assert all(lock_available)
+    finally:
+        language.terminate = original_terminate
+        original_terminate()

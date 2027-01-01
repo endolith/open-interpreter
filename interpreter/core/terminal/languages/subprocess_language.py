@@ -1340,6 +1340,7 @@ class SubprocessLanguage(BaseLanguage):
                             "did not run, and the next block starts a new process, so state from "
                             "this one (working directory, variables) is gone.",
                         }
+                    termination_event = None
                     with self._state_lock:
                         owns_dead_process = (
                             self.process is dead_process
@@ -1348,10 +1349,23 @@ class SubprocessLanguage(BaseLanguage):
                                 or getattr(self, "_active_run_token", None) is run_owner
                             )
                         )
-                        if owns_dead_process:
+                        if (
+                            owns_dead_process
+                            and getattr(self, "_termination_event", None) is None
+                        ):
+                            termination_event = threading.Event()
+                            self._termination_event = termination_event
+                    if owns_dead_process:
+                        # Teardown joins the monitor and must not hold
+                        # _state_lock: the monitor takes it to flush output.
+                        try:
                             self.terminate()
-                            if self.process is dead_process:
-                                self.process = None
+                        finally:
+                            with self._state_lock:
+                                if self.process is dead_process:
+                                    self.process = None
+                            if termination_event is not None:
+                                self._release_termination_event(termination_event)
                 # Try to yank 3 more times from it... maybe there's something in there...
                 # (I don't know if this actually helps. Maybe we just need to yank 1 more time)
                 for _ in range(3):

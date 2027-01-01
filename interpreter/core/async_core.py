@@ -1141,7 +1141,9 @@ def create_router(async_interpreter):
             return JSONResponse({"error": str(e)}, status_code=500)
 
     @router.post("/settings")
-    async def set_settings(payload: Dict[str, Any]):
+    def set_settings(payload: Dict[str, Any]):
+        # Synchronous so waiting for a route lock never blocks the event loop;
+        # FastAPI runs def handlers in its worker threadpool.
         # Validate the whole payload before applying any of it, so a key that is
         # refused cannot leave the keys in front of it already written.
         for key, value in payload.items():

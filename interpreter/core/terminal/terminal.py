@@ -6,6 +6,7 @@ import platform
 import time
 import subprocess
 import getpass
+import threading
 import weakref
 
 from ..utils import check_in
@@ -90,6 +91,7 @@ class Terminal:
         self._active_executions = {}
         self._latest_execution_by_language = {}
         self._retained_executions = set()
+        self._execution_lock = threading.RLock()
 
     def sudo_install(self, package):
         try:
@@ -315,23 +317,41 @@ print("__TOOLBOX_API_IMPORTED__")
         except Exception:
             return False
 
+    def _restore_latest_execution(self, language_id, execution_token, previous_latest):
+        """Restore previous latest only while the rejected token still owns it."""
+        with self._execution_lock:
+            if (
+                self._latest_execution_by_language.get(language_id)
+                is not execution_token
+            ):
+                return
+            if (
+                previous_latest is not None
+                and previous_latest in self._active_executions
+            ):
+                self._latest_execution_by_language[language_id] = previous_latest
+            else:
+                self._latest_execution_by_language.pop(language_id, None)
+
     def _discard_execution_record(self, execution_token):
-        active = self._active_executions.pop(execution_token, None)
-        if (
-            active is not None
-            and self._latest_execution_by_language.get(id(active))
-            is execution_token
-        ):
-            self._latest_execution_by_language.pop(id(active), None)
-        self._retained_executions.discard(execution_token)
+        with self._execution_lock:
+            active = self._active_executions.pop(execution_token, None)
+            if (
+                active is not None
+                and self._latest_execution_by_language.get(id(active))
+                is execution_token
+            ):
+                self._latest_execution_by_language.pop(id(active), None)
+            self._retained_executions.discard(execution_token)
 
     def _cleanup_retained_executions(self):
-        for execution_token in list(self._retained_executions):
-            active = self._active_executions.get(execution_token)
-            if active is None or not self._execution_needs_stop(
-                active, execution_token
-            ):
-                self._discard_execution_record(execution_token)
+        with self._execution_lock:
+            for execution_token in list(self._retained_executions):
+                active = self._active_executions.get(execution_token)
+                if active is None or not self._execution_needs_stop(
+                    active, execution_token
+                ):
+                    self._discard_execution_record(execution_token)
 
     def _streaming_run(self, language, code, display=False, check_in_interval=None):
         start_time = time.time()
@@ -383,14 +403,15 @@ print("__TOOLBOX_API_IMPORTED__")
                     language_instance.check_in_interval = resolved_interval
                 except Exception:
                     pass
-            self._cleanup_retained_executions()
-            self._active_executions[execution_token] = language_instance
-            previous_latest = self._latest_execution_by_language.get(
-                id(language_instance)
-            )
-            self._latest_execution_by_language[id(language_instance)] = (
-                execution_token
-            )
+            with self._execution_lock:
+                self._cleanup_retained_executions()
+                self._active_executions[execution_token] = language_instance
+                previous_latest = self._latest_execution_by_language.get(
+                    id(language_instance)
+                )
+                self._latest_execution_by_language[id(language_instance)] = (
+                    execution_token
+                )
             run_kwargs = {}
             if accepts_interval:
                 run_kwargs["check_in_interval"] = resolved_interval
@@ -405,20 +426,9 @@ print("__TOOLBOX_API_IMPORTED__")
                     if self._execution_rejected(
                         language_instance, execution_token
                     ):
-                        if (
-                            previous_latest is not None
-                            and previous_latest in self._active_executions
-                        ):
-                            self._latest_execution_by_language[id(language_instance)] = (
-                                previous_latest
-                            )
-                        elif (
-                            self._latest_execution_by_language.get(id(language_instance))
-                            is execution_token
-                        ):
-                            self._latest_execution_by_language.pop(
-                                id(language_instance), None
-                            )
+                        self._restore_latest_execution(
+                            id(language_instance), execution_token, previous_latest
+                        )
                 # self.format_to_recipient can format some messages as having a certain recipient.
                 # Here we add that to the LMC messages:
                 if chunk["type"] == "console" and chunk.get("format") == "output":
@@ -494,12 +504,16 @@ print("__TOOLBOX_API_IMPORTED__")
             # and turns stop() into a no-op. Only the current run for this
             # language may stop it, not a stale wrapper whose replacement is
             # running.
-            active = getattr(self, "_active_executions", {}).get(execution_token)
-            if (
-                active is not None
-                and getattr(self, "_latest_execution_by_language", {}).get(id(active))
-                is execution_token
-            ):
+            with self._execution_lock:
+                active = getattr(self, "_active_executions", {}).get(execution_token)
+                owns_latest = (
+                    active is not None
+                    and getattr(
+                        self, "_latest_execution_by_language", {}
+                    ).get(id(active))
+                    is execution_token
+                )
+            if owns_latest:
                 self._stop_execution(active, execution_token)
             raise
         finally:
@@ -507,33 +521,31 @@ print("__TOOLBOX_API_IMPORTED__")
                 close = getattr(language_generator, "close", None)
                 if callable(close):
                     close()
-            active = getattr(self, "_active_executions", {}).get(execution_token)
             rejected = language_instance is not None and self._execution_rejected(
                 language_instance, execution_token
             )
-            if (
-                rejected
-                and previous_latest is not None
-                and previous_latest in self._active_executions
-            ):
-                self._latest_execution_by_language[id(language_instance)] = (
-                    previous_latest
-                )
-            if active is not None and self._execution_needs_stop(
-                active, execution_token
-            ):
-                self._retained_executions.add(execution_token)
-            else:
-                self._discard_execution_record(execution_token)
+            with self._execution_lock:
+                active = getattr(self, "_active_executions", {}).get(execution_token)
+                if rejected:
+                    self._restore_latest_execution(
+                        id(language_instance), execution_token, previous_latest
+                    )
+                if active is not None and self._execution_needs_stop(
+                    active, execution_token
+                ):
+                    self._retained_executions.add(execution_token)
+                else:
+                    self._discard_execution_record(execution_token)
 
     def stop(self):
-        for execution_token, active in list(
-            getattr(self, "_active_executions", {}).items()
-        ):
+        with self._execution_lock:
+            items = list(getattr(self, "_active_executions", {}).items())
+        for execution_token, active in items:
             self._stop_execution(active, execution_token)
-            if execution_token in self._retained_executions:
-                if not self._execution_needs_stop(active, execution_token):
-                    self._discard_execution_record(execution_token)
+            with self._execution_lock:
+                if execution_token in self._retained_executions:
+                    if not self._execution_needs_stop(active, execution_token):
+                        self._discard_execution_record(execution_token)
 
     def terminate(self):
         for language_name in list(self._active_languages.keys()):

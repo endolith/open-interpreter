@@ -260,7 +260,7 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
         outer_control = (
             "__oi_status=$?\n"
             'if [[ -n "${__oi_payload_fd:-}" ]]; then '
-            "exec {__oi_payload_fd}<&-; fi\n"
+            'eval "exec $__oi_payload_fd<&-"; fi\n'
             "unset __oi_payload_fd\n"
             '__oi_restore_errexit=${__oi_prev_errexit:-0}\n'
             'if [[ -z "${__oi_completion_emitted:-}" || '
@@ -334,8 +334,19 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
             "builtin export -n __oi_payload\n"
             'if [[ "$__oi_prev_functrace" != 1 ]]; then '
             "set -T; __oi_functrace_temporarily_set=1; fi\n"
-            'exec {__oi_payload_fd}<<<"$__oi_payload"\n'
-            'source /dev/fd/"$__oi_payload_fd"\n'
+            # Bash 4.1 introduced `{name}` descriptor allocation. Find a free
+            # fd with portable redirection and open it through eval instead, so
+            # Bash 3.2 (macOS /bin/bash) can run the same wrapper. Scan from
+            # the low end so a caller's high descriptor (such as fd 199) is
+            # left alone.
+            'for __oi_fd in {10..199}; do '
+            'if { : >&$__oi_fd; } 2>/dev/null; then continue; fi; '
+            '__oi_payload_fd=$__oi_fd; break; done\n'
+            "unset __oi_fd\n"
+            'if [[ -z "${__oi_payload_fd:-}" ]]; then '
+            "echo 'Open Interpreter: no free payload descriptor' >&2; "
+            'else eval "exec $__oi_payload_fd<<<\\"\\$__oi_payload\\""; '
+            'builtin source /dev/fd/"$__oi_payload_fd"; fi\n'
             + outer_control
         )
 
@@ -422,26 +433,46 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
         return done is not None and done.is_set()
 
     def terminate(self, preserve_pids=None):
-        if self._control_channel_active:
-            stop_event = getattr(self, "_monitor_stop", None)
-            if stop_event is not None:
-                stop_event.set()
-            current = threading.current_thread()
-            for thread in list(getattr(self, "stream_threads", [])):
-                if thread is not current:
-                    # The monitor polls stop_event every 0.1s. Wait until it has
-                    # exited before closing descriptors so a late read or close
-                    # cannot touch a replacement process that reused the fd.
-                    thread.join()
-        super().terminate(preserve_pids=preserve_pids)
-        read_fd = getattr(self, "_control_read_fd", None)
-        if read_fd is not None:
-            try:
-                os.close(read_fd)
-            except OSError:
-                pass
-            if getattr(self, "_control_read_fd", None) == read_fd:
-                self._control_read_fd = None
+        # Reserve teardown ownership under the state lock, then release it
+        # before joining the monitor: the monitor takes _state_lock to flush
+        # pending output and finish, so joining while holding it deadlocks.
+        termination_event = None
+        owns_termination = False
+        threads = []
+        with self._state_lock:
+            termination_event = getattr(self, "_termination_event", None)
+            if termination_event is None:
+                termination_event = threading.Event()
+                self._termination_event = termination_event
+                owns_termination = True
+            if self._control_channel_active:
+                stop_event = getattr(self, "_monitor_stop", None)
+                if stop_event is not None:
+                    stop_event.set()
+                current = threading.current_thread()
+                threads = [
+                    thread
+                    for thread in list(getattr(self, "stream_threads", []))
+                    if thread is not current
+                ]
+        try:
+            for thread in threads:
+                # The monitor polls stop_event every 0.1s. Wait until it has
+                # exited before closing descriptors so a late read or close
+                # cannot touch a replacement process that reused the fd.
+                thread.join()
+            super().terminate(preserve_pids=preserve_pids)
+            read_fd = getattr(self, "_control_read_fd", None)
+            if read_fd is not None:
+                try:
+                    os.close(read_fd)
+                except OSError:
+                    pass
+                if getattr(self, "_control_read_fd", None) == read_fd:
+                    self._control_read_fd = None
+        finally:
+            if owns_termination:
+                self._release_termination_event(termination_event)
 
     def write_block_to_stdin(self, code):
         if self._control_channel_active:

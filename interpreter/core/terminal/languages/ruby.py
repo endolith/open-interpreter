@@ -285,22 +285,33 @@ class Ruby(SubprocessLanguage):
             import psutil
 
             targets = []
+            inspection_failed = False
             for pid, created_at in captured:
                 try:
                     target = psutil.Process(pid)
-                    if abs(target.create_time() - created_at) < 1.0:
-                        targets.append(target)
+                    created = target.create_time()
+                except psutil.NoSuchProcess:
+                    # The captured child already exited; that is a successful
+                    # cleanup for this target.
+                    continue
                 except psutil.Error:
-                    pass
-            if not targets:
-                return True
+                    # AccessDenied or another inspection failure cannot prove
+                    # the child exited, so do not report cleanup as complete.
+                    inspection_failed = True
+                    continue
+                if abs(created - created_at) < 1.0:
+                    targets.append(target)
             for target in reversed(targets):
                 try:
                     target.kill()
-                except psutil.Error:
+                except psutil.NoSuchProcess:
                     pass
+                except psutil.Error:
+                    inspection_failed = True
+            if not targets:
+                return not inspection_failed
             _gone, alive = psutil.wait_procs(targets, timeout=timeout)
-            return not alive
+            return not alive and not inspection_failed
         except Exception:
             return False
 
