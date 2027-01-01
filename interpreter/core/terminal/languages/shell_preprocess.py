@@ -2,9 +2,10 @@ import os
 import re
 
 
-def preprocess_shell(code):
+def preprocess_shell(code, add_end_marker=True):
     """
-    Add active line markers, end-of-execution marker (echo works in bash and cmd).
+    Add active line markers and, unless the language has an out-of-band end
+    signal, the end-of-execution marker (echo works in bash and cmd).
     """
     if (
         not has_multiline_commands(code)
@@ -13,7 +14,8 @@ def preprocess_shell(code):
     ):
         code = add_active_line_prints(code)
 
-    code += '\necho "##end_of_execution##"'
+    if add_end_marker:
+        code += '\necho "##end_of_execution##"'
 
     return code
 

@@ -27,7 +27,9 @@ class CwdTrackingMixin:
     The real location is learned two ways: from kept ``cd`` commands, and
     authoritatively from a ``##oi_cwd##<path>`` line the language echoes just
     before its end-of-execution marker (see ``_insert_cwd_marker``), which
-    self-corrects tracking if it ever desyncs.
+    self-corrects tracking if it ever desyncs. POSIX Bash instead reports the
+    same values over its inherited control descriptor (#279), which bypasses
+    both markers in ``Bash``.
 
     Subclasses configure:
       ``cd_commands``          recognized ``cd`` spellings (PowerShell adds
