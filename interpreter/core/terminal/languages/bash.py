@@ -203,6 +203,38 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
             f"{self._control_printf} 'end\\t%s\\t%s\\000' "
             f'"$__oi_status" "$PWD" >&{self._control_fd}\n'
         )
+        xtrace_entry = (
+            "{ case $- in *x*) __oi_entry_xtrace=1;; "
+            "*) __oi_entry_xtrace=0;; esac; set +x; } 2>/dev/null\n"
+            "__oi_leave_xtrace=$__oi_entry_xtrace\n"
+        )
+        xtrace_suffix = (
+            "{ __oi_status=$?; "
+            'if [[ -n "${__oi_user_started:-}" ]]; then '
+            "case $- in *x*) __oi_leave_xtrace=1;; "
+            "*) __oi_leave_xtrace=0;; esac; "
+            "__oi_xtrace_recorded=1; fi; set +x; } 2>/dev/null\n"
+        )
+        xtrace_outer_capture = (
+            "{ __oi_outer_status=$?; "
+            'if [[ -z "${__oi_xtrace_recorded:-}" ]]; then '
+            "__oi_status=$__oi_outer_status; "
+            'if [[ -n "${__oi_user_started:-}" ]]; then '
+            "case $- in *x*) __oi_leave_xtrace=1;; "
+            "*) __oi_leave_xtrace=0;; esac; "
+            "fi; __oi_xtrace_recorded=1; fi; set +x; } 2>/dev/null\n"
+        )
+        xtrace_restore = (
+            'if [[ "${__oi_leave_xtrace:-0}" == 1 ]]; then\n'
+            "  unset __oi_entry_xtrace __oi_leave_xtrace "
+            "__oi_xtrace_recorded __oi_user_started __oi_outer_status\n"
+            "  set -x\n"
+            "else\n"
+            "  unset __oi_entry_xtrace __oi_leave_xtrace "
+            "__oi_xtrace_recorded __oi_user_started __oi_outer_status\n"
+            "  set +x\n"
+            "fi\n"
+        )
         cleanup = (
             "unset __oi_payload\n"
             + trap_snapshot("__oi_current_sig_trap", sig)
@@ -235,7 +267,8 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
             "__oi_prev_errexit __oi_abort_gate\n"
         )
         suffix = (
-            "\n__oi_status=$?\n"
+            "\n"
+            + xtrace_suffix
             # The block is executed through an internal `source`; a caller's
             # RETURN hook must not run at that wrapper boundary. Save the
             # current hook, clear it before source returns, and restore it
@@ -258,8 +291,8 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
             "set +T; unset __oi_functrace_temporarily_set; fi\n"
         )
         outer_control = (
-            "__oi_status=$?\n"
-            'if [[ -n "${__oi_payload_fd:-}" ]]; then '
+            xtrace_outer_capture
+            + 'if [[ -n "${__oi_payload_fd:-}" ]]; then '
             'eval "exec $__oi_payload_fd<&-"; fi\n'
             "unset __oi_payload_fd\n"
             '__oi_restore_errexit=${__oi_prev_errexit:-0}\n'
@@ -272,6 +305,7 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
             "fi\n"
             + restore_return
             + "unset __oi_completion_emitted\n"
+            + xtrace_restore
         )
         abort_gate = (
             'if [[ -n "${BASH_SOURCE[0]:-}" ]]; then return 130; '
@@ -293,7 +327,8 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
             "fi"
         )
         return (
-            f"__oi_abort_gate='{abort_gate}'\n"
+            xtrace_entry
+            + f"__oi_abort_gate='{abort_gate}'\n"
             f"__oi_abort_handler='{abort_handler}'\n"
             'case $- in *e*) __oi_prev_errexit=1;; *) __oi_prev_errexit=0;; esac\n'
             'if [[ -n "${__oi_sig_trap_pending:-}" ]]; then\n'
@@ -318,6 +353,10 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
             # for an early return/exit from the payload.
             + self._ansi_c_quote(
                 "unset __oi_block_completed __oi_completion_emitted\n"
+                # Close the sourcing descriptor before user code so a caller
+                # can safely reuse it; outer_control remains the fallback when
+                # the sourced payload never starts.
+                'eval "exec $__oi_payload_fd<&-"; unset __oi_payload_fd\n'
                 # Bash suppresses an inherited DEBUG trap inside a sourced
                 # stream unless function tracing is enabled. Enable it just
                 # for source entry, then restore the caller's setting before
@@ -327,6 +366,8 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
                 "else set +T; fi\n"
                 "unset __oi_functrace_temporarily_set\n"
                 f"{self._control_printf} 'ready\\000' >&{self._control_fd}\n"
+                "__oi_user_started=1\n"
+                'if [[ "$__oi_entry_xtrace" == 1 ]]; then set -x; fi\n'
                 + body
                 + suffix
             )
@@ -354,13 +395,15 @@ class Bash(CwdTrackingMixin, SubprocessLanguage):
         code, _ = self._normalize_null_redirects(code)
         code = self._strip_redundant_cd(code)
         if self._control_channel_active:
-            body = preprocess_shell(code, add_end_marker=False)
+            body = preprocess_shell(
+                code, add_end_marker=False, suppress_trace=True
+            )
             if not body.endswith("\n"):
                 body += "\n"
             self._last_preprocessed_body = body
             return self._control_block_script(body)
         self._last_preprocessed_body = None
-        code = preprocess_shell(code)
+        code = preprocess_shell(code, suppress_trace=True)
         end_marker = '\necho "##end_of_execution##"'
         return self._insert_cwd_marker(code, end_marker)
 

@@ -8,16 +8,20 @@ response always means "wait" and never interrupts the command.
 
 import json
 import math
+import queue
 import re
+import threading
 import time
 from contextvars import ContextVar
 
+from ..llm.utils import side_channel
 from ..llm.utils.side_channel import (
     complete_side_channel,
     snapshot_side_channel_route,
     summarize_history,
 )
 
+SIDE_CHANNEL_TOTAL_TIMEOUT_SECONDS = side_channel.SIDE_CHANNEL_TOTAL_TIMEOUT_SECONDS
 _ACTIVE_ROUTE = ContextVar("check_in_active_route", default=None)
 
 
@@ -336,16 +340,32 @@ def redact_check_in_text(interpreter, text):
     return _redact_for_interpreter(interpreter, text)
 
 
-def redact_check_in_output(interpreter, text):
+def redact_check_in_output(interpreter, text, known_secrets=None):
     """Classify and redact one captured line under the current route.
 
     Returns ``(text, classified_sanitizing)``. A later sending route that
     requires sanitization may only use lines classified under a sanitizing
     route: an unredacted local line can lose its assignment prefix to the tail
-    bound before the sanitizer runs.
+    bound before the sanitizer runs. When ``known_secrets`` is supplied, values
+    detected in this line are added to it and every known value is masked here,
+    so repeated bare occurrences stay masked after the introducing line is
+    trimmed from the bounded tail.
     """
     route = _redaction_route(interpreter)
-    return _redact_for_route(route, text), _route_requires_redaction(route)
+    if not _route_requires_redaction(route):
+        return text, False
+    from ..llm.utils.sanitize_secrets import (
+        find_secrets,
+        redact_text_with_secrets,
+    )
+
+    detected = find_secrets(text)
+    if known_secrets is not None:
+        known_secrets.update(detected)
+        secrets = known_secrets
+    else:
+        secrets = detected
+    return redact_text_with_secrets(text, secrets, announce=False), True
 
 
 def build_check_in_messages(
@@ -435,6 +455,29 @@ def parse_check_in_response(response):
     return candidate, payload.get("interval")
 
 
+def _snapshot_route_with_deadline(interpreter, deadline):
+    """Snapshot the active route in a daemon thread bounded by ``deadline``."""
+    results = queue.Queue(maxsize=1)
+
+    def snapshot():
+        try:
+            results.put(("ok", snapshot_side_channel_route(interpreter)))
+        except BaseException as exc:
+            results.put(("error", exc))
+
+    threading.Thread(target=snapshot, daemon=True).start()
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("check-in route snapshot exceeded deadline")
+    try:
+        status, payload = results.get(timeout=remaining)
+    except queue.Empty:
+        raise TimeoutError("check-in route snapshot exceeded deadline")
+    if status == "error":
+        raise payload
+    return payload
+
+
 def request_check_in(
     interpreter,
     *,
@@ -449,8 +492,13 @@ def request_check_in(
     output_since_last_classifications=None,
 ):
     """Ask the model for a decision; any failure becomes a harmless wait."""
+    timeout_seconds = min(
+        SIDE_CHANNEL_TOTAL_TIMEOUT_SECONDS,
+        side_channel.SIDE_CHANNEL_TOTAL_TIMEOUT_SECONDS,
+    )
+    deadline = time.monotonic() + max(0.0, float(timeout_seconds))
     try:
-        route = snapshot_side_channel_route(interpreter)
+        route = _snapshot_route_with_deadline(interpreter, deadline)
         if output_since_last_classifications is not None and _route_requires_redaction(
             route
         ):
@@ -479,7 +527,15 @@ def request_check_in(
                 messages._side_channel_route = route
             except (AttributeError, TypeError):
                 pass
-        response = complete_side_channel(interpreter, messages)
+        if deadline - time.monotonic() <= 0:
+            raise TimeoutError(
+                f"check-in side-channel request exceeded {timeout_seconds:g}s"
+            )
+        deadline_token = side_channel._ACTIVE_DEADLINE.set(deadline)
+        try:
+            response = complete_side_channel(interpreter, messages)
+        finally:
+            side_channel._ACTIVE_DEADLINE.reset(deadline_token)
         decision, interval = parse_check_in_response(response)
         return {"decision": decision, "interval": interval, "error": None}
     except (Exception, SystemExit) as exc:

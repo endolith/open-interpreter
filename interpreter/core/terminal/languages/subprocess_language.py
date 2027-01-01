@@ -598,6 +598,13 @@ class SubprocessLanguage(BaseLanguage):
         except Exception:
             return True
 
+    def _send_root_interrupt(self, proc):
+        """Send the platform's root-process interrupt to ``proc``."""
+        if os.name == "posix":
+            os.kill(proc.pid, signal.SIGINT)
+        else:
+            proc.send_signal(signal.CTRL_BREAK_EVENT)
+
     def _interrupt_root_block(self, proc, run_token, preserve_pids, done):
         """Interrupt work evaluated in the REPL process itself.
 
@@ -635,10 +642,7 @@ class SubprocessLanguage(BaseLanguage):
                     return False
                 if not sent_signal or repeat_interrupt:
                     try:
-                        if os.name == "posix":
-                            os.kill(proc.pid, signal.SIGINT)
-                        else:
-                            proc.send_signal(signal.CTRL_BREAK_EVENT)
+                        self._send_root_interrupt(proc)
                     except ProcessLookupError:
                         return True
                     except (OSError, ValueError):
@@ -772,7 +776,12 @@ class SubprocessLanguage(BaseLanguage):
         """Keep only output that normal chat would send to the assistant."""
         if not isinstance(content, str):
             return ""
-        recipient, parsed = parse_for_recipient(content)
+        try:
+            recipient, parsed = parse_for_recipient(content)
+        except (IndexError, ValueError):
+            # A malformed recipient frame is ordinary output as far as the
+            # display is concerned, but it must not enter check-in context.
+            return ""
         if recipient is not None:
             if recipient != "assistant":
                 return ""
@@ -1076,6 +1085,20 @@ class SubprocessLanguage(BaseLanguage):
             command_text = code
             code = self.preprocess_code(code)
         except:
+            lock = getattr(self, "_state_lock", None)
+            if lock is None:
+                if getattr(self, "_active_run_token", None) is run_owner:
+                    self._active_run = False
+                    self._active_run_token = None
+                    self._active_block_baseline = None
+                    self._stop_failed = False
+            else:
+                with lock:
+                    if getattr(self, "_active_run_token", None) is run_owner:
+                        self._active_run = False
+                        self._active_run_token = None
+                        self._active_block_baseline = None
+                        self._stop_failed = False
             yield {
                 "type": "console",
                 "format": "output",
@@ -1214,6 +1237,7 @@ class SubprocessLanguage(BaseLanguage):
         output_since_check_retained_chars = 0
         output_since_check_chars = 0
         output_redaction_error = None
+        check_in_secrets = set()
 
         def owns_run():
             if run_owner is None:
@@ -1260,19 +1284,21 @@ class SubprocessLanguage(BaseLanguage):
             if output is not None:
                 last_output_at = max(last_output_at, time.monotonic())
                 if output.get("type") == "console" and output.get("format") == "output":
-                    content = self._check_in_visible_output(output.get("content"))
-                    if (
-                        content
-                        and check_in_interval > 0
-                        and not preserved_output_possible
-                    ):
+                    content = ""
+                    if check_in_interval > 0 and not preserved_output_possible:
+                        content = self._check_in_visible_output(
+                            output.get("content")
+                        )
+                    if content:
                         # Each output item is one complete logical line, even for
                         # languages whose line_postprocessor strips the newline
                         # (R). Classify this line before applying the tail bound,
                         # and do no capture at all when check-ins are disabled.
                         try:
                             captured, classified_sanitizing = (
-                                check_in.redact_check_in_output(interpreter, content)
+                                check_in.redact_check_in_output(
+                                    interpreter, content, check_in_secrets
+                                )
                             )
                         except Exception as exc:
                             captured = ""

@@ -12,8 +12,12 @@ endpoint/key belong to that route.
 import queue
 import threading
 import time
+from contextvars import ContextVar
+
+from .sanitize_surrogates import sanitize_surrogates_in_place
 
 SIDE_CHANNEL_TOTAL_TIMEOUT_SECONDS = 30.0
+_ACTIVE_DEADLINE = ContextVar("side_channel_active_deadline", default=None)
 
 
 def _same_model(requested, actual):
@@ -181,6 +185,9 @@ def complete_side_channel(interpreter, messages, *, timeout=None):
     if timeout is None:
         timeout = SIDE_CHANNEL_TOTAL_TIMEOUT_SECONDS
     timeout = max(0.0, float(timeout))
+    active_deadline = _ACTIVE_DEADLINE.get()
+    if active_deadline is not None:
+        timeout = min(timeout, max(0.0, active_deadline - time.monotonic()))
     llm = interpreter.llm
     route = getattr(messages, "_side_channel_route", None)
     if route is not None:
@@ -226,7 +233,6 @@ def complete_side_channel(interpreter, messages, *, timeout=None):
                 pass
 
     def _read_stream():
-        stream = None
         try:
             if route is None:
                 params = build_side_channel_params(interpreter, messages)
@@ -234,25 +240,47 @@ def complete_side_channel(interpreter, messages, *, timeout=None):
                 params = build_side_channel_params(
                     interpreter, messages, route=route
                 )
-            if cancelled.is_set():
-                return
-            params.setdefault("timeout", timeout)
-            params.setdefault("max_retries", 0)
-            stream = litellm.completion(**params)
-            stream_holder["stream"] = stream
-            if cancelled.is_set():
-                return
-            for chunk in stream:
+            tried_dummy_key = False
+            while True:
                 if cancelled.is_set():
-                    break
-                chunks.put(("chunk", chunk))
-            if not cancelled.is_set():
-                chunks.put(("done", None))
+                    return
+                params.setdefault("timeout", timeout)
+                params.setdefault("max_retries", 0)
+                streamed = False
+                try:
+                    stream = litellm.completion(
+                        **sanitize_surrogates_in_place(params)
+                    )
+                    stream_holder["stream"] = stream
+                    if cancelled.is_set():
+                        return
+                    for chunk in stream:
+                        if cancelled.is_set():
+                            break
+                        streamed = True
+                        chunks.put(("chunk", chunk))
+                    if not cancelled.is_set():
+                        chunks.put(("done", None))
+                    return
+                except litellm.exceptions.AuthenticationError:
+                    # Local OpenAI-compatible endpoints may ignore keys but
+                    # LiteLLM still requires one. Mirror normal chat's single
+                    # dummy-key retry, but only before any output was streamed.
+                    if (
+                        "api_key" in params
+                        or tried_dummy_key
+                        or streamed
+                        or cancelled.is_set()
+                    ):
+                        raise
+                    params["api_key"] = "x"
+                    tried_dummy_key = True
+                finally:
+                    _close_stream()
+                    stream_holder.pop("stream", None)
         except BaseException as exc:
             if not cancelled.is_set():
                 chunks.put(("error", exc))
-        finally:
-            _close_stream()
 
     threading.Thread(target=_read_stream, daemon=True).start()
     deadline = time.monotonic() + timeout

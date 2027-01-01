@@ -5,10 +5,22 @@ use strict qw(refs subs);
 use warnings;
 $| = 1;
 
-# stop() resends SIGINT until the reader sees the completion marker. Once the
-# eval has finished, a delayed signal must not hit Perl's default disposition
-# and terminate the persistent session; the eval installs its own handler.
-$SIG{INT} = 'IGNORE';
+# stop() resends the stop signal until the reader sees the completion marker.
+# Once the eval has finished, a delayed signal must not hit Perl's default
+# disposition and terminate the persistent session; the eval installs its own
+# handler. Native Windows root interrupts arrive as SIGBREAK, POSIX ones as
+# SIGINT. Git Bash ships an MSYS/Cygwin Perl; the driver interrupts it through
+# Cygwin's process table because Windows console control events do not reach a
+# pipe-only runtime's Perl signal handlers.
+my @stop_signals;
+if ($^O eq 'MSWin32') {
+    @stop_signals = ('INT', 'BREAK');
+} elsif ($^O eq 'msys' || $^O eq 'cygwin') {
+    @stop_signals = ('INT', 'QUIT');
+} else {
+    @stop_signals = ('INT');
+}
+$SIG{$_} = 'IGNORE' for @stop_signals;
 
 # Persistent Perl REPL for Open Interpreter execute blocks.
 # Blocks end with __OI_END__ on its own line (injected by perl.py preprocess_code).
@@ -26,9 +38,11 @@ while (1) {
 
     my $code = join "", @lines;
     {
-        # stop() sends SIGINT to the root REPL; turn it into an eval error so
-        # the interpreter loop survives and the block still reports completion.
-        local $SIG{INT} = sub { die "Interrupted\n"; };
+        # stop() sends the root REPL its platform stop signal; turn it into an
+        # eval error so the interpreter loop survives and the block still
+        # reports completion.
+        local @SIG{@stop_signals} =
+            (sub { die "Interrupted\n"; }) x @stop_signals;
         eval $code;
     }
     if ($@) {

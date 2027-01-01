@@ -176,6 +176,54 @@ def test_powershell_stop_preserves_earlier_same_console_job(interpreter):
 
 @pytest.mark.windows_ci
 @pytest.mark.timeout(30)
+def test_shell_perl_stop_interrupts_loop_and_preserves_binding(interpreter):
+    """Stopping a Perl loop on Windows must preserve the persistent session."""
+    import shutil
+
+    if shutil.which("perl") is None:
+        pytest.skip("perl not installed")
+
+    from interpreter.core.terminal.languages.perl import Perl
+
+    shell = Perl()
+    shell.interpreter = interpreter
+    shell.start_process()
+    errors = []
+    first = []
+    ready = threading.Event()
+
+    def consume():
+        try:
+            for chunk in shell.run(
+                '$saved = 42; print "READY $^O\\n"; while (1) {}',
+                check_in_interval=0,
+            ):
+                first.append(chunk)
+                if "READY" in str(chunk.get("content", "")):
+                    ready.set()
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=consume)
+    try:
+        thread.start()
+        assert ready.wait(10), "Perl loop never reported readiness"
+        assert shell.stop() is True
+        thread.join(10)
+        assert not thread.is_alive(), "stop left the Perl loop running"
+        assert errors == []
+        follow = list(shell.run('print "$saved AFTER\\n";', check_in_interval=0))
+        assert "42 AFTER" in console_output_text(follow), (
+            f"first={console_output_text(first)!r} "
+            f"follow={console_output_text(follow)!r}"
+        )
+    finally:
+        shell.terminate()
+        thread.join(10)
+
+
+@pytest.mark.windows_ci
+@pytest.mark.timeout(30)
 def test_powershell_subprocess_smoke(interpreter):
     """PowerShell runs in powershell.exe and Write-Output reaches the output queue."""
     chunks = list(interpreter.toolbox.run("powershell", 'Write-Output "ps_ok"'))

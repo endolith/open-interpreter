@@ -554,7 +554,14 @@ def test_load_ollama_downloads_and_pings_model():
             llm.load()
 
     post.assert_any_call(
-        "http://ollama:11434/api/pull", json={"name": "llama3:latest"}
+        "http://ollama:11434/api/pull",
+        json={"name": "llama3:latest"},
+        timeout=30.0,
+    )
+    post.assert_any_call(
+        "http://ollama:11434/api/show",
+        json={"name": "llama3:latest"},
+        timeout=30.0,
     )
     assert llm.context_window == 8192
     assert llm.max_tokens == 1638

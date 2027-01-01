@@ -73,20 +73,10 @@ def _is_local_model(model: str) -> bool:
     return False
 
 
-def redact_text(text: str, announce: bool = True) -> str:
-    """
-    Use bc-detect-secrets and token-format patterns to find and redact secrets in text.
-    Scans line-by-line and replaces each detected secret value with [REDACTED].
-    Uses only credential/API-key detectors (not high-entropy or keyword) so paths
-    and benign strings in code output are left visible.
-    EnvSecretDetector is called directly (not via the library's file-loading mechanism)
-    so it reliably runs regardless of path resolution or lru_cache ordering.
-
-    ``announce`` prepends a one-line disclaimer for text shown to the model; turn
-    it off for machine-read inputs such as a code snippet sent to an evaluator.
-    """
+def find_secrets(text: str) -> set:
+    """Return secret values detected in text using the normal sanitizer detectors."""
     if not text or not isinstance(text, str):
-        return text
+        return set()
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     from detect_secrets.core.scan import scan_line
     from detect_secrets.settings import transient_settings
@@ -106,7 +96,15 @@ def redact_text(text: str, announce: bool = True) -> str:
                         secrets_found.add(secret.secret_value)
                 for value in _env_detector.analyze_string(line):
                     secrets_found.add(value)
+    return secrets_found
 
+
+def redact_text_with_secrets(text: str, secrets, announce: bool = True) -> str:
+    """Replace known and detected secret values in text with [REDACTED]."""
+    if not text or not isinstance(text, str):
+        return text
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    secrets_found = {s for s in (secrets or ()) if s}
     if not secrets_found:
         return text
 
@@ -117,6 +115,25 @@ def redact_text(text: str, announce: bool = True) -> str:
         return result
     disclaimer = "[Secret values in the output below were redacted before being sent to you; the original content is not literal.]\n\n"
     return disclaimer + result
+
+
+def redact_text(text: str, announce: bool = True) -> str:
+    """
+    Use bc-detect-secrets and token-format patterns to find and redact secrets in text.
+    Scans line-by-line and replaces each detected secret value with [REDACTED].
+    Uses only credential/API-key detectors (not high-entropy or keyword) so paths
+    and benign strings in code output are left visible.
+    EnvSecretDetector is called directly (not via the library's file-loading mechanism)
+    so it reliably runs regardless of path resolution or lru_cache ordering.
+
+    ``announce`` prepends a one-line disclaimer for text shown to the model; turn
+    it off for machine-read inputs such as a code snippet sent to an evaluator.
+    """
+    if not text or not isinstance(text, str):
+        return text
+    return redact_text_with_secrets(
+        text, find_secrets(text), announce=announce
+    )
 
 
 # Backwards-compatible private name: the message sanitiser and tests use it.

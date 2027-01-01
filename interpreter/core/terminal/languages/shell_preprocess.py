@@ -2,7 +2,7 @@ import os
 import re
 
 
-def preprocess_shell(code, add_end_marker=True):
+def preprocess_shell(code, add_end_marker=True, suppress_trace=False):
     """
     Add active line markers and, unless the language has an out-of-band end
     signal, the end-of-execution marker (echo works in bash and cmd).
@@ -12,7 +12,7 @@ def preprocess_shell(code, add_end_marker=True):
         and os.environ.get("INTERPRETER_ACTIVE_LINE_DETECTION", "True").lower()
         == "true"
     ):
-        code = add_active_line_prints(code)
+        code = add_active_line_prints(code, suppress_trace=suppress_trace)
 
     if add_end_marker:
         code += '\necho "##end_of_execution##"'
@@ -20,10 +20,15 @@ def preprocess_shell(code, add_end_marker=True):
     return code
 
 
-def add_active_line_prints(code):
+def add_active_line_prints(code, suppress_trace=False):
     lines = code.split("\n")
     for index, line in enumerate(lines):
-        lines[index] = f'echo "##active_line{index + 1}##"\n{line}'
+        marker = f'echo "##active_line{index + 1}##"'
+        if suppress_trace:
+            # The marker is wrapper code, not user code: keep it out of an
+            # active `set -x` trace without changing the user's xtrace state.
+            marker = f"{{ {marker}; }} 2>/dev/null"
+        lines[index] = f"{marker}\n{line}"
     return "\n".join(lines)
 
 

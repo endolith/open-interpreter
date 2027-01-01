@@ -447,6 +447,40 @@ def test_check_in_redacts_each_pending_stream_before_joining(
     assert "APP_CLIENT_ID=[REDACTED]" in serialized
 
 
+@pytest.mark.skipif(os.name != "posix", reason="Bash check-ins require the POSIX control channel")
+def test_check_in_redacts_repeated_secret_after_tail_trim(
+    fast_check_in, monkeypatch, live_bash
+):
+    """A secret detected on one line stays masked in later lines after that line is trimmed."""
+    captured = []
+
+    def fake_side_channel(interpreter, messages):
+        captured.append(messages)
+        return "<check_in><decision>wait</decision><interval>0.2</interval></check_in>"
+
+    monkeypatch.setattr(check_in, "complete_side_channel", fake_side_channel)
+    interpreter = _interpreter()
+    interpreter.llm.model = "openai/gpt-4o"
+    command = (
+        "printf 'APP_CLIENT_'; printf 'ID=example-'; printf 'private-client\n'; "
+        "printf 'x%.0s' {1..4500}; printf '\n'; "
+        "printf 'progress example-'; printf 'private-client\n'; "
+        "sleep 0.5"
+    )
+    language = Bash()
+    language.interpreter = interpreter
+    language.check_in_interval = 0.15
+    try:
+        list(language.run(command))
+    finally:
+        language.terminate()
+
+    assert captured
+    serialized = repr(captured)
+    assert "example-private-client" not in serialized
+    assert "progress [REDACTED]" in serialized
+
+
 def test_check_in_redaction_failure_fails_closed(monkeypatch):
     """A required sanitizer failure produces a wait error, never raw context."""
     def broken_redaction(interpreter, text):
@@ -1763,6 +1797,38 @@ def test_check_in_uses_one_route_snapshot_for_redaction_and_request(monkeypatch)
     assert "example-private-client" in seen["messages"][1]["content"]
 
 
+def test_side_channel_retries_with_dummy_key_before_streaming(monkeypatch):
+    """An unauthenticated local route retries once with a dummy key before output."""
+    import litellm
+    from interpreter.core.llm.utils import side_channel
+
+    calls = []
+
+    def fake_completion(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            raise litellm.exceptions.AuthenticationError(
+                "API key required", model="local/test", llm_provider="openai"
+            )
+        return iter(
+            [{"model": "local/test", "choices": [{"delta": {"content": "wait"}}]}]
+        )
+
+    monkeypatch.setattr(
+        side_channel,
+        "build_side_channel_params",
+        lambda *args, **kwargs: {"model": "local/test", "messages": []},
+    )
+    monkeypatch.setattr(litellm, "completion", fake_completion)
+
+    result = check_in.complete_side_channel(_interpreter(), [], timeout=1)
+
+    assert result == "wait"
+    assert len(calls) == 2
+    assert "api_key" not in calls[0]
+    assert calls[1]["api_key"] == "x"
+
+
 def test_side_channel_loads_unloaded_route_before_building_request(monkeypatch):
     """A direct Terminal check-in must initialize route fields before sending."""
     import litellm
@@ -1799,6 +1865,35 @@ def test_side_channel_loads_unloaded_route_before_building_request(monkeypatch):
     assert seen["model"] == "dashscope/qwen-plus"
     assert seen["api_base"] == "https://dashscope-intl.example/v1"
     assert seen["api_key"] == "route-key"
+
+
+def test_side_channel_sanitizes_surrogates_before_provider(monkeypatch):
+    """An unpaired surrogate in check-in context must be repaired before LiteLLM serializes it."""
+    import litellm
+    from interpreter.core.llm.utils import side_channel
+
+    seen = {}
+
+    def fake_completion(**params):
+        seen.update(params)
+        return iter(
+            [{"model": "local/test", "choices": [{"delta": {"content": "wait"}}]}]
+        )
+
+    monkeypatch.setattr(
+        side_channel,
+        "build_side_channel_params",
+        lambda *args, **kwargs: {
+            "model": "local/test",
+            "messages": [{"role": "user", "content": "bad \ud800 text"}],
+        },
+    )
+    monkeypatch.setattr(litellm, "completion", fake_completion)
+
+    assert check_in.complete_side_channel(_interpreter(), [], timeout=1) == "wait"
+    content = seen["messages"][0]["content"]
+    assert "\ud800" not in content
+    assert content == "bad \ufffd text"
 
 
 def test_terminal_passes_check_in_interval_per_supported_execution():
@@ -2415,6 +2510,87 @@ def test_side_channel_deadline_includes_route_initialization(monkeypatch):
     assert _time.monotonic() - started < 0.8
 
 
+def test_request_check_in_deadline_covers_blocking_route_load(monkeypatch):
+    """A blocking route load during request_check_in returns wait within the deadline."""
+    blocking = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    def load():
+        blocking.set()
+        release.wait(2)
+        finished.set()
+
+    lock = threading.Lock()
+    llm = SimpleNamespace(
+        model="openai/gpt-4o-mini",
+        sanitize_secrets="auto",
+        _is_loaded=False,
+        load=load,
+        _route_lock=lock,
+    )
+    interpreter = SimpleNamespace(messages=[], llm=llm)
+    monkeypatch.setattr(check_in, "SIDE_CHANNEL_TOTAL_TIMEOUT_SECONDS", 0.1)
+    started = time.monotonic()
+    try:
+        result = check_in.request_check_in(
+            interpreter,
+            command="echo hi",
+            language="bash",
+            output_since_last="",
+            output_truncated=False,
+            elapsed=1.0,
+            silent=1.0,
+            metrics={},
+            check_number=1,
+        )
+        elapsed = time.monotonic() - started
+    finally:
+        release.set()
+
+    assert blocking.wait(2), "route load never started"
+    assert elapsed < 0.8
+    assert result == {"decision": "wait", "interval": None, "error": "TimeoutError"}
+    assert finished.wait(2), "route load never finished after release"
+    assert lock.acquire(timeout=1), "route lock stayed held after load returned"
+    lock.release()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Bash check-ins require the POSIX control channel")
+def test_bash_wrapper_hides_xtrace_without_changing_block_setting(live_bash):
+    """A block that enables xtrace must not trace the control wrapper on any run."""
+    interpreter = _interpreter()
+    interpreter.llm.model = "local/test"
+    language = Bash()
+    language.interpreter = interpreter
+    language.check_in_interval = 0
+
+    def run(code):
+        return "".join(
+            str(chunk.get("content", "")) for chunk in language.run(code)
+        )
+
+    try:
+        first = run("set -x\necho visible\n")
+        second = run("echo next\n")
+        third = run("set +x\necho quiet\n")
+        fourth = run("echo still_quiet\n")
+        fifth = run("set -x\nreturn 5\n")
+        sixth = run("echo after_return\n")
+    finally:
+        language.terminate()
+
+    for output in (first, second, third, fourth, fifth, sixth):
+        assert "__oi_" not in output
+        assert "##active_line" not in output
+    assert "+ echo visible" in first
+    assert "+ echo next" in second
+    assert "+ echo quiet" not in third
+    assert "+ echo still_quiet" not in fourth
+    assert "+ return 5" in fifth
+    assert "+ echo after_return" in sixth
+
+
 def test_jupyter_preflight_exception_marks_token_rejected(monkeypatch):
     """A parser RecursionError before kernel work must release ownership."""
     from interpreter.core.terminal.languages import jupyter_language
@@ -2676,6 +2852,51 @@ def test_ruby_stop_during_startup_does_not_dereference_none():
         release.set()
         thread.join(5)
     assert errors == []
+
+
+def test_startup_failure_releases_stop_failed_reservation():
+    """A failed startup that was never submitted must release its run reservation."""
+    from interpreter.core.terminal.languages.subprocess_language import (
+        SubprocessLanguage,
+    )
+
+    language = SubprocessLanguage()
+    started = threading.Event()
+    release = threading.Event()
+    errors = []
+    chunks = []
+
+    def slow_start():
+        started.set()
+        assert release.wait(5)
+        raise RuntimeError("startup failed")
+
+    language.start_process = slow_start
+
+    def consume():
+        try:
+            chunks.extend(language.run("echo hi", check_in_interval=0))
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=consume)
+    thread.start()
+    try:
+        assert started.wait(2)
+        assert language.stop() is False
+        assert language._stop_failed is True
+    finally:
+        release.set()
+        thread.join(5)
+
+    assert errors == []
+    assert "startup failed" in "\n".join(
+        str(chunk.get("content", "")) for chunk in chunks
+    )
+    assert language._active_run is False
+    assert language._active_run_token is None
+    assert language._stop_failed is False
+    assert language.execution_needs_stop() is False
 
 
 def test_windows_console_root_interrupt_refuses_preserved_jobs(monkeypatch):
@@ -3969,6 +4190,47 @@ def test_bash_control_wrapper_survives_caller_shell_modes(
         language.terminate()
 
 
+@pytest.mark.skipif(os.name != "posix", reason="Bash check-ins require the POSIX control channel")
+def test_bash_direct_malformed_recipient_output_does_not_abort(live_bash):
+    """Malformed recipient frames are plain output for direct language callers."""
+    language = Bash()
+    language.check_in_interval = 0
+    try:
+        chunks = list(
+            language.run(
+                "printf '@@@RECIPIENT:user@@@END\\n'; echo AFTER",
+                check_in_interval=0,
+            )
+        )
+        output = "\n".join(
+            str(chunk.get("content", ""))
+            for chunk in chunks
+            if chunk.get("format") == "output"
+        )
+        assert "AFTER" in output
+    finally:
+        language.terminate()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Bash check-ins require the POSIX control channel")
+def test_bash_payload_descriptor_can_be_reused_by_user_code(live_bash, tmp_path):
+    """The wrapper must close its internal descriptor before user code reuses it."""
+    destination = tmp_path / "fd11.txt"
+    language = Bash()
+    language.interpreter = _interpreter()
+    language.check_in_interval = 0
+    try:
+        list(
+            language.run(
+                f"exec 11>{shlex.quote(str(destination))}; echo FIRST >&11"
+            )
+        )
+        list(language.run("echo SECOND >&11"))
+        assert destination.read_text() == "FIRST\nSECOND\n"
+    finally:
+        language.terminate()
+
+
 def test_bash_payload_preserves_low_caller_descriptor(live_bash, tmp_path):
     """The free-fd scan must not overwrite a caller-opened low descriptor."""
     destination = tmp_path / "fd20.txt"
@@ -4054,3 +4316,37 @@ def test_bash_dead_process_cleanup_releases_state_lock_before_terminate(live_bas
     finally:
         language.terminate = original_terminate
         original_terminate()
+
+
+
+@pytest.mark.parametrize("cygwin_signaled", [True, False])
+def test_perl_root_interrupt_uses_cygwin_signal_when_present(
+    monkeypatch, cygwin_signaled
+):
+    """Windows Perl interrupts Cygwin processes via Cygwin signals, not console events."""
+    import interpreter.core.terminal.languages.perl as perl_module
+    import interpreter.core.terminal.languages.subprocess_language as sl
+    from interpreter.core.terminal.languages.perl import Perl
+
+    monkeypatch.setattr(perl_module.os, "name", "nt")
+    monkeypatch.setattr(sl.signal, "CTRL_BREAK_EVENT", 9999, raising=False)
+    calls = []
+
+    def fake_cygwin_signal(winpid, signal_name):
+        calls.append(("cygwin", winpid, signal_name))
+        return cygwin_signaled
+
+    def fake_console_signal(sig):
+        calls.append(("console", sig))
+
+    monkeypatch.setattr(
+        Perl,
+        "_signal_cygwin_process",
+        staticmethod(fake_cygwin_signal),
+    )
+    proc = SimpleNamespace(pid=4321, send_signal=fake_console_signal)
+    object.__new__(Perl)._send_root_interrupt(proc)
+    if cygwin_signaled:
+        assert calls == [("cygwin", 4321, "INT")]
+    else:
+        assert calls == [("cygwin", 4321, "INT"), ("console", 9999)]
